@@ -1583,5 +1583,27 @@ defmodule TokengateWeb.DashboardLiveTest do
     assert has_element?(view, "#accessible-model-url-#{embed_model.id}", "/v1/embeddings")
     refute has_element?(view, "#accessible-model-#{denied_model.id}")
     refute has_element?(view, "#edit-model-#{chat_model.id}")
+
+    # El catálogo de modelos accesibles vive al PIE del dashboard: después de
+    # cualquier otro bloque de la página (es material de consulta, no lo
+    # primero que el usuario viene a ver).
+    html = render(view)
+    at = fn marker -> elem(:binary.match(html, marker), 0) end
+    models_at = at.(~s(id="accessible-models-card"))
+
+    earlier = [
+      ~s(id="groups-section"),
+      ~s(id="empty-state"),
+      ~s(id="metrics-skeleton"),
+      ~s(id="charts-grid"),
+      ~s(id="breakdown-tabs")
+    ]
+
+    for marker <- earlier, :binary.match(html, marker) != :nomatch do
+      assert at.(marker) < models_at, "#{marker} debe ir antes del catálogo de modelos"
+    end
+
+    # y no hay tarjeta después de él
+    assert models_at > at.(~s(id="groups-section"))
   end
 end
