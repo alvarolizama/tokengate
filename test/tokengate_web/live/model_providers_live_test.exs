@@ -182,6 +182,105 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
     refute has_element?(view, "#lanes-empty")
   end
 
+  # El precio vive en la fila: la tabla responde "¿este lane cobra?" sin abrir
+  # el asistente de edición. Tres formas (token, unidad de media, sin tarifa).
+  test "each lane shows the price it charges, and a lane without one says so", %{conn: conn} do
+    # Un modelo de chat para el precio por tokens y otro de imagen para la
+    # unidad de media: cada uno sólo admite las unidades que su tipo factura.
+    model = create_model()
+    image_model = create_model(%{model_type: "image", context_window: nil})
+
+    priced =
+      create_lane(model, create_provider(), %{
+        pricing_unit: "per_1m_tokens",
+        input_cost_per_million: Decimal.new("0.15"),
+        output_cost_per_million: Decimal.new("0.60"),
+        cache_cost_per_million: Decimal.new("0.03")
+      })
+
+    unpriced = create_lane(model, create_provider())
+
+    per_image =
+      create_lane(image_model, create_provider(), %{
+        pricing_unit: "per_image",
+        unit_cost: Decimal.new("0.04")
+      })
+
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/catalog/models/#{model.id}")
+
+    # Token: in / out con el divisor de la unidad y la línea de cache.
+    assert has_element?(view, "#lane-price-#{priced.id}", "$0.15")
+    assert has_element?(view, "#lane-price-#{priced.id}", "$0.6")
+    assert has_element?(view, "#lane-price-#{priced.id}", "/1M")
+    assert has_element?(view, "#lane-price-cache-#{priced.id}", "$0.03")
+
+    # Unidades en su sitio: ni el token ni la imagen se marcan como ajenas.
+    refute has_element?(view, "#lane-price-unit-#{priced.id}")
+
+    # Sin tarifa: badge explícito, no un guion mudo. Se asserta la forma (badge
+    # de advertencia y ningún monto) porque el texto depende del idioma del
+    # usuario, que en este suite es español.
+    badge = view |> element("#lane-price-#{unpriced.id}") |> render()
+    assert badge =~ "badge-warning"
+    # Ningún monto en la celda: los montos van en `font-mono`, el badge no.
+    refute badge =~ "font-mono"
+
+    # Unidad de media: monto y su etiqueta, sin inventar tokens.
+    {:ok, image_view, _html} = live(conn, ~p"/catalog/models/#{image_model.id}")
+    assert has_element?(image_view, "#lane-price-#{per_image.id}", "$0.04")
+    assert has_element?(image_view, "#lane-price-#{per_image.id}", "per image")
+    refute has_element?(image_view, "#lane-price-cache-#{per_image.id}")
+    refute has_element?(image_view, "#lane-price-unit-#{per_image.id}")
+  end
+
+  # Un lane puede traer una unidad que su tipo no factura (creado por API, o el
+  # tipo cambió después): se marca, porque cobra $0 en cada request.
+  test "a lane whose unit does not bill the model type is flagged", %{conn: conn} do
+    stt_model = create_model(%{model_type: "stt", context_window: nil})
+
+    wrong =
+      create_lane(stt_model, create_provider(), %{
+        pricing_unit: "per_1m_tokens",
+        input_cost_per_million: Decimal.new("0.006")
+      })
+
+    right =
+      create_lane(stt_model, create_provider(), %{
+        pricing_unit: "per_minute",
+        unit_cost: Decimal.new("0.006")
+      })
+
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/catalog/models/#{stt_model.id}")
+
+    assert has_element?(view, "#lane-price-unit-#{wrong.id}")
+    refute has_element?(view, "#lane-price-unit-#{right.id}")
+  end
+
+  # Un lane exclusivo de servicio existía para la UI como "Global": el scope se
+  # leía con un `cond` que sólo conocía miembro y perfil.
+  test "a service-exclusive lane is labeled as service, not Global", %{conn: conn} do
+    model = create_model()
+    {:ok, service} = Tokengate.Accounts.create_service(%{name: "svc-#{unique()}"})
+
+    lane =
+      create_lane(model, create_provider(), %{exclusive_to_service_id: service.id})
+
+    assert Tokengate.Providers.ModelProvider.scope(lane) == :service
+
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/catalog/models/#{model.id}")
+
+    # Badge propio (no el ghost de "Global") y sin el rótulo global en la celda.
+    assert has_element?(view, "#lane-scope-badge-#{lane.id}.badge-secondary")
+    refute has_element?(view, "#lane-scope-badge-#{lane.id}.badge-ghost")
+    refute view |> element("#lane-scope-badge-#{lane.id}") |> render() =~ "Global"
+  end
+
   test "a model with no lanes shows the empty state", %{conn: conn} do
     model = create_model()
     %{user: admin, password: password} = register("admin")
@@ -296,6 +395,37 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
              ModelsLive.price_summary(%{
                model_providers: [%{pricing_unit: "per_image", unit_cost: Decimal.new("0.04")}]
              })
+  end
+
+  # La referencia de precio es de los lanes GLOBALES: un exclusivo puede traer
+  # una tarifa negociada para un perfil, miembro o servicio que el consumidor
+  # común nunca paga.
+  test "price_summary reads only global lanes" do
+    alias TokengateWeb.ModelsLive
+
+    global = %{pricing_unit: "per_1m_tokens", input_cost_per_million: Decimal.new("2.50")}
+
+    cheaper_for_profile = %{
+      pricing_unit: "per_1m_tokens",
+      input_cost_per_million: Decimal.new("0.10"),
+      exclusive_to_group_id: Ecto.UUID.generate()
+    }
+
+    assert {"per_1m_tokens", amount} =
+             ModelsLive.price_summary(%{model_providers: [global, cheaper_for_profile]})
+
+    assert Decimal.equal?(amount, Decimal.new("2.50"))
+
+    # Sin global con precio no se anuncia nada: no se cae al exclusivo.
+    assert ModelsLive.price_summary(%{model_providers: [cheaper_for_profile]}) == nil
+
+    for_service = %{
+      pricing_unit: "per_1m_tokens",
+      input_cost_per_million: Decimal.new("0.05"),
+      exclusive_to_service_id: Ecto.UUID.generate()
+    }
+
+    assert ModelsLive.price_summary(%{model_providers: [for_service]}) == nil
   end
 
   ## El listado cuenta y enlaza -------------------------------------------

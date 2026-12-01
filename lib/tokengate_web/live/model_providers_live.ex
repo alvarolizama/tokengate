@@ -57,6 +57,7 @@ defmodule TokengateWeb.ModelProvidersLive do
   }
 
   alias Tokengate.Repo
+  alias TokengateWeb.StatsHelpers, as: Stats
 
   @impl true
   def mount(%{"id" => model_id} = params, _session, socket) do
@@ -193,9 +194,10 @@ defmodule TokengateWeb.ModelProvidersLive do
         order_by: [
           asc:
             fragment(
-              "CASE WHEN ? IS NOT NULL THEN 2 WHEN ? IS NOT NULL THEN 1 ELSE 0 END",
+              "CASE WHEN ? IS NOT NULL THEN 2 WHEN ? IS NOT NULL THEN 1 WHEN ? IS NOT NULL THEN 3 ELSE 0 END",
               ap.exclusive_to_group_member_id,
-              ap.exclusive_to_group_id
+              ap.exclusive_to_group_id,
+              ap.exclusive_to_service_id
             ),
           asc_nulls_last: ap.priority
         ]
@@ -1053,10 +1055,13 @@ defmodule TokengateWeb.ModelProvidersLive do
     changeset = Providers.change_model_provider(ap)
 
     scope =
-      cond do
-        ap.exclusive_to_group_member_id != nil -> "member"
-        ap.exclusive_to_group_id != nil -> "group"
-        true -> "global"
+      case ModelProvider.scope(ap) do
+        # El asistente sólo expresa los scopes global / perfil / usuario: un
+        # lane exclusivo de servicio (creado por la consola de servicios) se
+        # abre como global y CONSERVA su exclusividad, porque el formulario no
+        # toca `exclusive_to_service_id`.
+        :service -> "global"
+        other -> to_string(other)
       end
 
     # Prefill the search inputs with the current selection's label so the
@@ -2399,27 +2404,25 @@ defmodule TokengateWeb.ModelProvidersLive do
 
   defp credential_is_fireworks?(_, _socket), do: false
 
-  def scope_badge(%ModelProvider{exclusive_to_group_member_id: id}) when not is_nil(id),
-    do: "badge-warning"
-
-  def scope_badge(%ModelProvider{exclusive_to_group_id: id}) when not is_nil(id),
-    do: "badge-info"
-
-  def scope_badge(%ModelProvider{}), do: "badge-ghost"
-  def scope_badge("member"), do: "badge-warning"
-  def scope_badge("group"), do: "badge-info"
+  # El scope de un lane se lee del modelo (`ModelProvider.scope/1`), no de un
+  # `cond` local: las tres exclusividades viven ahí y el servicio también.
+  def scope_badge(%ModelProvider{} = lane), do: scope_badge(ModelProvider.scope(lane))
+  def scope_badge("member"), do: scope_badge(:member)
+  def scope_badge("group"), do: scope_badge(:group)
+  def scope_badge("service"), do: scope_badge(:service)
+  def scope_badge(:member), do: "badge-warning"
+  def scope_badge(:group), do: "badge-info"
+  def scope_badge(:service), do: "badge-secondary"
   def scope_badge(_), do: "badge-ghost"
 
   @doc "Scope badge label"
-  def scope_label(%ModelProvider{exclusive_to_group_member_id: id}) when not is_nil(id),
-    do: gettext("Member exclusive")
-
-  def scope_label(%ModelProvider{exclusive_to_group_id: id}) when not is_nil(id),
-    do: gettext("Limit profile exclusive")
-
-  def scope_label(%ModelProvider{}), do: "Global"
-  def scope_label("member"), do: gettext("Member exclusive")
-  def scope_label("group"), do: gettext("Limit profile exclusive")
+  def scope_label(%ModelProvider{} = lane), do: scope_label(ModelProvider.scope(lane))
+  def scope_label("member"), do: scope_label(:member)
+  def scope_label("group"), do: scope_label(:group)
+  def scope_label("service"), do: scope_label(:service)
+  def scope_label(:member), do: gettext("Member exclusive")
+  def scope_label(:group), do: gettext("Limit profile exclusive")
+  def scope_label(:service), do: gettext("Service exclusive")
   def scope_label(_), do: "Global"
 
   @doc "Resolve scope to human-readable label with target name"
@@ -2434,18 +2437,33 @@ defmodule TokengateWeb.ModelProvidersLive do
         group = Map.get(assigns[:groups_by_id] || %{}, mp.exclusive_to_group_id)
         if group, do: group.name, else: gettext("Limit profile")
 
+      # El lane exclusivo de servicio no tiene nombre precargado (la asociación
+      # no viaja en el preload de la tabla): el badge ya dice el scope, así que
+      # aquí basta el sustantivo.
+      mp.exclusive_to_service_id ->
+        gettext("Service")
+
       true ->
         gettext("All")
     end
   end
 
-  def scope_group(%ModelProvider{exclusive_to_group_member_id: id}) when not is_nil(id), do: 2
-  def scope_group(%ModelProvider{exclusive_to_group_id: id}) when not is_nil(id), do: 1
-  def scope_group(%ModelProvider{}), do: 0
+  @doc "Scope group: 0 global, 1 perfil, 2 usuario, 3 servicio."
+  def scope_group(%ModelProvider{} = lane) do
+    case ModelProvider.scope(lane) do
+      :group -> 1
+      :member -> 2
+      :service -> 3
+      :global -> 0
+    end
+  end
+
+  def scope_group(_), do: 0
 
   @doc "Group header label (nil for the global group — no header needed)"
   def scope_group_label(1), do: gettext("Exclusive per limit profile")
   def scope_group_label(2), do: gettext("Exclusive per user")
+  def scope_group_label(3), do: gettext("Exclusive per service")
   def scope_group_label(_), do: nil
 
   def provider_name(%ModelProvider{credential: %{provider: %Provider{} = provider}}),
@@ -2592,6 +2610,113 @@ defmodule TokengateWeb.ModelProvidersLive do
   matters for the create flow; in the edit form we want every member to
   appear so the admin can re-pick even if grants have lapsed."
   def members_with_model_access(members, _model_id), do: members
+
+  # Precio con el que ESTE lane cobra. Tres formas, una por pregunta:
+  #
+  #   * token (`per_1m_tokens` / `per_1k_tokens`) → `$in · $out` con el sufijo
+  #     del divisor real (`rate_suffix/1`) y una segunda línea de cache;
+  #   * unidad de media (`per_image`, `per_minute`, …) → `$unit_cost` por su
+  #     etiqueta;
+  #   * sin tarifa → badge `No price`. Un lane sin precio registra $0 en cada
+  #     request, así que el silencio se lee como "aquí no se cobra".
+  attr :lane, :map, required: true
+  attr :model_type, :string, default: nil
+
+  defp lane_price(assigns) do
+    assigns =
+      assigns
+      |> assign(:price, lane_price_of(assigns.lane))
+      |> assign(:unit_fits?, lane_unit_fits?(assigns.lane, assigns.model_type))
+
+    ~H"""
+    <div class="space-y-1">
+      <%= case @price do %>
+        <% {:token, input, output, cache, suffix} -> %>
+          <div id={"lane-price-#{@lane.id}"} class="text-xs tabular-nums whitespace-nowrap">
+            <span class="font-mono">{input}</span>
+            <span class="text-base-content/40">{gettext("in")}</span>
+            <span class="text-base-content/30">·</span>
+            <span class="font-mono">{output}</span>
+            <span class="text-base-content/40">{gettext("out")}</span>
+            <span class="text-base-content/30">/{suffix}</span>
+            <div
+              :if={cache}
+              id={"lane-price-cache-#{@lane.id}"}
+              class="text-[11px] text-base-content/50"
+            >
+              <span class="font-mono">{cache}</span> {gettext("cache")}
+            </div>
+          </div>
+        <% {:unit, amount, label} -> %>
+          <span id={"lane-price-#{@lane.id}"} class="text-xs whitespace-nowrap">
+            <span class="font-mono">{amount}</span>
+            <span class="text-base-content/40">/ {label}</span>
+          </span>
+        <% :none -> %>
+          <span
+            id={"lane-price-#{@lane.id}"}
+            class="badge badge-xs badge-warning badge-outline"
+            title={gettext("No price on this API key: every request through it records $0")}
+          >
+            {gettext("No price")}
+          </span>
+      <% end %>
+      <%!-- Unidad que el tipo del modelo no factura: el lane "se ve" con precio
+           pero cobra $0 en cada request (un stt no manda tokens de texto). --%>
+      <span
+        :if={!@unit_fits?}
+        id={"lane-price-unit-#{@lane.id}"}
+        class="badge badge-xs badge-warning"
+        title={
+          gettext(
+            "This unit does not bill this model type: every request through this API key records $0"
+          )
+        }
+      >
+        {gettext("Unit not billed here")}
+      </span>
+    </div>
+    """
+  end
+
+  # El formulario filtra las unidades por tipo, pero un lane viejo o creado por
+  # API puede traer una que el tipo no factura. Sin tipo conocido no se opina.
+  defp lane_unit_fits?(_lane, nil), do: true
+
+  defp lane_unit_fits?(lane, model_type) do
+    case lane.pricing_unit do
+      nil -> true
+      unit -> unit in Pricing.units_for_type(model_type)
+    end
+  end
+
+  defp lane_price_of(lane) do
+    unit = lane.pricing_unit || Pricing.default_unit()
+
+    if Pricing.token_unit?(unit) do
+      input = lane.input_cost_per_million
+      output = lane.output_cost_per_million
+      cache = lane.cache_cost_per_million
+
+      if is_nil(input) and is_nil(output) and is_nil(cache) do
+        :none
+      else
+        {:token, money_or_dash(input), money_or_dash(output), money_or_dash(cache),
+         Pricing.rate_suffix(unit)}
+      end
+    else
+      case lane.unit_cost do
+        %Decimal{} = amount -> {:unit, Stats.money(amount), Pricing.label(unit)}
+        _ -> :none
+      end
+    end
+  end
+
+  # Una tarifa a medias (sólo input, o sólo cache) se lee como lo que es: el
+  # lado que falta es un guion, no un `$0` inventado.
+  defp money_or_dash(%Decimal{} = amount), do: Stats.money(amount)
+  defp money_or_dash(_), do: "—"
+
   ## Render ----------------------------------------------------------------
 
   @impl true
@@ -2608,7 +2733,9 @@ defmodule TokengateWeb.ModelProvidersLive do
           {@model.name}
           <:subtitle>
             <span class="badge badge-sm badge-outline badge-info">{@model.model_type}</span>
-            <span class="text-xs">{format_compact(@model.context_window)} ctx</span>
+            <span :if={@model.context_window} class="text-xs">
+              {format_compact(@model.context_window)} ctx
+            </span>
             <span
               :if={endpoint = type_endpoint(@model.model_type)}
               class="font-mono text-xs text-base-content/40"
@@ -2827,15 +2954,27 @@ defmodule TokengateWeb.ModelProvidersLive do
                 <:col :let={ap} label={gettext("Model")}>
                   <code class="text-sm">{ap.provider_model}</code>
                 </:col>
+                <%!-- Precio del LANE: es la mitad de la respuesta a "¿por qué el
+                     gasto de este modelo sale en $0?". Se lee del lane, nunca
+                     del miembro del pool (el pool sólo aporta keys). --%>
+                <:col :let={ap} label={gettext("Price")}>
+                  <.lane_price lane={ap} model_type={@model.model_type} />
+                </:col>
                 <:col :let={ap} label={gettext("Priority")} align="right">
                   <span class="badge badge-xs badge-ghost">{ap.priority || "—"}</span>
                 </:col>
                 <:col :let={ap} label={gettext("Scope")}>
-                  <span class={["badge", "badge-sm", scope_badge(ap)]}>
+                  <span
+                    id={"lane-scope-badge-#{ap.id}"}
+                    class={["badge", "badge-sm", scope_badge(ap)]}
+                  >
                     {scope_label(ap)}
                   </span>
                   <span
-                    :if={ap.exclusive_to_group_member_id || ap.exclusive_to_group_id}
+                    :if={
+                      ap.exclusive_to_group_member_id || ap.exclusive_to_group_id ||
+                        ap.exclusive_to_service_id
+                    }
                     class="text-xs text-base-content/40 ml-1"
                   >
                     {scope_target_label(ap, assigns)}

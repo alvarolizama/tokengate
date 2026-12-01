@@ -23,6 +23,12 @@ defmodule Tokengate.Providers.Model do
   # grants distinguish it.
   @model_types ~w(llm embedding decision stt tts image)
 
+  # Tipos donde el gateway LEE `context_window`: SmartRouter compara la ventana
+  # con los tokens del prompt para descartar candidatos. En `stt`, `tts` e
+  # `image` no existe: exigirlo obligaba a inventar un número que luego se
+  # pintaba como "8K ctx".
+  @context_window_types ~w(llm embedding decision)
+
   # Operator effort policy vocabulary (`models.effort_default` /
   # `effort_override`): the levels every mainstream upstream documents for
   # `reasoning_effort`. nil = no-op.
@@ -103,7 +109,8 @@ defmodule Tokengate.Providers.Model do
       :market_price_source,
       :market_price_synced_at
     ])
-    |> validate_required([:name, :context_window])
+    |> validate_required([:name])
+    |> validate_context_window()
     |> validate_reserved_name()
     |> validate_inclusion(:model_type, @model_types)
     |> validate_inclusion(:effort_default, @effort_levels)
@@ -133,6 +140,12 @@ defmodule Tokengate.Providers.Model do
 
   @doc "Valid reasoning effort levels for the operator policy"
   def effort_levels, do: @effort_levels
+
+  @doc """
+  Los tipos que declaran (y usan) un context window. El formulario esconde el
+  campo para el resto y el changeset no lo exige.
+  """
+  def context_window_types, do: @context_window_types
 
   @doc "List of valid model types"
   def model_types, do: @model_types
@@ -180,6 +193,17 @@ defmodule Tokengate.Providers.Model do
     case Map.get(labs_by_key || %{}, model.lab_key) do
       %Lab{} = lab -> Lab.mark(lab)
       _ -> {:icon, model.icon || @default_icon}
+    end
+  end
+
+  # La ventana se exige SÓLO donde se lee (chat, embeddings, decisiones). Un
+  # modelo de audio o imagen no tiene ventana: pedirla producía un número
+  # inventado que además se anunciaba en la UI.
+  defp validate_context_window(changeset) do
+    if get_field(changeset, :model_type) in @context_window_types do
+      validate_required(changeset, [:context_window])
+    else
+      changeset
     end
   end
 

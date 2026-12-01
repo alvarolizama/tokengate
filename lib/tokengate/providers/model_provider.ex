@@ -130,6 +130,32 @@ defmodule Tokengate.Providers.ModelProvider do
   # model mapping, passthrough body and usage accounting depend on them.
   @protected_body_keys ["model", "messages", "stream_options"]
 
+  @doc """
+  El scope de un lane, en una sola lectura: `:member`, `:group`, `:service` o
+  `:global`. El esquema garantiza que sólo una exclusividad puede venir puesta
+  (`validate_exclusive_scope/1`), así que el orden es sólo desempate.
+  """
+  @spec scope(map()) :: :global | :member | :group | :service
+  def scope(lane) when is_map(lane) do
+    cond do
+      not is_nil(Map.get(lane, :exclusive_to_group_member_id)) -> :member
+      not is_nil(Map.get(lane, :exclusive_to_group_id)) -> :group
+      not is_nil(Map.get(lane, :exclusive_to_service_id)) -> :service
+      true -> :global
+    end
+  end
+
+  @doc """
+  True cuando el lane sirve a cualquier consumidor con acceso al modelo (las
+  tres exclusividades vacías).
+
+  Es el filtro del precio de referencia: un lane exclusivo puede tener tarifa
+  negociada para un perfil, miembro o servicio, y esa tarifa no es la que paga
+  el consumidor común.
+  """
+  @spec global_scope?(map()) :: boolean()
+  def global_scope?(lane) when is_map(lane), do: scope(lane) == :global
+
   @doc false
   def changeset(model_provider, attrs) do
     model_provider

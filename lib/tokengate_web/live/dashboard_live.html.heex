@@ -734,7 +734,7 @@
                       </span>
                     </div>
                     <div class="flex flex-wrap items-center gap-2 text-[11px] text-base-content/50">
-                      <span class="tabular-nums">
+                      <span :if={item.model.context_window} class="tabular-nums">
                         {format_compact(item.model.context_window)} ctx
                       </span>
                       <span

@@ -281,16 +281,13 @@ defmodule TokengateWeb.ModelsLiveTest do
     assert has_element?(view, "#model-form")
 
     view
-    |> form("#model-form", %{
-      model: %{
-        name: "whisper-test",
-        context_window: 128_000
-      }
-    })
+    |> form("#model-form", %{model: %{name: "whisper-test"}})
     |> render_submit()
 
     model_record = Tokengate.Providers.get_model_by_name("whisper-test")
     assert model_record.model_type == "stt"
+    # Un modelo de transcripción no declara ventana: no la usa nadie.
+    assert model_record.context_window == nil
   end
 
   # El dropdown de proveedores del picker se acota por el tipo elegido: un
@@ -982,7 +979,7 @@ defmodule TokengateWeb.ModelsLiveTest do
     name = "gpt-image-wizard-#{unique()}"
 
     view
-    |> form("#model-form", %{model: %{name: name, context_window: 32_768}})
+    |> form("#model-form", %{model: %{name: name}})
     |> render_submit()
 
     model = Providers.get_model_by_name(name)
@@ -1943,6 +1940,42 @@ defmodule TokengateWeb.ModelsLiveTest do
   end
 
   # -- Marca del modelo (lab + icono) ---------------------------------------
+
+  describe "campos por tipo de modelo" do
+    # El context window sólo lo lee el camino de chat: audio, voz e imagen se
+    # guardan sin él.
+    test "an audio or image model saves without a context window" do
+      for type <- ~w(stt tts image) do
+        assert {:ok, model} =
+                 Providers.create_model(%{name: "#{type}-#{unique()}", model_type: type}),
+               "un modelo #{type} debía guardarse sin context window"
+
+        assert model.context_window == nil
+      end
+
+      # En chat sí es obligatorio: sin ventana, SmartRouter no puede descartar
+      # candidatos por tamaño del prompt.
+      assert {:error, changeset} =
+               Providers.create_model(%{name: "llm-#{unique()}", model_type: "llm"})
+
+      assert {"can't be blank", _} = changeset.errors[:context_window]
+    end
+
+    test "the form asks the window only for types that read it", %{conn: conn} do
+      llm = create_model()
+      stt = create_model(%{model_type: "stt", context_window: nil})
+      %{user: admin, password: password} = register("admin")
+      conn = login(conn, admin, password)
+
+      {:ok, view, _html} = live(conn, ~p"/catalog/models")
+      view |> element("#edit-model-#{llm.id}") |> render_click()
+      assert has_element?(view, "#model_context_window")
+
+      {:ok, stt_view, _html} = live(conn, ~p"/catalog/models")
+      stt_view |> element("#edit-model-#{stt.id}") |> render_click()
+      refute has_element?(stt_view, "#model_context_window")
+    end
+  end
 
   describe "marca del modelo" do
     test "con lab vinculado la marca es la del lab y no se ofrece icono propio", %{conn: conn} do

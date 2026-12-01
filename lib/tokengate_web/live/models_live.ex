@@ -316,6 +316,12 @@ defmodule TokengateWeb.ModelsLive do
     ]
   end
 
+  # ¿El tipo del modelo (el que está en el form, incluyendo un cambio sin
+  # guardar) declara context window? Sólo esos lo piden.
+  defp context_window_applies?(form) do
+    form[:model_type].value in Model.context_window_types()
+  end
+
   # Options of the operator effort-policy selects (`effort_default` /
   # `effort_override`). The empty prompt = no-op, submitted as "" and stored
   # as nil by the changeset.
@@ -1645,6 +1651,10 @@ defmodule TokengateWeb.ModelsLive do
     priced =
       lanes
       |> List.wrap()
+      # Sólo lanes globales: el precio de un lane exclusivo (perfil, miembro o
+      # servicio) es una tarifa negociada que el consumidor común no paga, y
+      # usarla como referencia anunciaba un precio que nadie obtiene.
+      |> Enum.filter(&ModelProvider.global_scope?/1)
       |> Enum.map(fn lane ->
         unit = lane.pricing_unit || Pricing.default_unit()
 
@@ -1782,7 +1792,7 @@ defmodule TokengateWeb.ModelsLive do
                   >
                     {model.name}
                   </.link>
-                  <span class="text-[11px] text-base-content/40">
+                  <span :if={model.context_window} class="text-[11px] text-base-content/40">
                     {format_compact(model.context_window)} ctx
                   </span>
                 </div>
@@ -2442,7 +2452,11 @@ defmodule TokengateWeb.ModelsLive do
                         gettext("Defines which endpoint serves it (chat, embeddings, audio, image).")
                       }
                     />
+                    <%!-- La ventana sólo se pide donde se lee: SmartRouter la
+                         compara con los tokens del prompt en chat, embeddings
+                         y decisiones. En audio/imagen no existe. --%>
                     <.input
+                      :if={context_window_applies?(@form)}
                       field={@form[:context_window]}
                       type="number"
                       label={gettext("Context window (tokens)")}
