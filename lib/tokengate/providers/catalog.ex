@@ -313,6 +313,13 @@ defmodule Tokengate.Providers.Catalog do
       dialect: "openai",
       reasoning_dialect: :scalar
     },
+    # RightNow no lo publica models.dev: sin npm del que derivar, el dialecto se
+    # declara aquí (como helmcode). Las cinco superficies están verificadas en
+    # vivo — ver la fila completa en `@code_providers`.
+    "rightnow" => %{
+      capabilities: ~w(llm embedding stt tts image),
+      dialect: "openai"
+    },
     "huggingface" => %{capabilities: ~w(llm embedding)},
     "inference" => %{capabilities: ~w(llm embedding)},
     "inferx" => %{capabilities: ~w(llm embedding)},
@@ -417,6 +424,33 @@ defmodule Tokengate.Providers.Catalog do
       doc_url: "https://docs.typesafe.ai",
       logo_url: nil,
       env: ["TYPESAFE_API_KEY"],
+      npm: nil
+    },
+    # RightNow (rightnowai.co): OpenAI-compatible con la superficie COMPLETA. No
+    # lo publica models.dev (326 proveedores en el snapshot, cero `right*`), así
+    # que la fila entera vive aquí. Verificado en vivo el 2026-12-01 contra
+    # https://api.rightnowai.co/v1:
+    #
+    #   GET /models                 → 401 "Use: Bearer <api_key>"   (existe)
+    #   GET /chat/completions       → 405 "Allowed methods: POST, OPTIONS"
+    #   GET /embeddings             → 405
+    #   GET /audio/speech           → 405
+    #   GET /audio/transcriptions   → 405
+    #   GET /images/generations     → 405
+    #
+    # Un 401/405 prueba que la ruta existe; el `/v1` pelado sí responde 404
+    # ("Unknown endpoint /v1"), que es lo que hacía parecer rota la base URL.
+    #
+    # `logo_url` es una URL https del propio sitio: el invariante de abajo exige
+    # nil o https:// (un path relativo deja el hueco vacío donde se renderice
+    # fuera de esta app). Verificado 200 con un PNG 960×960, marca blanca sin
+    # texto; `favicon.svg` del sitio responde 404.
+    "rightnow" => %{
+      name: "RightNow",
+      base_url: "https://api.rightnowai.co/v1",
+      doc_url: "https://rightnowai.co",
+      logo_url: "https://rightnowai.co/logo-static-light.png",
+      env: ["RIGHTNOW_API_KEY"],
       npm: nil
     },
     # Helmcode (helmcode.com): OpenAI-compatible, EU-hosted, one key for chat +

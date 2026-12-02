@@ -259,7 +259,8 @@ defmodule Tokengate.Providers.CatalogTest do
 
     test "code_providers/0 carries the fields the mirror stores" do
       providers = Catalog.code_providers()
-      assert length(providers) == 2
+      # Derivado a propósito: agregar un code provider no debe romper el conteo.
+      assert length(providers) == length(Catalog.code_provider_keys())
 
       # TypeSafe: Jev / System One. models.dev no lo publica; fila de código.
       # `logo_url` es nil a PROPÓSITO: sin favicon usable, el render cae al
@@ -285,8 +286,8 @@ defmodule Tokengate.Providers.CatalogTest do
       assert Catalog.dialect(hc) == {:ok, "openai"}
       assert Catalog.capabilities("helmcode") == ~w(llm embedding stt tts image)
 
-      # Y la key es consultable para que el refresh no la barra a stale.
-      assert Catalog.code_provider_keys() == ["helmcode", "typesafe"]
+      # Y las keys son consultables para que el refresh no las barra a stale.
+      assert Catalog.code_provider_keys() == Enum.sort(~w(helmcode rightnow typesafe))
     end
 
     defp find_code_provider(providers, key), do: Enum.find(providers, &(&1.key == key))

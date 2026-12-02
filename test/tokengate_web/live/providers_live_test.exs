@@ -799,13 +799,14 @@ defmodule TokengateWeb.ProvidersLiveTest do
       Regex.scan(~r/id="catalog-row-([a-z0-9-]+)"/, render(view))
       |> Enum.map(&List.last/1)
 
-    # OpenRouter, RunInfra y Fireworks encabezan en el orden fijado; después
-    # sigue el espejo alfabético (302.AI es el primero por nombre).
-    assert Enum.take(keys, 4) == ["openrouter", "runinfra", "fireworks-ai", "nan"]
+    # OpenRouter, RightNow y Fireworks encabezan en el orden fijado; después
+    # sigue el espejo alfabético (302.AI es el primero por nombre). RunInfra
+    # salió de los recomendados: ya no encabeza.
+    assert Enum.take(keys, 4) == ["openrouter", "rightnow", "fireworks-ai", "nan"]
     assert Enum.at(keys, 4) == "302ai"
 
     # Marcador de recomendado en los cuatro, y en ningún otro.
-    for key <- ["openrouter", "runinfra", "fireworks-ai", "nan"] do
+    for key <- ["openrouter", "rightnow", "fireworks-ai", "nan"] do
       assert has_element?(view, "#catalog-row-#{key}", "recomendado")
     end
 

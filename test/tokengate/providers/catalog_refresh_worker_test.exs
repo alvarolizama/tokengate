@@ -239,6 +239,25 @@ defmodule Tokengate.Providers.CatalogRefreshWorkerTest do
       state = Providers.catalog_sync_state()
       refute Enum.any?(state.warnings || [], &(&1["key"] == "typesafe"))
     end
+
+    # RightNow tampoco lo publica models.dev, pero su superficie SÍ está
+    # verificada (401 en /models, 405 en los otros cinco paths): entra como code
+    # provider con las cinco capabilities y el logo https del propio sitio.
+    test "a code-owned provider carries its full row and logo" do
+      assert "rightnow" in Tokengate.Providers.Catalog.code_provider_keys()
+      assert :ok = Tokengate.Providers.CatalogSync.ensure_code_providers()
+
+      row = mirror("rightnow")
+      assert row.status == "active"
+      assert row.base_url == "https://api.rightnowai.co/v1"
+      assert row.logo_url == "https://rightnowai.co/logo-static-light.png"
+
+      assert Tokengate.Providers.Catalog.capabilities("rightnow") ==
+               ~w(llm embedding stt tts image)
+
+      assert {:ok, "openai"} = Tokengate.Providers.Catalog.dialect("rightnow")
+      assert provider("rightnow")
+    end
   end
 
   describe "base URL drift" do
