@@ -182,7 +182,14 @@ defmodule Tokengate.Proxy.ServiceUsageTest do
         {%{"messages" => [%{"content" => "hola"}]}, %{"usage" => %{"prompt_tokens" => 10}}},
       "embedding" => {%{"input" => "hola"}, %{"usage" => %{"prompt_tokens" => 5}}},
       "decision" => {%{"questions" => ["a"]}, %{"usage" => %{"prompt_tokens" => 5}}},
-      "image" => {%{"n" => 1, "size" => "1024x1024"}, %{"data" => [%{}]}},
+      "image" =>
+        {%{"n" => 1, "size" => "1024x1024"},
+         %{
+           "data" => [%{}],
+           # gpt-image reporta los tokens de la generación; sin ese `usage` el
+           # token mide 0 y el lane tiene que tarifarse por imagen.
+           "usage" => %{"input_tokens" => 120, "output_tokens" => 4175}
+         }},
       "tts" => {%{"input" => "hola"}, %{}},
       "stt" =>
         {%{"input_audio" => %{"data" => "data:audio/mpeg;base64," <> @ten_second_audio}},
@@ -212,6 +219,27 @@ defmodule Tokengate.Proxy.ServiceUsageTest do
         end
 
       assert muertas == []
+    end
+
+    # La contraparte honesta: un modelo de imagen cuyo upstream NO reporta
+    # `usage` mide cero tokens. La unidad se ofrece igual (gpt-image sí los
+    # manda), pero en un proveedor mudo el lane debe tarifarse por imagen.
+    test "imagen sin `usage`: el token mide cero y la imagen no" do
+      quantities = ServiceUsage.quantities("image", %{"n" => 1}, %{"data" => [%{}]})
+
+      assert quantities["per_1m_tokens"] == 0
+      assert quantities["per_1k_tokens"] == 0
+      assert quantities["per_image"] == 1
+
+      # Y con `usage`, el token sí se mide: es el caso de gpt-image.
+      reported =
+        ServiceUsage.quantities("image", %{"n" => 1}, %{
+          "data" => [%{}],
+          "usage" => %{"input_tokens" => 100, "output_tokens" => 200}
+        })
+
+      assert reported["per_1m_tokens"] == 300
+      assert reported["per_image"] == 1
     end
   end
 end

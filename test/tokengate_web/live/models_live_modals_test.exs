@@ -368,9 +368,11 @@ defmodule TokengateWeb.ModelsLiveModalsTest do
     index |> element("#pick-type-image") |> render_click()
     index |> element("#wizard-custom") |> render_click()
 
+    # El wizard sólo pide `context_window` para llm (es el único tipo que lo
+    # lee), así que un modelo de imagen se crea sin ese campo.
     image_html =
       index
-      |> form("#model-form", %{model: %{name: "img-p4-#{unique()}", context_window: 4_000}})
+      |> form("#model-form", %{model: %{name: "img-p4-#{unique()}"}})
       |> render_submit()
 
     assert image_html =~ "Modelo creado"

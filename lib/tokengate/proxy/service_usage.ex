@@ -44,7 +44,7 @@ defmodule Tokengate.Proxy.ServiceUsage do
   que el tipo sepa extraer.
 
       iex> Tokengate.Proxy.ServiceUsage.quantities("image", %{"n" => 3}, %{})
-      %{"per_request" => 1, "per_image" => 3, "per_megapixel" => 0}
+      %{"per_request" => 1, "per_image" => 3, "per_megapixel" => 0, "per_1m_tokens" => 0, "per_1k_tokens" => 0}
 
       iex> Tokengate.Proxy.ServiceUsage.quantities("tts", %{"input" => "hola"}, %{})
       %{"per_request" => 1, "per_1k_characters" => 4}
@@ -70,12 +70,21 @@ defmodule Tokengate.Proxy.ServiceUsage do
     %{"per_1m_tokens" => tokens, "per_1k_tokens" => tokens}
   end
 
+  # Imagen: cuántas imágenes, cuántos megapíxeles y — cuando el upstream reporta
+  # `usage` — los tokens. gpt-image de OpenAI factura por token ($8/M de entrada,
+  # $30/M de salida de imagen) y su API manda `input_tokens`/`output_tokens`, los
+  # mismos contadores que `reported_tokens/1` ya lee. Un proveedor mudo (FLUX)
+  # deja el token en 0, y ahí el lane se tarifa por imagen — por eso las dos
+  # familias de unidades conviven en este tipo.
   defp per_type("image", payload, body) do
     count = image_count(body) || request_count(payload)
+    tokens = reported_tokens(body) || 0
 
     %{
       "per_image" => count,
-      "per_megapixel" => megapixels(payload, count)
+      "per_megapixel" => megapixels(payload, count),
+      "per_1m_tokens" => tokens,
+      "per_1k_tokens" => tokens
     }
   end
 
