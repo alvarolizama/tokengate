@@ -75,7 +75,12 @@ defmodule Tokengate.Providers.Pricing do
   @spec units_for_type(String.t() | nil) :: [String.t()]
   def units_for_type(type) do
     case type do
-      "image" -> ~w(per_image per_megapixel per_request)
+      # Imagen: `per_image` nace como default (FLUX y compañía cobran así), pero
+      # hay modelos que se facturan por TOKEN — gpt-image de OpenAI vía
+      # OpenRouter cobra $8/M de entrada y $30/M de salida de imagen. El motor
+      # ya cobra imágenes por tokens (`token_pricing/3` no mira el tipo), así
+      # que la unidad se ofrece; el default no se mueve.
+      "image" -> ~w(per_image per_megapixel per_1m_tokens per_1k_tokens per_request)
       # TTS: la duración del audio generado NO es reconstruible desde la
       # respuesta de un endpoint de síntesis, así que no se ofrece `per_second`
       # — ofrecerlo daría una unidad que siempre cobra $0.
@@ -131,6 +136,45 @@ defmodule Tokengate.Providers.Pricing do
       _ -> "unit"
     end
   end
+
+  @doc """
+  Sufijo corto de la unidad para una celda de precio: dice EN QUÉ se cobra, no
+  sólo el divisor.
+
+  `rate_suffix/1` contesta "¿por cuántos?" y sirve donde el contexto ya dice de
+  qué se habla (la calculadora y el label "USD / 1M" del formulario de tokens).
+  En una tabla de precios no alcanza: `per_1k_characters` se leería "$0.04 /1K"
+  y `per_minute` "$0.006 /unit". Este sufijo nombra la unidad — caracteres,
+  minutos, imágenes, peticiones — y deja los tokens en su forma corta de
+  siempre.
+
+      iex> unit_short("per_1m_tokens")
+      "1M"
+      iex> unit_short("per_1k_characters")
+      "1K chars"
+      iex> unit_short("per_minute")
+      "min"
+  """
+  @spec unit_short(String.t() | nil) :: String.t()
+  def unit_short("per_1m_tokens"), do: "1M"
+  def unit_short("per_1k_tokens"), do: "1K"
+  def unit_short("per_1k_characters"), do: "1K chars"
+  def unit_short("per_minute"), do: "min"
+  def unit_short("per_second"), do: "sec"
+  def unit_short("per_image"), do: "image"
+  def unit_short("per_megapixel"), do: "MP"
+  def unit_short("per_request"), do: "req"
+  def unit_short(_), do: "unit"
+
+  @doc """
+  ¿El tipo de modelo se cobra por token?
+
+  Los precios de mercado (`models.market_*_price_per_1m`) son por MILLÓN DE
+  TOKENS: en un modelo que cobra por carácter, minuto o imagen no aplican, y
+  pintarlos sería ruido cuando no una mentira.
+  """
+  @spec token_billed_type?(String.t() | nil) :: boolean()
+  def token_billed_type?(type), do: token_unit?(default_unit_for_type(type))
 
   @doc """
   Etiqueta legible de una unidad, en el idioma del usuario.

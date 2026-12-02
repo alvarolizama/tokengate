@@ -227,12 +227,47 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
     # Ningún monto en la celda: los montos van en `font-mono`, el badge no.
     refute badge =~ "font-mono"
 
-    # Unidad de media: monto y su etiqueta, sin inventar tokens.
+    # Unidad de media: monto y su unidad, sin inventar tokens. El sufijo nombra
+    # la unidad ("/image"), y el rótulo largo queda en el title.
     {:ok, image_view, _html} = live(conn, ~p"/catalog/models/#{image_model.id}")
     assert has_element?(image_view, "#lane-price-#{per_image.id}", "$0.04")
-    assert has_element?(image_view, "#lane-price-#{per_image.id}", "per image")
+    assert has_element?(image_view, "#lane-price-#{per_image.id}", "/image")
+    refute has_element?(image_view, "#lane-price-#{per_image.id}", "unit")
     refute has_element?(image_view, "#lane-price-cache-#{per_image.id}")
     refute has_element?(image_view, "#lane-price-unit-#{per_image.id}")
+  end
+
+  # El precio de voz y transcripción se lee con SU unidad: $/1K chars para un
+  # TTS (ElevenLabs cobra $40/M characters) y $/min para un STT. Antes ambos
+  # caían en el mismo "/1K" y "/unit" del divisor de tokens.
+  test "a voice and a transcription lane each read with their own unit", %{conn: conn} do
+    tts = create_model(%{model_type: "tts", context_window: nil})
+    stt = create_model(%{model_type: "stt", context_window: nil})
+
+    chars =
+      create_lane(tts, create_provider(), %{
+        pricing_unit: "per_1k_characters",
+        unit_cost: Decimal.new("0.04")
+      })
+
+    minute =
+      create_lane(stt, create_provider(), %{
+        pricing_unit: "per_minute",
+        unit_cost: Decimal.new("0.006")
+      })
+
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+
+    {:ok, tts_view, _html} = live(conn, ~p"/catalog/models/#{tts.id}")
+    assert has_element?(tts_view, "#lane-price-#{chars.id}", "$0.04")
+    assert has_element?(tts_view, "#lane-price-#{chars.id}", "/1K chars")
+    refute has_element?(tts_view, "#lane-price-unit-#{chars.id}")
+
+    {:ok, stt_view, _html} = live(conn, ~p"/catalog/models/#{stt.id}")
+    assert has_element?(stt_view, "#lane-price-#{minute.id}", "$0.006")
+    assert has_element?(stt_view, "#lane-price-#{minute.id}", "/min")
+    refute has_element?(stt_view, "#lane-price-unit-#{minute.id}")
   end
 
   # Un lane puede traer una unidad que su tipo no factura (creado por API, o el
@@ -279,6 +314,77 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
     assert has_element?(view, "#lane-scope-badge-#{lane.id}.badge-secondary")
     refute has_element?(view, "#lane-scope-badge-#{lane.id}.badge-ghost")
     refute view |> element("#lane-scope-badge-#{lane.id}") |> render() =~ "Global"
+  end
+
+  # La tarjeta de lanes tiene las mismas dos salidas que la cabecera, donde el
+  # admin está trabajando: volver a la lista y configurar el modelo.
+  test "the lanes card offers back and configure model", %{conn: conn} do
+    model = create_model()
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/catalog/models/#{model.id}")
+
+    assert has_element?(view, "#lanes-back-to-models[href='/catalog/models']")
+
+    assert has_element?(
+             view,
+             "#lanes-configure-model[href='/catalog/models?edit=#{model.id}']"
+           )
+  end
+
+  # Hay modelos de imagen que se facturan por TOKEN (gpt-image vía OpenRouter:
+  # $8/M de entrada, $30/M de salida de imagen), así que el formulario del lane
+  # tiene que ofrecer esa unidad aunque el default del tipo siga siendo la imagen.
+  test "the lane form offers token units for an image model", %{conn: conn} do
+    model = create_model(%{model_type: "image", context_window: nil})
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/catalog/models/#{model.id}")
+
+    view |> element("#new-ap-#{model.id}") |> render_click()
+
+    unit_select = "#model-provider-form select[name='model_provider[pricing_unit]']"
+    assert has_element?(view, "#{unit_select} option[value='per_1m_tokens']")
+    assert has_element?(view, "#{unit_select} option[value='per_1k_tokens']")
+    # El default del tipo no se movió: el select abre en per_image.
+    assert has_element?(view, "#{unit_select} option[selected][value='per_image']")
+  end
+
+  # La tarifa manual es el respaldo, nunca la que gana: si el upstream reporta
+  # `usage.cost`, ese número entra tal cual al log y al presupuesto.
+  test "a reported cost beats the lane's manual pricing" do
+    alias Tokengate.Proxy.CostCalculator
+
+    manual = %{
+      input_cost_per_million: Decimal.new("8"),
+      output_cost_per_million: Decimal.new("30")
+    }
+
+    usage = %{
+      prompt_tokens: 1000,
+      completion_tokens: 4175,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0
+    }
+
+    reported =
+      CostCalculator.provider_cost(Decimal.new("0.13"),
+        manual_pricing: manual,
+        usage: usage,
+        pricing_unit: "per_1m_tokens"
+      )
+
+    assert Decimal.equal?(reported, Decimal.new("0.13"))
+
+    computed =
+      CostCalculator.provider_cost(nil,
+        manual_pricing: manual,
+        usage: usage,
+        pricing_unit: "per_1m_tokens"
+      )
+
+    # (1000 × 8 + 4175 × 30) / 1M
+    assert Decimal.equal?(computed, Decimal.new("0.133250"))
   end
 
   test "a model with no lanes shows the empty state", %{conn: conn} do

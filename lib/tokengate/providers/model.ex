@@ -147,6 +147,21 @@ defmodule Tokengate.Providers.Model do
   """
   def context_window_types, do: @context_window_types
 
+  @doc """
+  ¿La ventana de este modelo se anuncia en la UI?
+
+  Se pregunta por el TIPO, no por el valor: una fila histórica de audio o
+  imagen puede traer un número guardado de antes de que el campo fuera opcional,
+  y anunciarlo en un modelo que no lo usa es ruido (o peor, una promesa falsa).
+  """
+  @spec uses_context_window?(map()) :: boolean()
+  def uses_context_window?(%{} = model) do
+    Map.get(model, :model_type) in @context_window_types and
+      not is_nil(Map.get(model, :context_window))
+  end
+
+  def uses_context_window?(_), do: false
+
   @doc "List of valid model types"
   def model_types, do: @model_types
 

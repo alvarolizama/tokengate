@@ -75,7 +75,13 @@ defmodule Tokengate.Providers.PricingTest do
 
   describe "units_for_type/1" do
     test "las unidades de cada tipo" do
-      assert Pricing.units_for_type("image") == ~w(per_image per_megapixel per_request)
+      # Imagen ofrece tokens además de sus unidades propias: hay modelos que se
+      # facturan por token (gpt-image vía OpenRouter: $8/M in, $30/M out), y el
+      # motor ya los cobra así. El default sigue siendo `per_image`.
+      assert Pricing.units_for_type("image") ==
+               ~w(per_image per_megapixel per_1m_tokens per_1k_tokens per_request)
+
+      assert Pricing.default_unit_for_type("image") == "per_image"
       assert Pricing.units_for_type("tts") == ~w(per_1k_characters per_request)
       assert Pricing.units_for_type("stt") == ~w(per_minute per_second per_request)
     end
@@ -113,12 +119,45 @@ defmodule Tokengate.Providers.PricingTest do
       assert Pricing.label("per_banana") == "per_banana"
     end
 
+    # El sufijo de una celda de precio dice EN QUÉ se cobra. `rate_suffix/1`
+    # contesta "¿por cuántos?" y devuelve `unit` donde no hay divisor, que en
+    # voz y transcripción se leía como un precio sin unidad.
+    test "unit_short/1 nombra la unidad de cada tipo de cobro" do
+      assert Pricing.unit_short("per_1m_tokens") == "1M"
+      assert Pricing.unit_short("per_1k_tokens") == "1K"
+      assert Pricing.unit_short("per_1k_characters") == "1K chars"
+      assert Pricing.unit_short("per_minute") == "min"
+      assert Pricing.unit_short("per_second") == "sec"
+      assert Pricing.unit_short("per_image") == "image"
+      assert Pricing.unit_short("per_megapixel") == "MP"
+      assert Pricing.unit_short("per_request") == "req"
+      assert Pricing.unit_short(nil) == "unit"
+
+      # Ninguna unidad del vocabulario cae en el genérico.
+      refute Enum.any?(Pricing.units(), &(Pricing.unit_short(&1) == "unit"))
+    end
+
+    test "token_billed_type?/1 sólo dice sí donde el precio de mercado aplica" do
+      assert Pricing.token_billed_type?("llm")
+      assert Pricing.token_billed_type?("embedding")
+      assert Pricing.token_billed_type?("decision")
+      # rerank nace en tokens por default (`default_unit_for_type/1`), así que
+      # los precios por 1M tokens le aplican igual.
+      assert Pricing.token_billed_type?("rerank")
+
+      refute Pricing.token_billed_type?("tts")
+      refute Pricing.token_billed_type?("stt")
+      refute Pricing.token_billed_type?("image")
+    end
+
     test "options_for_type/1 da {key, label} para el select" do
       options = Pricing.options_for_type("image")
 
       assert options == [
                %{key: "per_image", label: "per image"},
                %{key: "per_megapixel", label: "per megapixel"},
+               %{key: "per_1m_tokens", label: "per 1M tokens"},
+               %{key: "per_1k_tokens", label: "per 1K tokens"},
                %{key: "per_request", label: "per request"}
              ]
     end

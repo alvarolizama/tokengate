@@ -2647,10 +2647,14 @@ defmodule TokengateWeb.ModelProvidersLive do
               <span class="font-mono">{cache}</span> {gettext("cache")}
             </div>
           </div>
-        <% {:unit, amount, label} -> %>
-          <span id={"lane-price-#{@lane.id}"} class="text-xs whitespace-nowrap">
+        <% {:unit, amount, suffix, _label} -> %>
+          <span
+            id={"lane-price-#{@lane.id}"}
+            class="text-xs whitespace-nowrap"
+            title={Pricing.label(@lane.pricing_unit || Pricing.default_unit())}
+          >
             <span class="font-mono">{amount}</span>
-            <span class="text-base-content/40">/ {label}</span>
+            <span class="text-base-content/40">/{suffix}</span>
           </span>
         <% :none -> %>
           <span
@@ -2706,8 +2710,11 @@ defmodule TokengateWeb.ModelProvidersLive do
       end
     else
       case lane.unit_cost do
-        %Decimal{} = amount -> {:unit, Stats.money(amount), Pricing.label(unit)}
-        _ -> :none
+        %Decimal{} = amount ->
+          {:unit, Stats.money(amount), Pricing.unit_short(unit), Pricing.label(unit)}
+
+        _ ->
+          :none
       end
     end
   end
@@ -2733,7 +2740,7 @@ defmodule TokengateWeb.ModelProvidersLive do
           {@model.name}
           <:subtitle>
             <span class="badge badge-sm badge-outline badge-info">{@model.model_type}</span>
-            <span :if={@model.context_window} class="text-xs">
+            <span :if={Model.uses_context_window?(@model)} id="model-ctx" class="text-xs">
               {format_compact(@model.context_window)} ctx
             </span>
             <span
@@ -2770,9 +2777,31 @@ defmodule TokengateWeb.ModelProvidersLive do
 
         <div class="card bg-base-100 border border-base-300 shadow-sm">
           <div class="card-body p-4">
-            <h4 class="text-xs font-semibold uppercase tracking-wide text-base-content/50">
-              {gettext("Served by (API keys)")}
-            </h4>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h4 class="text-xs font-semibold uppercase tracking-wide text-base-content/50">
+                {gettext("Served by (API keys)")}
+              </h4>
+              <%!-- Las mismas dos salidas que la cabecera, aquí donde se está
+                   trabajando: volver a la lista y configurar el modelo. --%>
+              <div class="flex items-center gap-2">
+                <.link
+                  navigate={~p"/catalog/models"}
+                  class="btn btn-ghost btn-xs"
+                  id="lanes-back-to-models"
+                >
+                  <.icon name="hero-arrow-left" class="w-3.5 h-3.5" /> {gettext("Models")}
+                </.link>
+                <.link
+                  :if={@is_admin}
+                  navigate={~p"/catalog/models?edit=#{@model.id}"}
+                  class="btn btn-soft btn-primary btn-xs"
+                  id="lanes-configure-model"
+                >
+                  <.icon name="hero-adjustments-horizontal" class="w-3.5 h-3.5" />
+                  {gettext("Configure model")}
+                </.link>
+              </div>
+            </div>
             <div class="overflow-x-auto">
               <.table
                 id={"ap-sortable-#{@model.id}"}
