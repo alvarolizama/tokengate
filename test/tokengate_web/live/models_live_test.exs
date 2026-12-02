@@ -1977,6 +1977,100 @@ defmodule TokengateWeb.ModelsLiveTest do
     end
   end
 
+  describe "lista agrupada por laboratorio" do
+    # El catálogo se recorre por marca: el encabezado viaja en la PRIMERA fila
+    # del grupo (`.table` no dibuja filas separadoras).
+    test "each lab heads its block, once", %{conn: conn} do
+      a1 = create_model(%{name: "lab-a-1-#{unique()}", lab_key: "lab-a"})
+      a2 = create_model(%{name: "lab-a-2-#{unique()}", lab_key: "lab-a"})
+      b1 = create_model(%{name: "lab-b-1-#{unique()}", lab_key: "lab-b"})
+      orphan = create_model(%{name: "sin-lab-#{unique()}", lab_key: nil})
+
+      %{user: admin, password: password} = register("admin")
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/catalog/models")
+
+      assert has_element?(view, "#model-lab-header-#{a1.id}")
+      refute has_element?(view, "#model-lab-header-#{a2.id}")
+      assert has_element?(view, "#model-lab-header-#{b1.id}")
+      # Los modelos sin laboratorio también forman grupo, al final.
+      assert has_element?(view, "#model-lab-header-#{orphan.id}")
+    end
+
+    # Dentro de cada laboratorio, los de estrella van arriba aunque el orden
+    # elegido sea por columna: el `aa-plain` ordena antes por nombre, pero el
+    # destacado abre el bloque (y se lleva el encabezado del grupo).
+    test "the starred models open their lab block", %{conn: conn} do
+      lab = "lab-pin-#{unique()}"
+      plain = create_model(%{name: "aa-plain-#{unique()}", lab_key: lab, pinned: false})
+
+      pinned =
+        create_model(%{name: "zz-pinned-#{unique()}", lab_key: lab, pinned: true})
+
+      %{user: admin, password: password} = register("admin")
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/catalog/models")
+
+      # Ordenar por nombre pondría `aa-plain` antes que `zz-pinned`; la estrella
+      # gana igual dentro del bloque.
+      view
+      |> element("button[phx-click='sort_models'][phx-value-field='name']")
+      |> render_click()
+
+      # El encabezado del laboratorio viaja en la primera fila del grupo.
+      assert has_element?(view, "#model-lab-header-#{pinned.id}")
+      refute has_element?(view, "#model-lab-header-#{plain.id}")
+    end
+
+    # `?edit=<id>` es el "Configurar modelo" de la página de lanes: abre el
+    # formulario sin pasar por la lista.
+    test "?edit=<id> opens the model form", %{conn: conn} do
+      model = create_model()
+      %{user: admin, password: password} = register("admin")
+      conn = login(conn, admin, password)
+
+      {:ok, view, _html} = live(conn, ~p"/catalog/models?edit=#{model.id}")
+
+      assert has_element?(view, "#model-form")
+      assert has_element?(view, "#model_name[value='#{model.name}']")
+    end
+
+    test "?edit=<id> is a no-op for non-admins", %{conn: conn} do
+      model = create_model()
+      %{user: user, password: password} = register("user")
+      conn = login(conn, user, password)
+
+      # La página es sólo para admins: el redirect gana antes de cualquier form.
+      assert {:error, {:redirect, %{to: "/dashboard"}}} =
+               live(conn, ~p"/catalog/models?edit=#{model.id}")
+    end
+  end
+
+  describe "context window por tipo" do
+    # Una fila histórica de audio puede traer un número guardado de antes de que
+    # el campo fuera opcional: el anuncio se decide por TIPO, no por valor.
+    test "a type that does not use the window never announces it", %{conn: conn} do
+      stt =
+        create_model(%{
+          name: "legacy-stt-#{unique()}",
+          model_type: "stt",
+          context_window: 8192
+        })
+
+      llm = create_model()
+
+      %{user: admin, password: password} = register("admin")
+      conn = login(conn, admin, password)
+
+      {:ok, view, _html} = live(conn, ~p"/catalog/models")
+      refute has_element?(view, "#model-ctx-#{stt.id}")
+      assert has_element?(view, "#model-ctx-#{llm.id}")
+
+      {:ok, page, _html} = live(conn, ~p"/catalog/models/#{stt.id}")
+      refute has_element?(page, "#model-ctx")
+    end
+  end
+
   describe "marca del modelo" do
     test "con lab vinculado la marca es la del lab y no se ofrece icono propio", %{conn: conn} do
       %{user: admin, password: password} = register("admin")
@@ -3021,8 +3115,20 @@ defmodule TokengateWeb.ModelsLiveTest do
     Repo.delete_all(Providers.Model)
 
     lab = create_custom_lab(%{"name" => "Anthropic Search #{u}", "key" => "anthropic-#{u}"})
-    m_llm = create_model(%{name: "alpha-llm-#{u}", model_type: "llm", lab_key: lab.key})
-    m_img = create_model(%{name: "zeta-img-#{u}", model_type: "image", pinned: false})
+
+    m_llm =
+      create_model(%{
+        name: "alpha-llm-#{u}",
+        model_type: "llm",
+        pinned: false,
+        lab_key: lab.key
+      })
+
+    # Mismo laboratorio y MISMO `pinned`: la lista agrupa por lab y los
+    # destacados abren el bloque, así que el orden de las columnas sólo se
+    # ejerce entre iguales (ver el describe de agrupación).
+    m_img =
+      create_model(%{name: "zeta-img-#{u}", model_type: "image", pinned: false, lab_key: lab.key})
 
     provider = create_provider()
     create_model_provider(m_img, provider)
@@ -3030,8 +3136,8 @@ defmodule TokengateWeb.ModelsLiveTest do
     conn = login(conn, admin, password)
 
     # ?q= query param pre-filters on mount/handle_params
-    {:ok, view, _html} = live(conn, ~p"/catalog/models?q=#{lab.key}")
-    assert has_element?(view, "#model-search[value='#{lab.key}']")
+    {:ok, view, _html} = live(conn, ~p"/catalog/models?q=alpha-llm")
+    assert has_element?(view, "#model-search[value='alpha-llm']")
     assert has_element?(view, "#model-link-#{m_llm.id}")
     refute has_element?(view, "#model-link-#{m_img.id}")
 
@@ -3162,6 +3268,38 @@ defmodule TokengateWeb.ModelsLiveTest do
     assert Decimal.equal?(updated.market_cache_price_per_1m, Decimal.new("1.25"))
 
     assert has_element?(view, "#model-market-price-#{model.id}", "$2.5 / $10")
+  end
+
+  # El precio de la lista se lee con la unidad del lane: un TTS en caracteres
+  # dice "/1K chars" (ElevenLabs cobra $40/M characters), no "/1K" pelado. Y la
+  # referencia de mercado —precios por millón de TOKENS— no se pinta donde el
+  # modelo no cobra tokens: sería ruido, o una mentira.
+  test "the list reads a voice lane with its own unit and hides the token market ref",
+       %{conn: conn} do
+    tts =
+      create_model(%{
+        model_type: "tts",
+        context_window: nil,
+        market_input_price_per_1m: Decimal.new("2.5"),
+        market_output_price_per_1m: Decimal.new("10.0"),
+        market_price_source: "manual"
+      })
+
+    lane =
+      create_model_provider(tts, create_provider(), %{
+        pricing_unit: "per_1k_characters",
+        unit_cost: Decimal.new("0.04")
+      })
+
+    assert lane.pricing_unit == "per_1k_characters"
+
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/catalog/models")
+
+    assert has_element?(view, "#model-price-#{tts.id}", "$0.04")
+    assert has_element?(view, "#model-price-#{tts.id}", "/1K chars")
+    refute has_element?(view, "#model-market-price-#{tts.id}")
   end
 
   test "fetch from models.dev button prefills market prices from cached index", %{conn: conn} do

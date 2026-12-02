@@ -135,6 +135,7 @@ defmodule TokengateWeb.ModelsLive do
       |> assign(:credential_form, nil)
       |> assign(:search_query, "")
       |> assign(:filter_type, "all")
+      |> assign(:lab_headers, %{})
       |> assign(:sort_field, nil)
       |> assign(:sort_direction, :asc)
       |> assign(:delete_target, nil)
@@ -158,7 +159,53 @@ defmodule TokengateWeb.ModelsLive do
     {:noreply,
      socket
      |> assign(:search_query, q)
+     |> maybe_open_model_edit(Map.get(params, "edit"))
      |> stream_models()}
+  end
+
+  # `?edit=<id>` abre el formulario del modelo sin pasar por la lista: es el
+  # botón "Configurar modelo" de la página de lanes. Un id forjado o un usuario
+  # sin permiso es un no-op.
+  defp maybe_open_model_edit(socket, model_id) when is_binary(model_id) do
+    cond do
+      not socket.assigns.is_admin ->
+        socket
+
+      socket.assigns[:editing_model_id] == model_id ->
+        socket
+
+      model = fetch_model(model_id) ->
+        open_model_form(socket, model)
+
+      true ->
+        socket
+    end
+  end
+
+  defp maybe_open_model_edit(socket, _model_id), do: socket
+
+  # Abrir el formulario del modelo es el mismo camino para el clic de la lista y
+  # para `?edit=<id>` de la página de lanes: una sola definición del wizard.
+  defp open_model_form(socket, model) do
+    changeset = Providers.change_model(model)
+    type = model.model_type || "llm"
+
+    socket
+    |> assign_form_data()
+    |> assign(:form, to_form(changeset, as: :model))
+    |> assign(:editing_model_id, model.id)
+    # La edición entra al mismo wizard que el alta: el tipo del row queda
+    # fijado desde el primer paso, así los proveedores se acotan al tipo
+    # real del modelo en vez de mostrar todos.
+    |> assign(:model_form_picked_type, type)
+    # La edición entra directo a los DATOS: el tipo del row ya está
+    # decidido. Y trae la relación REAL del modelo — sus lanes (API key +
+    # el id que viaja al upstream), no un "proveedor" que el modelo no
+    # tiene: el proveedor es una propiedad de la key.
+    |> assign(:wizard_lanes, model_lanes(model.id))
+    |> assign(:market_lookup_loading, false)
+    |> assign(:market_lookup_status, nil)
+    |> assign(:wizard_step, "details")
   end
 
   ## Data loading ---------------------------------------------------------
@@ -219,9 +266,54 @@ defmodule TokengateWeb.ModelsLive do
       |> filter_models_by_query(socket.assigns.search_query, socket.assigns.labs_by_key)
       |> sort_models(socket.assigns.sort_field, socket.assigns.sort_direction)
 
+    {models, lab_headers} = group_by_lab(models, socket.assigns.labs_by_key)
+
     socket
     |> stream(:models, models, reset: true, dom_id: & &1.id)
+    |> assign(:lab_headers, lab_headers)
     |> assign(:models_empty?, models == [])
+  end
+
+  # El catálogo se recorre por laboratorio: decenas de marcas no se leen en una
+  # lista plana. `.table` no dibuja filas separadoras, así que el encabezado de
+  # cada grupo viaja en la PRIMERA fila del grupo (`@lab_headers`), igual que el
+  # rótulo de scope en la tabla de lanes. Los modelos sin lab van al final, y
+  # dentro de cada marca los de estrella abren el bloque.
+  defp group_by_lab(models, labs_by_key) do
+    groups =
+      models
+      |> Enum.group_by(& &1.lab_key)
+      |> Enum.sort_by(fn {key, _group} ->
+        {if(is_nil(key), do: 1, else: 0), lab_group_label(key, labs_by_key) |> String.downcase()}
+      end)
+      |> Enum.map(fn {key, group} -> {key, pinned_first(group)} end)
+
+    headers =
+      for {key, group} <- groups,
+          {model, index} <- Enum.with_index(group),
+          index == 0,
+          into: %{},
+          do: {model.id, lab_group_label(key, labs_by_key)}
+
+    {Enum.flat_map(groups, fn {_key, group} -> group end), headers}
+  end
+
+  # Estrella arriba DENTRO del laboratorio. `sort_models/3` ya pone los pinned
+  # primero cuando no hay columna elegida, pero al ordenar por una columna esa
+  # regla se perdía y el destacado se hundía en su grupo. `Enum.sort_by/2` es
+  # estable, así que esto sólo separa los dos bloques (destacados / resto) y
+  # cada uno conserva el orden que el usuario pidió.
+  defp pinned_first(group), do: Enum.sort_by(group, fn model -> model.pinned != true end)
+
+  # Un `lab_key` sin fila en el catálogo es válido (el vínculo es blando): se
+  # rotula con la clave cruda en vez de esconder el grupo.
+  defp lab_group_label(nil, _labs_by_key), do: gettext("No lab")
+
+  defp lab_group_label(lab_key, labs_by_key) do
+    case Map.get(labs_by_key || %{}, lab_key) do
+      %{name: name} when is_binary(name) and name != "" -> name
+      _ -> lab_key
+    end
   end
 
   defp compute_active_model_types(models) do
@@ -738,26 +830,7 @@ defmodule TokengateWeb.ModelsLive do
           {:noreply, socket}
 
         model ->
-          changeset = Providers.change_model(model)
-          type = model.model_type || "llm"
-
-          {:noreply,
-           socket
-           |> assign_form_data()
-           |> assign(:form, to_form(changeset, as: :model))
-           |> assign(:editing_model_id, model.id)
-           # La edición entra al mismo wizard que el alta: el tipo del row queda
-           # fijado desde el primer paso, así los proveedores se acotan al tipo
-           # real del modelo en vez de mostrar todos.
-           |> assign(:model_form_picked_type, type)
-           # La edición entra directo a los DATOS: el tipo del row ya está
-           # decidido. Y trae la relación REAL del modelo — sus lanes (API key +
-           # el id que viaja al upstream), no un "proveedor" que el modelo no
-           # tiene: el proveedor es una propiedad de la key.
-           |> assign(:wizard_lanes, model_lanes(model.id))
-           |> assign(:market_lookup_loading, false)
-           |> assign(:market_lookup_status, nil)
-           |> assign(:wizard_step, "details")}
+          {:noreply, open_model_form(socket, model)}
       end
     else
       {:noreply,
@@ -1779,6 +1852,13 @@ defmodule TokengateWeb.ModelsLive do
             empty?={@models_empty?}
           >
             <:col :let={model} label={gettext("Model")} field={:name}>
+              <p
+                :if={group_label = Map.get(@lab_headers, model.id)}
+                id={"model-lab-header-#{model.id}"}
+                class="mb-1 text-[11px] font-semibold uppercase tracking-wider text-base-content/50"
+              >
+                {group_label}
+              </p>
               <div class="flex items-center gap-2">
                 <.mark_badge
                   mark={Model.mark(model, @labs_by_key)}
@@ -1792,7 +1872,11 @@ defmodule TokengateWeb.ModelsLive do
                   >
                     {model.name}
                   </.link>
-                  <span :if={model.context_window} class="text-[11px] text-base-content/40">
+                  <span
+                    :if={Model.uses_context_window?(model)}
+                    id={"model-ctx-#{model.id}"}
+                    class="text-[11px] text-base-content/40"
+                  >
                     {format_compact(model.context_window)} ctx
                   </span>
                 </div>
@@ -1844,7 +1928,7 @@ defmodule TokengateWeb.ModelsLive do
               <span class="badge badge-ghost badge-sm">{lane_provider_count(model)}</span>
             </:col>
             <:col :let={model} label={gettext("Price")} align="right">
-              <div class="flex flex-col items-end gap-0.5">
+              <div class="flex flex-col items-end gap-0.5" id={"model-price-#{model.id}"}>
                 <%= case price_summary(model) do %>
                   <% nil -> %>
                     <span class="text-base-content/30">—</span>
@@ -1856,12 +1940,14 @@ defmodule TokengateWeb.ModelsLive do
                     <span class="text-sm whitespace-nowrap tabular-nums" title={Pricing.label(unit)}>
                       ${fmt_price(amount)}
                       <span class="text-[10px] text-base-content/40">
-                        /{Pricing.rate_suffix(unit)}
+                        /{Pricing.unit_short(unit)}
                       </span>
                     </span>
                 <% end %>
                 <span
-                  :if={Model.has_market_prices?(model)}
+                  :if={
+                    Model.has_market_prices?(model) and Pricing.token_billed_type?(model.model_type)
+                  }
                   id={"model-market-price-#{model.id}"}
                   class="text-[10px] text-base-content/50 whitespace-nowrap tabular-nums"
                   title={gettext("Informational market reference only (not used for billing)")}
