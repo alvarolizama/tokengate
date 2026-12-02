@@ -2751,8 +2751,20 @@ defmodule TokengateWeb.ModelProvidersLive do
             </span>
           </:subtitle>
           <:actions>
+            <%!-- Una sola salida: volver a la lista y las dos acciones del modelo
+                 viven en ESTA fila. La tarjeta de lanes ya no repite el
+                 "Models" ni el botón de configurar. --%>
             <.link navigate={~p"/catalog/models"} class="btn btn-ghost btn-sm" id="back-to-models">
               <.icon name="hero-arrow-left" class="w-4 h-4" /> {gettext("Models")}
+            </.link>
+            <.link
+              :if={@is_admin}
+              navigate={~p"/catalog/models?edit=#{@model.id}"}
+              class="btn btn-soft btn-primary btn-sm"
+              id="configure-model"
+            >
+              <.icon name="hero-adjustments-horizontal" class="w-4 h-4" />
+              {gettext("Configure model")}
             </.link>
             <.button
               phx-click="new_model_provider"
@@ -2777,31 +2789,9 @@ defmodule TokengateWeb.ModelProvidersLive do
 
         <div class="card bg-base-100 border border-base-300 shadow-sm">
           <div class="card-body p-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <h4 class="text-xs font-semibold uppercase tracking-wide text-base-content/50">
-                {gettext("Served by (API keys)")}
-              </h4>
-              <%!-- Las mismas dos salidas que la cabecera, aquí donde se está
-                   trabajando: volver a la lista y configurar el modelo. --%>
-              <div class="flex items-center gap-2">
-                <.link
-                  navigate={~p"/catalog/models"}
-                  class="btn btn-ghost btn-xs"
-                  id="lanes-back-to-models"
-                >
-                  <.icon name="hero-arrow-left" class="w-3.5 h-3.5" /> {gettext("Models")}
-                </.link>
-                <.link
-                  :if={@is_admin}
-                  navigate={~p"/catalog/models?edit=#{@model.id}"}
-                  class="btn btn-soft btn-primary btn-xs"
-                  id="lanes-configure-model"
-                >
-                  <.icon name="hero-adjustments-horizontal" class="w-3.5 h-3.5" />
-                  {gettext("Configure model")}
-                </.link>
-              </div>
-            </div>
+            <h4 class="text-xs font-semibold uppercase tracking-wide text-base-content/50">
+              {gettext("Served by (API keys)")}
+            </h4>
             <div class="overflow-x-auto">
               <.table
                 id={"ap-sortable-#{@model.id}"}

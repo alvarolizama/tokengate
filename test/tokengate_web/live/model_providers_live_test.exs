@@ -316,20 +316,26 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
     refute view |> element("#lane-scope-badge-#{lane.id}") |> render() =~ "Global"
   end
 
-  # La tarjeta de lanes tiene las mismas dos salidas que la cabecera, donde el
-  # admin está trabajando: volver a la lista y configurar el modelo.
-  test "the lanes card offers back and configure model", %{conn: conn} do
+  # Una sola salida, y todas en la MISMA fila: la cabecera lleva el único
+  # "Models" y las dos acciones del modelo; la tarjeta de lanes ya no repite
+  # ninguna de las tres.
+  test "the header holds the only back link plus both model actions", %{conn: conn} do
     model = create_model()
     %{user: admin, password: password} = register("admin")
     conn = login(conn, admin, password)
     {:ok, view, _html} = live(conn, ~p"/catalog/models/#{model.id}")
 
-    assert has_element?(view, "#lanes-back-to-models[href='/catalog/models']")
+    # Un solo enlace de vuelta en toda la página.
+    html = render(view)
+    assert length(String.split(html, ~s(id="back-to-models"))) == 2
+    refute has_element?(view, "#lanes-back-to-models")
 
-    assert has_element?(
-             view,
-             "#lanes-configure-model[href='/catalog/models?edit=#{model.id}']"
-           )
+    # Y las dos acciones viven arriba, junto a ese enlace.
+    assert has_element?(view, "#configure-model[href='/catalog/models?edit=#{model.id}']")
+    assert has_element?(view, "#new-ap-#{model.id}")
+
+    # `:actions` del header es el único contenedor con los tres.
+    assert has_element?(view, "#back-to-models + #configure-model + #new-ap-#{model.id}")
   end
 
   # Hay modelos de imagen que se facturan por TOKEN (gpt-image vía OpenRouter:
