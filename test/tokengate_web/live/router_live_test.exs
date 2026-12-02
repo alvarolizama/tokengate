@@ -205,6 +205,23 @@ defmodule TokengateWeb.RouterLiveTest do
     assert has_element?(live_tab, "#router-events")
   end
 
+  # El select de política bajó de cuatro opciones a las dos que el motor
+  # ramifica: `balanced` y `latency_first` ordenaban igual que `cost_first`.
+  test "the policy select offers exactly the two live policies", %{conn: conn} do
+    {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/router")
+
+    html = view |> element("#config_policy") |> render()
+
+    assert html =~ ~s(value="cost_first")
+    assert html =~ ~s(value="quality_first")
+    refute html =~ ~s(value="balanced")
+    refute html =~ ~s(value="latency_first")
+
+    # La nota dice qué hace cada una, no sólo cómo se llaman (el suite corre en
+    # español, así que la nota se aserta traducida).
+    assert has_element?(view, "#router-config-form", "invierte el desempate")
+  end
+
   test "saving the config enables the router, invalidates and audits", %{conn: conn} do
     {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/router")
 
@@ -921,12 +938,12 @@ defmodule TokengateWeb.RouterLiveTest do
       "config" => %{
         "enabled" => "true",
         "baseline_model_id" => "",
-        "policy" => "latency_first"
+        "policy" => "quality_first"
       }
     })
 
     refute Repo.get!(Config, default.id).enabled
-    assert Repo.get!(Config, candidate.id).policy == "latency_first"
+    assert Repo.get!(Config, candidate.id).policy == "quality_first"
   end
 
   test "promoting a version swaps the Default and keeps the globals intact", %{conn: conn} do

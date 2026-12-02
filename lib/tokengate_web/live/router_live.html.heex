@@ -272,6 +272,11 @@
                     type="select"
                     label={gettext("Policy")}
                     options={policy_options()}
+                    hint={
+                      gettext(
+                        "Cost first takes the cheapest healthy destination of the winning tier; quality first inverts the tie-break towards the most capable one."
+                      )
+                    }
                   />
                   <.input
                     field={@config_form[:default_model_id]}

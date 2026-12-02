@@ -35,8 +35,13 @@ defmodule Tokengate.SmartRouter.Config do
       preserves it from the outgoing Default instead of inheriting it from the
       candidate (`Versions.promote_to_default!/2`), so promoting a version can
       never flip the kill switch.
-    * `policy` — how the final candidate is chosen (`cost_first`, `balanced`,
-      `quality_first`, `latency_first`).
+    * `policy` — how the final candidate is chosen, in TWO values, both of which
+      the engine actually branches on: `cost_first` (the cheapest healthy
+      destination of the winning tier) and `quality_first` (the tie-break
+      inverts towards the most capable tier, the same switch as
+      `critical_accuracy`, at global scope). Anything else used to be accepted
+      and silently behaved like `cost_first` — offering a policy the engine
+      ignores is worse than not offering it.
     * `decision_timeout_ms` / `decision_context_chars` — the classifier gets the
       last user message truncated to `decision_context_chars` and a short
       timeout; both requests (context and time) are bounded so the decision can
@@ -75,7 +80,10 @@ defmodule Tokengate.SmartRouter.Config do
 
   @default_name "Default (v1)"
 
-  @policies ~w(cost_first balanced quality_first latency_first)
+  # Only the policies `Engine`/`CostRanker` branch on. `balanced` and
+  # `latency_first` were retired: the first ranked exactly like `cost_first`,
+  # and the second named a measurement the engine does not take.
+  @policies ~w(cost_first quality_first)
 
   schema "router_configs" do
     field :name, :string, default: @default_name
@@ -86,7 +94,7 @@ defmodule Tokengate.SmartRouter.Config do
     field :archived_at, :utc_datetime
 
     field :enabled, :boolean, default: false
-    field :policy, :string, default: "balanced"
+    field :policy, :string, default: "cost_first"
     field :decision_timeout_ms, :integer, default: 800
     field :decision_context_chars, :integer, default: 1200
     field :fast_path_max_tokens, :integer, default: 400

@@ -63,6 +63,26 @@ defmodule Tokengate.SmartRouter.SchemaTest do
       assert reloaded.decision_timeout_ms == 250
     end
 
+    # El vocabulario de políticas se acota a lo que el motor ramifica: `balanced`
+    # y `latency_first` producían el mismo orden que `cost_first`, y ofrecer una
+    # opción que el motor ignora es peor que no ofrecerla.
+    test "policy only accepts the two values the engine branches on" do
+      assert Config.policies() == ~w(cost_first quality_first)
+      assert %Config{}.policy == "cost_first"
+
+      config = Config.ensure!()
+
+      for policy <- ~w(cost_first quality_first) do
+        assert %{valid?: true} = Config.changeset(config, %{policy: policy})
+      end
+
+      for retired <- ~w(balanced latency_first) do
+        changeset = Config.changeset(config, %{policy: retired})
+        refute changeset.valid?
+        assert {"is invalid", _} = changeset.errors[:policy]
+      end
+    end
+
     test "the database allows only one is_default = true row" do
       config = Config.ensure!()
       now = DateTime.utc_now() |> DateTime.truncate(:second)

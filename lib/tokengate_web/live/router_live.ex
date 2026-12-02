@@ -2692,9 +2692,9 @@ defmodule TokengateWeb.RouterLive do
   defp policy_options, do: Enum.map(Config.policies(), &{policy_label(&1), &1})
 
   defp policy_label("cost_first"), do: gettext("Cost first")
-  defp policy_label("balanced"), do: gettext("Balanced")
   defp policy_label("quality_first"), do: gettext("Quality first")
-  defp policy_label("latency_first"), do: gettext("Latency first")
+  # Una fila vieja (o escrita por SQL) puede traer un valor que el vocabulario ya
+  # no publica: se muestra crudo en vez de romper la pantalla.
   defp policy_label(other), do: other
 
   defp effort_options do

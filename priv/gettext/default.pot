@@ -12,7 +12,7 @@ msgid ""
 msgstr ""
 
 #: lib/tokengate_web/components/core_components.ex:488
-#: lib/tokengate_web/live/router_live.html.heex:1627
+#: lib/tokengate_web/live/router_live.html.heex:1632
 #, elixir-autogen, elixir-format
 msgid "Actions"
 msgstr ""
@@ -77,7 +77,7 @@ msgstr ""
 #: lib/tokengate_web/live/groups_live.ex:45
 #: lib/tokengate_web/live/groups_live.ex:606
 #: lib/tokengate_web/live/groups_live.ex:627
-#: lib/tokengate_web/live/router_live.html.heex:1029
+#: lib/tokengate_web/live/router_live.html.heex:1034
 #: lib/tokengate_web/live/stats/group.ex:49
 #: lib/tokengate_web/live/stats/groups.ex:39
 #: lib/tokengate_web/live/stats/provider.ex:299
@@ -210,7 +210,7 @@ msgid "Providers"
 msgstr ""
 
 #: lib/tokengate_web/components/layouts.ex:399
-#: lib/tokengate_web/live/router_live.html.heex:1090
+#: lib/tokengate_web/live/router_live.html.heex:1095
 #: lib/tokengate_web/live/service_stats_live.ex:325
 #: lib/tokengate_web/live/services_live.ex:55
 #: lib/tokengate_web/live/services_live.ex:1200
@@ -283,7 +283,7 @@ msgid "User"
 msgstr ""
 
 #: lib/tokengate_web/components/layouts.ex:405
-#: lib/tokengate_web/live/router_live.html.heex:1151
+#: lib/tokengate_web/live/router_live.html.heex:1156
 #: lib/tokengate_web/live/stats/finops.ex:298
 #: lib/tokengate_web/live/stats/finops.ex:312
 #: lib/tokengate_web/live/stats/finops_charts.ex:100
@@ -397,13 +397,13 @@ msgstr ""
 #: lib/tokengate_web/live/provider_keys_live.ex:680
 #: lib/tokengate_web/live/providers_live.ex:1573
 #: lib/tokengate_web/live/providers_live.ex:1639
-#: lib/tokengate_web/live/router_live.html.heex:679
-#: lib/tokengate_web/live/router_live.html.heex:774
-#: lib/tokengate_web/live/router_live.html.heex:1209
-#: lib/tokengate_web/live/router_live.html.heex:2066
-#: lib/tokengate_web/live/router_live.html.heex:2239
-#: lib/tokengate_web/live/router_live.html.heex:2285
-#: lib/tokengate_web/live/router_live.html.heex:2321
+#: lib/tokengate_web/live/router_live.html.heex:684
+#: lib/tokengate_web/live/router_live.html.heex:779
+#: lib/tokengate_web/live/router_live.html.heex:1214
+#: lib/tokengate_web/live/router_live.html.heex:2071
+#: lib/tokengate_web/live/router_live.html.heex:2244
+#: lib/tokengate_web/live/router_live.html.heex:2290
+#: lib/tokengate_web/live/router_live.html.heex:2326
 #: lib/tokengate_web/live/service_members_live.ex:406
 #: lib/tokengate_web/live/services_live.ex:1312
 #: lib/tokengate_web/live/topups_live.html.heex:279
@@ -452,7 +452,7 @@ msgstr ""
 #: lib/tokengate_web/live/notifications_live.ex:970
 #: lib/tokengate_web/live/profile_modal.ex:130
 #: lib/tokengate_web/live/profile_modal.ex:206
-#: lib/tokengate_web/live/router_live.html.heex:2214
+#: lib/tokengate_web/live/router_live.html.heex:2219
 #: lib/tokengate_web/live/services_live.ex:1356
 #: lib/tokengate_web/live/services_live.ex:1484
 #: lib/tokengate_web/live/services_live.ex:1566
@@ -531,8 +531,8 @@ msgstr ""
 #: lib/tokengate_web/live/provider_keys_live.ex:806
 #: lib/tokengate_web/live/providers_live.ex:1853
 #: lib/tokengate_web/live/providers_live.ex:1854
-#: lib/tokengate_web/live/router_live.html.heex:565
-#: lib/tokengate_web/live/router_live.html.heex:864
+#: lib/tokengate_web/live/router_live.html.heex:570
+#: lib/tokengate_web/live/router_live.html.heex:869
 #, elixir-autogen, elixir-format
 msgid "Delete"
 msgstr ""
@@ -547,9 +547,9 @@ msgstr ""
 #: lib/tokengate_web/live/provider_keys_live.ex:779
 #: lib/tokengate_web/live/providers_live.ex:1804
 #: lib/tokengate_web/live/providers_live.ex:1809
-#: lib/tokengate_web/live/router_live.html.heex:448
-#: lib/tokengate_web/live/router_live.html.heex:555
-#: lib/tokengate_web/live/router_live.html.heex:854
+#: lib/tokengate_web/live/router_live.html.heex:453
+#: lib/tokengate_web/live/router_live.html.heex:560
+#: lib/tokengate_web/live/router_live.html.heex:859
 #, elixir-autogen, elixir-format
 msgid "Disable"
 msgstr ""
@@ -579,9 +579,9 @@ msgstr ""
 #: lib/tokengate_web/live/provider_keys_live.ex:795
 #: lib/tokengate_web/live/providers_live.ex:1843
 #: lib/tokengate_web/live/providers_live.ex:1844
-#: lib/tokengate_web/live/router_live.html.heex:439
-#: lib/tokengate_web/live/router_live.html.heex:546
-#: lib/tokengate_web/live/router_live.html.heex:845
+#: lib/tokengate_web/live/router_live.html.heex:444
+#: lib/tokengate_web/live/router_live.html.heex:551
+#: lib/tokengate_web/live/router_live.html.heex:850
 #: lib/tokengate_web/live/topups_live.html.heex:392
 #, elixir-autogen, elixir-format
 msgid "Edit"
@@ -603,16 +603,16 @@ msgstr ""
 #: lib/tokengate_web/live/provider_keys_live.ex:780
 #: lib/tokengate_web/live/providers_live.ex:1805
 #: lib/tokengate_web/live/providers_live.ex:1810
-#: lib/tokengate_web/live/router_live.html.heex:448
-#: lib/tokengate_web/live/router_live.html.heex:555
-#: lib/tokengate_web/live/router_live.html.heex:854
+#: lib/tokengate_web/live/router_live.html.heex:453
+#: lib/tokengate_web/live/router_live.html.heex:560
+#: lib/tokengate_web/live/router_live.html.heex:859
 #, elixir-autogen, elixir-format
 msgid "Enable"
 msgstr ""
 
 #: lib/tokengate_web/live/monitoring_live.ex:1738
 #: lib/tokengate_web/live/provider_keys_live.ex:718
-#: lib/tokengate_web/live/router_live.html.heex:1860
+#: lib/tokengate_web/live/router_live.html.heex:1865
 #: lib/tokengate_web/live/stats/live.ex:170
 #, elixir-autogen, elixir-format
 msgid "In flight"
@@ -627,7 +627,7 @@ msgstr ""
 #: lib/tokengate_web/components/service_stats_body.ex:823
 #: lib/tokengate_web/live/models_live.ex:1106
 #: lib/tokengate_web/live/provider_keys_live.ex:710
-#: lib/tokengate_web/live/router_live.html.heex:594
+#: lib/tokengate_web/live/router_live.html.heex:599
 #, elixir-autogen, elixir-format
 msgid "Key"
 msgstr ""
@@ -672,10 +672,10 @@ msgstr ""
 #: lib/tokengate_web/live/observability_live.ex:458
 #: lib/tokengate_web/live/profile_modal.ex:157
 #: lib/tokengate_web/live/providers_live.ex:1470
-#: lib/tokengate_web/live/router_live.html.heex:597
-#: lib/tokengate_web/live/router_live.html.heex:907
-#: lib/tokengate_web/live/router_live.html.heex:2052
-#: lib/tokengate_web/live/router_live.html.heex:2271
+#: lib/tokengate_web/live/router_live.html.heex:602
+#: lib/tokengate_web/live/router_live.html.heex:912
+#: lib/tokengate_web/live/router_live.html.heex:2057
+#: lib/tokengate_web/live/router_live.html.heex:2276
 #: lib/tokengate_web/live/services_live.ex:1259
 #: lib/tokengate_web/live/users_live.ex:1402
 #: lib/tokengate_web/live/users_live.ex:1474
@@ -820,7 +820,7 @@ msgstr ""
 #: lib/tokengate_web/live/provider_keys_live.ex:683
 #: lib/tokengate_web/live/providers_live.ex:1601
 #: lib/tokengate_web/live/providers_live.ex:1642
-#: lib/tokengate_web/live/router_live.html.heex:2287
+#: lib/tokengate_web/live/router_live.html.heex:2292
 #: lib/tokengate_web/live/services_live.ex:1320
 #: lib/tokengate_web/live/topups_live.html.heex:282
 #: lib/tokengate_web/live/users_live.ex:1531
@@ -1265,8 +1265,8 @@ msgstr ""
 #: lib/tokengate_web/live/notifications_live.ex:883
 #: lib/tokengate_web/live/observability_live.ex:544
 #: lib/tokengate_web/live/providers_live.ex:1709
-#: lib/tokengate_web/live/router_live.html.heex:2129
-#: lib/tokengate_web/live/router_live.html.heex:2183
+#: lib/tokengate_web/live/router_live.html.heex:2134
+#: lib/tokengate_web/live/router_live.html.heex:2188
 #: lib/tokengate_web/live/topups_live.html.heex:122
 #: lib/tokengate_web/live/topups_live.html.heex:380
 #: lib/tokengate_web/live/user_stats_live.ex:1052
@@ -1926,12 +1926,12 @@ msgstr ""
 #: lib/tokengate_web/live/monitoring_live.ex:1244
 #: lib/tokengate_web/live/monitoring_live.ex:1473
 #: lib/tokengate_web/live/monitoring_live.ex:1602
-#: lib/tokengate_web/live/router_live.html.heex:490
-#: lib/tokengate_web/live/router_live.html.heex:711
-#: lib/tokengate_web/live/router_live.html.heex:1493
-#: lib/tokengate_web/live/router_live.html.heex:1525
-#: lib/tokengate_web/live/router_live.html.heex:1555
-#: lib/tokengate_web/live/router_live.html.heex:1943
+#: lib/tokengate_web/live/router_live.html.heex:495
+#: lib/tokengate_web/live/router_live.html.heex:716
+#: lib/tokengate_web/live/router_live.html.heex:1498
+#: lib/tokengate_web/live/router_live.html.heex:1530
+#: lib/tokengate_web/live/router_live.html.heex:1560
+#: lib/tokengate_web/live/router_live.html.heex:1948
 #: lib/tokengate_web/live/stats/agent.ex:194
 #: lib/tokengate_web/live/stats/finops.ex:174
 #: lib/tokengate_web/live/stats/group.ex:204
@@ -2472,11 +2472,11 @@ msgstr ""
 #: lib/tokengate_web/live/model_providers_live.ex:2992
 #: lib/tokengate_web/live/model_providers_live.ex:3839
 #: lib/tokengate_web/live/model_providers_live.ex:4042
-#: lib/tokengate_web/live/router_live.html.heex:392
-#: lib/tokengate_web/live/router_live.html.heex:608
-#: lib/tokengate_web/live/router_live.html.heex:743
-#: lib/tokengate_web/live/router_live.html.heex:807
-#: lib/tokengate_web/live/router_live.html.heex:913
+#: lib/tokengate_web/live/router_live.html.heex:397
+#: lib/tokengate_web/live/router_live.html.heex:613
+#: lib/tokengate_web/live/router_live.html.heex:748
+#: lib/tokengate_web/live/router_live.html.heex:812
+#: lib/tokengate_web/live/router_live.html.heex:918
 #, elixir-autogen, elixir-format
 msgid "Priority"
 msgstr ""
@@ -2674,14 +2674,14 @@ msgstr ""
 
 #: lib/tokengate_web/live/model_providers_live.ex:3736
 #: lib/tokengate_web/live/model_providers_live.ex:3788
-#: lib/tokengate_web/live/router_live.html.heex:1039
+#: lib/tokengate_web/live/router_live.html.heex:1044
 #, elixir-autogen, elixir-format
 msgid "Type to search a limit profile…"
 msgstr ""
 
 #: lib/tokengate_web/live/model_providers_live.ex:3600
 #: lib/tokengate_web/live/model_providers_live.ex:3653
-#: lib/tokengate_web/live/router_live.html.heex:1161
+#: lib/tokengate_web/live/router_live.html.heex:1166
 #, elixir-autogen, elixir-format
 msgid "Type to search a user…"
 msgstr ""
@@ -2980,9 +2980,9 @@ msgstr ""
 #: lib/tokengate_web/live/notifications_live.ex:627
 #: lib/tokengate_web/live/router_live.html.heex:24
 #: lib/tokengate_web/live/router_live.html.heex:254
-#: lib/tokengate_web/live/router_live.html.heex:634
-#: lib/tokengate_web/live/router_live.html.heex:754
-#: lib/tokengate_web/live/router_live.html.heex:1021
+#: lib/tokengate_web/live/router_live.html.heex:639
+#: lib/tokengate_web/live/router_live.html.heex:759
+#: lib/tokengate_web/live/router_live.html.heex:1026
 #, elixir-autogen, elixir-format
 msgid "Enabled"
 msgstr ""
@@ -3443,7 +3443,7 @@ msgid "TPS"
 msgstr ""
 
 #: lib/tokengate_web/live/calculator_live.html.heex:337
-#: lib/tokengate_web/live/router_live.html.heex:1944
+#: lib/tokengate_web/live/router_live.html.heex:1949
 #: lib/tokengate_web/live/stats/provider.ex:122
 #: lib/tokengate_web/live/supervised_services_live.ex:445
 #, elixir-autogen, elixir-format
@@ -3789,7 +3789,7 @@ msgstr ""
 #: lib/tokengate_web/components/service_stats_body.ex:224
 #: lib/tokengate_web/live/monitoring_live.ex:1417
 #: lib/tokengate_web/live/monitoring_live.ex:1423
-#: lib/tokengate_web/live/router_live.html.heex:1846
+#: lib/tokengate_web/live/router_live.html.heex:1851
 #: lib/tokengate_web/live/stats/agents.ex:175
 #: lib/tokengate_web/live/stats/group.ex:246
 #: lib/tokengate_web/live/stats/groups.ex:144
@@ -3823,9 +3823,9 @@ msgstr ""
 #: lib/tokengate_web/live/monitoring_live.ex:1465
 #: lib/tokengate_web/live/monitoring_live.ex:1781
 #: lib/tokengate_web/live/monitoring_live.ex:1918
-#: lib/tokengate_web/live/router_live.html.heex:993
-#: lib/tokengate_web/live/router_live.html.heex:1003
-#: lib/tokengate_web/live/router_live.html.heex:1013
+#: lib/tokengate_web/live/router_live.html.heex:998
+#: lib/tokengate_web/live/router_live.html.heex:1008
+#: lib/tokengate_web/live/router_live.html.heex:1018
 #: lib/tokengate_web/live/user_stats_live.ex:1058
 #: lib/tokengate_web/live/user_stats_live.ex:1098
 #, elixir-autogen, elixir-format
@@ -3919,9 +3919,9 @@ msgstr ""
 #: lib/tokengate_web/live/monitoring_live.ex:1465
 #: lib/tokengate_web/live/monitoring_live.ex:1781
 #: lib/tokengate_web/live/monitoring_live.ex:1918
-#: lib/tokengate_web/live/router_live.html.heex:992
-#: lib/tokengate_web/live/router_live.html.heex:1002
-#: lib/tokengate_web/live/router_live.html.heex:1012
+#: lib/tokengate_web/live/router_live.html.heex:997
+#: lib/tokengate_web/live/router_live.html.heex:1007
+#: lib/tokengate_web/live/router_live.html.heex:1017
 #: lib/tokengate_web/live/user_stats_live.ex:1058
 #: lib/tokengate_web/live/user_stats_live.ex:1098
 #, elixir-autogen, elixir-format
@@ -4142,8 +4142,8 @@ msgstr ""
 
 #: lib/tokengate_web/live/audit_live.ex:306
 #: lib/tokengate_web/live/audit_live.ex:381
-#: lib/tokengate_web/live/router_live.html.heex:818
-#: lib/tokengate_web/live/router_live.html.heex:917
+#: lib/tokengate_web/live/router_live.html.heex:823
+#: lib/tokengate_web/live/router_live.html.heex:922
 #: lib/tokengate_web/live/stats/router.ex:269
 #, elixir-autogen, elixir-format
 msgid "Action"
@@ -5289,9 +5289,9 @@ msgid "Served by (API keys)"
 msgstr ""
 
 #: lib/tokengate_web/live/models_live.ex:2438
-#: lib/tokengate_web/live/router_live.html.heex:428
-#: lib/tokengate_web/live/router_live.html.heex:535
-#: lib/tokengate_web/live/router_live.html.heex:834
+#: lib/tokengate_web/live/router_live.html.heex:433
+#: lib/tokengate_web/live/router_live.html.heex:540
+#: lib/tokengate_web/live/router_live.html.heex:839
 #, elixir-autogen, elixir-format
 msgid "disabled"
 msgstr ""
@@ -6617,7 +6617,7 @@ msgstr ""
 msgid "Guard rails updated."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1602
+#: lib/tokengate_web/live/router_live.html.heex:1607
 #: lib/tokengate_web/live/topups_live.html.heex:31
 #, elixir-autogen, elixir-format
 msgid "Hide archived"
@@ -7005,8 +7005,8 @@ msgid "TTFT"
 msgstr ""
 
 #: lib/tokengate_web/live/monitoring_live.ex:1243
-#: lib/tokengate_web/live/router_live.html.heex:1475
-#: lib/tokengate_web/live/router_live.html.heex:1526
+#: lib/tokengate_web/live/router_live.html.heex:1480
+#: lib/tokengate_web/live/router_live.html.heex:1531
 #: lib/tokengate_web/live/stats/providers.ex:116
 #: lib/tokengate_web/live/stats/router.ex:470
 #, elixir-autogen, elixir-format
@@ -7629,8 +7629,8 @@ msgid "CSV Logs (30d)"
 msgstr ""
 
 #: lib/tokengate_web/live/audit_live.ex:482
-#: lib/tokengate_web/live/router_live.html.heex:2130
-#: lib/tokengate_web/live/router_live.html.heex:2184
+#: lib/tokengate_web/live/router_live.html.heex:2135
+#: lib/tokengate_web/live/router_live.html.heex:2189
 #: lib/tokengate_web/live/stats/router.ex:265
 #, elixir-autogen, elixir-format
 msgid "Changes"
@@ -7986,7 +7986,7 @@ msgstr ""
 msgid "Consumer"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1328
+#: lib/tokengate_web/live/router_live.html.heex:1333
 #: lib/tokengate_web/live/stats/agent.ex:154
 #, elixir-autogen, elixir-format
 msgid "Effort"
@@ -8280,7 +8280,7 @@ msgid "Members inherit this value unless their own access overrides it."
 msgstr ""
 
 #: lib/tokengate_web/live/groups_live.ex:759
-#: lib/tokengate_web/live/router_live.html.heex:289
+#: lib/tokengate_web/live/router_live.html.heex:294
 #, elixir-autogen, elixir-format
 msgid "No baseline"
 msgstr ""
@@ -8368,7 +8368,7 @@ msgstr ""
 msgid "%{savings} over the priced baseline"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1914
+#: lib/tokengate_web/live/router_live.html.heex:1919
 #, elixir-autogen, elixir-format
 msgid "%{seconds}s"
 msgstr ""
@@ -8383,7 +8383,7 @@ msgstr ""
 msgid "%{tokens} prompt tokens · tools: %{tools} · vision: %{vision} · structured: %{structured} · effort: %{effort}"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:318
+#: lib/tokengate_web/live/router_live.html.heex:323
 #, elixir-autogen, elixir-format
 msgid "0 disables the fast path."
 msgstr ""
@@ -8393,25 +8393,25 @@ msgstr ""
 msgid "A saving obtained by losing cache reuse, switching models mid-session or falling back is not a saving."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1018
+#: lib/tokengate_web/live/router_live.html.heex:1023
 #, elixir-autogen, elixir-format
 msgid "Agent types (comma separated)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:658
+#: lib/tokengate_web/live/router_live.html.heex:663
 #, elixir-autogen, elixir-format
 msgid "Allow downgrade mid-task"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:980
-#: lib/tokengate_web/live/router_live.html.heex:991
-#: lib/tokengate_web/live/router_live.html.heex:1001
-#: lib/tokengate_web/live/router_live.html.heex:1011
+#: lib/tokengate_web/live/router_live.html.heex:985
+#: lib/tokengate_web/live/router_live.html.heex:996
+#: lib/tokengate_web/live/router_live.html.heex:1006
+#: lib/tokengate_web/live/router_live.html.heex:1016
 #, elixir-autogen, elixir-format
 msgid "Any"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:723
+#: lib/tokengate_web/live/router_live.html.heex:728
 #, elixir-autogen, elixir-format
 msgid "Any tier"
 msgstr ""
@@ -8421,14 +8421,9 @@ msgstr ""
 msgid "Avg decision time"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1838
+#: lib/tokengate_web/live/router_live.html.heex:1843
 #, elixir-autogen, elixir-format
 msgid "Avg tok/s"
-msgstr ""
-
-#: lib/tokengate_web/live/router_live.ex:2695
-#, elixir-autogen, elixir-format
-msgid "Balanced"
 msgstr ""
 
 #: lib/tokengate_web/live/stats/router.ex:82
@@ -8436,34 +8431,34 @@ msgstr ""
 msgid "Baseline (counterfactual)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:287
+#: lib/tokengate_web/live/router_live.html.heex:292
 #, elixir-autogen, elixir-format
 msgid "Baseline model (counterfactual)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1827
+#: lib/tokengate_web/live/router_live.html.heex:1832
 #, elixir-autogen, elixir-format
 msgid "Business view"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:333
+#: lib/tokengate_web/live/router_live.html.heex:338
 #, elixir-autogen, elixir-format
 msgid "Charge the decision cost to the subject"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:371
+#: lib/tokengate_web/live/router_live.html.heex:376
 #, elixir-autogen, elixir-format
 msgid "Check presets"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:713
+#: lib/tokengate_web/live/router_live.html.heex:718
 #, elixir-autogen, elixir-format
 msgid "Choose a model"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:1656
 #: lib/tokengate_web/live/router_live.ex:1695
-#: lib/tokengate_web/live/router_live.html.heex:1334
+#: lib/tokengate_web/live/router_live.html.heex:1339
 #, elixir-autogen, elixir-format
 msgid "Classifier"
 msgstr ""
@@ -8488,23 +8483,23 @@ msgstr ""
 msgid "Client default"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:668
+#: lib/tokengate_web/live/router_live.html.heex:673
 #, elixir-autogen, elixir-format
 msgid "Compact JSON"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1926
+#: lib/tokengate_web/live/router_live.html.heex:1931
 #, elixir-autogen, elixir-format
 msgid "Completed routed requests"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:822
-#: lib/tokengate_web/live/router_live.html.heex:957
+#: lib/tokengate_web/live/router_live.html.heex:827
+#: lib/tokengate_web/live/router_live.html.heex:962
 #, elixir-autogen, elixir-format
 msgid "Conditions"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1020
+#: lib/tokengate_web/live/router_live.html.heex:1025
 #, elixir-autogen, elixir-format
 msgid "Content regex"
 msgstr ""
@@ -8514,7 +8509,7 @@ msgstr ""
 msgid "Cost first"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1947
+#: lib/tokengate_web/live/router_live.html.heex:1952
 #, elixir-autogen, elixir-format
 msgid "Cost vs baseline"
 msgstr ""
@@ -8529,12 +8524,12 @@ msgstr ""
 msgid "Could not save the router configuration."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:653
+#: lib/tokengate_web/live/router_live.html.heex:658
 #, elixir-autogen, elixir-format
 msgid "Critical accuracy (potency wins ties)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:312
+#: lib/tokengate_web/live/router_live.html.heex:317
 #, elixir-autogen, elixir-format
 msgid "Decision context (chars)"
 msgstr ""
@@ -8570,35 +8565,35 @@ msgstr ""
 msgid "Decision sources"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:307
+#: lib/tokengate_web/live/router_live.html.heex:312
 #, elixir-autogen, elixir-format
 msgid "Decision timeout (ms)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1261
+#: lib/tokengate_web/live/router_live.html.heex:1266
 #, elixir-autogen, elixir-format
 msgid "Declares tools"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:279
+#: lib/tokengate_web/live/router_live.html.heex:284
 #, elixir-autogen, elixir-format
 msgid "Default fallback model"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:563
+#: lib/tokengate_web/live/router_live.html.heex:568
 #, elixir-autogen, elixir-format
 msgid "Delete this destination?"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:862
+#: lib/tokengate_web/live/router_live.html.heex:867
 #, elixir-autogen, elixir-format
 msgid "Delete this rule?"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:601
-#: lib/tokengate_web/live/router_live.html.heex:911
-#: lib/tokengate_web/live/router_live.html.heex:2053
-#: lib/tokengate_web/live/router_live.html.heex:2272
+#: lib/tokengate_web/live/router_live.html.heex:606
+#: lib/tokengate_web/live/router_live.html.heex:916
+#: lib/tokengate_web/live/router_live.html.heex:2058
+#: lib/tokengate_web/live/router_live.html.heex:2277
 #, elixir-autogen, elixir-format
 msgid "Description"
 msgstr ""
@@ -8613,12 +8608,12 @@ msgstr ""
 msgid "Destination saved."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:411
+#: lib/tokengate_web/live/router_live.html.heex:416
 #, elixir-autogen, elixir-format
 msgid "Destinations"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:462
+#: lib/tokengate_web/live/router_live.html.heex:467
 #, elixir-autogen, elixir-format
 msgid "Destinations of %{name}"
 msgstr ""
@@ -8628,49 +8623,49 @@ msgstr ""
 msgid "Direct $/1M"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1549
+#: lib/tokengate_web/live/router_live.html.heex:1554
 #, elixir-autogen, elixir-format
 msgid "Discarded candidates"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.html.heex:168
-#: lib/tokengate_web/live/router_live.html.heex:1221
+#: lib/tokengate_web/live/router_live.html.heex:1226
 #, elixir-autogen, elixir-format
 msgid "Dry run"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:691
+#: lib/tokengate_web/live/router_live.html.heex:696
 #, elixir-autogen, elixir-format
 msgid "Edit destination"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:875
+#: lib/tokengate_web/live/router_live.html.heex:880
 #, elixir-autogen, elixir-format
 msgid "Edit rule"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:580
+#: lib/tokengate_web/live/router_live.html.heex:585
 #, elixir-autogen, elixir-format
 msgid "Edit use case"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:729
+#: lib/tokengate_web/live/router_live.html.heex:734
 #, elixir-autogen, elixir-format
 msgid "Effort override"
 msgstr ""
 
 #: lib/tokengate_web/live/monitoring_live.ex:1189
-#: lib/tokengate_web/live/router_live.html.heex:718
+#: lib/tokengate_web/live/router_live.html.heex:723
 #, elixir-autogen, elixir-format
 msgid "Effort tier"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1519
+#: lib/tokengate_web/live/router_live.html.heex:1524
 #, elixir-autogen, elixir-format
 msgid "Eligible destinations"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:959
+#: lib/tokengate_web/live/router_live.html.heex:964
 #, elixir-autogen, elixir-format
 msgid "Empty fields are ignored: a rule with no condition matches every request."
 msgstr ""
@@ -8691,18 +8686,18 @@ msgstr ""
 msgid "Escalated"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1328
+#: lib/tokengate_web/live/router_live.html.heex:1333
 #, elixir-autogen, elixir-format
 msgid "Estimated cost"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:1659
-#: lib/tokengate_web/live/router_live.html.heex:1391
+#: lib/tokengate_web/live/router_live.html.heex:1396
 #, elixir-autogen, elixir-format
 msgid "Fallback chain"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:612
+#: lib/tokengate_web/live/router_live.html.heex:617
 #, elixir-autogen, elixir-format
 msgid "Fallback model"
 msgstr ""
@@ -8712,7 +8707,7 @@ msgstr ""
 msgid "Fallback rate"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1842
+#: lib/tokengate_web/live/router_live.html.heex:1847
 #: lib/tokengate_web/live/stats/router.ex:477
 #: lib/tokengate_web/live/stats/router.ex:548
 #, elixir-autogen, elixir-format
@@ -8729,17 +8724,17 @@ msgstr ""
 msgid "Fast path (deterministic)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:317
+#: lib/tokengate_web/live/router_live.html.heex:322
 #, elixir-autogen, elixir-format
 msgid "Fast-path max tokens"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:493
+#: lib/tokengate_web/live/router_live.html.heex:498
 #, elixir-autogen, elixir-format
 msgid "Flags"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:748
+#: lib/tokengate_web/live/router_live.html.heex:753
 #, elixir-autogen, elixir-format
 msgid "Flags (JSON)"
 msgstr ""
@@ -8749,12 +8744,12 @@ msgstr ""
 msgid "Flags must be a JSON object, e.g. {\"tier\": \"premium\"}."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:919
+#: lib/tokengate_web/live/router_live.html.heex:924
 #, elixir-autogen, elixir-format
 msgid "Force one use case"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:606
+#: lib/tokengate_web/live/router_live.html.heex:611
 #, elixir-autogen, elixir-format
 msgid "Free-form signals the classifier sees."
 msgstr ""
@@ -8764,30 +8759,30 @@ msgstr ""
 msgid "Global engine"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1266
+#: lib/tokengate_web/live/router_live.html.heex:1271
 #, elixir-autogen, elixir-format
 msgid "Has an image"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1009
+#: lib/tokengate_web/live/router_live.html.heex:1014
 #, elixir-autogen, elixir-format
 msgid "Has structured output"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:989
+#: lib/tokengate_web/live/router_live.html.heex:994
 #, elixir-autogen, elixir-format
 msgid "Has tools"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:999
+#: lib/tokengate_web/live/router_live.html.heex:1004
 #, elixir-autogen, elixir-format
 msgid "Has vision"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:2705
-#: lib/tokengate_web/live/router_live.html.heex:722
-#: lib/tokengate_web/live/router_live.html.heex:734
-#: lib/tokengate_web/live/router_live.html.heex:983
+#: lib/tokengate_web/live/router_live.html.heex:727
+#: lib/tokengate_web/live/router_live.html.heex:739
+#: lib/tokengate_web/live/router_live.html.heex:988
 #, elixir-autogen, elixir-format
 msgid "High"
 msgstr ""
@@ -8797,7 +8792,7 @@ msgstr ""
 msgid "How each routed request was decided, and what that path cost."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:619
+#: lib/tokengate_web/live/router_live.html.heex:624
 #, elixir-autogen, elixir-format
 msgid "Keep last N images"
 msgstr ""
@@ -8807,14 +8802,9 @@ msgstr ""
 msgid "Last seen"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1946
+#: lib/tokengate_web/live/router_live.html.heex:1951
 #, elixir-autogen, elixir-format
 msgid "Latency / TTFT"
-msgstr ""
-
-#: lib/tokengate_web/live/router_live.ex:2697
-#, elixir-autogen, elixir-format
-msgid "Latency first"
 msgstr ""
 
 #: lib/tokengate_web/live/stats/router.ex:545
@@ -8827,54 +8817,54 @@ msgstr ""
 msgid "Loading router metrics…"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:328
+#: lib/tokengate_web/live/router_live.html.heex:333
 #, elixir-autogen, elixir-format
 msgid "Lock tool loops to the pinned model"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:2703
-#: lib/tokengate_web/live/router_live.html.heex:720
-#: lib/tokengate_web/live/router_live.html.heex:732
-#: lib/tokengate_web/live/router_live.html.heex:981
+#: lib/tokengate_web/live/router_live.html.heex:725
+#: lib/tokengate_web/live/router_live.html.heex:737
+#: lib/tokengate_web/live/router_live.html.heex:986
 #, elixir-autogen, elixir-format
 msgid "Low"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:595
+#: lib/tokengate_web/live/router_live.html.heex:600
 #, elixir-autogen, elixir-format
 msgid "Lowercase slug"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:624
+#: lib/tokengate_web/live/router_live.html.heex:629
 #, elixir-autogen, elixir-format
 msgid "Max history turns"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:973
-#: lib/tokengate_web/live/router_live.html.heex:1256
+#: lib/tokengate_web/live/router_live.html.heex:978
+#: lib/tokengate_web/live/router_live.html.heex:1261
 #, elixir-autogen, elixir-format
 msgid "Max. tokens"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:2704
-#: lib/tokengate_web/live/router_live.html.heex:721
-#: lib/tokengate_web/live/router_live.html.heex:733
-#: lib/tokengate_web/live/router_live.html.heex:982
+#: lib/tokengate_web/live/router_live.html.heex:726
+#: lib/tokengate_web/live/router_live.html.heex:738
+#: lib/tokengate_web/live/router_live.html.heex:987
 #, elixir-autogen, elixir-format
 msgid "Medium"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:518
+#: lib/tokengate_web/live/router_live.html.heex:523
 #, elixir-autogen, elixir-format
 msgid "Min. confidence"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:741
+#: lib/tokengate_web/live/router_live.html.heex:746
 #, elixir-autogen, elixir-format
 msgid "Min. confidence (0–1)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:968
+#: lib/tokengate_web/live/router_live.html.heex:973
 #, elixir-autogen, elixir-format
 msgid "Min. tokens"
 msgstr ""
@@ -8899,40 +8889,40 @@ msgstr ""
 msgid "Net savings (incl. decision cost)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:477
-#: lib/tokengate_web/live/router_live.html.heex:691
+#: lib/tokengate_web/live/router_live.html.heex:482
+#: lib/tokengate_web/live/router_live.html.heex:696
 #, elixir-autogen, elixir-format
 msgid "New destination"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:796
-#: lib/tokengate_web/live/router_live.html.heex:875
+#: lib/tokengate_web/live/router_live.html.heex:801
+#: lib/tokengate_web/live/router_live.html.heex:880
 #, elixir-autogen, elixir-format
 msgid "New rule"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:374
-#: lib/tokengate_web/live/router_live.html.heex:580
+#: lib/tokengate_web/live/router_live.html.heex:379
+#: lib/tokengate_web/live/router_live.html.heex:585
 #, elixir-autogen, elixir-format
 msgid "New use case"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1929
+#: lib/tokengate_web/live/router_live.html.heex:1934
 #, elixir-autogen, elixir-format
 msgid "Newest first · bounded to %{limit} rows"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:281
+#: lib/tokengate_web/live/router_live.html.heex:286
 #, elixir-autogen, elixir-format
 msgid "No default"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:487
+#: lib/tokengate_web/live/router_live.html.heex:492
 #, elixir-autogen, elixir-format
 msgid "No destinations yet: this use case cannot win a decision."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1393
+#: lib/tokengate_web/live/router_live.html.heex:1398
 #, elixir-autogen, elixir-format
 msgid "No fallback: a session pin or a single candidate answered."
 msgstr ""
@@ -8942,7 +8932,7 @@ msgstr ""
 msgid "No lane of the baseline model carries a price: baseline coverage and net savings will stay empty."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1865
+#: lib/tokengate_web/live/router_live.html.heex:1870
 #, elixir-autogen, elixir-format
 msgid "No requests in flight right now."
 msgstr ""
@@ -8957,7 +8947,7 @@ msgstr ""
 msgid "No routed traffic in this window."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:805
+#: lib/tokengate_web/live/router_live.html.heex:810
 #, elixir-autogen, elixir-format
 msgid "No rules yet: every decision goes through the classifier."
 msgstr ""
@@ -8972,7 +8962,7 @@ msgstr ""
 msgid "No use case has an eligible destination for this payload. Bind models to a use case (Engine tab) or relax its requirements."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:384
+#: lib/tokengate_web/live/router_live.html.heex:389
 #, elixir-autogen, elixir-format
 msgid "No use cases yet. Check the presets or create one."
 msgstr ""
@@ -8982,7 +8972,7 @@ msgstr ""
 msgid "None (deterministic)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1569
+#: lib/tokengate_web/live/router_live.html.heex:1574
 #, elixir-autogen, elixir-format
 msgid "Nothing was discarded by the pre-filters."
 msgstr ""
@@ -8992,17 +8982,17 @@ msgstr ""
 msgid "OK"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:465
+#: lib/tokengate_web/live/router_live.html.heex:470
 #, elixir-autogen, elixir-format
 msgid "One row per model and effort tier. Capability flags are filters, not wishes: a destination that cannot honour a requirement is discarded before any classifier runs."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:749
+#: lib/tokengate_web/live/router_live.html.heex:754
 #, elixir-autogen, elixir-format
 msgid "Optional operator metadata, e.g. {\"tier\": \"premium\"}."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1244
+#: lib/tokengate_web/live/router_live.html.heex:1249
 #, elixir-autogen, elixir-format
 msgid "Paste the user message you want to test…"
 msgstr ""
@@ -9012,13 +9002,13 @@ msgstr ""
 msgid "Payload"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:663
+#: lib/tokengate_web/live/router_live.html.heex:668
 #, elixir-autogen, elixir-format
 msgid "Pin session to the model that opened it"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.html.heex:273
-#: lib/tokengate_web/live/router_live.html.heex:1623
+#: lib/tokengate_web/live/router_live.html.heex:1628
 #, elixir-autogen, elixir-format
 msgid "Policy"
 msgstr ""
@@ -9033,7 +9023,7 @@ msgstr ""
 msgid "Presets checked: %{inserted} created, %{existing} already present."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1242
+#: lib/tokengate_web/live/router_live.html.heex:1247
 #, elixir-autogen, elixir-format
 msgid "Prompt"
 msgstr ""
@@ -9048,53 +9038,53 @@ msgstr ""
 msgid "Prompt-cache reuse"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1360
+#: lib/tokengate_web/live/router_live.html.heex:1365
 #, elixir-autogen, elixir-format
 msgid "Prompt-saving transforms that would apply"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.ex:2696
+#: lib/tokengate_web/live/router_live.ex:2695
 #, elixir-autogen, elixir-format
 msgid "Quality first"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1789
+#: lib/tokengate_web/live/router_live.html.heex:1794
 #, elixir-autogen, elixir-format
 msgid "Real-time feed driven by PubSub (in-flight registry + completed request logs). No polling."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1556
+#: lib/tokengate_web/live/router_live.html.heex:1561
 #, elixir-autogen, elixir-format
 msgid "Reason"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:978
-#: lib/tokengate_web/live/router_live.html.heex:1250
+#: lib/tokengate_web/live/router_live.html.heex:983
+#: lib/tokengate_web/live/router_live.html.heex:1255
 #, elixir-autogen, elixir-format
 msgid "Reasoning effort"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:395
+#: lib/tokengate_web/live/router_live.html.heex:400
 #, elixir-autogen, elixir-format
 msgid "Requirements"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:648
+#: lib/tokengate_web/live/router_live.html.heex:653
 #, elixir-autogen, elixir-format
 msgid "Requires structured output"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:638
+#: lib/tokengate_web/live/router_live.html.heex:643
 #, elixir-autogen, elixir-format
 msgid "Requires tools"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:643
+#: lib/tokengate_web/live/router_live.html.heex:648
 #, elixir-autogen, elixir-format
 msgid "Requires vision"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:920
+#: lib/tokengate_web/live/router_live.html.heex:925
 #, elixir-autogen, elixir-format
 msgid "Restrict to use cases"
 msgstr ""
@@ -9114,7 +9104,7 @@ msgstr ""
 msgid "Router configuration saved."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1834
+#: lib/tokengate_web/live/router_live.html.heex:1839
 #, elixir-autogen, elixir-format
 msgid "Router req/min (5 min)"
 msgstr ""
@@ -9129,8 +9119,8 @@ msgstr ""
 msgid "Router vs direct"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:810
-#: lib/tokengate_web/live/router_live.html.heex:2182
+#: lib/tokengate_web/live/router_live.html.heex:815
+#: lib/tokengate_web/live/router_live.html.heex:2187
 #, elixir-autogen, elixir-format
 msgid "Rule"
 msgstr ""
@@ -9152,44 +9142,44 @@ msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:1649
 #: lib/tokengate_web/live/router_live.html.heex:158
-#: lib/tokengate_web/live/router_live.html.heex:787
-#: lib/tokengate_web/live/router_live.html.heex:1625
-#: lib/tokengate_web/live/router_live.html.heex:2175
+#: lib/tokengate_web/live/router_live.html.heex:792
+#: lib/tokengate_web/live/router_live.html.heex:1630
+#: lib/tokengate_web/live/router_live.html.heex:2180
 #, elixir-autogen, elixir-format
 msgid "Rules"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1281
+#: lib/tokengate_web/live/router_live.html.heex:1286
 #, elixir-autogen, elixir-format
 msgid "Run dry run"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1224
+#: lib/tokengate_web/live/router_live.html.heex:1229
 #, elixir-autogen, elixir-format
 msgid "Runs the real decision over a synthetic payload: zero target tokens, zero budget debited, no session pin written."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:339
+#: lib/tokengate_web/live/router_live.html.heex:344
 #, elixir-autogen, elixir-format
 msgid "Save configuration"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:776
+#: lib/tokengate_web/live/router_live.html.heex:781
 #, elixir-autogen, elixir-format
 msgid "Save destination"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1211
+#: lib/tokengate_web/live/router_live.html.heex:1216
 #, elixir-autogen, elixir-format
 msgid "Save rule"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:681
+#: lib/tokengate_web/live/router_live.html.heex:686
 #, elixir-autogen, elixir-format
 msgid "Save use case"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:731
+#: lib/tokengate_web/live/router_live.html.heex:736
 #, elixir-autogen, elixir-format
 msgid "Send as-is"
 msgstr ""
@@ -9247,32 +9237,32 @@ msgstr ""
 msgid "Spend, honest net savings and escalation share per use case and effort tier over %{period}."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:629
+#: lib/tokengate_web/live/router_live.html.heex:634
 #, elixir-autogen, elixir-format
 msgid "Stale tool trim threshold (%)"
 msgstr ""
 
 #: lib/tokengate_web/live/monitoring_live.ex:1246
-#: lib/tokengate_web/live/router_live.html.heex:423
-#: lib/tokengate_web/live/router_live.html.heex:528
-#: lib/tokengate_web/live/router_live.html.heex:829
-#: lib/tokengate_web/live/router_live.html.heex:1622
+#: lib/tokengate_web/live/router_live.html.heex:428
+#: lib/tokengate_web/live/router_live.html.heex:533
+#: lib/tokengate_web/live/router_live.html.heex:834
+#: lib/tokengate_web/live/router_live.html.heex:1627
 #: lib/tokengate_web/live/stats/router.ex:175
 #, elixir-autogen, elixir-format
 msgid "State"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:323
+#: lib/tokengate_web/live/router_live.html.heex:328
 #, elixir-autogen, elixir-format
 msgid "Sticky session TTL (s)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1271
+#: lib/tokengate_web/live/router_live.html.heex:1276
 #, elixir-autogen, elixir-format
 msgid "Structured output"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1941
+#: lib/tokengate_web/live/router_live.html.heex:1946
 #: lib/tokengate_web/live/stats/router.ex:615
 #: lib/tokengate_web/live/stats/router.ex:717
 #, elixir-autogen, elixir-format
@@ -9284,17 +9274,17 @@ msgstr ""
 msgid "Subject × resolved model. Requests the subject could only reach through the router are flagged: that spend exists because of the router."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:768
+#: lib/tokengate_web/live/router_live.html.heex:773
 #, elixir-autogen, elixir-format
 msgid "Supports structured output"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:758
+#: lib/tokengate_web/live/router_live.html.heex:763
 #, elixir-autogen, elixir-format
 msgid "Supports tools"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:763
+#: lib/tokengate_web/live/router_live.html.heex:768
 #, elixir-autogen, elixir-format
 msgid "Supports vision"
 msgstr ""
@@ -9304,8 +9294,8 @@ msgstr ""
 msgid "TTFT p50 / p95"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:605
-#: lib/tokengate_web/live/router_live.html.heex:744
+#: lib/tokengate_web/live/router_live.html.heex:610
+#: lib/tokengate_web/live/router_live.html.heex:749
 #, elixir-autogen, elixir-format
 msgid "Tags (comma separated)"
 msgstr ""
@@ -9325,7 +9315,7 @@ msgstr ""
 msgid "The destination no longer exists."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:790
+#: lib/tokengate_web/live/router_live.html.heex:795
 #, elixir-autogen, elixir-format
 msgid "The deterministic layer: evaluated in priority order (lowest first), before any classifier and at zero cost. The first matching force wins; restrictions accumulate."
 msgstr ""
@@ -9370,7 +9360,7 @@ msgstr ""
 msgid "Throughput measured over the generation window only, TTFT/latency percentiles and normalized cost."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1316
+#: lib/tokengate_web/live/router_live.html.heex:1321
 #, elixir-autogen, elixir-format
 msgid "Tier: %{tier}"
 msgstr ""
@@ -9380,7 +9370,7 @@ msgstr ""
 msgid "Tokens saved"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1342
+#: lib/tokengate_web/live/router_live.html.heex:1347
 #, elixir-autogen, elixir-format
 msgid "Trace"
 msgstr ""
@@ -9392,12 +9382,12 @@ msgid "Unknown"
 msgstr ""
 
 #: lib/tokengate_web/live/monitoring_live.ex:1183
-#: lib/tokengate_web/live/router_live.html.heex:386
-#: lib/tokengate_web/live/router_live.html.heex:1453
-#: lib/tokengate_web/live/router_live.html.heex:1524
-#: lib/tokengate_web/live/router_live.html.heex:1554
-#: lib/tokengate_web/live/router_live.html.heex:1942
-#: lib/tokengate_web/live/router_live.html.heex:2128
+#: lib/tokengate_web/live/router_live.html.heex:391
+#: lib/tokengate_web/live/router_live.html.heex:1458
+#: lib/tokengate_web/live/router_live.html.heex:1529
+#: lib/tokengate_web/live/router_live.html.heex:1559
+#: lib/tokengate_web/live/router_live.html.heex:1947
+#: lib/tokengate_web/live/router_live.html.heex:2133
 #: lib/tokengate_web/live/stats/router.ex:469
 #, elixir-autogen, elixir-format
 msgid "Use case"
@@ -9413,19 +9403,19 @@ msgstr ""
 msgid "Use case × effort mix"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1305
+#: lib/tokengate_web/live/router_live.html.heex:1310
 #, elixir-autogen, elixir-format
 msgid "Use case: %{name}"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:356
-#: lib/tokengate_web/live/router_live.html.heex:1624
-#: lib/tokengate_web/live/router_live.html.heex:2117
+#: lib/tokengate_web/live/router_live.html.heex:361
+#: lib/tokengate_web/live/router_live.html.heex:1629
+#: lib/tokengate_web/live/router_live.html.heex:2122
 #, elixir-autogen, elixir-format
 msgid "Use cases"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:614
+#: lib/tokengate_web/live/router_live.html.heex:619
 #, elixir-autogen, elixir-format
 msgid "Use the global default"
 msgstr ""
@@ -9435,7 +9425,7 @@ msgstr ""
 msgid "Value"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1934
+#: lib/tokengate_web/live/router_live.html.heex:1939
 #, elixir-autogen, elixir-format
 msgid "Waiting for the next routed request…"
 msgstr ""
@@ -9445,7 +9435,7 @@ msgstr ""
 msgid "Warn"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:359
+#: lib/tokengate_web/live/router_live.html.heex:364
 #, elixir-autogen, elixir-format
 msgid "What the work is, never a model. Each use case holds its effort-tiered destinations below."
 msgstr ""
@@ -9455,7 +9445,7 @@ msgstr ""
 msgid "Who spent on what"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1325
+#: lib/tokengate_web/live/router_live.html.heex:1330
 #, elixir-autogen, elixir-format
 msgid "Winning model"
 msgstr ""
@@ -9466,12 +9456,12 @@ msgid "Winning tier"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:1658
-#: lib/tokengate_web/live/router_live.html.heex:1317
+#: lib/tokengate_web/live/router_live.html.heex:1322
 #, elixir-autogen, elixir-format
 msgid "any"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:825
+#: lib/tokengate_web/live/router_live.html.heex:830
 #, elixir-autogen, elixir-format
 msgid "any request"
 msgstr ""
@@ -9486,7 +9476,7 @@ msgstr ""
 msgid "capability and context-window filters applied to every destination"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1373
+#: lib/tokengate_web/live/router_live.html.heex:1378
 #, elixir-autogen, elixir-format
 msgid "compact JSON: %{value}"
 msgstr ""
@@ -9516,9 +9506,9 @@ msgstr ""
 msgid "decision model"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1364
 #: lib/tokengate_web/live/router_live.html.heex:1369
-#: lib/tokengate_web/live/router_live.html.heex:1385
+#: lib/tokengate_web/live/router_live.html.heex:1374
+#: lib/tokengate_web/live/router_live.html.heex:1390
 #, elixir-autogen, elixir-format
 msgid "default"
 msgstr ""
@@ -9533,14 +9523,14 @@ msgstr ""
 msgid "direct"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:428
-#: lib/tokengate_web/live/router_live.html.heex:534
-#: lib/tokengate_web/live/router_live.html.heex:834
+#: lib/tokengate_web/live/router_live.html.heex:433
+#: lib/tokengate_web/live/router_live.html.heex:539
+#: lib/tokengate_web/live/router_live.html.heex:839
 #, elixir-autogen, elixir-format
 msgid "enabled"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1363
+#: lib/tokengate_web/live/router_live.html.heex:1368
 #, elixir-autogen, elixir-format
 msgid "keep last images: %{n}"
 msgstr ""
@@ -9550,13 +9540,13 @@ msgstr ""
 msgid "matched: %{rules}"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1368
+#: lib/tokengate_web/live/router_live.html.heex:1373
 #, elixir-autogen, elixir-format
 msgid "max history turns: %{n}"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:1685
-#: lib/tokengate_web/live/router_live.html.heex:1377
+#: lib/tokengate_web/live/router_live.html.heex:1382
 #, elixir-autogen, elixir-format
 msgid "no"
 msgstr ""
@@ -9566,7 +9556,7 @@ msgstr ""
 msgid "no active pin"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1982
+#: lib/tokengate_web/live/router_live.html.heex:1987
 #: lib/tokengate_web/live/stats/router.ex:740
 #, elixir-autogen, elixir-format
 msgid "no direct access"
@@ -9589,7 +9579,7 @@ msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:1642
 #: lib/tokengate_web/live/router_live.ex:1876
-#: lib/tokengate_web/live/router_live.html.heex:407
+#: lib/tokengate_web/live/router_live.html.heex:412
 #, elixir-autogen, elixir-format
 msgid "none"
 msgstr ""
@@ -9614,13 +9604,13 @@ msgstr ""
 msgid "skipped — deterministic (no decision model configured)"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1382
+#: lib/tokengate_web/live/router_live.html.heex:1387
 #, elixir-autogen, elixir-format
 msgid "stale tool trim: %{n}%"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:2650
-#: lib/tokengate_web/live/router_live.html.heex:511
+#: lib/tokengate_web/live/router_live.html.heex:516
 #, elixir-autogen, elixir-format
 msgid "structured"
 msgstr ""
@@ -9640,31 +9630,31 @@ msgstr ""
 msgid "the use case requires vision support"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1945
+#: lib/tokengate_web/live/router_live.html.heex:1950
 #: lib/tokengate_web/live/stats/router.ex:543
 #, elixir-autogen, elixir-format
 msgid "tok/s"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:2648
-#: lib/tokengate_web/live/router_live.html.heex:499
+#: lib/tokengate_web/live/router_live.html.heex:504
 #, elixir-autogen, elixir-format
 msgid "tools"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:2649
-#: lib/tokengate_web/live/router_live.html.heex:505
+#: lib/tokengate_web/live/router_live.html.heex:510
 #, elixir-autogen, elixir-format
 msgid "vision"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1537
+#: lib/tokengate_web/live/router_live.html.heex:1542
 #, elixir-autogen, elixir-format
 msgid "winner"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.ex:1684
-#: lib/tokengate_web/live/router_live.html.heex:1376
+#: lib/tokengate_web/live/router_live.html.heex:1381
 #, elixir-autogen, elixir-format
 msgid "yes"
 msgstr ""
@@ -9700,7 +9690,7 @@ msgstr ""
 msgid "%{coverage} priced"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2082
+#: lib/tokengate_web/live/router_live.html.heex:2087
 #, elixir-autogen, elixir-format
 msgid "%{left} (serving Default) on the left, %{right} (this version) on the right."
 msgstr ""
@@ -9725,7 +9715,7 @@ msgstr ""
 msgid "A Shadow version estimates the input and its own decision with the real tokens of each request the Default already served. Nothing was sent upstream twice and nothing extra was billed."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1778
+#: lib/tokengate_web/live/router_live.html.heex:1783
 #, elixir-autogen, elixir-format
 msgid "A Shadow version never answers the client, never writes request logs, pins or budgets: it only records what it would have decided, priced with the real tokens of each request."
 msgstr ""
@@ -9735,12 +9725,12 @@ msgstr ""
 msgid "Active shadow"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1431
+#: lib/tokengate_web/live/router_live.html.heex:1436
 #, elixir-autogen, elixir-format
 msgid "Agreement"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1805
+#: lib/tokengate_web/live/router_live.html.heex:1810
 #, elixir-autogen, elixir-format
 msgid "All requests"
 msgstr ""
@@ -9755,7 +9745,7 @@ msgstr ""
 msgid "Apply"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1742
+#: lib/tokengate_web/live/router_live.html.heex:1747
 #, elixir-autogen, elixir-format
 msgid "Archive this version?"
 msgstr ""
@@ -9766,7 +9756,7 @@ msgstr ""
 msgid "Archived"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1680
+#: lib/tokengate_web/live/router_live.html.heex:1685
 #, elixir-autogen, elixir-format
 msgid "Archived: restore it to evaluate it."
 msgstr ""
@@ -9776,25 +9766,25 @@ msgstr ""
 msgid "Baseline cost"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:294
+#: lib/tokengate_web/live/router_live.html.heex:299
 #, elixir-autogen, elixir-format
 msgid "Baseline model (counterfactual) · global"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.html.heex:101
-#: lib/tokengate_web/live/router_live.html.heex:1612
-#: lib/tokengate_web/live/router_live.html.heex:2037
-#: lib/tokengate_web/live/router_live.html.heex:2068
+#: lib/tokengate_web/live/router_live.html.heex:1617
+#: lib/tokengate_web/live/router_live.html.heex:2042
+#: lib/tokengate_web/live/router_live.html.heex:2073
 #, elixir-autogen, elixir-format
 msgid "Clone version"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1276
+#: lib/tokengate_web/live/router_live.html.heex:1281
 #, elixir-autogen, elixir-format
 msgid "Compare with the serving Default"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2090
+#: lib/tokengate_web/live/router_live.html.heex:2095
 #, elixir-autogen, elixir-format
 msgid "Configuration"
 msgstr ""
@@ -9820,7 +9810,7 @@ msgid "Could not update the shadow version."
 msgstr ""
 
 #: lib/tokengate_web/live/monitoring_live.ex:1242
-#: lib/tokengate_web/live/router_live.html.heex:1439
+#: lib/tokengate_web/live/router_live.html.heex:1444
 #, elixir-autogen, elixir-format
 msgid "Decision"
 msgstr ""
@@ -9835,7 +9825,7 @@ msgstr ""
 msgid "Decision time"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2102
+#: lib/tokengate_web/live/router_live.html.heex:2107
 #, elixir-autogen, elixir-format
 msgid "Default"
 msgstr ""
@@ -9851,7 +9841,7 @@ msgstr ""
 msgid "Default vs Shadow"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1412
+#: lib/tokengate_web/live/router_live.html.heex:1417
 #, elixir-autogen, elixir-format
 msgid "Default vs candidate"
 msgstr ""
@@ -9868,7 +9858,7 @@ msgid "Default · serving"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.html.heex:110
-#: lib/tokengate_web/live/router_live.html.heex:2076
+#: lib/tokengate_web/live/router_live.html.heex:2081
 #, elixir-autogen, elixir-format
 msgid "Diff vs Default"
 msgstr ""
@@ -9915,12 +9905,12 @@ msgstr ""
 msgid "Evaluations that could not decide"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1588
+#: lib/tokengate_web/live/router_live.html.heex:1593
 #, elixir-autogen, elixir-format
 msgid "Exactly one version serves live traffic (the Default). Any other version can be edited, evaluated as a Shadow in parallel, promoted in one click or archived."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2101
+#: lib/tokengate_web/live/router_live.html.heex:2106
 #, elixir-autogen, elixir-format
 msgid "Field"
 msgstr ""
@@ -9950,24 +9940,24 @@ msgstr ""
 msgid "No Shadow version evaluated this request."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2092
-#: lib/tokengate_web/live/router_live.html.heex:2119
-#: lib/tokengate_web/live/router_live.html.heex:2177
+#: lib/tokengate_web/live/router_live.html.heex:2097
+#: lib/tokengate_web/live/router_live.html.heex:2124
+#: lib/tokengate_web/live/router_live.html.heex:2182
 #, elixir-autogen, elixir-format
 msgid "No differences."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1084
+#: lib/tokengate_web/live/router_live.html.heex:1089
 #, elixir-autogen, elixir-format
 msgid "Only requests from these limit profiles match."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1145
+#: lib/tokengate_web/live/router_live.html.heex:1150
 #, elixir-autogen, elixir-format
 msgid "Only requests from these services match."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2336
+#: lib/tokengate_web/live/router_live.html.heex:2341
 #, elixir-autogen, elixir-format
 msgid "Only requests from these users match."
 msgstr ""
@@ -9982,15 +9972,15 @@ msgstr ""
 msgid "Open in Router"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1702
-#: lib/tokengate_web/live/router_live.html.heex:1703
-#: lib/tokengate_web/live/router_live.html.heex:2223
-#: lib/tokengate_web/live/router_live.html.heex:2248
+#: lib/tokengate_web/live/router_live.html.heex:1707
+#: lib/tokengate_web/live/router_live.html.heex:1708
+#: lib/tokengate_web/live/router_live.html.heex:2228
+#: lib/tokengate_web/live/router_live.html.heex:2253
 #, elixir-autogen, elixir-format
 msgid "Promote to Default"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2228
+#: lib/tokengate_web/live/router_live.html.heex:2233
 #, elixir-autogen, elixir-format
 msgid "Promoting makes this version serve live traffic immediately. The outgoing Default keeps its row as a candidate, and the global kill switch and baseline model are carried over unchanged."
 msgstr ""
@@ -10006,7 +9996,7 @@ msgid "Sample %"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.html.heex:258
-#: lib/tokengate_web/live/router_live.html.heex:300
+#: lib/tokengate_web/live/router_live.html.heex:305
 #, elixir-autogen, elixir-format
 msgid "Set on the Default version."
 msgstr ""
@@ -10021,12 +10011,12 @@ msgstr ""
 msgid "Shadow %{pct}%"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1817
+#: lib/tokengate_web/live/router_live.html.heex:1822
 #, elixir-autogen, elixir-format
 msgid "Shadow discrepancies"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1626
+#: lib/tokengate_web/live/router_live.html.heex:1631
 #, elixir-autogen, elixir-format
 msgid "Shadow evaluation"
 msgstr ""
@@ -10046,22 +10036,22 @@ msgstr ""
 msgid "Shadow evaluations"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1603
+#: lib/tokengate_web/live/router_live.html.heex:1608
 #, elixir-autogen, elixir-format
 msgid "Show archived"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1229
+#: lib/tokengate_web/live/router_live.html.heex:1234
 #, elixir-autogen, elixir-format
 msgid "Testing version: %{name}"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1679
+#: lib/tokengate_web/live/router_live.html.heex:1684
 #, elixir-autogen, elixir-format
 msgid "The Default serves; it cannot shadow itself."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2055
+#: lib/tokengate_web/live/router_live.html.heex:2060
 #, elixir-autogen, elixir-format
 msgid "The copy takes its own use cases, destinations and rules. It is a draft: neither the Default nor a shadow."
 msgstr ""
@@ -10071,7 +10061,7 @@ msgstr ""
 msgid "The kill switch and the baseline model are global: they are shown read-only here and are only written on the serving Default."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1415
+#: lib/tokengate_web/live/router_live.html.heex:1420
 #, elixir-autogen, elixir-format
 msgid "The same payload decided by the serving Default and by the version being edited. Agreement means the candidate would have routed this request identically."
 msgstr ""
@@ -10107,7 +10097,7 @@ msgstr ""
 msgid "This is a candidate version: its policy and catalogue are edited here, but the kill switch and the baseline model are global and belong to the Default."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2103
+#: lib/tokengate_web/live/router_live.html.heex:2108
 #, elixir-autogen, elixir-format
 msgid "This version"
 msgstr ""
@@ -10134,7 +10124,7 @@ msgstr ""
 msgid "Top migrations · %{version}"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1100
+#: lib/tokengate_web/live/router_live.html.heex:1105
 #, elixir-autogen, elixir-format
 msgid "Type to search a service…"
 msgstr ""
@@ -10145,7 +10135,7 @@ msgid "Use cases, rules and the dry run below belong to this version."
 msgstr ""
 
 #: lib/tokengate_web/live/monitoring_live.ex:1241
-#: lib/tokengate_web/live/router_live.html.heex:1621
+#: lib/tokengate_web/live/router_live.html.heex:1626
 #: lib/tokengate_web/live/stats/router.ex:261
 #, elixir-autogen, elixir-format
 msgid "Version"
@@ -10167,7 +10157,7 @@ msgid "Version restored: %{name}."
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.html.heex:191
-#: lib/tokengate_web/live/router_live.html.heex:1585
+#: lib/tokengate_web/live/router_live.html.heex:1590
 #, elixir-autogen, elixir-format
 msgid "Versions & Shadow"
 msgstr ""
@@ -10177,15 +10167,15 @@ msgstr ""
 msgid "changed"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1442
 #: lib/tokengate_web/live/router_live.html.heex:1447
+#: lib/tokengate_web/live/router_live.html.heex:1452
 #, elixir-autogen, elixir-format
 msgid "decided"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1470
-#: lib/tokengate_web/live/router_live.html.heex:1488
-#: lib/tokengate_web/live/router_live.html.heex:1506
+#: lib/tokengate_web/live/router_live.html.heex:1475
+#: lib/tokengate_web/live/router_live.html.heex:1493
+#: lib/tokengate_web/live/router_live.html.heex:1511
 #, elixir-autogen, elixir-format
 msgid "different"
 msgstr ""
@@ -10205,7 +10195,7 @@ msgstr ""
 msgid "differs"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1651
+#: lib/tokengate_web/live/router_live.html.heex:1656
 #, elixir-autogen, elixir-format
 msgid "editing"
 msgstr ""
@@ -10236,9 +10226,9 @@ msgstr ""
 msgid "only in this version"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1469
-#: lib/tokengate_web/live/router_live.html.heex:1487
-#: lib/tokengate_web/live/router_live.html.heex:1505
+#: lib/tokengate_web/live/router_live.html.heex:1474
+#: lib/tokengate_web/live/router_live.html.heex:1492
+#: lib/tokengate_web/live/router_live.html.heex:1510
 #, elixir-autogen, elixir-format
 msgid "same"
 msgstr ""
@@ -10258,24 +10248,24 @@ msgstr ""
 msgid "shadow ≠"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1996
+#: lib/tokengate_web/live/router_live.html.heex:2001
 #, elixir-autogen, elixir-format
 msgid "↳ Shadow %{name}:"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2301
+#: lib/tokengate_web/live/router_live.html.heex:2306
 #, elixir-autogen, elixir-format
 msgid "%{name} will be removed for good, together with its %{use_cases} use case(s), its %{rules} rule(s), every destination inside them and its shadow evaluation history. This cannot be undone."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1740
-#: lib/tokengate_web/live/router_live.html.heex:1741
+#: lib/tokengate_web/live/router_live.html.heex:1745
+#: lib/tokengate_web/live/router_live.html.heex:1746
 #, elixir-autogen, elixir-format
 msgid "Archive this version"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1717
-#: lib/tokengate_web/live/router_live.html.heex:1718
+#: lib/tokengate_web/live/router_live.html.heex:1722
+#: lib/tokengate_web/live/router_live.html.heex:1723
 #, elixir-autogen, elixir-format
 msgid "Clone this version"
 msgstr ""
@@ -10285,18 +10275,18 @@ msgstr ""
 msgid "Could not update the version."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2330
+#: lib/tokengate_web/live/router_live.html.heex:2335
 #, elixir-autogen, elixir-format
 msgid "Delete permanently"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1765
-#: lib/tokengate_web/live/router_live.html.heex:1766
+#: lib/tokengate_web/live/router_live.html.heex:1770
+#: lib/tokengate_web/live/router_live.html.heex:1771
 #, elixir-autogen, elixir-format
 msgid "Delete this version permanently"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2295
+#: lib/tokengate_web/live/router_live.html.heex:2300
 #, elixir-autogen, elixir-format
 msgid "Delete version permanently"
 msgstr ""
@@ -10306,12 +10296,12 @@ msgstr ""
 msgid "Manage versions"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2274
+#: lib/tokengate_web/live/router_live.html.heex:2279
 #, elixir-autogen, elixir-format
 msgid "Only the label and the note change: use cases, rules and destinations stay exactly as they are."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2309
+#: lib/tokengate_web/live/router_live.html.heex:2314
 #, elixir-autogen, elixir-format
 msgid "Past request logs are kept: they are not linked to the version row. To stop serving a version without losing it, archive it instead."
 msgstr ""
@@ -10321,19 +10311,19 @@ msgstr ""
 msgid "Rename"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1728
-#: lib/tokengate_web/live/router_live.html.heex:1729
+#: lib/tokengate_web/live/router_live.html.heex:1733
+#: lib/tokengate_web/live/router_live.html.heex:1734
 #, elixir-autogen, elixir-format
 msgid "Rename this version"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:2256
+#: lib/tokengate_web/live/router_live.html.heex:2261
 #, elixir-autogen, elixir-format
 msgid "Rename version"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1753
-#: lib/tokengate_web/live/router_live.html.heex:1754
+#: lib/tokengate_web/live/router_live.html.heex:1758
+#: lib/tokengate_web/live/router_live.html.heex:1759
 #, elixir-autogen, elixir-format
 msgid "Restore this version"
 msgstr ""
@@ -10353,8 +10343,8 @@ msgstr ""
 msgid "Version updated: %{name}."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:1690
-#: lib/tokengate_web/live/router_live.html.heex:1691
+#: lib/tokengate_web/live/router_live.html.heex:1695
+#: lib/tokengate_web/live/router_live.html.heex:1696
 #, elixir-autogen, elixir-format
 msgid "Edit this version"
 msgstr ""
@@ -10364,17 +10354,17 @@ msgstr ""
 msgid "Serving"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:925
+#: lib/tokengate_web/live/router_live.html.heex:930
 #, elixir-autogen, elixir-format
 msgid "Target use cases"
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:947
+#: lib/tokengate_web/live/router_live.html.heex:952
 #, elixir-autogen, elixir-format
 msgid "This version has no use cases yet: add them in the Engine tab."
 msgstr ""
 
-#: lib/tokengate_web/live/router_live.html.heex:950
+#: lib/tokengate_web/live/router_live.html.heex:955
 #, elixir-autogen, elixir-format
 msgid "force_use_case takes exactly one key; restrict_use_cases takes as many as you select."
 msgstr ""
@@ -11039,4 +11029,9 @@ msgstr ""
 #: lib/tokengate_web/live/models_live.ex:310
 #, elixir-autogen, elixir-format
 msgid "No lab"
+msgstr ""
+
+#: lib/tokengate_web/live/router_live.html.heex:276
+#, elixir-autogen, elixir-format
+msgid "Cost first takes the cheapest healthy destination of the winning tier; quality first inverts the tie-break towards the most capable one."
 msgstr ""

@@ -10,7 +10,7 @@ defmodule Tokengate.SmartRouterFixtures do
     Map.merge(
       %{
         enabled: true,
-        policy: "balanced",
+        policy: "cost_first",
         decision_timeout_ms: 800,
         decision_context_chars: 1_200,
         fast_path_max_tokens: 0,
