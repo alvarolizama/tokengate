@@ -1,0 +1,1250 @@
+defmodule TokengateWeb.ProviderModelsSection do
+  @moduledoc """
+  The offers (upstream models) of ONE provider — list, create/edit modal, key
+  pool, pricing and every lifecycle action, rendered inside the provider drawer.
+
+  The host is the Models tab of the provider drawer
+  (`TokengateWeb.ProvidersLive`, `?provider=<id>&tab=models`). The LiveView keeps
+  owning the socket; this module owns the offers state, the event handlers and
+  the markup. The old full-page view (`/catalog/providers/:id/models`) is now a
+  redirect to this tab.
+
+  A `provider_model` is the OFFER (`upstream_model` + type + pricing + payload
+  overrides), not the routing: an alias (`models`) mounts one or more offers
+  through `model_routes`, and that lives in `/catalog/router`.
+
+  ## Keys
+
+  An offer either inherits the provider's default API key
+  (`use_default_api_key: true`) or mounts an ORDERED pool of the provider's
+  keys (`provider_model_api_keys`, `position` 1..N) — the order is the rotation
+  order the router follows. An offer with no effective keys cannot serve
+  traffic: the context stores it `enabled: false` and the section refuses to
+  re-enable it until a key is added.
+
+  ## Limits
+
+  The provider's limits are the defaults; each offer may override any of the
+  four (`max_rpm`, `max_concurrent`, `max_concurrent_per_user`,
+  `receive_timeout_ms`). Empty means "inherit".
+
+  ## State
+
+  Everything lives in `pm_*` assigns so the section never collides with the
+  host's own assigns (`ProvidersLive` already owns `:provider_models`,
+  `:delete_target` and the keys section's `:keys_*`):
+
+    * `:pm_provider` — the provider of the section
+    * `:pm_list` — its offers, in the context's order
+    * `:pm_api_keys` — the provider's keys (the pool picker)
+    * `:pm_form` / `:pm_editing_id` — the create/edit modal (`:new` or an id)
+    * `:pm_key_ids` — the ordered pool being edited
+    * `:pm_discovered` / `:pm_discovery_status` — the upstream discovery result
+    * `:pm_market_loading` — the async market price lookup is in flight
+    * `:pm_delete_target` — the offer awaiting delete confirmation
+
+  ## Events
+
+  Namespaced with the `pm_` prefix (`pm_new`, `pm_edit`, `pm_cancel`,
+  `pm_changed`, `pm_save`, `pm_discover`, `pm_pick_discovered`, `pm_add_key`,
+  `pm_remove_key`, `pm_move_key`, `pm_market_price`, `pm_toggle`,
+  `pm_confirm_delete`, `pm_cancel_delete`, `pm_delete`): `ProvidersLive`
+  already fires its own `confirm_delete`, `cancel_delete` and
+  `delete_provider`, and the two must not meet.
+
+  `handle_event/3` answers `{:ok, socket, changed?}` when the event is ours and
+  `:ignore` otherwise, so the host can refresh what it shows next to the offers
+  (the provider's model counter in the table, the drawer header) only after a
+  write actually landed. `handle_async/3` does the same for the market price
+  lookup.
+  """
+
+  use Phoenix.Component
+  use Gettext, backend: TokengateWeb.Gettext
+
+  import Phoenix.Component
+  import Phoenix.LiveView, only: [put_flash: 3, start_async: 3]
+  import TokengateWeb.CoreComponents
+  import TokengateWeb.AdminComponents, only: [admin_delete_modal: 1]
+  import TokengateWeb.Audit, only: [audit: 5]
+
+  alias Tokengate.Providers
+  alias Tokengate.Providers.{Model, Pricing, ProviderLimits}
+  alias TokengateWeb.ModelPicker
+  alias TokengateWeb.ProviderKeysSection
+
+  # The subset of the changeset the operator owns from this form. `provider_id`
+  # is the section's, never the payload: an offer cannot be re-parented.
+  @form_fields ~w(
+    upstream_model display_name model_type enabled use_default_api_key
+    extra_body_json service_tier_priority omit_body_fields_csv omit_headers_csv
+    input_cost_per_million output_cost_per_million cache_cost_per_million
+    cache_write_cost_per_million pricing_unit unit_cost
+    max_rpm max_concurrent max_concurrent_per_user receive_timeout_ms
+  )
+
+  ## Data loading ---------------------------------------------------------
+
+  @doc """
+  Loads the offers of `provider` and the provider's keys into the section.
+
+  One call per load point: the page's `handle_params/3` and the drawer's
+  `open_drawer/3`. The data still comes from the `Providers` context — the
+  section only shapes it for the view. The modal state survives the reload
+  (`assign_new`), so a write never wipes a half-typed form.
+  """
+  @spec load(Phoenix.LiveView.Socket.t(), struct()) :: Phoenix.LiveView.Socket.t()
+  def load(socket, provider) do
+    socket
+    |> assign(:pm_provider, provider)
+    |> assign(:pm_list, Providers.list_provider_models(provider.id))
+    |> assign(:pm_api_keys, Providers.list_api_keys_for_provider(provider.id))
+    |> assign_new(:pm_form, fn -> nil end)
+    |> assign_new(:pm_editing_id, fn -> nil end)
+    |> assign_new(:pm_key_ids, fn -> [] end)
+    |> assign_new(:pm_discovered, fn -> nil end)
+    |> assign_new(:pm_discovery_status, fn -> nil end)
+    |> assign_new(:pm_market_loading, fn -> false end)
+    |> assign_new(:pm_delete_target, fn -> nil end)
+  end
+
+  @doc "Drops the create/edit modal state (Cancel, and leaving the tab)."
+  def close_form(socket) do
+    socket
+    |> assign(:pm_form, nil)
+    |> assign(:pm_editing_id, nil)
+    |> assign(:pm_key_ids, [])
+    |> assign(:pm_discovered, nil)
+    |> assign(:pm_discovery_status, nil)
+    |> assign(:pm_market_loading, false)
+  end
+
+  @doc "Drops the modal state AND the delete confirmation (closing the drawer)."
+  def reset(socket) do
+    socket
+    |> close_form()
+    |> assign(:pm_delete_target, nil)
+  end
+
+  ## Events ---------------------------------------------------------------
+
+  @doc """
+  Handles one models event on behalf of the host LiveView.
+
+  `{:ok, socket, changed?}` when the event is ours (`changed?` is true when the
+  write landed and the host should refresh its own counters), `:ignore`
+  otherwise.
+  """
+  @spec handle_event(Phoenix.LiveView.Socket.t(), String.t(), map()) ::
+          {:ok, Phoenix.LiveView.Socket.t(), boolean()} | :ignore
+  def handle_event(socket, "pm_new", _params) do
+    {:ok, open_new_form(socket), false}
+  end
+
+  # Every handler that names an offer goes through `fetch_provider_model/2`: the
+  # id is cast (a hand-typed or non-UUID id is an ordinary miss, not a
+  # CastError that kills the LiveView) and the row must belong to THIS
+  # provider's section.
+  def handle_event(socket, "pm_edit", %{"id" => pm_id}) do
+    with_provider_model(socket, pm_id, fn socket, provider_model ->
+      {:ok, open_edit_form(socket, provider_model), false}
+    end)
+  end
+
+  def handle_event(socket, "pm_cancel", _params) do
+    {:ok, close_form(socket), false}
+  end
+
+  # Every keystroke is tracked in the changeset: the key-pool buttons and the
+  # model-type select re-render from assigns, and a re-render that only knew the
+  # persisted row would silently wipe what the operator typed.
+  def handle_event(socket, "pm_changed", %{"provider_model" => params}) do
+    case socket.assigns[:pm_form] do
+      nil ->
+        {:ok, socket, false}
+
+      form ->
+        changeset =
+          form.source.data
+          |> Providers.change_provider_model(form_attrs(params))
+          |> normalize_pricing_unit()
+          |> keep_action(form.source.action)
+
+        {:ok, assign(socket, :pm_form, to_form(changeset, as: :provider_model)), false}
+    end
+  end
+
+  def handle_event(socket, "pm_changed", _params), do: {:ok, socket, false}
+
+  def handle_event(socket, "pm_save", %{"provider_model" => params}) do
+    save_provider_model(socket, socket.assigns[:pm_editing_id], params)
+  end
+
+  def handle_event(socket, "pm_save", _params), do: {:ok, socket, false}
+
+  # Discovery: ask the provider what it publishes for this offer's type and
+  # offer the ids as chips. The key is the provider's default (or its first
+  # active one) — discovery is an authenticated call upstream.
+  def handle_event(socket, "pm_discover", _params) do
+    case {socket.assigns[:pm_form], discovery_key(provider(socket))} do
+      {nil, _key} ->
+        {:ok, socket, false}
+
+      {_form, nil} ->
+        {:ok,
+         put_flash(
+           socket,
+           :error,
+           gettext("Add an API key to this provider first: discovery calls the upstream.")
+         ), false}
+
+      {form, key} ->
+        type = Ecto.Changeset.get_field(form.source, :model_type) || "llm"
+
+        case ModelPicker.list_provider_models(provider(socket), key, type) do
+          {:ok, models} ->
+            {:ok,
+             socket
+             |> assign(:pm_discovered, models)
+             |> assign(:pm_discovery_status, {:ok, length(models)}), false}
+
+          {:error, _reason} ->
+            {:ok,
+             socket
+             |> assign(:pm_discovered, [])
+             |> assign(:pm_discovery_status, :error)
+             |> put_flash(:error, gettext("Could not list the models of this provider.")), false}
+        end
+    end
+  end
+
+  # A chip only fills the upstream_model field; the operator can still type any
+  # id the upstream accepts but does not advertise.
+  def handle_event(socket, "pm_pick_discovered", %{"model" => upstream_model}) do
+    case socket.assigns[:pm_form] do
+      nil ->
+        {:ok, socket, false}
+
+      form ->
+        changeset = Ecto.Changeset.put_change(form.source, :upstream_model, upstream_model)
+        {:ok, assign(socket, :pm_form, to_form(changeset, as: :provider_model)), false}
+    end
+  end
+
+  def handle_event(socket, "pm_add_key", %{"id" => key_id}) do
+    key_ids = socket.assigns[:pm_key_ids] || []
+
+    if key_id in key_ids do
+      {:ok, socket, false}
+    else
+      {:ok, assign(socket, :pm_key_ids, key_ids ++ [key_id]), false}
+    end
+  end
+
+  def handle_event(socket, "pm_remove_key", %{"id" => key_id}) do
+    {:ok, assign(socket, :pm_key_ids, List.delete(socket.assigns[:pm_key_ids] || [], key_id)),
+     false}
+  end
+
+  # The pool is ordered: the router rotates keys in this order, so moving one up
+  # or down is the whole point of the list.
+  def handle_event(socket, "pm_move_key", %{"id" => key_id, "direction" => direction})
+      when direction in ["up", "down"] do
+    key_ids = socket.assigns[:pm_key_ids] || []
+
+    case Enum.find_index(key_ids, &(&1 == key_id)) do
+      nil ->
+        {:ok, socket, false}
+
+      index ->
+        target = if direction == "up", do: index - 1, else: index + 1
+
+        if target < 0 or target >= length(key_ids) do
+          {:ok, socket, false}
+        else
+          {:ok, assign(socket, :pm_key_ids, swap(key_ids, index, target)), false}
+        end
+    end
+  end
+
+  def handle_event(socket, "pm_move_key", _params), do: {:ok, socket, false}
+
+  def handle_event(socket, "pm_market_price", _params) do
+    case socket.assigns[:pm_form] do
+      nil ->
+        {:ok, socket, false}
+
+      form ->
+        name = Ecto.Changeset.get_field(form.source, :upstream_model)
+
+        if is_binary(name) and String.trim(name) != "" do
+          socket =
+            socket
+            |> assign(:pm_market_loading, true)
+            |> start_async(:pm_market_price, fn ->
+              Tokengate.Providers.MarketPrices.fetch_and_lookup(name: name)
+            end)
+
+          {:ok, socket, false}
+        else
+          {:ok,
+           put_flash(socket, :error, gettext("Type the upstream model first, then look it up.")),
+           false}
+        end
+    end
+  end
+
+  def handle_event(socket, "pm_toggle", %{"id" => pm_id}) do
+    with_provider_model(socket, pm_id, &toggle_provider_model/2)
+  end
+
+  def handle_event(socket, "pm_confirm_delete", %{"id" => pm_id}) do
+    with_provider_model(socket, pm_id, fn socket, provider_model ->
+      {:ok, assign(socket, :pm_delete_target, provider_model), false}
+    end)
+  end
+
+  def handle_event(socket, "pm_cancel_delete", _params) do
+    {:ok, assign(socket, :pm_delete_target, nil), false}
+  end
+
+  def handle_event(socket, "pm_delete", %{"id" => pm_id}) do
+    socket = assign(socket, :pm_delete_target, nil)
+    with_provider_model(socket, pm_id, &delete_provider_model/2)
+  end
+
+  def handle_event(_socket, _event, _params), do: :ignore
+
+  ## Async — market price ---------------------------------------------------
+
+  @doc """
+  Handles the section's `:pm_market_price` async task.
+
+  `{:ok, socket}` when the key is ours, `:ignore` otherwise, so the host can
+  keep its own async tasks.
+  """
+  @spec handle_async(Phoenix.LiveView.Socket.t(), term(), term()) ::
+          {:ok, Phoenix.LiveView.Socket.t()} | :ignore
+  def handle_async(socket, :pm_market_price, {:ok, {:ok, entry}}) do
+    socket = assign(socket, :pm_market_loading, false)
+
+    case socket.assigns[:pm_form] do
+      nil ->
+        {:ok, socket}
+
+      form ->
+        changeset =
+          form.source
+          |> maybe_put_price(:input_cost_per_million, entry.input)
+          |> maybe_put_price(:output_cost_per_million, entry.output)
+          |> maybe_put_price(:cache_cost_per_million, entry.cache)
+
+        {:ok,
+         socket
+         |> assign(:pm_form, to_form(changeset, as: :provider_model))
+         |> put_flash(:info, gettext("Market price loaded for %{model}.", model: entry.model_id))}
+    end
+  end
+
+  def handle_async(socket, :pm_market_price, {:ok, :not_found}) do
+    {:ok,
+     socket
+     |> assign(:pm_market_loading, false)
+     |> put_flash(:error, gettext("No market price found for this model."))}
+  end
+
+  def handle_async(socket, :pm_market_price, {:ok, {:error, _reason}}) do
+    {:ok,
+     socket
+     |> assign(:pm_market_loading, false)
+     |> put_flash(:error, gettext("Could not load the market price."))}
+  end
+
+  def handle_async(socket, :pm_market_price, {:exit, _reason}) do
+    {:ok,
+     socket
+     |> assign(:pm_market_loading, false)
+     |> put_flash(:error, gettext("Could not load the market price."))}
+  end
+
+  def handle_async(_socket, _key, _result), do: :ignore
+
+  ## Form -------------------------------------------------------------------
+
+  defp open_new_form(socket) do
+    type = Providers.effective_capabilities(socket.assigns[:pm_provider]) |> List.first() || "llm"
+
+    provider_model = %Providers.ProviderModel{
+      provider_id: socket.assigns[:pm_provider].id,
+      model_type: type,
+      enabled: true,
+      use_default_api_key: true,
+      pricing_unit: Pricing.default_unit_for_type(type),
+      service_tier_priority: true
+    }
+
+    socket
+    |> assign(
+      :pm_form,
+      to_form(Providers.change_provider_model(provider_model), as: :provider_model)
+    )
+    |> assign(:pm_editing_id, :new)
+    |> reset_transient()
+  end
+
+  defp open_edit_form(socket, provider_model) do
+    key_ids =
+      provider_model.api_key_links
+      |> Enum.sort_by(& &1.position)
+      |> Enum.map(& &1.api_key_id)
+
+    socket
+    |> assign(:pm_form, to_form(edit_changeset(provider_model), as: :provider_model))
+    |> assign(:pm_editing_id, provider_model.id)
+    |> reset_transient()
+    |> assign(:pm_key_ids, key_ids)
+  end
+
+  # Discovery chips, the market lookup spinner and the pending delete belong to
+  # ONE open of the form: reopening it starts clean.
+  defp reset_transient(socket) do
+    socket
+    |> assign(:pm_discovered, nil)
+    |> assign(:pm_discovery_status, nil)
+    |> assign(:pm_market_loading, false)
+    |> assign(:pm_key_ids, [])
+  end
+
+  # The stored overrides are edited through their form mirrors, so the form is
+  # built from the row and the mirrors are filled by hand: `change/2` does not
+  # run `sync_override_fields/1`, so this cannot rewrite `extra_body` on open.
+  defp edit_changeset(provider_model) do
+    provider_model
+    |> Providers.change_provider_model()
+    |> Ecto.Changeset.put_change(:extra_body_json, extra_body_json(provider_model.extra_body))
+    |> Ecto.Changeset.put_change(
+      :omit_body_fields_csv,
+      Enum.join(provider_model.omit_body_fields || [], ", ")
+    )
+    |> Ecto.Changeset.put_change(
+      :omit_headers_csv,
+      Enum.join(provider_model.omit_headers || [], ", ")
+    )
+    |> Ecto.Changeset.put_change(
+      :service_tier_priority,
+      get_in(provider_model.extra_body || %{}, ["service_tier"]) == "priority"
+    )
+  end
+
+  defp save_provider_model(socket, nil, _params), do: {:ok, socket, false}
+
+  defp save_provider_model(socket, editing, params) do
+    attrs = form_attrs(params)
+
+    key_ids =
+      if checked?(params["use_default_api_key"]), do: [], else: socket.assigns[:pm_key_ids] || []
+
+    result =
+      case editing do
+        :new ->
+          attrs
+          |> Map.put("provider_id", provider(socket).id)
+          |> Providers.create_provider_model(key_ids)
+
+        pm_id when is_binary(pm_id) ->
+          with_provider_model_result(socket, pm_id, fn provider_model ->
+            Providers.update_provider_model_with_keys(provider_model, attrs, key_ids)
+          end)
+      end
+
+    case result do
+      {:ok, provider_model} ->
+        audit(socket, "provider_model.save", "provider_model", provider_model.id, %{
+          "provider_id" => provider_model.provider_id,
+          "upstream_model" => provider_model.upstream_model,
+          "enabled" => provider_model.enabled,
+          "use_default_api_key" => provider_model.use_default_api_key
+        })
+
+        {:ok,
+         socket
+         |> put_flash(:info, "Modelo guardado.")
+         |> close_form()
+         |> reload(), true}
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        {:ok,
+         socket
+         |> assign(:pm_form, to_form(%{changeset | action: :validate}, as: :provider_model))
+         |> put_flash(:error, validation_flash(changeset)), false}
+
+      {:error, :not_found} ->
+        {:ok,
+         socket
+         |> put_flash(:error, gettext("The model no longer exists."))
+         |> close_form()
+         |> reload(), true}
+
+      {:error, _reason} ->
+        {:ok, put_flash(socket, :error, gettext("Could not save the model.")), false}
+    end
+  end
+
+  defp with_provider_model_result(socket, pm_id, fun) do
+    case fetch_provider_model(socket, pm_id) do
+      {:ok, provider_model} -> fun.(provider_model)
+      :error -> {:error, :not_found}
+    end
+  end
+
+  ## Row actions ------------------------------------------------------------
+
+  # Enabling a lane that cannot authenticate would only move the failure to
+  # request time: it is refused here with the reason (and nothing is written, so
+  # the host has no counters to refresh).
+  defp toggle_provider_model(socket, provider_model) do
+    cond do
+      provider_model.enabled ->
+        persist_toggle(socket, provider_model, false)
+
+      Providers.effective_api_keys(provider_model) == [] ->
+        {:ok,
+         put_flash(
+           socket,
+           :error,
+           gettext("0 keys: this model would be disabled again. Add a key first.")
+         ), false}
+
+      true ->
+        persist_toggle(socket, provider_model, true)
+    end
+  end
+
+  defp persist_toggle(socket, provider_model, enabled) do
+    case Providers.update_provider_model(provider_model, %{enabled: enabled}) do
+      {:ok, updated} ->
+        audit(socket, "provider_model.toggle", "provider_model", updated.id, %{
+          "provider_id" => updated.provider_id,
+          "upstream_model" => updated.upstream_model,
+          "enabled" => updated.enabled
+        })
+
+        {:ok,
+         socket
+         |> put_flash(:info, if(enabled, do: "Modelo activado.", else: "Modelo desactivado."))
+         |> reload(), true}
+
+      {:error, _} ->
+        {:ok, put_flash(socket, :error, gettext("Could not update the model.")), false}
+    end
+  end
+
+  # A route still mounting the offer blocks the delete: the context says so and
+  # nothing is written, so the row and the counters stay as they were.
+  defp delete_provider_model(socket, provider_model) do
+    case Providers.delete_provider_model(provider_model) do
+      {:ok, deleted} ->
+        audit(socket, "provider_model.delete", "provider_model", deleted.id, %{
+          "provider_id" => deleted.provider_id,
+          "upstream_model" => deleted.upstream_model
+        })
+
+        {:ok, socket |> put_flash(:info, "Modelo eliminado.") |> reload(), true}
+
+      {:error, :in_use} ->
+        {:ok,
+         put_flash(
+           socket,
+           :error,
+           gettext("Cannot delete: a model route still mounts this offer.")
+         ), false}
+
+      {:error, _} ->
+        {:ok, put_flash(socket, :error, gettext("Could not delete the model.")), false}
+    end
+  end
+
+  ## Helpers ----------------------------------------------------------------
+
+  # The action decides whether anything was written: `{:ok, socket, changed?}`
+  # is the section's answer, and `changed?` is what tells the host to refresh
+  # the counters it shows next to the offers.
+  defp with_provider_model(socket, pm_id, fun) do
+    case fetch_provider_model(socket, pm_id) do
+      {:ok, provider_model} -> fun.(socket, provider_model)
+      :error -> {:ok, model_missing(socket), false}
+    end
+  end
+
+  # The id comes from the client: cast it (a non-UUID is a miss, not a
+  # CastError) and check it belongs to THIS provider's section. The key links
+  # and the provider's default key travel with it — the form renders the pool
+  # from them and `effective_api_keys/1` reads them.
+  defp fetch_provider_model(socket, pm_id) do
+    with {:ok, uuid} <- Ecto.UUID.cast(pm_id),
+         %Providers.ProviderModel{provider_id: provider_id} = provider_model <-
+           Providers.get_provider_model(uuid),
+         true <- provider_id == provider(socket).id do
+      {:ok,
+       Tokengate.Repo.preload(provider_model,
+         api_key_links: :api_key,
+         provider: :default_api_key
+       )}
+    else
+      _ -> :error
+    end
+  end
+
+  defp model_missing(socket) do
+    put_flash(socket, :error, gettext("This model does not belong to this provider."))
+  end
+
+  defp provider(socket), do: socket.assigns.pm_provider
+
+  # A write landed: the list (and the provider's default pointer) may have
+  # moved, so the section reloads from the context.
+  defp reload(socket), do: load(socket, provider(socket))
+
+  defp discovery_key(provider) do
+    case provider.default_api_key_id && Providers.get_api_key(provider.default_api_key_id) do
+      %Providers.ProviderApiKey{} = key -> key
+      _ -> Providers.active_api_key(provider.id)
+    end
+  end
+
+  # Booleans arrive as "false" (the hidden input `CoreComponents.input/1`
+  # renders) or as `["false", "true"]` when the browser sends both: both are
+  # normalized here so the changeset always gets a real boolean.
+  defp form_attrs(params) do
+    params
+    |> Map.take(@form_fields)
+    |> Map.put("enabled", checked?(params["enabled"]))
+    |> Map.put("use_default_api_key", checked?(params["use_default_api_key"]))
+    |> Map.put("service_tier_priority", checked?(params["service_tier_priority"]))
+  end
+
+  defp checked?(nil), do: false
+  defp checked?(values) when is_list(values), do: Enum.any?(values, &checked?/1)
+  defp checked?(value), do: value in [true, "true", "on", "1"]
+
+  # The unit vocabulary depends on the type: switching to `image` must not keep
+  # a token unit the changeset would reject, so an incompatible unit falls back
+  # to the type's default.
+  defp normalize_pricing_unit(changeset) do
+    type = Ecto.Changeset.get_field(changeset, :model_type)
+    unit = Ecto.Changeset.get_field(changeset, :pricing_unit)
+
+    if unit in Pricing.units_for_type(type) do
+      changeset
+    else
+      Ecto.Changeset.put_change(changeset, :pricing_unit, Pricing.default_unit_for_type(type))
+    end
+  end
+
+  defp keep_action(changeset, nil), do: changeset
+  defp keep_action(changeset, action), do: %{changeset | action: action}
+
+  defp extra_body_json(nil), do: ""
+  defp extra_body_json(map) when map == %{}, do: ""
+  defp extra_body_json(map) when is_map(map), do: Jason.encode!(map, pretty: true)
+  defp extra_body_json(_other), do: ""
+
+  defp maybe_put_price(changeset, _field, nil), do: changeset
+
+  defp maybe_put_price(changeset, field, %Decimal{} = value),
+    do: Ecto.Changeset.put_change(changeset, field, value)
+
+  defp maybe_put_price(changeset, field, value) when is_number(value),
+    do: Ecto.Changeset.put_change(changeset, field, Decimal.from_float(value / 1))
+
+  defp maybe_put_price(changeset, _field, _value), do: changeset
+
+  defp swap(list, a, b) do
+    list
+    |> List.replace_at(a, Enum.at(list, b))
+    |> List.replace_at(b, Enum.at(list, a))
+  end
+
+  defp validation_flash(changeset) do
+    details =
+      changeset
+      |> Ecto.Changeset.traverse_errors(fn {message, opts} ->
+        Enum.reduce(opts, message, fn {key, value}, acc ->
+          String.replace(acc, "%{#{key}}", to_string(value))
+        end)
+      end)
+      |> Enum.map_join(" · ", fn {field, messages} ->
+        "#{field}: #{Enum.join(messages, ", ")}"
+      end)
+
+    gettext("Could not save the model — %{details}", details: details)
+  end
+
+  ## Labels ----------------------------------------------------------------
+
+  @doc "Label of a model type (the vocabulary is `Model.model_types/0`)."
+  def model_type_label("llm"), do: gettext("LLM")
+  def model_type_label("embedding"), do: gettext("Embedding")
+  def model_type_label("decision"), do: gettext("Decisions")
+  def model_type_label("stt"), do: gettext("Transcription")
+  def model_type_label("tts"), do: gettext("Speech")
+  def model_type_label("image"), do: gettext("Images")
+  def model_type_label(other), do: other || "—"
+
+  @doc """
+  Type options limited to what the provider can serve
+  (`Providers.effective_capabilities/1`), so the form never offers a type the
+  upstream cannot answer.
+  """
+  def model_type_options(provider) do
+    caps = Providers.effective_capabilities(provider)
+
+    for type <- Model.model_types(), type in caps, do: {model_type_label(type), type}
+  end
+
+  defp pricing_unit_options(type) do
+    type
+    |> Pricing.options_for_type()
+    |> Enum.map(&{&1.label, &1.key})
+  end
+
+  defp status_label(provider_model) do
+    cond do
+      Providers.effective_api_keys(provider_model) == [] -> gettext("0 keys (disabled)")
+      provider_model.enabled -> gettext("Active")
+      true -> gettext("Disabled")
+    end
+  end
+
+  defp status_class(provider_model) do
+    cond do
+      Providers.effective_api_keys(provider_model) == [] -> "badge-error"
+      provider_model.enabled -> "badge-success"
+      true -> "badge-ghost"
+    end
+  end
+
+  # The effective pool, in rotation order: the inherited default key or the
+  # ordered pool, exactly what the router will use.
+  defp key_pool_label(provider_model) do
+    case Providers.effective_api_keys(provider_model) do
+      [] ->
+        "—"
+
+      [key] ->
+        if provider_model.use_default_api_key do
+          "#{gettext("Default")}: #{key.name || mask(key)}"
+        else
+          "1. #{key.name || mask(key)}"
+        end
+
+      keys ->
+        keys
+        |> Enum.with_index(1)
+        |> Enum.map_join(" · ", fn {key, index} -> "#{index}. #{key.name || mask(key)}" end)
+    end
+  end
+
+  defp pricing_label(provider_model) do
+    unit = provider_model.pricing_unit || Pricing.default_unit_for_type(provider_model.model_type)
+
+    if Pricing.token_unit?(unit) do
+      [
+        "#{Pricing.unit_short(unit)} in #{ModelPicker.fmt_price(provider_model.input_cost_per_million)}",
+        "out #{ModelPicker.fmt_price(provider_model.output_cost_per_million)}",
+        provider_model.cache_cost_per_million &&
+          "cache #{ModelPicker.fmt_price(provider_model.cache_cost_per_million)}",
+        provider_model.cache_write_cost_per_million &&
+          "cache w #{ModelPicker.fmt_price(provider_model.cache_write_cost_per_million)}"
+      ]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.join(" · ")
+    else
+      "#{ModelPicker.fmt_price(provider_model.unit_cost)} / #{Pricing.unit_short(unit)}"
+    end
+  end
+
+  # Says, field by field, whether the value is an override or inherited — that
+  # is the whole question this column answers.
+  defp limits_label(provider, provider_model) do
+    effective = ProviderLimits.effective_limits(provider, provider_model)
+
+    [
+      {"RPM", provider_model.max_rpm, effective.max_rpm},
+      {"Conc.", provider_model.max_concurrent, effective.max_concurrent},
+      {"Conc./user", provider_model.max_concurrent_per_user, effective.max_concurrent_per_user},
+      {"Timeout", provider_model.receive_timeout_ms, "#{effective.receive_timeout_ms} ms"}
+    ]
+    |> Enum.map_join(" · ", fn {label, override, inherited} ->
+      "#{label} #{limit_text(inherited)}#{if override, do: " (" <> gettext("own") <> ")", else: ""}"
+    end)
+  end
+
+  defp limit_text(nil), do: gettext("unlimited")
+  defp limit_text(value), do: value
+
+  defp default_key_name(provider) do
+    case provider.default_api_key_id && Providers.get_api_key(provider.default_api_key_id) do
+      %Providers.ProviderApiKey{} = key -> key.name || mask(key)
+      _ -> gettext("no default key")
+    end
+  end
+
+  defp key_name(api_keys, key_id) do
+    case Enum.find(api_keys, &(&1.id == key_id)) do
+      %Providers.ProviderApiKey{} = key -> key.name || mask(key)
+      _ -> "—"
+    end
+  end
+
+  defp addable_keys(api_keys, selected_ids),
+    do: Enum.reject(api_keys, &(&1.id in selected_ids))
+
+  defp inherited_placeholder(nil), do: gettext("unlimited")
+  defp inherited_placeholder(value), do: to_string(value)
+
+  defp fireworks?(provider), do: provider.key == "fireworks-ai"
+
+  defp mask(key), do: ProviderKeysSection.mask_key(key.api_key_encrypted)
+
+  ## Render ----------------------------------------------------------------
+
+  @doc """
+  The offers of one provider: the create/edit modal, the delete confirmation
+  and the list.
+
+  It renders inside the drawer's narrow panel: the same data under the alias,
+  with the type, status, key pool, pricing and limits on one compact row. The
+  ids and the events are the drawer contract (`ProvidersLive` dispatches them
+  here).
+  """
+  attr :provider, :any, required: true
+  attr :list, :list, required: true
+  attr :api_keys, :list, required: true
+  attr :form, :any, default: nil
+  attr :editing_id, :any, default: nil
+  attr :key_ids, :list, default: []
+  attr :discovered, :list, default: nil
+  attr :discovery_status, :any, default: nil
+  attr :market_loading, :boolean, default: false
+  attr :delete_target, :any, default: nil
+
+  def models_section(assigns) do
+    ~H"""
+    <div class="space-y-4" id={"provider-models-section-#{@provider.id}"}>
+      <%!-- Create / edit offer. In the drawer it floats above the panel: the
+           form is far too tall to fit the narrow body. --%>
+      <.modal
+        :if={@form}
+        id="provider-model-modal"
+        title={if @editing_id == :new, do: gettext("New model"), else: gettext("Edit model")}
+        on_close="pm_cancel"
+        max_w="max-w-3xl"
+      >
+        <.form
+          for={@form}
+          id="provider-model-form"
+          phx-change="pm_changed"
+          phx-submit="pm_save"
+        >
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-5">
+            <div>
+              <.input
+                field={@form[:model_type]}
+                type="select"
+                label={gettext("Type")}
+                options={model_type_options(@provider)}
+                id="pm-model-type"
+              />
+              <.input
+                field={@form[:upstream_model]}
+                type="text"
+                label={gettext("Upstream model")}
+                placeholder="openai/gpt-5-mini"
+                hint={gettext("The exact id this provider expects in the request body.")}
+              />
+              <div class="flex flex-wrap items-center gap-2 -mt-2 mb-2">
+                <button
+                  type="button"
+                  phx-click="pm_discover"
+                  class="btn btn-ghost btn-xs"
+                  id="discover-provider-models-btn"
+                >
+                  <.icon name="hero-magnifying-glass" class="w-3.5 h-3.5" />
+                  {gettext("Discover models")}
+                </button>
+                <span :if={@discovery_status == :error} class="text-[11px] text-error">
+                  {gettext("Discovery failed.")}
+                </span>
+                <span
+                  :if={match?({:ok, _}, @discovery_status)}
+                  class="text-[11px] text-base-content/50"
+                >
+                  {elem(@discovery_status, 1)} {gettext("found")}
+                </span>
+              </div>
+              <div :if={@discovered not in [nil, []]} class="flex flex-wrap gap-1 mb-3">
+                <button
+                  :for={model <- @discovered}
+                  type="button"
+                  phx-click="pm_pick_discovered"
+                  phx-value-model={model}
+                  class={[
+                    "badge badge-sm cursor-pointer",
+                    if(@form[:upstream_model].value == model,
+                      do: "badge-primary",
+                      else: "badge-ghost hover:badge-primary"
+                    )
+                  ]}
+                  id={"pick-model-#{ModelPicker.dom_key(model)}"}
+                >
+                  {model}
+                </button>
+              </div>
+              <.input
+                field={@form[:display_name]}
+                type="text"
+                label={gettext("Display name (optional)")}
+                placeholder={gettext("How the dashboard shows it")}
+              />
+            </div>
+
+            <div>
+              <.input
+                field={@form[:use_default_api_key]}
+                type="checkbox"
+                label={gettext("Use the provider's default API key")}
+                id="pm-use-default-key"
+                hint={gettext("Unchecked: mount an ordered pool of this provider's keys.")}
+              />
+              <span :if={@form[:use_default_api_key].value} class="text-[11px] text-base-content/50">
+                {gettext("Default")}: {default_key_name(@provider)}
+              </span>
+
+              <div :if={!@form[:use_default_api_key].value} class="mt-2">
+                <span class="label">{gettext("Key pool (rotation order)")}</span>
+                <div
+                  :if={@key_ids == []}
+                  id="pm-zero-keys-alert"
+                  class="alert alert-warning py-2 text-xs mb-2"
+                >
+                  <.icon name="hero-exclamation-triangle" class="w-4 h-4" />
+                  <span>{gettext("0 keys: this model will be saved disabled.")}</span>
+                </div>
+                <ol id="pm-key-pool" class="space-y-1 mb-2">
+                  <li
+                    :for={{key_id, index} <- Enum.with_index(@key_ids)}
+                    id={"pm-key-row-#{key_id}"}
+                    class="flex items-center gap-2 text-sm"
+                  >
+                    <span class="badge badge-ghost badge-sm w-6 justify-center">{index + 1}</span>
+                    <span class="flex-1 truncate">{key_name(@api_keys, key_id)}</span>
+                    <button
+                      type="button"
+                      phx-click="pm_move_key"
+                      phx-value-id={key_id}
+                      phx-value-direction="up"
+                      class="btn btn-xs btn-ghost"
+                      id={"pm-key-up-#{key_id}"}
+                      title={gettext("Move up")}
+                    >
+                      <.icon name="hero-arrow-up" class="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      phx-click="pm_move_key"
+                      phx-value-id={key_id}
+                      phx-value-direction="down"
+                      class="btn btn-xs btn-ghost"
+                      id={"pm-key-down-#{key_id}"}
+                      title={gettext("Move down")}
+                    >
+                      <.icon name="hero-arrow-down" class="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      phx-click="pm_remove_key"
+                      phx-value-id={key_id}
+                      class="btn btn-xs btn-ghost text-error"
+                      id={"pm-key-remove-#{key_id}"}
+                      title={gettext("Remove")}
+                    >
+                      <.icon name="hero-x-mark" class="w-3 h-3" />
+                    </button>
+                  </li>
+                </ol>
+                <div class="flex flex-wrap gap-1" id="pm-key-choices">
+                  <button
+                    :for={key <- addable_keys(@api_keys, @key_ids)}
+                    type="button"
+                    phx-click="pm_add_key"
+                    phx-value-id={key.id}
+                    class="btn btn-ghost btn-xs"
+                    id={"pm-add-key-#{key.id}"}
+                  >
+                    <.icon name="hero-plus" class="w-3 h-3" /> {gettext("Add key")} {key.name ||
+                      "—"}
+                  </button>
+                </div>
+                <p :if={@api_keys == []} class="text-[11px] text-base-content/50 mt-1">
+                  {gettext("This provider has no API keys yet.")}
+                </p>
+              </div>
+
+              <.input field={@form[:enabled]} type="checkbox" label={gettext("Enabled")} />
+            </div>
+          </div>
+
+          <div class="pt-4 mt-4 border-t border-base-200">
+            <h3 class="text-sm font-semibold mb-1">{gettext("Pricing")}</h3>
+            <p class="text-xs text-base-content/50 mb-3">
+              {gettext("Empty = the cost the upstream reports, if any.")}
+            </p>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-x-4 gap-y-5">
+              <.input
+                field={@form[:pricing_unit]}
+                type="select"
+                label={gettext("Unit")}
+                options={pricing_unit_options(@form[:model_type].value)}
+                id="pm-pricing-unit"
+              />
+              <%= if ModelPicker.token_priced?(@form[:pricing_unit].value) do %>
+                <.input
+                  field={@form[:input_cost_per_million]}
+                  type="number"
+                  step="any"
+                  label={gettext("Input / 1M")}
+                  placeholder="0.15"
+                />
+                <.input
+                  field={@form[:output_cost_per_million]}
+                  type="number"
+                  step="any"
+                  label={gettext("Output / 1M")}
+                  placeholder="0.60"
+                />
+                <.input
+                  field={@form[:cache_cost_per_million]}
+                  type="number"
+                  step="any"
+                  label={gettext("Cache read / 1M")}
+                  placeholder="0.03"
+                />
+                <.input
+                  :if={ModelPicker.cache_write_priced?(@provider.key)}
+                  field={@form[:cache_write_cost_per_million]}
+                  type="number"
+                  step="any"
+                  label={gettext("Cache write / 1M")}
+                  placeholder="0.15"
+                />
+              <% else %>
+                <.input
+                  field={@form[:unit_cost]}
+                  type="number"
+                  step="any"
+                  label={gettext("Cost per unit")}
+                  placeholder="0.02"
+                />
+              <% end %>
+            </div>
+            <button
+              type="button"
+              phx-click="pm_market_price"
+              class="btn btn-ghost btn-xs mt-2"
+              id="lookup-pm-market-price"
+              disabled={@market_loading}
+            >
+              <.icon name="hero-arrow-trending-up" class="w-3.5 h-3.5" />
+              {if @market_loading,
+                do: gettext("Looking up…"),
+                else: gettext("Lookup market price")}
+            </button>
+          </div>
+
+          <div class="pt-4 mt-4 border-t border-base-200">
+            <h3 class="text-sm font-semibold mb-1">{gettext("Limits override")}</h3>
+            <p class="text-xs text-base-content/50 mb-3">
+              {gettext("Empty inherits the provider's value (shown as the placeholder).")}
+            </p>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-5">
+              <.input
+                field={@form[:max_rpm]}
+                type="number"
+                label="Max RPM"
+                placeholder={inherited_placeholder(@provider.max_rpm)}
+              />
+              <.input
+                field={@form[:max_concurrent]}
+                type="number"
+                label={gettext("Max concurrency")}
+                placeholder={inherited_placeholder(@provider.max_concurrent)}
+              />
+              <.input
+                field={@form[:max_concurrent_per_user]}
+                type="number"
+                label={gettext("Max concurrency per user")}
+                placeholder={inherited_placeholder(@provider.max_concurrent_per_user)}
+              />
+              <.input
+                field={@form[:receive_timeout_ms]}
+                type="number"
+                label="Timeout (ms)"
+                placeholder={
+                  inherited_placeholder(
+                    @provider.receive_timeout_ms || ProviderLimits.default_receive_timeout_ms()
+                  )
+                }
+              />
+            </div>
+          </div>
+
+          <div class="pt-4 mt-4 border-t border-base-200">
+            <h3 class="text-sm font-semibold mb-1">{gettext("Payload overrides")}</h3>
+            <p class="text-xs text-base-content/50 mb-3">
+              {gettext("Sent on every request to this upstream. Empty = none.")}
+            </p>
+            <div class="space-y-4">
+              <.input
+                field={@form[:extra_body_json]}
+                type="textarea"
+                rows="3"
+                label={gettext("Extra body (JSON)")}
+                placeholder="{}"
+                class="w-full textarea textarea-sm font-mono"
+              />
+              <.input
+                :if={fireworks?(@provider)}
+                field={@form[:service_tier_priority]}
+                type="checkbox"
+                label={gettext("Service tier: priority")}
+              />
+              <.input
+                field={@form[:omit_body_fields_csv]}
+                type="text"
+                label={gettext("Omit body fields (comma separated)")}
+                placeholder="temperature, top_p"
+              />
+              <.input
+                field={@form[:omit_headers_csv]}
+                type="text"
+                label={gettext("Omit headers (comma separated)")}
+                placeholder="x-upstream-trace"
+              />
+            </div>
+          </div>
+
+          <div class="flex gap-2 pt-4 mt-5 border-t border-base-200 justify-end">
+            <button type="button" phx-click="pm_cancel" class="btn btn-ghost btn-sm">
+              {gettext("Cancel")}
+            </button>
+            <button type="submit" class="btn btn-primary btn-sm" id="save-provider-model-btn">
+              {gettext("Save")}
+            </button>
+          </div>
+        </.form>
+      </.modal>
+
+      <.admin_delete_modal
+        :if={@delete_target}
+        id="delete-provider-model-modal"
+        on_close="pm_cancel_delete"
+        title={gettext("Delete model")}
+        target_label={@delete_target.upstream_model}
+        target_span_id="delete-provider-model-target"
+        confirm_event="pm_delete"
+        confirm_value={@delete_target.id}
+        confirm_button_id="confirm-delete-provider-model"
+        cancel_button_id="cancel-delete-provider-model"
+        warning_title={gettext("This action cannot be undone.")}
+        warning_intro={gettext("The offer and its key links are deleted.")}
+      />
+
+      <div
+        :if={@list == []}
+        class="text-center py-10 text-base-content/40"
+        id="provider-models-empty"
+      >
+        <.icon name="hero-cpu-chip" class="w-10 h-10 mx-auto mb-2 opacity-40" />
+        <p>{gettext("This provider offers no models yet.")}</p>
+      </div>
+      <ul :if={@list != []} id="provider-models" class="divide-y divide-base-200">
+        <li
+          :for={pm <- @list}
+          id={"provider-model-#{pm.id}"}
+          class="flex flex-wrap items-start gap-2 px-3 py-2.5"
+        >
+          <div class="min-w-0 flex-1 space-y-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <p class="truncate font-mono text-sm font-medium">{pm.upstream_model}</p>
+              <span class="badge badge-xs badge-ghost">{model_type_label(pm.model_type)}</span>
+              <span
+                class={["badge badge-xs", status_class(pm)]}
+                id={"provider-model-status-#{pm.id}"}
+              >
+                {status_label(pm)}
+              </span>
+            </div>
+            <p :if={pm.display_name} class="text-xs text-base-content/50">{pm.display_name}</p>
+            <p
+              class="text-[11px] leading-snug text-base-content/60 font-mono"
+              id={"provider-model-keys-#{pm.id}"}
+            >
+              {key_pool_label(pm)}
+            </p>
+            <p class="text-[11px] leading-snug text-base-content/60">
+              <span id={"provider-model-pricing-#{pm.id}"}>{pricing_label(pm)}</span>
+              · <span id={"provider-model-limits-#{pm.id}"}>{limits_label(@provider, pm)}</span>
+            </p>
+          </div>
+
+          <div class="flex shrink-0 items-center gap-1">
+            <.model_actions pm={pm} />
+          </div>
+        </li>
+      </ul>
+    </div>
+    """
+  end
+
+  attr :pm, :any, required: true
+
+  # Row actions of one offer.
+  defp model_actions(assigns) do
+    ~H"""
+    <button
+      phx-click="pm_toggle"
+      phx-value-id={@pm.id}
+      class="btn btn-xs btn-ghost"
+      id={"toggle-pm-#{@pm.id}"}
+      title={if @pm.enabled, do: gettext("Disable"), else: gettext("Enable")}
+      aria-label={if @pm.enabled, do: gettext("Disable"), else: gettext("Enable")}
+    >
+      <.icon
+        name={if @pm.enabled, do: "hero-pause", else: "hero-play"}
+        class="w-3.5 h-3.5"
+      />
+    </button>
+    <button
+      phx-click="pm_edit"
+      phx-value-id={@pm.id}
+      class="btn btn-xs btn-ghost"
+      id={"edit-pm-#{@pm.id}"}
+      title={gettext("Edit")}
+      aria-label={gettext("Edit")}
+    >
+      <.icon name="hero-pencil-square" class="w-3.5 h-3.5" />
+    </button>
+    <button
+      phx-click="pm_confirm_delete"
+      phx-value-id={@pm.id}
+      class="btn btn-xs btn-ghost text-error"
+      id={"delete-pm-#{@pm.id}"}
+      title={gettext("Delete")}
+      aria-label={gettext("Delete")}
+    >
+      <.icon name="hero-trash" class="w-3.5 h-3.5" />
+    </button>
+    """
+  end
+end

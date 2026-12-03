@@ -13,7 +13,8 @@ defmodule TokengateWeb.ModelProvidersLive do
     * y si está prendida.
 
   La oferta —`upstream_model`, tarifas, límites, overrides de payload, y las
-  API keys que la montan— se define en `/catalog/providers/:id/models`. Aquí se
+  API keys que la montan— se define en el tab Modelos del drawer de su
+  proveedor (`/catalog/providers?provider=<id>&tab=models`). Aquí se
   muestra su resumen y su estado EFECTIVO (ruta prendida + oferta prendida + al
   menos una key activa) y se enlaza para editarla.
 
@@ -850,7 +851,9 @@ defmodule TokengateWeb.ModelProvidersLive do
                     </span>
                     <.link
                       :if={route.provider_model && route.provider_model.provider_id}
-                      navigate={~p"/catalog/providers/#{route.provider_model.provider_id}/models"}
+                      navigate={
+                        "/catalog/providers?provider=#{route.provider_model.provider_id}&tab=models"
+                      }
                       class="text-[10px] link link-hover"
                       id={"route-configure-offer-#{route.id}"}
                     >
