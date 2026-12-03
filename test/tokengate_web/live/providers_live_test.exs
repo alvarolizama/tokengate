@@ -812,6 +812,13 @@ defmodule TokengateWeb.ProvidersLiveTest do
 
     refute has_element?(view, "#catalog-row-302ai", "recomendado")
 
+    # Y el logo se pinta con la copia propia en negro: el chip es blanco, así que
+    # el asset claro del sitio se desaparecía ahí.
+    assert has_element?(
+             view,
+             "#catalog-row-rightnow img[src='/images/providers/rightnow.png']"
+           )
+
     # La búsqueda conserva el marcador en las filas que siguen visibles.
     render_change(view, "search_catalog", %{"query" => "fireworks"})
     assert has_element?(view, "#catalog-row-fireworks-ai", "recomendado")

@@ -242,7 +242,7 @@ defmodule Tokengate.Providers.CatalogRefreshWorkerTest do
 
     # RightNow tampoco lo publica models.dev, pero su superficie SÍ está
     # verificada (401 en /models, 405 en los otros cinco paths): entra como code
-    # provider con las cinco capabilities y el logo https del propio sitio.
+    # provider con las cinco capabilities y su logo propio en negro.
     test "a code-owned provider carries its full row and logo" do
       assert "rightnow" in Tokengate.Providers.Catalog.code_provider_keys()
       assert :ok = Tokengate.Providers.CatalogSync.ensure_code_providers()
@@ -250,13 +250,20 @@ defmodule Tokengate.Providers.CatalogRefreshWorkerTest do
       row = mirror("rightnow")
       assert row.status == "active"
       assert row.base_url == "https://api.rightnowai.co/v1"
-      assert row.logo_url == "https://rightnowai.co/logo-static-light.png"
+      assert row.logo_url == "/images/providers/rightnow.png"
 
       assert Tokengate.Providers.Catalog.capabilities("rightnow") ==
                ~w(llm embedding stt tts image)
 
       assert {:ok, "openai"} = Tokengate.Providers.Catalog.dialect("rightnow")
       assert provider("rightnow")
+
+      # Un `logo_url` a `/images/...` sólo sirve si el archivo existe: el chip
+      # blanco se queda vacío igual con un src muerto.
+      for key <- ~w(rightnow helmcode) do
+        path = Path.expand("../../../priv/static/images/providers/#{key}.png", __DIR__)
+        assert File.exists?(path), "falta el asset #{path}"
+      end
     end
   end
 

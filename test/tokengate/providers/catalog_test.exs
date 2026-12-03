@@ -281,7 +281,7 @@ defmodule Tokengate.Providers.CatalogTest do
       assert hc.name == "Helmcode"
       assert hc.base_url == "https://api.helmcode.com/v1"
       assert hc.doc_url == "https://helmcode.com/docs/api"
-      assert hc.logo_url == "https://helmcode.com/favicon.ico"
+      assert hc.logo_url == "/images/providers/helmcode.png"
       assert hc.status == "active"
       assert Catalog.dialect(hc) == {:ok, "openai"}
       assert Catalog.capabilities("helmcode") == ~w(llm embedding stt tts image)
@@ -720,13 +720,24 @@ defmodule Tokengate.Providers.CatalogTest do
                "https://example.test/typesafe.svg"
     end
 
-    test "los logos code-owned son nil o una URL https" do
-      # El render sólo cae al icono genérico (`hero-server-stack`) cuando la URL
-      # es nil: un path relativo o basura no carga y deja un hueco vacío. Un
-      # proveedor sin asset usable se declara con `logo_url: nil` a propósito.
+    test "los logos code-owned son nil, https o un asset propio" do
+      # El chip donde se pinta el logo es BLANCO (`bg-white` en el picker y en la
+      # tabla de providers): un asset claro se desaparece ahí. Los del espejo son
+      # `fill="currentColor"` y resuelven a negro.
+      #
+      # Tres formas válidas y ninguna más:
+      #   * `nil` — sin asset usable, se pinta `hero-server-stack`;
+      #   * `https://` — un asset del proveedor que ya viene oscuro;
+      #   * `/images/...` — una copia convertida y servida por la PROPIA app,
+      #     para el proveedor cuyo único asset publicado es claro (RightNow).
+      #     El CSP la permite por `img-src 'self'`, así que "relativo" aquí no
+      #     significa muerto; lo que sigue prohibido es basura y URLs sin esquema.
       for provider <- Catalog.code_providers() do
-        assert provider.logo_url == nil or String.starts_with?(provider.logo_url, "https://"),
-               "#{provider.key}: logo_url debe ser nil o https://, no #{inspect(provider.logo_url)}"
+        url = provider.logo_url
+
+        assert is_nil(url) or String.starts_with?(url, "https://") or
+                 String.starts_with?(url, "/images/"),
+               "#{provider.key}: logo_url debe ser nil, https:// o /images/, no #{inspect(url)}"
       end
     end
   end

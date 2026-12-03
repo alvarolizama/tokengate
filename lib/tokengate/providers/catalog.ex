@@ -441,15 +441,16 @@ defmodule Tokengate.Providers.Catalog do
     # Un 401/405 prueba que la ruta existe; el `/v1` pelado sí responde 404
     # ("Unknown endpoint /v1"), que es lo que hacía parecer rota la base URL.
     #
-    # `logo_url` es una URL https del propio sitio: el invariante de abajo exige
-    # nil o https:// (un path relativo deja el hueco vacío donde se renderice
-    # fuera de esta app). Verificado 200 con un PNG 960×960, marca blanca sin
-    # texto; `favicon.svg` del sitio responde 404.
+    # `logo_url` es una copia PROPIA en negro sobre transparente: el chip donde
+    # se pinta es blanco, y el único asset que publica el sitio
+    # (`logo-static-light.png`, 960×960) es una marca BLANCA sobre transparente
+    # — sobre chip blanco no se ve nada. El generador toma el canal alpha de ese
+    # PNG como silueta y la pinta negra; `favicon.svg` del sitio responde 404.
     "rightnow" => %{
       name: "RightNow",
       base_url: "https://api.rightnowai.co/v1",
       doc_url: "https://rightnowai.co",
-      logo_url: "https://rightnowai.co/logo-static-light.png",
+      logo_url: "/images/providers/rightnow.png",
       env: ["RIGHTNOW_API_KEY"],
       npm: nil
     },
@@ -459,11 +460,14 @@ defmodule Tokengate.Providers.Catalog do
     # https://helmcode.com/docs/api (2026-11-17): `/v1/chat/completions`,
     # `/v1/models`, `/v1/embeddings`, `/v1/audio/transcriptions`,
     # `/v1/audio/speech`, `/v1/images/generations`.
+    # Mismo criterio que RightNow: el favicon del sitio es una marca MORADA sobre
+    # transparente. Se ve en el chip blanco, pero no sigue la convención del
+    # lugar (marca oscura), así que va la copia en negro servida por la app.
     "helmcode" => %{
       name: "Helmcode",
       base_url: "https://api.helmcode.com/v1",
       doc_url: "https://helmcode.com/docs/api",
-      logo_url: "https://helmcode.com/favicon.ico",
+      logo_url: "/images/providers/helmcode.png",
       env: ["HELMCODE_API_KEY"],
       npm: nil
     }
