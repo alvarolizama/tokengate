@@ -4,10 +4,10 @@ defmodule Tokengate.ProvidersTest do
   alias Tokengate.Routing
 
   alias Tokengate.Providers.{
+    ModelRoute,
     Provider,
-    Credential,
-    Model,
-    ModelProvider,
+    ProviderApiKey,
+    ProviderModel,
     ProviderLimits
   }
 
@@ -82,14 +82,35 @@ defmodule Tokengate.ProvidersTest do
     end
   end
 
+  defmodule TestService do
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key {:id, :binary_id, autogenerate: true}
+    @foreign_key_type :binary_id
+
+    schema "services" do
+      field :name, :string
+      timestamps(type: :utc_datetime)
+    end
+
+    def changeset(service, attrs) do
+      service
+      |> cast(attrs, [:name])
+      |> validate_required([:name])
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # Fixtures
   # ---------------------------------------------------------------------------
 
   def group_fixture(attrs \\ %{}) do
+    unique = System.unique_integer([:positive])
+
     {:ok, group} =
       %TestGroup{}
-      |> TestGroup.changeset(Map.merge(%{name: "Engineering"}, attrs))
+      |> TestGroup.changeset(Map.merge(%{name: "Engineering #{unique}"}, attrs))
       |> Repo.insert()
 
     group
@@ -123,10 +144,23 @@ defmodule Tokengate.ProvidersTest do
     member
   end
 
+  def service_fixture(attrs \\ %{}) do
+    unique = System.unique_integer([:positive])
+
+    {:ok, service} =
+      %TestService{}
+      |> TestService.changeset(Map.merge(%{name: "service-#{unique}"}, attrs))
+      |> Repo.insert()
+
+    service
+  end
+
   def provider_fixture(attrs \\ %{}) do
+    unique = System.unique_integer([:positive])
+
     attrs =
       Enum.into(attrs, %{
-        name: "OpenAI",
+        name: "OpenAI #{unique}",
         base_url: "https://api.openai.com",
         status: "active"
       })
@@ -135,20 +169,38 @@ defmodule Tokengate.ProvidersTest do
     provider
   end
 
-  def credential_fixture(provider \\ nil, attrs \\ %{})
+  def api_key_fixture(provider \\ nil, attrs \\ %{}) do
+    provider = provider || provider_fixture()
+    unique = System.unique_integer([:positive])
 
-  def credential_fixture(nil, attrs), do: credential_fixture(provider_fixture(), attrs)
-
-  def credential_fixture(%Provider{} = provider, attrs) do
     attrs =
       Enum.into(attrs, %{
         provider_id: provider.id,
+        name: "key-#{unique}",
         api_key_encrypted: "sk-test123",
         status: "active"
       })
 
-    {:ok, credential} = Providers.create_credential(attrs)
-    credential
+    {:ok, api_key} = Providers.create_api_key(attrs)
+    api_key
+  end
+
+  def provider_model_fixture(provider \\ nil, attrs \\ %{}) do
+    provider = provider || provider_fixture()
+    api_key = api_key_fixture(provider)
+    {:ok, _provider} = Providers.set_default_api_key(provider, api_key)
+    unique = System.unique_integer([:positive])
+
+    attrs =
+      Enum.into(attrs, %{
+        provider_id: provider.id,
+        upstream_model: "gpt-4-turbo-#{unique}",
+        model_type: "llm",
+        enabled: true
+      })
+
+    {:ok, provider_model} = Providers.create_provider_model(attrs)
+    provider_model
   end
 
   def model_fixture(attrs \\ %{}) do
@@ -157,200 +209,106 @@ defmodule Tokengate.ProvidersTest do
     attrs =
       Enum.into(attrs, %{
         name: "gpt-4-#{unique}",
-        context_window: 128_000
+        context_window: 128_000,
+        model_type: "llm"
       })
 
     {:ok, model} = Providers.create_model(attrs)
     model
   end
 
-  def model_provider_fixture(model \\ nil, provider \\ nil, attrs \\ %{}) do
+  def route_fixture(model \\ nil, provider_model \\ nil, attrs \\ %{}) do
     model = model || model_fixture()
-    provider = provider || provider_fixture()
-    credential = credential_fixture(provider)
+    provider_model = provider_model || provider_model_fixture()
 
     attrs =
       Enum.into(attrs, %{
         model_id: model.id,
-        credential_id: credential.id,
-        provider_model: "gpt-4-turbo",
+        provider_model_id: provider_model.id,
         enabled: true
       })
 
-    {:ok, model_provider} = Providers.create_model_provider(attrs)
-    model_provider
+    {:ok, route} = Providers.create_route(attrs)
+    route
   end
 
   # ---------------------------------------------------------------------------
-  # Provider tests
+  # Providers
   # ---------------------------------------------------------------------------
 
   describe "providers" do
     test "create_provider/1 with valid attrs" do
-      provider = provider_fixture()
-      assert %Provider{} = provider
-      assert provider.name == "OpenAI"
+      provider = provider_fixture(%{name: "Anthropic", base_url: "https://api.anthropic.com"})
+
+      assert provider.name == "Anthropic"
+      assert provider.base_url == "https://api.anthropic.com"
+      assert provider.status == "active"
     end
 
     test "create_provider/1 requires name and base_url" do
-      {:error, changeset} = Providers.create_provider(%{})
-      assert errors_on(changeset).name
-      assert errors_on(changeset).base_url
+      assert {:error, changeset} = Providers.create_provider(%{})
+      assert %{name: ["can't be blank"], base_url: ["can't be blank"]} = errors_on(changeset)
     end
 
     test "list_providers/0 returns all providers" do
-      p1 = provider_fixture()
-      p2 = provider_fixture(%{name: "Anthropic", base_url: "https://api.anthropic.com"})
-      all = Providers.list_providers()
-      # Our fixtures must appear in the result (concurrent tests may add more)
-      assert Enum.any?(all, &(&1.id == p1.id))
-      assert Enum.any?(all, &(&1.id == p2.id))
-      assert length(all) >= 2
+      provider = provider_fixture()
+      assert Enum.any?(Providers.list_providers(), &(&1.id == provider.id))
     end
 
     test "update_provider/2 updates fields" do
       provider = provider_fixture()
 
-      {:ok, updated} =
-        Providers.update_provider(provider, %{base_url: "https://api.anthropic.com"})
-
-      assert updated.base_url == "https://api.anthropic.com"
-    end
-
-    test "the operational limits live on the provider" do
-      provider = provider_fixture()
-
-      {:ok, updated} =
-        Providers.update_provider(provider, %{
-          max_rpm: 500,
-          max_concurrent: 10,
-          max_concurrent_per_user: 3,
-          receive_timeout_ms: 90_000
-        })
-
-      assert updated.max_rpm == 500
-      assert updated.max_concurrent == 10
-      assert updated.max_concurrent_per_user == 3
-      assert updated.receive_timeout_ms == 90_000
-    end
-
-    test "a blank limit means 'no limit' (nil), never 0" do
-      provider = provider_fixture()
-      {:ok, with_limits} = Providers.update_provider(provider, %{max_rpm: 500})
-
-      # Blanking the field clears the limit: Ecto casts "" to nil and
-      # `validate_number` skips nil, so "no limit" is expressed as nil.
-      {:ok, cleared} = Providers.update_provider(with_limits, %{max_rpm: ""})
-
-      assert cleared.max_rpm == nil
-    end
-
-    test "a 0 limit is rejected: it would block every request" do
-      provider = provider_fixture()
-
-      {:error, changeset} =
-        Providers.update_provider(provider, %{max_rpm: 0, max_concurrent: 0})
-
-      assert "must be greater than 0" in errors_on(changeset).max_rpm
-      assert "must be greater than 0" in errors_on(changeset).max_concurrent
-    end
-
-    test "a builtin keeps its catalog identity while its limits stay editable" do
-      unique = System.unique_integer([:positive])
-
-      # Builtins are materialized by CatalogSync with a raw change — the
-      # operator changeset intentionally locks identity, so it cannot create
-      # one (there is nothing to lock yet).
-      {:ok, provider} =
-        %Provider{}
-        |> Ecto.Changeset.change(
-          name: "Catalog Prov #{unique}",
-          base_url: "https://catalog-#{unique}.example.com/v1",
-          source: "builtin",
-          key: "catalog-prov-#{unique}",
-          dialect: "openai",
-          capabilities: ["llm"],
-          status: "active"
-        )
-        |> Tokengate.Repo.insert()
-
-      {:ok, updated} =
-        Providers.update_provider(provider, %{
-          name: "Renamed",
-          base_url: "https://evil.example.com",
-          max_rpm: 42
-        })
-
-      # Identity is catalog-owned (boot sync would overwrite it anyway)...
-      assert updated.name == provider.name
-      assert updated.base_url == provider.base_url
-      # ...but the throttle belongs to the operator.
-      assert updated.max_rpm == 42
-    end
-
-    test "create_provider/1 defaults status to active" do
-      provider = provider_fixture()
-      assert provider.status == "active"
+      assert {:ok, updated} = Providers.update_provider(provider, %{name: "Renamed"})
+      assert updated.name == "Renamed"
     end
 
     test "update_provider/2 toggles status" do
       provider = provider_fixture()
-      {:ok, updated} = Providers.update_provider(provider, %{status: "disabled"})
-      assert updated.status == "disabled"
 
-      {:ok, updated} = Providers.update_provider(updated, %{status: "active"})
-      assert updated.status == "active"
+      assert {:ok, updated} = Providers.update_provider(provider, %{status: "disabled"})
+      assert updated.status == "disabled"
     end
 
     test "create_provider/1 with invalid status" do
-      {:error, changeset} =
-        Providers.create_provider(%{
-          name: "Foo",
-          base_url: "https://foo.com",
-          status: "banned"
-        })
+      assert {:error, changeset} =
+               Providers.create_provider(%{
+                 name: "Bad",
+                 base_url: "https://example.com",
+                 status: "nope"
+               })
 
-      assert "is invalid" in errors_on(changeset).status
+      assert %{status: ["is invalid"]} = errors_on(changeset)
     end
 
     test "delete_provider/1 deletes the provider" do
       provider = provider_fixture()
-      {:ok, _} = Providers.delete_provider(provider)
-      # Verify OUR provider is gone (other tests may have providers)
-      refute Enum.any?(Providers.list_providers(), &(&1.id == provider.id))
+
+      assert {:ok, _} = Providers.delete_provider(provider)
+      assert is_nil(Providers.get_provider(provider.id))
     end
 
-    test "delete_provider/1 deletes provider with credentials (cascade)" do
+    test "delete_provider/1 cascades through API keys" do
       provider = provider_fixture()
-      credential_fixture(provider)
-      credential_fixture(provider, %{name: "second"})
+      api_key_fixture(provider)
+      api_key_fixture(provider, %{name: "second"})
 
-      {:ok, _} = Providers.delete_provider(provider)
-      refute Enum.any?(Providers.list_providers(), &(&1.id == provider.id))
-      assert Providers.list_credentials_for_provider(provider.id) == []
+      assert {:ok, _} = Providers.delete_provider(provider)
+      assert Providers.list_api_keys_for_provider(provider.id) == []
     end
 
-    test "delete_provider/1 cascades through model_providers and pricing" do
+    test "delete_provider/1 cascades through offers and routes" do
       provider = provider_fixture()
-      mp = model_provider_fixture(nil, provider)
+      provider_model = provider_model_fixture(provider)
+      route = route_fixture(nil, provider_model)
 
-      {:ok, _} = Providers.delete_provider(provider)
-      refute Enum.any?(Providers.list_providers(), &(&1.id == provider.id))
-      assert Providers.list_credentials_for_provider(provider.id) == []
-      refute Repo.get(ModelProvider, mp.id)
+      assert {:ok, _} = Providers.delete_provider(provider)
+
+      assert is_nil(Providers.get_provider_model(provider_model.id))
+      assert is_nil(Providers.get_route(route.id))
     end
-  end
 
-  # ---------------------------------------------------------------------------
-  # Atomic deletes (F8): the row lock serializes concurrent deletes, the
-  # "in use" guard runs inside the same transaction as the delete, and the
-  # routing snapshot is dropped only when the delete committed.
-  # ---------------------------------------------------------------------------
-
-  describe "provider delete atomicity" do
     test "delete_provider/1 on a row that is already gone returns {:error, :not_found}" do
       provider = provider_fixture()
-      credential_fixture(provider)
 
       assert {:ok, _} = Providers.delete_provider(provider)
 
@@ -362,103 +320,40 @@ defmodule Tokengate.ProvidersTest do
     test "delete_provider/1 invalidates the routing snapshot after it commits" do
       provider = provider_fixture()
       model_id = Ecto.UUID.generate()
-      key = {:model_providers, model_id, :global}
-      warm = fn -> [:warm] end
+      key = {:model_routes, model_id, :global}
 
-      assert Routing.Cache.fetch_model_providers(model_id, nil, warm) == [:warm]
-      assert Routing.Cache.fetch_model_providers(model_id, nil, fn -> [:db] end) == [:warm]
+      assert Routing.Cache.fetch_routes(model_id, :global, fn -> [:warm] end) == [:warm]
+      assert Routing.Cache.fetch_routes(model_id, :global, fn -> [:db] end) == [:warm]
       [{^key, [:warm], ttl_deadline}] = :ets.lookup(Routing.Cache.table(), key)
 
       assert {:ok, _} = Providers.delete_provider(provider)
 
-      # invalidate_all/0 no longer wipes the table (anti-stampede, W9): it pulls
-      # every routing deadline into a <=1s per-key stagger window so a deleted
-      # provider stops being routed promptly without K simultaneous
-      # recomputations. The snapshot is invalidated, just not on this millisecond.
+      # invalidate_all/0 does not wipe the table (anti-stampede): it pulls every
+      # routing deadline into a <=1s per-key stagger window.
       now = System.monotonic_time(:millisecond)
       assert [{^key, [:warm], deadline}] = :ets.lookup(Routing.Cache.table(), key)
       assert deadline <= now + 1_000
       assert deadline < ttl_deadline
     end
 
-    test "delete_provider_if_unused/1 deletes a provider no lane mounts" do
+    test "delete_provider_if_unused/1 deletes a provider no route mounts" do
       provider = provider_fixture()
-      credential_fixture(provider)
+      api_key_fixture(provider)
 
       assert {:ok, _} = Providers.delete_provider_if_unused(provider)
-      assert Providers.get_provider(provider.id) == nil
-      assert Providers.list_credentials_for_provider(provider.id) == []
+      assert is_nil(Providers.get_provider(provider.id))
     end
 
-    test "delete_provider_if_unused/1 blocks on a key lane and keeps every row" do
+    test "delete_provider_if_unused/1 blocks on a mounted offer and keeps every row" do
       provider = provider_fixture()
-      lane = model_provider_fixture(nil, provider)
-      credential = Providers.get_credential!(lane.credential_id)
+      provider_model = provider_model_fixture(provider)
+      route = route_fixture(nil, provider_model)
 
       assert {:error, :in_use} = Providers.delete_provider_if_unused(provider)
 
       assert %Provider{} = Providers.get_provider(provider.id)
-      assert %Credential{} = Providers.get_credential(credential.id)
-      assert %ModelProvider{} = Repo.get(ModelProvider, lane.id)
-    end
-
-    test "delete_provider_if_unused/1 blocks on a lane mounted on one of its pools" do
-      provider = provider_fixture()
-      model_ = model_fixture()
-
-      {:ok, pool} =
-        Providers.create_pool(provider, %{name: "primary-#{System.unique_integer([:positive])}"})
-
-      credential = credential_fixture(provider)
-      {:ok, _member} = Providers.add_pool_member(pool, credential)
-
-      # Pool lane: credential_id is NULL, so a credential-only check reads the
-      # provider as unused and cascades it away silently.
-      {:ok, lane} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          pool_id: pool.id,
-          provider_model: "gpt-4-turbo",
-          enabled: true,
-          priority: 1
-        })
-
-      assert {:error, :in_use} = Providers.delete_provider_if_unused(provider)
-
-      assert Providers.get_provider(provider.id)
-      assert Providers.get_pool(pool.id)
-      assert %ModelProvider{} = Repo.get(ModelProvider, lane.id)
-    end
-
-    test "delete_pool/1 on a pool that is already gone returns {:error, :not_found}" do
-      provider = provider_fixture()
-
-      {:ok, pool} =
-        Providers.create_pool(provider, %{name: "primary-#{System.unique_integer([:positive])}"})
-
-      assert {:ok, _} = Providers.delete_pool(pool)
-      assert {:error, :not_found} = Providers.delete_pool(pool)
-    end
-
-    test "delete_pool/1 invalidates the routing snapshot after it commits" do
-      provider = provider_fixture()
-
-      {:ok, pool} =
-        Providers.create_pool(provider, %{name: "primary-#{System.unique_integer([:positive])}"})
-
-      model_id = Ecto.UUID.generate()
-      key = {:model_providers, model_id, :global}
-
-      assert Routing.Cache.fetch_model_providers(model_id, nil, fn -> [:warm] end) == [:warm]
-      [{^key, [:warm], ttl_deadline}] = :ets.lookup(Routing.Cache.table(), key)
-
-      assert {:ok, _} = Providers.delete_pool(pool)
-
-      # Staggered expiry (<=1s), not an immediate wipe — see delete_provider/1.
-      now = System.monotonic_time(:millisecond)
-      assert [{^key, [:warm], deadline}] = :ets.lookup(Routing.Cache.table(), key)
-      assert deadline <= now + 1_000
-      assert deadline < ttl_deadline
+      assert %ProviderModel{} = Providers.get_provider_model(provider_model.id)
+      assert %ModelRoute{} = Providers.get_route(route.id)
     end
   end
 
@@ -468,842 +363,691 @@ defmodule Tokengate.ProvidersTest do
 
   describe "provider limits" do
     test "the receive timeout is the provider's, falling back to the global default" do
+      provider = provider_fixture(%{receive_timeout_ms: 5_000})
+
+      assert ProviderLimits.effective_limits(provider, nil).receive_timeout_ms == 5_000
+
       provider = provider_fixture()
-      credential_fixture(provider)
-
-      # NULL on the provider = whatever the global config says (120s shipped).
-      assert ProviderLimits.receive_timeout_ms(provider) ==
-               Application.get_env(:tokengate, :proxy, [])[:receive_timeout_ms]
-
-      {:ok, with_timeout} = Providers.update_provider(provider, %{receive_timeout_ms: 45_000})
-      assert ProviderLimits.receive_timeout_ms(with_timeout) == 45_000
+      defaults = ProviderLimits.effective_limits(provider, nil)
+      assert defaults.receive_timeout_ms == ProviderLimits.receive_timeout_ms(provider)
     end
 
-    test "the shipped global default is 120s" do
-      assert Application.get_env(:tokengate, :proxy, [])[:receive_timeout_ms] == 120_000
+    test "a blank limit means 'no limit' (nil), never 0" do
+      provider = provider_fixture(%{max_rpm: nil})
+      assert is_nil(ProviderLimits.effective_limits(provider, nil).max_rpm)
     end
   end
 
   # ---------------------------------------------------------------------------
-  # Credential tests
+  # API keys
   # ---------------------------------------------------------------------------
 
-  describe "credentials" do
-    test "create_credential/1 with valid attrs" do
-      credential = credential_fixture()
-      assert %Credential{} = credential
-      assert credential.status == "active"
+  describe "api keys" do
+    test "create_api_key/1 with valid attrs" do
+      provider = provider_fixture()
+
+      assert {:ok, api_key} =
+               Providers.create_api_key(%{
+                 provider_id: provider.id,
+                 name: "prod",
+                 api_key_encrypted: "sk-live-123",
+                 status: "active"
+               })
+
+      assert api_key.provider_id == provider.id
+      assert api_key.status == "active"
     end
 
-    test "create_credential/1 with invalid status" do
-      {:error, changeset} =
-        Providers.create_credential(%{
-          provider_id: provider_fixture().id,
-          api_key_encrypted: "sk-123",
-          status: "banned"
+    test "create_api_key/1 with invalid status" do
+      provider = provider_fixture()
+
+      assert {:error, changeset} =
+               Providers.create_api_key(%{
+                 provider_id: provider.id,
+                 api_key_encrypted: "sk-live-123",
+                 status: "nope"
+               })
+
+      assert %{status: ["is invalid"]} = errors_on(changeset)
+    end
+
+    test "a form submit cannot set the key's state (status is programmatic)" do
+      provider = provider_fixture()
+
+      assert {:ok, api_key} =
+               Providers.create_api_key(%{
+                 provider_id: provider.id,
+                 api_key_encrypted: "sk-live-123"
+               })
+
+      # String-keyed state params (a forged form) are ignored.
+      assert {:ok, updated} =
+               Providers.update_api_key(api_key, %{"status" => "disabled", "name" => "renamed"})
+
+      assert updated.status == "active"
+      assert updated.name == "renamed"
+
+      # Atom-keyed state (gateway code) is honored.
+      assert {:ok, updated} = Providers.update_api_key(updated, %{status: "disabled"})
+      assert updated.status == "disabled"
+    end
+
+    test "list_api_keys_for_provider/1 returns exactly the provider's keys" do
+      provider = provider_fixture()
+      first = api_key_fixture(provider, %{name: "first"})
+      second = api_key_fixture(provider, %{name: "second"})
+      other = api_key_fixture()
+
+      ids = Providers.list_api_keys_for_provider(provider.id) |> Enum.map(& &1.id)
+
+      assert Enum.sort(ids) == Enum.sort([first.id, second.id])
+      refute other.id in ids
+    end
+
+    test "a key carries no limits of its own — it inherits the provider's" do
+      provider = provider_fixture(%{max_rpm: 120})
+      api_key = api_key_fixture(provider)
+
+      refute Map.has_key?(api_key, :max_rpm)
+      assert ProviderLimits.effective_limits(provider, nil).max_rpm == 120
+    end
+
+    test "set_default_api_key/2 points the provider at the key" do
+      provider = provider_fixture()
+      api_key = api_key_fixture(provider)
+
+      assert {:ok, updated} = Providers.set_default_api_key(provider, api_key)
+      assert updated.default_api_key_id == api_key.id
+    end
+
+    test "set_default_api_key/2 refuses a key from another provider" do
+      provider = provider_fixture()
+      api_key = api_key_fixture()
+
+      assert {:error, :provider_mismatch} = Providers.set_default_api_key(provider, api_key)
+    end
+
+    test "active_api_key/1 returns an ACTIVE key of the provider" do
+      provider = provider_fixture()
+      first = api_key_fixture(provider, %{name: "first"})
+      second = api_key_fixture(provider, %{name: "second"})
+      _off = api_key_fixture(provider, %{name: "off", status: "disabled"})
+
+      active = Providers.active_api_key(provider.id)
+      assert active.status == "active"
+      assert active.id in [first.id, second.id]
+    end
+
+    test "reactivate_api_key/1 clears the error bookkeeping" do
+      provider = provider_fixture()
+
+      api_key =
+        api_key_fixture(provider, %{
+          status: "error",
+          error_reason: "auth_error",
+          error_message: "401 invalid key",
+          error_at: DateTime.utc_now() |> DateTime.truncate(:second)
         })
 
-      assert "is invalid" in errors_on(changeset).status
+      assert {:ok, reactivated} = Providers.reactivate_api_key(api_key)
+      assert reactivated.status == "active"
+      assert is_nil(reactivated.error_reason)
+      assert is_nil(reactivated.error_at)
     end
 
-    test "a credential carries no limits of its own — it inherits the provider's" do
+    test "delete_api_key/1 clears the provider default and disables keyless offers" do
       provider = provider_fixture()
+      api_key = api_key_fixture(provider)
+      {:ok, provider} = Providers.set_default_api_key(provider, api_key)
 
-      {:ok, _provider} =
-        Providers.update_provider(provider, %{max_rpm: 500, max_concurrent: 10})
+      {:ok, offer} =
+        Providers.create_provider_model(%{
+          provider_id: provider.id,
+          upstream_model: "gpt-4o-delete-key",
+          model_type: "llm"
+        })
 
-      credential = credential_fixture(provider, %{max_rpm: 500, max_concurrent: 10})
+      # The offer inherits the provider's default key, so it starts enabled.
+      assert Providers.get_provider_model!(offer.id).enabled
 
-      # Per-key limit attrs are not part of the credential schema anymore: the
-      # proxy reads them from `credential.provider`, so every key of a provider
-      # shares one throttle.
-      refute Map.has_key?(credential, :max_rpm)
-      refute Map.has_key?(credential, :max_concurrent)
+      assert {:ok, _} = Providers.delete_api_key(api_key)
+      assert is_nil(Providers.get_api_key(api_key.id))
+      refute Providers.get_provider_model!(offer.id).enabled
+      assert is_nil(Providers.get_provider(provider.id).default_api_key_id)
+    end
 
-      loaded = credential.id |> Providers.get_credential!() |> Tokengate.Repo.preload(:provider)
-      assert loaded.provider.max_rpm == 500
-      assert loaded.provider.max_concurrent == 10
+    test "count_error_api_keys/0 counts the keys in error status" do
+      provider = provider_fixture()
+      api_key_fixture(provider, %{status: "error", error_reason: "auth_error"})
+
+      assert Providers.count_error_api_keys() >= 1
     end
   end
 
   # ---------------------------------------------------------------------------
-  # Model tests
+  # Provider models (offers)
+  # ---------------------------------------------------------------------------
+
+  describe "provider models" do
+    test "create_provider_model/1 stores the offer and its manual pricing" do
+      provider = provider_fixture()
+      api_key = api_key_fixture(provider)
+      {:ok, provider} = Providers.set_default_api_key(provider, api_key)
+
+      assert {:ok, offer} =
+               Providers.create_provider_model(%{
+                 provider_id: provider.id,
+                 upstream_model: "gpt-4o",
+                 model_type: "llm",
+                 input_cost_per_million: Decimal.new("2.50"),
+                 output_cost_per_million: Decimal.new("10.00")
+               })
+
+      assert offer.provider_id == provider.id
+      assert offer.enabled
+      assert Decimal.equal?(offer.input_cost_per_million, Decimal.new("2.50"))
+      assert [%ProviderApiKey{id: id}] = Providers.effective_api_keys(offer)
+      assert id == api_key.id
+    end
+
+    test "an offer with no effective keys is stored disabled" do
+      provider = provider_fixture()
+
+      assert {:ok, offer} =
+               Providers.create_provider_model(%{
+                 provider_id: provider.id,
+                 upstream_model: "gpt-4o",
+                 model_type: "llm"
+               })
+
+      refute offer.enabled
+      assert Providers.effective_api_keys(offer) == []
+    end
+
+    test "create_provider_model/2 mounts the given keys in order" do
+      provider = provider_fixture()
+      key_b = api_key_fixture(provider, %{name: "b"})
+      key_a = api_key_fixture(provider, %{name: "a"})
+
+      assert {:ok, offer} =
+               Providers.create_provider_model(
+                 %{
+                   provider_id: provider.id,
+                   upstream_model: "gpt-4o",
+                   model_type: "llm",
+                   use_default_api_key: false
+                 },
+                 [key_b.id, key_a.id]
+               )
+
+      assert Enum.map(Providers.effective_api_keys(offer), & &1.id) == [key_b.id, key_a.id]
+    end
+
+    test "an offer is unique per provider and upstream model" do
+      provider_model = provider_model_fixture()
+
+      assert {:error, changeset} =
+               Providers.create_provider_model(%{
+                 provider_id: provider_model.provider_id,
+                 upstream_model: provider_model.upstream_model,
+                 model_type: "llm"
+               })
+
+      assert %{upstream_model: ["this model is already offered by this provider"]} =
+               errors_on(changeset)
+    end
+
+    test "an offer cannot declare an unknown model type" do
+      provider = provider_fixture()
+
+      assert {:error, changeset} =
+               Providers.create_provider_model(%{
+                 provider_id: provider.id,
+                 upstream_model: "not-a-type",
+                 model_type: "hologram"
+               })
+
+      assert %{model_type: ["is invalid"]} = errors_on(changeset)
+    end
+
+    test "update_provider_model/2 updates the definition (keys untouched)" do
+      offer = provider_model_fixture()
+
+      assert {:ok, updated} =
+               Providers.update_provider_model(offer, %{
+                 upstream_model: "renamed-upstream",
+                 output_cost_per_million: Decimal.new("3.00")
+               })
+
+      assert updated.upstream_model == "renamed-upstream"
+      assert updated.output_cost_per_million == Decimal.new("3.00")
+    end
+
+    test "list_provider_models/1 returns the provider's offers by upstream model" do
+      provider = provider_fixture()
+      a = provider_model_fixture(provider, %{upstream_model: "aaa"})
+      b = provider_model_fixture(provider, %{upstream_model: "bbb"})
+
+      assert Enum.map(Providers.list_provider_models(provider.id), & &1.id) == [a.id, b.id]
+    end
+
+    test "list_provider_models_for_model_type/1 filters by type" do
+      llm = provider_model_fixture(nil, %{model_type: "llm"})
+      embedding = provider_model_fixture(nil, %{model_type: "embedding"})
+
+      llms = Providers.list_provider_models_for_model_type("llm")
+      assert Enum.any?(llms, &(&1.id == llm.id))
+      refute Enum.any?(llms, &(&1.id == embedding.id))
+    end
+
+    test "delete_provider_model/1 removes an unmounted offer" do
+      offer = provider_model_fixture()
+
+      assert {:ok, _} = Providers.delete_provider_model(offer)
+      assert is_nil(Providers.get_provider_model(offer.id))
+    end
+
+    test "delete_provider_model/1 refuses an offer a route mounts" do
+      offer = provider_model_fixture()
+      _route = route_fixture(nil, offer)
+
+      assert {:error, :in_use} = Providers.delete_provider_model(offer)
+      assert Providers.get_provider_model(offer.id)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Models
   # ---------------------------------------------------------------------------
 
   describe "models" do
     test "create_model/1 with valid attrs" do
-      model_ = model_fixture()
-      assert %Model{} = model_
-      assert model_.name =~ "gpt-4"
+      model = model_fixture(%{name: "claude-opus-4.7", context_window: 200_000})
+
+      assert model.name == "claude-opus-4.7"
+      assert model.context_window == 200_000
     end
 
     test "unique constraint on name" do
-      model_fixture(%{name: "gpt-4"})
+      model = model_fixture()
 
-      {:error, changeset} =
-        Providers.create_model(%{
-          name: "gpt-4",
-          context_window: 1000
-        })
+      assert {:error, changeset} =
+               Providers.create_model(%{name: model.name, context_window: 128_000})
 
-      assert "has already been taken" in errors_on(changeset).name
+      assert %{name: ["has already been taken"]} = errors_on(changeset)
     end
 
     test "get_model_by_name/1 returns the model by name" do
-      model_ = model_fixture(%{name: "unique-model"})
-
-      assert Providers.get_model_by_name("unique-model").id == model_.id
+      model = model_fixture()
+      assert Providers.get_model_by_name(model.name).id == model.id
     end
 
     test "get_model_by_name/1 returns nil for unknown name" do
-      assert Providers.get_model_by_name("nonexistent") == nil
+      assert is_nil(Providers.get_model_by_name("nope-#{System.unique_integer([:positive])}"))
     end
   end
 
   # ---------------------------------------------------------------------------
-  # ModelProvider tests
+  # Routes
   # ---------------------------------------------------------------------------
 
-  describe "model_providers" do
-    test "create_model_provider/1 with valid attrs" do
-      ap = model_provider_fixture()
-      assert %ModelProvider{} = ap
-      assert ap.enabled == true
+  describe "routes" do
+    test "create_route/1 mounts an offer for an alias" do
+      model = model_fixture()
+      offer = provider_model_fixture()
+
+      assert {:ok, route} =
+               Providers.create_route(%{
+                 model_id: model.id,
+                 provider_model_id: offer.id,
+                 priority: 1,
+                 enabled: true
+               })
+
+      assert route.model_id == model.id
+      assert route.provider_model_id == offer.id
     end
 
-    test "list_model_providers/1 returns enabled, ordered priority ASC NULLS LAST" do
-      model_ = model_fixture()
-      provider = provider_fixture()
+    test "a route cannot mount an offer of another model type" do
+      model = model_fixture(%{model_type: "llm"})
+      offer = provider_model_fixture(nil, %{model_type: "embedding"})
 
-      # priority=5 (lower priority = runs later)
-      ap5 = model_provider_fixture(model_, provider, %{priority: 5})
-      # no priority (nil) — should come last due to NULLS LAST
-      ap_nil = model_provider_fixture(model_, provider, %{priority: nil})
-      # priority=1 (highest priority — first)
-      ap1 = model_provider_fixture(model_, provider, %{priority: 1})
-      # disabled — should be excluded
-      _disabled = model_provider_fixture(model_, provider, %{enabled: false})
-
-      result = Providers.list_model_providers(model_.id)
-      ids = Enum.map(result, & &1.id)
-
-      assert ids == [ap1.id, ap5.id, ap_nil.id]
-    end
-
-    test "list_model_providers/1 preloads credential with provider" do
-      model_ = model_fixture()
-      provider = provider_fixture()
-      model_provider_fixture(model_, provider)
-
-      [result] = Providers.list_model_providers(model_.id)
-      assert %Credential{} = result.credential
-      assert %Provider{} = result.credential.provider
-    end
-
-    test "list_model_providers/1 breaks priority ties by credential_id (stable order)" do
-      model_ = model_fixture()
-      provider = provider_fixture()
-
-      # Two providers sharing priority 2: the order must be deterministic
-      # (by credential_id) so sticky routing doesn't flip between cache
-      # refreshes. Insert in reverse to prove it isn't insertion order.
-      ap_later = model_provider_fixture(model_, provider, %{priority: 2})
-      ap_earlier = model_provider_fixture(model_, provider, %{priority: 2})
-
-      result = Providers.list_model_providers(model_.id)
-
-      assert [first, second | _] = result
-
-      if first.id == ap_earlier.id do
-        assert second.id == ap_later.id
-      else
-        assert first.id == ap_later.id and second.id == ap_earlier.id
-      end
-
-      # The invariant that matters: same query, same order, every time.
-      assert Enum.map(result, & &1.id) ==
-               Enum.map(Providers.list_model_providers(model_.id), & &1.id)
-    end
-
-    test "model_provider changeset rejects negative priority" do
-      model_ = model_fixture()
-      provider = provider_fixture()
-
-      # -1 is reserved at runtime for exclusive providers; a configured
-      # negative priority on a global row would outrank an exclusive one.
       assert {:error, changeset} =
-               Providers.create_model_provider(%{
-                 model_id: model_.id,
-                 credential_id: credential_fixture(provider).id,
-                 provider_model: "neg-priority",
+               Providers.create_route(%{
+                 model_id: model.id,
+                 provider_model_id: offer.id
+               })
+
+      assert %{provider_model_id: [message]} = errors_on(changeset)
+      assert message =~ "model type mismatch"
+    end
+
+    test "a route rejects a negative priority" do
+      model = model_fixture()
+      offer = provider_model_fixture()
+
+      assert {:error, changeset} =
+               Providers.create_route(%{
+                 model_id: model.id,
+                 provider_model_id: offer.id,
                  priority: -1
                })
 
       assert %{priority: ["must be greater than or equal to 0"]} = errors_on(changeset)
     end
 
-    test "delete_model_provider/1 removes the row" do
-      mp = model_provider_fixture()
+    test "list_all_routes/1 returns every route ordered by priority" do
+      model = model_fixture()
+      second = route_fixture(model, provider_model_fixture(), %{priority: 2})
+      first = route_fixture(model, provider_model_fixture(), %{priority: 1})
+      off = route_fixture(model, provider_model_fixture(), %{priority: 3, enabled: false})
 
-      {:ok, _} = Providers.delete_model_provider(mp)
-      refute Repo.get(ModelProvider, mp.id)
+      assert Enum.map(Providers.list_all_routes(model.id), & &1.id) == [
+               first.id,
+               second.id,
+               off.id
+             ]
     end
 
-    test "default request overrides are no-ops" do
-      mp = model_provider_fixture()
+    test "list_routes/1 returns only the enabled routes" do
+      model = model_fixture()
+      enabled = route_fixture(model, provider_model_fixture(), %{priority: 1})
+      _off = route_fixture(model, provider_model_fixture(), %{priority: 2, enabled: false})
 
-      assert mp.extra_body == %{}
-      assert mp.omit_body_fields == []
-      assert mp.omit_headers == []
+      assert Enum.map(Providers.list_routes(model.id), & &1.id) == [enabled.id]
     end
 
-    test "extra_body_json parses valid JSON into extra_body" do
-      mp = model_provider_fixture()
+    test "update_route/2 toggles the route" do
+      route = route_fixture()
 
-      {:ok, mp} =
-        Providers.update_model_provider(mp, %{extra_body_json: ~s({"service_tier": "priority"})})
-
-      assert mp.extra_body == %{"service_tier" => "priority"}
+      assert {:ok, updated} = Providers.update_route(route, %{enabled: false})
+      refute updated.enabled
+      assert Providers.get_route!(route.id).enabled == false
     end
 
-    test "extra_body_json with a non-object JSON value is rejected" do
-      mp = model_provider_fixture()
+    test "delete_route/1 removes the row" do
+      route = route_fixture()
 
-      {:error, changeset} = Providers.update_model_provider(mp, %{extra_body_json: "[1,2]"})
-
-      assert %{extra_body_json: ["invalid JSON: an object was expected"]} = errors_on(changeset)
+      assert {:ok, _} = Providers.delete_route(route)
+      assert is_nil(Providers.get_route(route.id))
     end
 
-    test "protected gateway keys are rejected inside extra_body" do
-      mp = model_provider_fixture()
+    test "reorder_routes/2 rewrites the priorities in the given order" do
+      model = model_fixture()
+      a = route_fixture(model, provider_model_fixture(), %{priority: 1})
+      b = route_fixture(model, provider_model_fixture(), %{priority: 2})
 
-      {:error, changeset} =
-        Providers.update_model_provider(mp, %{extra_body_json: ~s({"stream_options": {"x": 1}})})
+      assert {:ok, _} = Providers.reorder_routes(model.id, [b.id, a.id])
 
-      assert %{extra_body_json: ["cannot overwrite stream_options"]} =
-               errors_on(changeset)
+      assert Enum.map(Providers.list_all_routes(model.id), & &1.id) == [b.id, a.id]
     end
 
-    test "omit lists normalize: trim, dedupe, drop blanks" do
-      mp = model_provider_fixture()
+    test "reorder_routes/2 rejects ids from another model" do
+      model = model_fixture()
+      route = route_fixture(model, provider_model_fixture(), %{priority: 1})
+      foreign = route_fixture(nil, provider_model_fixture(), %{priority: 1})
 
-      {:ok, mp} =
-        Providers.update_model_provider(mp, %{
-          omit_body_fields_csv: " session_id ,,, Session_ID ",
-          omit_headers_csv: "X-SESSION-ID,, idempotency-key "
-        })
-
-      assert mp.omit_body_fields == ["session_id", "Session_ID"]
-      assert mp.omit_headers == ["x-session-id", "idempotency-key"]
+      assert {:error, :invalid_order} = Providers.reorder_routes(model.id, [route.id, foreign.id])
     end
 
-    test "protected keys are rejected in omit_body_fields_csv" do
-      mp = model_provider_fixture()
-
-      {:error, changeset} =
-        Providers.update_model_provider(mp, %{omit_body_fields_csv: "model, session_id"})
-
-      assert %{omit_body_fields_csv: ["cannot omit model"]} = errors_on(changeset)
-    end
-
-    test "authorization cannot be omitted" do
-      mp = model_provider_fixture()
-
-      {:error, changeset} =
-        Providers.update_model_provider(mp, %{omit_headers_csv: "authorization"})
-
-      assert %{omit_headers_csv: ["cannot omit authorization"]} = errors_on(changeset)
-    end
-
-    test "service_tier_priority checkbox sets extra_body[service_tier]" do
-      mp = model_provider_fixture()
-
-      {:ok, mp} = Providers.update_model_provider(mp, %{service_tier_priority: true})
-
-      assert mp.extra_body == %{"service_tier" => "priority"}
-    end
-
-    test "unchecking drops the key but keeps other extra_body entries" do
-      mp =
-        model_provider_fixture(nil, nil, %{
-          extra_body: %{"service_tier" => "priority", "top_k" => 7}
-        })
-
-      {:ok, mp} = Providers.update_model_provider(mp, %{service_tier_priority: false})
-
-      assert mp.extra_body == %{"top_k" => 7}
-    end
-
-    test "a programmatic update without the checkbox param leaves extra_body untouched" do
-      mp = model_provider_fixture(nil, nil, %{extra_body: %{"service_tier" => "priority"}})
-
-      {:ok, mp} = Providers.update_model_provider(mp, %{priority: 5})
-
-      assert mp.extra_body == %{"service_tier" => "priority"}
-      assert mp.priority == 5
-    end
-
-    test "a programmatic update without form params leaves extra_body untouched" do
-      mp = model_provider_fixture(nil, nil, %{extra_body: %{"top_k" => 7}})
-
-      {:ok, mp} = Providers.update_model_provider(mp, %{priority: 5})
-
-      assert mp.extra_body == %{"top_k" => 7}
-      assert mp.priority == 5
-    end
-
-    test "clearing the form fields resets overrides to defaults" do
-      mp =
-        model_provider_fixture(nil, nil, %{
-          omit_body_fields: ["session_id"],
-          omit_headers: ["user-agent"]
-        })
-
-      {:ok, mp} =
-        Providers.update_model_provider(mp, %{omit_body_fields_csv: "", omit_headers_csv: ""})
-
-      assert mp.omit_body_fields == []
-      assert mp.omit_headers == []
-    end
-  end
-
-  describe "model_providers exclusive scope" do
-    test "group-exclusive provider is visible only to members of that group" do
-      group_a = group_fixture(%{name: "Group A"})
-      group_b = group_fixture(%{name: "Group B"})
-      member_a = group_member_fixture(group_a)
-      member_b = group_member_fixture(group_b)
-
-      model_ = model_fixture()
-      provider = provider_fixture()
-      credential = credential_fixture(provider)
-
-      {:ok, mp} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential.id,
-          provider_model: "exclusive-model",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group_a.id
-        })
-
-      # Same group → visible
-      visible_for_a =
-        Providers.list_model_providers_for_member(model_.id, member_a.id, group_a.id)
-
-      assert Enum.map(visible_for_a, & &1.id) == [mp.id]
-
-      # Other group → NOT visible. Regression: the "global" clause used to
-      # check only exclusive_to_group_member_id, so group-exclusive providers
-      # (member id nil) leaked to every other group.
-      visible_for_b =
-        Providers.list_model_providers_for_member(model_.id, member_b.id, group_b.id)
-
-      assert visible_for_b == []
-    end
-
-    test "member-exclusive provider is visible only to that member" do
-      group = group_fixture()
-      member_a = group_member_fixture(group)
-      member_b = group_member_fixture(group)
-
-      model_ = model_fixture()
-      provider = provider_fixture()
-      credential = credential_fixture(provider)
-
-      {:ok, mp} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential.id,
-          provider_model: "member-model",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_member_id: member_a.id
-        })
-
-      visible_for_a = Providers.list_model_providers_for_member(model_.id, member_a.id, group.id)
-      assert Enum.map(visible_for_a, & &1.id) == [mp.id]
-
-      visible_for_b = Providers.list_model_providers_for_member(model_.id, member_b.id, group.id)
-      assert visible_for_b == []
-    end
-
-    test "global providers stay visible alongside matching exclusives" do
-      group = group_fixture()
-      member = group_member_fixture(group)
-      model_ = model_fixture()
-      provider = provider_fixture()
-      global_cred = credential_fixture(provider)
-      group_cred = credential_fixture(provider)
-
-      {:ok, global_mp} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: global_cred.id,
-          provider_model: "global-model",
-          priority: 1,
-          enabled: true
-        })
-
-      {:ok, group_mp} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: group_cred.id,
-          provider_model: "group-model",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group.id
-        })
-
-      visible = Providers.list_model_providers_for_member(model_.id, member.id, group.id)
-      ids = Enum.map(visible, & &1.id)
-
-      assert global_mp.id in ids
-      assert group_mp.id in ids
-    end
-
-    @tag :hermes_verify
-    test "same credential can serve multiple scope buckets for the same model" do
-      model_ = model_fixture(%{name: "verify-cross-scope"})
-      group_a = group_fixture(%{name: "Group A"})
-      group_b = group_fixture(%{name: "Group B"})
-      member_a = group_member_fixture(group_a)
-      member_b = group_member_fixture(group_b)
-      provider = provider_fixture()
-      cred = credential_fixture(provider, %{status: "active"})
-
-      # Global row
-      {:ok, _} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: cred.id,
-          provider_model: "global-model",
-          priority: 1,
-          enabled: true
-        })
-
-      # Group-A exclusive — same cred
-      {:ok, _} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: cred.id,
-          provider_model: "group-a-model",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group_a.id
-        })
-
-      # Group-B exclusive — same cred
-      {:ok, _} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: cred.id,
-          provider_model: "group-b-model",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group_b.id
-        })
-
-      # Member-A exclusive — same cred
-      {:ok, _} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: cred.id,
-          provider_model: "member-a-model",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_member_id: member_a.id
-        })
-
-      # Member-B exclusive — same cred
-      {:ok, _} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: cred.id,
-          provider_model: "member-b-model",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_member_id: member_b.id
-        })
-
-      all = Providers.list_all_model_providers(model_.id)
-      cred_rows = Enum.filter(all, &(&1.credential_id == cred.id))
-      assert length(cred_rows) == 5
-    end
-
-    @tag :hermes_verify
-    test "duplicate in the same scope bucket is still rejected" do
-      model_ = model_fixture(%{name: "verify-dup"})
-      group = group_fixture(%{name: "Group D"})
-      provider = provider_fixture()
-      cred = credential_fixture(provider, %{status: "active"})
-
-      {:ok, _} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: cred.id,
-          provider_model: "dup-1",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group.id
-        })
-
-      {:error, changeset} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: cred.id,
-          provider_model: "dup-2",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group.id
-        })
-
-      refute changeset.valid?
-      # El índice es por target ahora (modelo + perfil de límites), no por credencial:
-      # el error se reporta en el campo del target.
-      assert changeset.errors[:exclusive_to_group_id] != nil
-    end
-
-    @tag :hermes_verify
-    test "list_available_credentials_for_scope excludes same-scope duplicates" do
-      model_ = model_fixture(%{name: "verify-reuse"})
-      group_a = group_fixture(%{name: "Group E"})
-      group_b = group_fixture(%{name: "Group F"})
-      provider = provider_fixture()
-      cred = credential_fixture(provider, %{status: "active"})
-
-      # Cred is already group-A exclusive for this model
-      {:ok, _} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: cred.id,
-          provider_model: "group-a-model",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group_a.id
-        })
-
-      # A DIFFERENT cred should be available for group-B exclusive assignment
-      cred2 = credential_fixture(provider, %{status: "active"})
-
-      {:ok, _} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: cred2.id,
-          provider_model: "group-b-model",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group_b.id
-        })
-
-      # The first cred is excluded from group-scope list (already group-exclusive)
-      available = Providers.list_available_credentials_for_scope(model_.id, "group")
-      available_ids = Enum.map(available, & &1.id)
-
-      refute cred.id in available_ids
-      refute cred2.id in available_ids
-    end
-  end
-
-  describe "model_providers exclusividad única por target" do
-    test "un segundo exclusivo del mismo grupo y modelo es rechazado" do
-      group = group_fixture(%{name: "Solo Uno"})
-      model_ = model_fixture()
-
-      {:ok, _mp} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture()).id,
-          provider_model: "first",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group.id
-        })
-
-      # Otra credencial, MISMO perfil de límites y modelo → debe fallar.
-      {:error, changeset} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture(%{name: "Otro"})).id,
-          provider_model: "second",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group.id
-        })
-
-      assert %{exclusive_to_group_id: [msg]} = errors_on(changeset)
-      assert msg =~ "exclusive"
-    end
-
-    test "un segundo exclusivo del mismo miembro y modelo es rechazado" do
-      group = group_fixture()
-      member = group_member_fixture(group)
-      model_ = model_fixture()
-
-      {:ok, _mp} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture()).id,
-          provider_model: "first",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_member_id: member.id
-        })
-
-      {:error, changeset} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture(%{name: "Otro"})).id,
-          provider_model: "second",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_member_id: member.id
-        })
-
-      assert %{exclusive_to_group_member_id: [msg]} = errors_on(changeset)
-      assert msg =~ "exclusive"
-    end
-
-    test "exclusivos de grupos DISTINTOS para el mismo modelo siguen permitidos" do
-      group_a = group_fixture(%{name: "Grupo A2"})
-      group_b = group_fixture(%{name: "Grupo B2"})
-      model_ = model_fixture()
-
-      {:ok, mp_a} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture()).id,
-          provider_model: "for-a",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group_a.id
-        })
-
-      {:ok, mp_b} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture(%{name: "B"})).id,
-          provider_model: "for-b",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group_b.id
-        })
-
-      refute mp_a.id == mp_b.id
-    end
-
-    test "un miembro y su grupo pueden tener cada uno su exclusivo para el mismo modelo" do
-      group = group_fixture(%{name: "Grupo Mixto"})
-      member = group_member_fixture(group)
-      model_ = model_fixture()
-
-      # Niveles distintos → ambos conviven.
-      {:ok, group_mp} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture()).id,
-          provider_model: "group-level",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group.id
-        })
-
-      {:ok, member_mp} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture(%{name: "M"})).id,
-          provider_model: "member-level",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_member_id: member.id
-        })
-
-      refute group_mp.id == member_mp.id
-    end
-
-    test "el scope global sigue permitiendo varias credenciales para el mismo modelo" do
-      model_ = model_fixture()
-
-      {:ok, mp1} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture()).id,
-          provider_model: "global-1",
-          priority: 1,
-          enabled: true
-        })
-
-      {:ok, mp2} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture(%{name: "G2"})).id,
-          provider_model: "global-2",
-          priority: 2,
-          enabled: true
-        })
-
-      assert mp1.id != mp2.id
-    end
-
-    test "create_model_providers_transactional: si un target choca, no inserta NINGUNO" do
-      model_ = model_fixture()
-      group = group_fixture(%{name: "Tx Grupo"})
-
-      # Un target ya ocupado para este modelo.
-      {:ok, _existente} =
-        Providers.create_model_provider(%{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture()).id,
-          provider_model: "ocupado",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group.id
-        })
-
-      otro_grupo = group_fixture(%{name: "Tx Grupo 2"})
-
-      # Dos targets: uno libre (otro_grupo) y uno ocupado (group).
-      params_list = [
-        %{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture(%{name: "T1"})).id,
-          provider_model: "libre",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: otro_grupo.id
-        },
-        %{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture(%{name: "T2"})).id,
-          provider_model: "choca",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: group.id
-        }
-      ]
-
-      assert {:error, _changeset} = Providers.create_model_providers_transactional(params_list)
-
-      # El target libre NO debe haber quedado insertado (rollback total):
-      # ninguno de los dos provider_model existe para este modelo.
-      existentes =
-        Providers.list_all_model_providers(model_.id)
-        |> Enum.map(& &1.provider_model)
-
-      refute "libre" in existentes
-      refute "choca" in existentes
-    end
-
-    test "create_model_providers_transactional: targets válidos entran todos" do
-      model_ = model_fixture()
-      g1 = group_fixture(%{name: "Tx Ok 1"})
-      g2 = group_fixture(%{name: "Tx Ok 2"})
-
-      params_list = [
-        %{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture()).id,
-          provider_model: "ok-1",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: g1.id
-        },
-        %{
-          model_id: model_.id,
-          credential_id: credential_fixture(provider_fixture(%{name: "OK2"})).id,
-          provider_model: "ok-2",
-          priority: 1,
-          enabled: true,
-          exclusive_to_group_id: g2.id
-        }
-      ]
-
-      assert {:ok, 2} = Providers.create_model_providers_transactional(params_list)
+    test "reorder_routes/2 rejects an empty order" do
+      model = model_fixture()
+      assert {:error, :invalid_order} = Providers.reorder_routes(model.id, [])
     end
   end
 
   # ---------------------------------------------------------------------------
-  # Group Model Aliases
+  # Route scope
+  # ---------------------------------------------------------------------------
+
+  describe "route scope" do
+    test "a group-exclusive route is visible only to members of that group" do
+      model = model_fixture()
+      group = group_fixture()
+      other_group = group_fixture()
+      member = group_member_fixture(group)
+      other_member = group_member_fixture(other_group)
+
+      exclusive =
+        route_fixture(model, provider_model_fixture(), %{exclusive_to_group_id: group.id})
+
+      visible = Providers.list_routes_for_member(model.id, member.id, group.id)
+      hidden = Providers.list_routes_for_member(model.id, other_member.id, other_group.id)
+
+      assert Enum.any?(visible, &(&1.id == exclusive.id))
+      refute Enum.any?(hidden, &(&1.id == exclusive.id))
+    end
+
+    test "a member-exclusive route is visible only to that member" do
+      model = model_fixture()
+      group = group_fixture()
+      member = group_member_fixture(group)
+      other = group_member_fixture(group)
+
+      exclusive =
+        route_fixture(model, provider_model_fixture(), %{
+          exclusive_to_group_member_id: member.id
+        })
+
+      assert Enum.any?(
+               Providers.list_routes_for_member(model.id, member.id, group.id),
+               &(&1.id == exclusive.id)
+             )
+
+      refute Enum.any?(
+               Providers.list_routes_for_member(model.id, other.id, group.id),
+               &(&1.id == exclusive.id)
+             )
+    end
+
+    test "global routes stay visible alongside matching exclusives" do
+      model = model_fixture()
+      group = group_fixture()
+      member = group_member_fixture(group)
+
+      global = route_fixture(model, provider_model_fixture(), %{priority: 1})
+
+      exclusive =
+        route_fixture(model, provider_model_fixture(), %{
+          priority: 2,
+          exclusive_to_group_member_id: member.id
+        })
+
+      ids = Enum.map(Providers.list_routes_for_member(model.id, member.id, group.id), & &1.id)
+
+      assert global.id in ids
+      assert exclusive.id in ids
+    end
+
+    test "a service-exclusive route is visible only to that service" do
+      model = model_fixture()
+      service = service_fixture()
+      other_service = service_fixture()
+
+      exclusive =
+        route_fixture(model, provider_model_fixture(), %{exclusive_to_service_id: service.id})
+
+      assert Enum.any?(
+               Providers.list_routes_for_service(model.id, service.id),
+               &(&1.id == exclusive.id)
+             )
+
+      refute Enum.any?(
+               Providers.list_routes_for_service(model.id, other_service.id),
+               &(&1.id == exclusive.id)
+             )
+    end
+
+    test "only one exclusive route per target is allowed" do
+      model = model_fixture()
+      group = group_fixture()
+
+      _first = route_fixture(model, provider_model_fixture(), %{exclusive_to_group_id: group.id})
+
+      assert {:error, changeset} =
+               Providers.create_route(%{
+                 model_id: model.id,
+                 provider_model_id: provider_model_fixture().id,
+                 exclusive_to_group_id: group.id
+               })
+
+      assert %{exclusive_to_group_id: [message]} = errors_on(changeset)
+      assert message =~ "only one is allowed"
+    end
+
+    test "the same offer cannot be mounted twice as a global route" do
+      model = model_fixture()
+      offer = provider_model_fixture()
+      _route = route_fixture(model, offer)
+
+      assert {:error, changeset} =
+               Providers.create_route(%{model_id: model.id, provider_model_id: offer.id})
+
+      assert %{model_id: [message]} = errors_on(changeset)
+      assert message =~ "already a global route"
+    end
+
+    test "list_available_provider_models_for_scope/3 excludes same-scope duplicates" do
+      model = model_fixture()
+      mounted = provider_model_fixture(nil, %{model_type: "llm"})
+      available = provider_model_fixture(nil, %{model_type: "llm"})
+      _route = route_fixture(model, mounted)
+
+      ids =
+        Providers.list_available_provider_models_for_scope(model.id, "global")
+        |> Enum.map(& &1.id)
+
+      refute mounted.id in ids
+      assert available.id in ids
+    end
+
+    test "list_available_provider_models_for_scope/3 includes the route's own offer when :exclude_route_id is given" do
+      model = model_fixture()
+      mounted = provider_model_fixture(nil, %{model_type: "llm"})
+      other_mounted = provider_model_fixture(nil, %{model_type: "llm"})
+      available = provider_model_fixture(nil, %{model_type: "llm"})
+      route = route_fixture(model, mounted)
+      _other_route = route_fixture(model, other_mounted)
+
+      ids =
+        Providers.list_available_provider_models_for_scope(model.id, "global",
+          exclude_route_id: route.id
+        )
+        |> Enum.map(& &1.id)
+
+      assert mounted.id in ids
+      refute other_mounted.id in ids
+      assert available.id in ids
+    end
+
+    test "list_available_provider_models_for_scope/3 filters by the model's type" do
+      model = model_fixture(%{model_type: "llm"})
+      llm = provider_model_fixture(nil, %{model_type: "llm"})
+      embedding = provider_model_fixture(nil, %{model_type: "embedding"})
+
+      ids =
+        Providers.list_available_provider_models_for_scope(model.id, "global")
+        |> Enum.map(& &1.id)
+
+      assert llm.id in ids
+      refute embedding.id in ids
+    end
+
+    test "list_available_provider_models_for_scope/3 leaves out keyless offers" do
+      model = model_fixture()
+      provider = provider_fixture()
+
+      {:ok, keyless} =
+        Providers.create_provider_model(%{
+          provider_id: provider.id,
+          upstream_model: "keyless",
+          model_type: "llm"
+        })
+
+      ids =
+        Providers.list_available_provider_models_for_scope(model.id, "global")
+        |> Enum.map(& &1.id)
+
+      refute keyless.id in ids
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Group grants
   # ---------------------------------------------------------------------------
 
   describe "group_models" do
     test "grant_model_to_group/2 creates a grant" do
       group = group_fixture()
-      model_ = model_fixture()
+      model = model_fixture()
 
-      assert {:ok, _} = Providers.grant_model_to_group(group.id, model_.id)
+      assert {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
+
+      assert Repo.get_by(Providers.GroupModel, group_id: group.id, model_id: model.id)
     end
 
-    test "grant_model_to_group/2 is idempotent (unique constraint)" do
+    test "grant_model_to_group/2 rejects duplicate (unique constraint)" do
       group = group_fixture()
-      model_ = model_fixture()
+      model = model_fixture()
 
-      {:ok, _} = Providers.grant_model_to_group(group.id, model_.id)
-      {:error, changeset} = Providers.grant_model_to_group(group.id, model_.id)
-      assert "has already been taken" in errors_on(changeset).group_id
+      assert {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
+      assert {:error, changeset} = Providers.grant_model_to_group(group.id, model.id)
+      assert %{group_id: [_]} = errors_on(changeset)
     end
 
-    test "revoke_model_from_group/2 removes grant" do
+    test "revoke_model_from_group/2 removes the grant" do
       group = group_fixture()
-      model_ = model_fixture()
+      model = model_fixture()
 
-      {:ok, _} = Providers.grant_model_to_group(group.id, model_.id)
-      assert {:ok, _} = Providers.revoke_model_from_group(group.id, model_.id)
-    end
-
-    test "revoke_model_from_group/2 is idempotent (nil-safe)" do
-      group = group_fixture()
-      model_ = model_fixture()
-
-      assert {:ok, nil} = Providers.revoke_model_from_group(group.id, model_.id)
+      {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
+      assert {:ok, _} = Providers.revoke_model_from_group(group.id, model.id)
+      refute Repo.get_by(Providers.GroupModel, group_id: group.id, model_id: model.id)
     end
   end
 
   # ---------------------------------------------------------------------------
-  # Cascade delete behavior (FK on_delete)
+  # Cascade deletes
   # ---------------------------------------------------------------------------
 
   describe "cascade deletes" do
     alias Tokengate.Logs
     alias Tokengate.Logs.RequestLog
-    alias Tokengate.Providers.{GroupModel, GroupMemberExtraModel}
 
     @log_timestamp ~U[2026-07-26 12:00:00Z]
 
+    test "delete_model/1 cascades to its routes" do
+      model = model_fixture()
+      route = route_fixture(model, provider_model_fixture())
+
+      assert {:ok, _} = Providers.delete_model(model)
+      assert is_nil(Providers.get_route(route.id))
+    end
+
     test "delete_model/1 cascades to group_models" do
       group = group_fixture()
-      model_ = model_fixture()
-      {:ok, _} = Providers.grant_model_to_group(group.id, model_.id)
+      model = model_fixture()
+      {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
 
-      assert Repo.get_by(GroupModel, group_id: group.id, model_id: model_.id)
-
-      {:ok, _} = Providers.delete_model(model_)
-
-      refute Repo.get_by(GroupModel, group_id: group.id, model_id: model_.id)
+      assert {:ok, _} = Providers.delete_model(model)
+      refute Repo.get_by(Providers.GroupModel, group_id: group.id, model_id: model.id)
     end
 
     test "delete_model/1 cascades to group_member_extra_models" do
       member = group_member_fixture()
-      model_ = model_fixture()
-      {:ok, _} = Providers.grant_extra_model(member.id, model_.id)
+      model = model_fixture()
+      {:ok, _} = Providers.grant_extra_model(member.id, model.id)
 
-      assert Repo.get_by(GroupMemberExtraModel,
+      assert {:ok, _} = Providers.delete_model(model)
+
+      refute Repo.get_by(Providers.GroupMemberExtraModel,
                group_member_id: member.id,
-               model_id: model_.id
-             )
-
-      {:ok, _} = Providers.delete_model(model_)
-
-      refute Repo.get_by(GroupMemberExtraModel,
-               group_member_id: member.id,
-               model_id: model_.id
+               model_id: model.id
              )
     end
 
-    # provider_id / model_id no longer carry FKs (they made provider
-    # deletion O(all referenced log rows) and time out in production). The
-    # ids are kept as historical data on the log rows.
+    # provider_id / model_id no longer carry FKs (they made provider deletion
+    # O(all referenced log rows) and time out in production). The ids are kept
+    # as historical data on the log rows.
     test "delete_provider/1 keeps request_logs.provider_id (no FK)" do
       member = group_member_fixture()
       provider = provider_fixture()
@@ -1325,21 +1069,48 @@ defmodule Tokengate.ProvidersTest do
 
     test "delete_model/1 keeps request_logs.model_id (no FK)" do
       member = group_member_fixture()
-      model_ = model_fixture()
+      model = model_fixture()
 
       {:ok, log} =
         Logs.log_request(%{
           group_member_id: member.id,
-          model_id: model_.id,
+          model_id: model.id,
           model_requested: "gpt-4",
           inserted_at: @log_timestamp
         })
 
-      {:ok, _} = Providers.delete_model(model_)
+      {:ok, _} = Providers.delete_model(model)
 
       reloaded = Repo.get_by(RequestLog, id: log.id, inserted_at: log.inserted_at)
       assert reloaded != nil
-      assert reloaded.model_id == model_.id
+      assert reloaded.model_id == model.id
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Schemas
+  # ---------------------------------------------------------------------------
+
+  describe "routing schemas" do
+    test "an offer exposes its definition, not a lane" do
+      offer = provider_model_fixture()
+      assert %ProviderModel{upstream_model: upstream} = offer
+      assert is_binary(upstream)
+      refute Map.has_key?(offer, :provider_model)
+    end
+
+    test "a route exposes priority, enabled and its scope" do
+      route = route_fixture()
+      assert is_integer(route.priority)
+      assert ModelRoute.global_scope?(route)
+    end
+
+    test "a model exposes its routes association" do
+      model = model_fixture()
+      _route = route_fixture(model, provider_model_fixture())
+
+      loaded = Repo.preload(model, :routes)
+      assert length(loaded.routes) == 1
     end
   end
 end

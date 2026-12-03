@@ -81,7 +81,7 @@ defmodule Tokengate.Providers.Model do
     field :market_price_source, :string
     field :market_price_synced_at, :utc_datetime
 
-    has_many :model_providers, Tokengate.Providers.ModelProvider
+    has_many :routes, Tokengate.Providers.ModelRoute
 
     timestamps(type: :utc_datetime)
   end

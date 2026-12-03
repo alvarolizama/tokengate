@@ -9,17 +9,20 @@ defmodule TokengateWeb.ProvidersLive do
   catalog provider navigates there with the alta modal open.
 
   The provider owns the operational limits (`max_rpm`, `max_concurrent`,
-  `max_concurrent_per_user`, `receive_timeout_ms`) and every credential of
-  that provider inherits them — a credential is just an alias + API key.
+  `max_concurrent_per_user`, `receive_timeout_ms`) and every API key of
+  that provider inherits them — a key is just an alias + API key.
   Those fields are editable for builtins too; their catalog identity isn't.
 
-  Pricing is managed per ModelProvider (model × credential) in the
-  Models section, not here.
+  The models a provider offers live on their own page,
+  `TokengateWeb.ProviderModelsLive` (`/catalog/providers/:id/models`); the
+  "Models" column is a direct link there.
 
-  Deleting a provider that still serves lanes is blocked with a friendly
+  Pricing is managed per provider model (provider × upstream model) in the
+  provider's models page, not here.
+
+  Deleting a provider that still serves routes is blocked with a friendly
   Spanish flash message; the "is it in use" check runs in the context, inside
-  the delete transaction and under the provider's row lock, and it counts
-  lanes served by the provider's credential pools as well as by its keys.
+  the delete transaction and under the provider's row lock.
   """
 
   use TokengateWeb, :live_view
@@ -33,8 +36,8 @@ defmodule TokengateWeb.ProvidersLive do
   alias Tokengate.Providers.{
     Catalog,
     Provider,
-    Credential,
-    ModelProvider,
+    ProviderApiKey,
+    ProviderModel,
     ProviderLimits,
     ProviderPaths
   }
@@ -46,9 +49,9 @@ defmodule TokengateWeb.ProvidersLive do
   # Everything else stays alphabetical by name.
   @recommended_provider_keys ~w(openrouter rightnow fireworks-ai nan)
 
-  # Baseline counters for a provider with no credentials yet: the batched
+  # Baseline counters for a provider with no API keys yet: the batched
   # aggregation starts from this shape, so the template never sees a missing key.
-  @no_credentials %{ids: [], keys: 0, active: 0, errored: 0}
+  @no_keys %{ids: [], keys: 0, active: 0, errored: 0}
 
   # The fields the wizard's last step owns — what `save_error_step/2` uses to
   # decide whether a rejected Save sends the operator back to identity.
@@ -124,16 +127,17 @@ defmodule TokengateWeb.ProvidersLive do
       )
       |> Repo.all()
 
-    # One sweep over every credential: the per-provider counters and the live
-    # breaker/in-flight lookups all read from this map.
-    credential_stats =
-      from(c in Credential, select: {c.provider_id, c.id, c.status})
+    # One sweep over every API key: the per-provider counters and the live
+    # breaker/in-flight lookups all read from this map. Keyed by the key id,
+    # which is what the breaker registry and the in-flight table know.
+    key_stats =
+      from(k in ProviderApiKey, select: {k.provider_id, k.id, k.status})
       |> Repo.all()
-      |> Enum.reduce(%{}, fn {provider_id, cred_id, status}, acc ->
-        entry = Map.get(acc, provider_id, @no_credentials)
+      |> Enum.reduce(%{}, fn {provider_id, key_id, status}, acc ->
+        entry = Map.get(acc, provider_id, @no_keys)
 
         entry = %{
-          ids: [cred_id | entry.ids],
+          ids: [key_id | entry.ids],
           keys: entry.keys + 1,
           active: entry.active + if(status == "active", do: 1, else: 0),
           errored: entry.errored + if(status == "error", do: 1, else: 0)
@@ -142,32 +146,31 @@ defmodule TokengateWeb.ProvidersLive do
         Map.put(acc, provider_id, entry)
       end)
 
-    # Only providers in use: those with at least one credential. Seeded
-    # builtins without API keys stay invisible until a credential attaches to
-    # them — the "Add provider" picker is the way in.
+    # Only providers in use: those with at least one API key. Seeded builtins
+    # without keys stay invisible until a key attaches to them — the "Add
+    # provider" picker is the way in.
     providers =
       Enum.filter(providers, fn provider ->
-        credential_stats(provider.id, credential_stats).keys > 0 or provider.source == "custom"
+        key_stats(provider.id, key_stats).keys > 0 or provider.source == "custom"
       end)
 
-    # model_providers hang off the credential, so one join answers the count
-    # for every provider at once.
+    # One offer row per provider model, so a single grouped query answers the
+    # count for every provider at once.
     provider_model_counts =
-      from(mp in ModelProvider,
-        join: c in assoc(mp, :credential),
-        group_by: c.provider_id,
-        select: {c.provider_id, count(mp.id)}
+      from(pm in ProviderModel,
+        group_by: pm.provider_id,
+        select: {pm.provider_id, count(pm.id)}
       )
       |> Repo.all()
       |> Map.new()
 
-    # Circuit breaker state for every credential in one Registry sweep
-    # (instead of one lookup + GenServer call per credential). Unknown
-    # credentials simply don't appear — the template must default to :closed.
+    # Circuit breaker state for every API key in one Registry sweep
+    # (instead of one lookup + GenServer call per key). Unknown keys simply
+    # don't appear — the template must default to :closed.
     breaker_statuses =
       Tokengate.Routing.CircuitBreakerManager.status_all()
       |> then(fn all ->
-        for {_provider_id, stats} <- credential_stats,
+        for {_provider_id, stats} <- key_stats,
             id <- stats.ids,
             into: %{},
             do: {id, Map.get(all, id, :closed)}
@@ -175,7 +178,7 @@ defmodule TokengateWeb.ProvidersLive do
 
     socket
     |> assign(:all_providers, providers)
-    |> assign(:credential_stats, credential_stats)
+    |> assign(:key_stats, key_stats)
     |> assign(:provider_model_counts, provider_model_counts)
     |> assign(:breaker_statuses, breaker_statuses)
     |> assign_inflight()
@@ -219,12 +222,12 @@ defmodule TokengateWeb.ProvidersLive do
   defp filter_providers_by_status(providers, _other, _assigns), do: providers
 
   defp provider_has_alert?(provider, assigns) do
-    stats = credential_stats(provider.id, assigns.credential_stats)
+    stats = key_stats(provider.id, assigns.key_stats)
 
     health =
       provider_health(
         provider.id,
-        assigns.credential_stats,
+        assigns.key_stats,
         assigns.breaker_statuses,
         assigns.credential_inflight
       )
@@ -266,13 +269,13 @@ defmodule TokengateWeb.ProvidersLive do
   defp provider_sort_value(p, :status, _assigns), do: p.status || ""
 
   defp provider_sort_value(p, :keys, assigns),
-    do: credential_stats(p.id, assigns.credential_stats).keys
+    do: key_stats(p.id, assigns.key_stats).keys
 
   defp provider_sort_value(p, :models, assigns),
     do: model_count(p.id, assigns.provider_model_counts)
 
   # Catalog rows for the add-provider modal: the models.dev mirror decorated
-  # with the live state (already activated = has a credential). Rows the
+  # with the live state (already activated = has an API key). Rows the
   # gateway cannot serve (no base URL, templated URL, no OpenAI-compatible
   # dialect) never enter the picker — they could not be activated anyway.
   # Capabilities stay OUT of the picker and of the cards: they are code
@@ -280,7 +283,7 @@ defmodule TokengateWeb.ProvidersLive do
   defp load_catalog(socket) do
     activated_keys =
       from(p in Provider,
-        join: c in assoc(p, :credentials),
+        join: k in assoc(p, :api_keys),
         where: not is_nil(p.key),
         distinct: true,
         select: p.key
@@ -669,7 +672,7 @@ defmodule TokengateWeb.ProvidersLive do
 
       {:ok, %Provider{source: "builtin"}} ->
         # Builtins come from the compile-time catalog: deleting them would
-        # lose their credentials, and the boot sync would re-insert the row
+        # lose their API keys, and the boot sync would re-insert the row
         # anyway. Disable instead.
         {:noreply,
          put_flash(
@@ -1155,15 +1158,15 @@ defmodule TokengateWeb.ProvidersLive do
   ## Helpers ---------------------------------------------------------------
 
   @doc "Key counters of one provider (from the batched stats map)."
-  def credential_stats(provider_id, stats), do: Map.get(stats, provider_id, @no_credentials)
+  def key_stats(provider_id, stats), do: Map.get(stats, provider_id, @no_keys)
 
   @doc """
-  Health of one provider, aggregated over its keys: how many of its circuit
+  Health of one provider, aggregated over its API keys: how many of its circuit
   breakers are open (or half-open) and how many upstream requests are in flight
   right now. Both come from live in-memory state, not from a query.
   """
   def provider_health(provider_id, stats, breaker_statuses, inflight) do
-    ids = credential_stats(provider_id, stats).ids
+    ids = key_stats(provider_id, stats).ids
 
     %{
       open: Enum.count(ids, &(Map.get(breaker_statuses, &1, :closed) in [:open, :half_open])),
@@ -1723,7 +1726,7 @@ defmodule TokengateWeb.ProvidersLive do
               align="right"
               tooltip={gettext("Manage the API keys of this provider")}
             >
-              <% stats = credential_stats(provider.id, @credential_stats) %>
+              <% stats = key_stats(provider.id, @key_stats) %>
               <.link
                 navigate={~p"/catalog/providers/#{provider.id}/keys"}
                 class="link link-hover whitespace-nowrap inline-flex items-center gap-1"
@@ -1739,9 +1742,15 @@ defmodule TokengateWeb.ProvidersLive do
               </p>
             </:col>
             <:col :let={provider} label={gettext("Models")} field={:models} align="right">
-              <span class="badge badge-ghost badge-sm">
+              <.link
+                navigate={~p"/catalog/providers/#{provider.id}/models"}
+                class="link link-hover whitespace-nowrap inline-flex items-center gap-1"
+                id={"provider-models-#{provider.id}"}
+                title={gettext("Manage the models this provider offers")}
+              >
+                <.icon name="hero-cpu-chip" class="w-3 h-3" />
                 {model_count(provider.id, @provider_model_counts)}
-              </span>
+              </.link>
             </:col>
             <%!-- Provider-level limits: every key of this provider inherits
                  them; they are edited here, never per key. --%>
@@ -1768,7 +1777,7 @@ defmodule TokengateWeb.ProvidersLive do
               <% health =
                 provider_health(
                   provider.id,
-                  @credential_stats,
+                  @key_stats,
                   @breaker_statuses,
                   @credential_inflight
                 ) %>
@@ -1875,7 +1884,9 @@ defmodule TokengateWeb.ProvidersLive do
           confirm_button_id="confirm-delete-provider"
           cancel_button_id="cancel-delete-provider"
           warning_title={gettext("This action cannot be undone.")}
-          warning_intro={gettext("The provider and its credentials will be permanently deleted.")}
+          warning_intro={
+            gettext("The provider, its API keys and its models will be permanently deleted.")
+          }
         />
       </div>
     </Layouts.dashboard>

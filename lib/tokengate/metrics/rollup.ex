@@ -42,7 +42,10 @@ defmodule Tokengate.Metrics.Rollup do
   alias Tokengate.Logs.RequestLog
   alias Tokengate.Metrics.RequestMetricsHourly
   alias Tokengate.Providers.Model
+  alias Tokengate.Providers.ModelRoute
   alias Tokengate.Providers.Provider
+  alias Tokengate.Providers.ProviderApiKey
+  alias Tokengate.Providers.ProviderModel
   alias Tokengate.Repo
 
   # Etiqueta de los logs sin `provider_id` en el desglose horario por
@@ -835,18 +838,24 @@ defmodule Tokengate.Metrics.Rollup do
   Returns per-model-provider aggregate metrics for a specific model model,
   ranked by total provider cost (descending).
 
-  Groups by the concrete provider model deployment (`ModelProvider`), so two
-  credentials or two provider models under the same provider show up as
-  separate rows. Logs predating `model_provider_id` tracking group into a
-  single "unknown" row.
+  Groups by the route that served the request (`request_logs.model_provider_id`,
+  the `model_routes` id), so two offers or two keys under the same provider show
+  up as separate rows. The provider comes from the row's OWN `provider_id` — not
+  from a chain through the retired lane/key tables — so logs written while the
+  route lived in a pool still resolve their provider instead of showing "—".
+
+  The offer name and the key name fall back to what the row recorded
+  (`model_responded` / `credential_name`) when the route is gone: history stays
+  readable after a route or key is deleted.
 
   Each row is:
 
       %{
-        model_provider_id: binary | nil,
+        model_provider_id: binary | nil,    # model_routes id
+        provider_model_id: binary | nil,    # provider_models id (when known)
         provider_name: String.t(),
         provider_model: String.t() | nil,   # actual model name at the provider
-        credential_name: String.t() | nil,  # API key model
+        credential_name: String.t() | nil,  # API key name
         request_count: integer,
         cost_usd: Decimal,  # what the upstream charged for the request
         prompt_tokens: integer,
@@ -876,29 +885,35 @@ defmodule Tokengate.Metrics.Rollup do
       RequestLog
       |> where([rl], rl.model_id == ^model_id)
       |> maybe_member_ids(Keyword.get(opts, :member_ids))
-      |> join(:left, [rl], mp in Tokengate.Providers.ModelProvider,
-        on: rl.model_provider_id == mp.id
+      |> join(:left, [rl], p in Provider, on: rl.provider_id == p.id)
+      |> join(:left, [rl], ak in ProviderApiKey, on: ak.id == rl.credential_id)
+      # La ruta histórica (`model_provider_id`) conserva el id de la vieja
+      # `model_providers`, y la oferta de la fila nueva viene en
+      # `provider_model_id`. El COALESCE resuelve ambas generaciones.
+      |> join(:left, [rl], mr in ModelRoute, on: mr.id == rl.model_provider_id)
+      |> join(:left, [rl, _p, _ak, mr], pm in ProviderModel,
+        on: pm.id == fragment("COALESCE(?, ?)", rl.provider_model_id, mr.provider_model_id)
       )
-      |> join(:left, [rl, mp], c in Tokengate.Providers.Credential, on: mp.credential_id == c.id)
-      |> join(:left, [rl, mp, c], p in Tokengate.Providers.Provider, on: c.provider_id == p.id)
       |> maybe_from(from)
       |> maybe_to(to)
-      |> group_by([rl, mp, c, p], [
+      |> group_by([rl, p, ak, mr, pm], [
         rl.model_provider_id,
+        pm.id,
         p.id,
         p.name,
         p.logo_url,
-        mp.provider_model,
-        c.name
+        fragment("COALESCE(?, ?)", pm.upstream_model, rl.model_responded),
+        fragment("COALESCE(?, ?)", ak.name, rl.credential_name)
       ])
       |> order_by([rl], desc: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd))
-      |> select([rl, mp, c, p], %{
+      |> select([rl, p, ak, mr, pm], %{
         model_provider_id: rl.model_provider_id,
+        provider_model_id: pm.id,
         provider_id: p.id,
         provider_name: p.name,
         provider_logo_url: p.logo_url,
-        provider_model: mp.provider_model,
-        credential_name: c.name,
+        provider_model: fragment("COALESCE(?, ?)", pm.upstream_model, rl.model_responded),
+        credential_name: fragment("COALESCE(?, ?)", ak.name, rl.credential_name),
         request_count: count(rl.id),
         error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
         cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
@@ -915,6 +930,7 @@ defmodule Tokengate.Metrics.Rollup do
     |> Enum.map(fn row ->
       %{
         model_provider_id: row.model_provider_id,
+        provider_model_id: row.provider_model_id,
         provider_id: row.provider_id,
         provider_name: row.provider_name || "—",
         provider_logo_url: row.provider_logo_url,
@@ -1590,7 +1606,7 @@ defmodule Tokengate.Metrics.Rollup do
   # -----------------------------------------------------------------------
 
   @doc """
-  Requests agrupados por model model, con desglose por proveedor (ModelProvider).
+  Requests agrupados por model model, con desglose por proveedor (`providers`).
 
   Devuelve una lista de models, cada uno con su total de requests y la lista
   de proveedores que lo sirvieron (con requests y costo).
@@ -1610,10 +1626,17 @@ defmodule Tokengate.Metrics.Rollup do
   end
 
   @doc """
-  Filas planas modelo × proveedor (una por ruta usada) sobre `request_logs`:
-  `%{model_id, model_name, provider_id, provider_stats_id, provider_name,
-  provider_logo_url, request_count, cost_usd}`. Pública porque el híbrido
-  (`StatsQueries`) la reusa acotada a la cola fresca.
+  Filas planas modelo × proveedor (una por proveedor usado) sobre
+  `request_logs`: `%{model_id, model_name, provider_id, provider_stats_id,
+  provider_name, provider_logo_url, request_count, cost_usd}`.
+
+  El proveedor sale de la columna `provider_id` de la propia fila: la ruta
+  (`model_routes`) puede haberse borrado y el log sigue sabiendo quién lo
+  sirvió. `provider_id` y `provider_stats_id` son el mismo id del PROVEEDOR —
+  la misma forma que produce `StatsQueries.rollup_model_provider_rows/1`, para
+  que el híbrido (rollup + cola cruda) no parta un proveedor en dos filas.
+
+  Pública porque el híbrido (`StatsQueries`) la reusa acotada a la cola fresca.
   """
   def model_provider_flat_rows(opts) do
     from = Keyword.get(opts, :from)
@@ -1624,23 +1647,17 @@ defmodule Tokengate.Metrics.Rollup do
     |> maybe_to(to)
     |> maybe_member_ids(Keyword.get(opts, :member_ids))
     |> join(:left, [rl], ma in Model, on: rl.model_id == ma.id)
-    |> join(:left, [rl, ma], mp in Tokengate.Providers.ModelProvider,
-      on: rl.model_provider_id == mp.id
-    )
-    |> join(:left, [rl, ma, mp], c in Tokengate.Providers.Credential,
-      on: mp.credential_id == c.id
-    )
-    |> join(:left, [rl, ma, mp, c], p in Tokengate.Providers.Provider, on: c.provider_id == p.id)
+    |> join(:left, [rl], p in Provider, on: rl.provider_id == p.id)
     |> group_by(
-      [rl, ma, mp, c, p],
-      [ma.id, ma.name, mp.id, p.id, p.name, p.logo_url]
+      [rl, ma, p],
+      [ma.id, ma.name, p.id, p.name, p.logo_url]
     )
     |> select(
-      [rl, ma, mp, c, p],
+      [rl, ma, p],
       %{
         model_id: ma.id,
         model_name: ma.name,
-        provider_id: mp.id,
+        provider_id: p.id,
         # Id del PROVEEDOR (no del model_provider): es el que abre su
         # detalle en /stats/providers/:id desde el Resumen.
         provider_stats_id: p.id,
@@ -3001,14 +3018,10 @@ defmodule Tokengate.Metrics.Rollup do
       RequestLog
       |> where([rl], rl.model_id == ^model_id)
       |> maybe_member_ids(Keyword.get(opts, :member_ids))
-      |> join(:left, [rl], mp in Tokengate.Providers.ModelProvider,
-        on: rl.model_provider_id == mp.id
-      )
-      |> join(:left, [rl, mp], c in Tokengate.Providers.Credential, on: mp.credential_id == c.id)
-      |> join(:left, [rl, mp, c], p in Tokengate.Providers.Provider, on: c.provider_id == p.id)
+      |> join(:left, [rl], p in Provider, on: rl.provider_id == p.id)
       |> maybe_from(from)
       |> maybe_to(to)
-      |> select([rl, mp, c, p], %{
+      |> select([rl, p], %{
         bucket:
           fragment(
             "date_trunc('day', ? AT TIME ZONE ?) AT TIME ZONE ?",
@@ -4507,8 +4520,14 @@ defmodule Tokengate.Metrics.Rollup do
 
   # One comparable key for both granularities (`Date` for :day, `DateTime` for
   # :hour) so a series is ordered by instant regardless of the shape.
-  defp finops_sort_key(%Date{} = date), do: DateTime.new!(date, ~T[00:00:00], "Etc/UTC")
-  defp finops_sort_key(%DateTime{} = dt), do: dt
+  # Must be an integer (unix microseconds) — comparing `%DateTime{}` structs
+  # directly uses Erlang term order (`:day` before `:month`/`:year`), which
+  # inverts order across month boundaries (e.g. Nov 30 vs Dec 1).
+  defp finops_sort_key(%Date{} = date) do
+    date |> DateTime.new!(~T[00:00:00], "Etc/UTC") |> DateTime.to_unix(:microsecond)
+  end
+
+  defp finops_sort_key(%DateTime{} = dt), do: DateTime.to_unix(dt, :microsecond)
 
   defp finops_granularity(opts) do
     case Keyword.get(opts, :granularity, :day) do

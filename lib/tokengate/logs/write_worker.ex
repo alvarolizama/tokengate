@@ -202,6 +202,7 @@ defmodule Tokengate.Logs.WriteWorker do
       subject_type: args["subject_type"] || "user",
       provider_id: args["provider_id"],
       model_provider_id: args["model_provider_id"],
+      provider_model_id: args["provider_model_id"],
       model_id: args["model_id"],
       model_requested: args["model_requested"],
       model_responded: args["model_responded"],

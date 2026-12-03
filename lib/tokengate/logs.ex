@@ -194,6 +194,9 @@ defmodule Tokengate.Logs do
     * `:group_member_ids` — list of allowed group_member ids (OR)
     * `:group_id` — exact match, joined through `group_members`
     * `:provider_id` — exact match
+    * `:model_provider_id` — exact match on the serving route (`model_routes` id)
+    * `:provider_model_id` — exact match on the upstream offer (`provider_models` id)
+    * `:credential_id` — exact match on the provider API key
     * `:model_id` — exact match
     * `:agent_type` — exact match
     * `:status_code` — exact match
@@ -424,6 +427,7 @@ defmodule Tokengate.Logs do
     |> maybe_where(:credential_id, filters)
     |> maybe_exclude_router_decision(filters)
     |> maybe_where(:model_provider_id, filters)
+    |> maybe_where(:provider_model_id, filters)
     |> maybe_where(:model_id, filters)
     |> maybe_where(:agent_type, filters)
     |> maybe_where(:status_code, filters)
@@ -943,6 +947,11 @@ defmodule Tokengate.Logs do
 
   @doc """
   Computes a cost summary over request logs matching the given filters.
+
+  Filters are the ones `list_logs/1` documents (the same `apply_log_filters/2`),
+  so a spend can be addressed by subject, provider (`:provider_id`), route
+  (`:model_provider_id`), upstream offer (`:provider_model_id`), API key
+  (`:credential_id`) or model (`:model_id`).
 
   Returns a map with:
     * `:total_cost_usd`

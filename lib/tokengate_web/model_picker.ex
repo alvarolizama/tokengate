@@ -1,13 +1,13 @@
 defmodule TokengateWeb.ModelPicker do
   @moduledoc """
   Piezas compartidas por las dos pantallas del catálogo de modelos: el listado
-  (`TokengateWeb.ModelsLive`) y la página de un modelo
+  (`TokengateWeb.ModelsLive`) y la página de rutas de un modelo
   (`TokengateWeb.ModelProvidersLive`).
 
-  Las dos necesitan las MISMAS primitivas — el descubrimiento de modelos que
-  publica un proveedor, el id seguro para el DOM, la máscara de una API key y
-  la normalización de la búsqueda — y ninguna es dueña de una pantalla. Viven
-  aquí para que el alta (wizard) y el alta de un lane suelto no diverjan.
+  Las dos necesitan las MISMAS primitivas — el id seguro para el DOM, la
+  máscara de una API key, la normalización de la búsqueda y los targets del
+  scope exclusivo — y ninguna es dueña de una pantalla. Viven aquí para que el
+  catálogo y el ruteo no diverjan.
 
   `ModelsLive` reexporta las públicas con `defdelegate`: los tests las citan
   como contrato (`ModelsLive.dom_key/1`, `ModelsLive.list_provider_models/3`).
@@ -59,9 +59,9 @@ defmodule TokengateWeb.ModelPicker do
   @cache_write_provider_keys ~w(openai openrouter)
 
   @doc """
-  True cuando el upstream del lane reporta tokens ESCRITOS en la caché de
-  prompt (OpenAI-compatible: `openai`, `openrouter`). Es lo que decide si el
-  form muestra la cuarta tarifa, `cache_write_cost_per_million`.
+  True cuando el upstream reporta tokens ESCRITOS en la caché de prompt
+  (OpenAI-compatible: `openai`, `openrouter`). Es lo que decide si el form
+  muestra la cuarta tarifa, `cache_write_cost_per_million`.
   """
   def cache_write_priced?(nil), do: false
 
@@ -71,7 +71,7 @@ defmodule TokengateWeb.ModelPicker do
   def cache_write_priced?(_provider_key), do: false
 
   @doc """
-  Los modelos que ESTE proveedor publica para ESTE tipo — la fuente del paso 3:
+  Los ids que ESTE proveedor publica para ESTE tipo:
 
     * si publica un catálogo POR SERVICIO (`?output_modalities=…`, hoy sólo
       OpenRouter), se lista ese endpoint, que es la fuente autoritativa;
@@ -79,33 +79,23 @@ defmodule TokengateWeb.ModelPicker do
       embeddings, `/models` para el resto — y se filtra por la familia del id
       (`ServiceModels.type_of/2`), que es lo que hace que la lista sea del TIPO
       elegido y no de todo lo que sirve el proveedor;
-    * un proveedor que no publica NADA de ese tipo devuelve lista vacía y el paso
-      se queda con la semilla curada (`wizard_seed_models/2`).
+    * un proveedor que no publica NADA de ese tipo devuelve lista vacía.
 
-  Público porque es el contrato que el alta ofrece y lo que los tests ejercitan
-  contra un upstream de mentira: `wizard_pick_model` no depende de su forma.
+  El segundo argumento es una API key del proveedor (`ProviderApiKey`): es lo
+  que autoriza la llamada al upstream.
   """
-  @spec list_provider_models(map(), map(), String.t()) ::
+  @spec list_provider_models(map(), map() | nil, String.t()) ::
           {:ok, [String.t()]} | {:error, term()}
-  #
-  #   * si publica un catálogo POR SERVICIO (`?output_modalities=…`, hoy sólo
-  #     OpenRouter), se lista ese endpoint, que es la fuente autoritativa;
-  #   * si no, se lista su catálogo GENERAL — `/embeddings/models` para
-  #     embeddings, `/models` para el resto — y se filtra por la familia del id
-  #     (`ServiceModels.type_of/2`), que es lo que hace que la lista sea del
-  #     TIPO elegido y no de todo lo que sirve el proveedor;
-  #   * un proveedor que no publica NADA de ese tipo devuelve lista vacía y el
-  #     paso se queda con la semilla curada (`wizard_seed_models/2`).
-  def list_provider_models(provider, credential, type) do
+  def list_provider_models(provider, api_key, type) do
     adapter = ProviderAdapter.dispatch(provider)
 
     case ServiceModels.discovery(provider.key, type) do
       nil ->
         listing =
           if type == "embedding" do
-            adapter.list_embedding_models(provider, credential)
+            adapter.list_embedding_models(provider, api_key)
           else
-            Tokengate.Proxy.OpenAIAdapter.list_models(provider, credential)
+            Tokengate.Proxy.OpenAIAdapter.list_models(provider, api_key)
           end
 
         case listing do
@@ -117,7 +107,7 @@ defmodule TokengateWeb.ModelPicker do
         end
 
       endpoint ->
-        adapter.list_service_models(provider, credential, endpoint)
+        adapter.list_service_models(provider, api_key, endpoint)
     end
   end
 
@@ -191,36 +181,27 @@ defmodule TokengateWeb.ModelPicker do
     |> binary_part(0, 8)
   end
 
-  def assign_form_data(socket) do
-    credentials =
-      from(c in Tokengate.Providers.Credential,
-        where: c.status == "active",
-        preload: [:provider]
-      )
-      |> Repo.all()
-      |> Enum.sort_by(fn credential ->
-        {String.downcase(credential.provider.name), String.downcase(credential.name || "")}
-      end)
-
-    socket
-    |> assign(:credentials_for_select, credentials)
-  end
-
+  @doc """
+  Targets del scope exclusivo de una ruta: grupos, miembros (con su usuario) y
+  servicios, con índices por id para resolver el rótulo de una fila.
+  """
   def assign_scope_data(socket) do
     groups = Accounts.list_groups()
 
     members =
-      from(tm in Tokengate.Accounts.GroupMember,
-        preload: [:user],
-        order_by: [asc: tm.id]
+      Repo.all(
+        from(tm in Tokengate.Accounts.GroupMember, preload: [:user], order_by: [asc: tm.id])
       )
-      |> Repo.all()
+
+    services = Accounts.list_services()
 
     socket
     |> assign(:groups_for_select, groups)
     |> assign(:members_for_select, members)
+    |> assign(:services_for_select, services)
     |> assign(:groups_by_id, Map.new(groups, &{&1.id, &1}))
     |> assign(:members_by_id, Map.new(members, &{&1.id, &1}))
+    |> assign(:services_by_id, Map.new(services, &{&1.id, &1}))
   end
 
   # El path del endpoint /v1 que sirve cada tipo de modelo — el mismo contrato
@@ -286,37 +267,6 @@ defmodule TokengateWeb.ModelPicker do
 
     String.slice(key, len - 4, 4)
     |> then(&"••••••#{&1}")
-  end
-
-  @doc """
-  La credencial que se preselecciona cuando el proveedor publica UNA sola key:
-  con una sola no hay nada que elegir.
-  """
-  def default_credential_id([single]), do: single.id
-  def default_credential_id(_), do: nil
-
-  @doc "Acota el select de credenciales a las del proveedor elegido (o todas si no hay)."
-  def assign_credential_choices(socket) do
-    choices =
-      case socket.assigns[:provider_form_provider_key] do
-        nil -> socket.assigns[:credentials_for_select] || []
-        _ -> socket.assigns[:provider_credentials] || []
-      end
-
-    assign(socket, :credential_choices, choices)
-  end
-
-  def credential_options(credentials) do
-    Enum.map(credentials, fn c ->
-      label =
-        if c.name do
-          "#{c.provider.name} · #{c.name} · #{mask_key(c.api_key_encrypted)}"
-        else
-          "#{c.provider.name} · #{mask_key(c.api_key_encrypted)}"
-        end
-
-      {label, c.id}
-    end)
   end
 
   @doc "Formatea un decimal para la UI (— cuando no hay valor)."

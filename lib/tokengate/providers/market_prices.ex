@@ -207,7 +207,7 @@ defmodule Tokengate.Providers.MarketPrices do
       models =
         from(m in Model,
           where: is_nil(m.market_price_source) or m.market_price_source != "manual",
-          preload: [model_providers: [credential: :provider, pool: :provider]]
+          preload: [routes: [provider_model: :provider]]
         )
         |> Repo.all()
 
@@ -248,24 +248,59 @@ defmodule Tokengate.Providers.MarketPrices do
 
   def sync_configured_models(_, _), do: %{updated: 0}
 
-  defp model_lanes_for_lookup(%Model{model_providers: lanes}) when is_list(lanes) do
-    Enum.flat_map(lanes, fn lane ->
-      provider_key =
-        cond do
-          lane.credential && lane.credential.provider -> lane.credential.provider.key
-          lane.pool && lane.pool.provider -> lane.pool.provider.key
-          true -> nil
-        end
+  @doc """
+  `{provider_key, upstream_model}` pairs of a model, for the market lookup.
 
-      if is_binary(provider_key) and is_binary(lane.provider_model) do
-        [{provider_key, lane.provider_model}]
-      else
-        []
+  Reads the routing graph (`routes -> provider_model -> provider`). A model
+  that still carries legacy `model_providers` preloaded is accepted too, so
+  callers mid-migration do not lose the lanes.
+  """
+  @spec model_lanes_for_lookup(%Model{} | map()) :: [{String.t(), String.t()}]
+  def model_lanes_for_lookup(%Model{routes: routes} = model) when is_list(routes) do
+    case routes_lanes(routes) do
+      [] -> legacy_lanes(model)
+      lanes -> lanes
+    end
+  end
+
+  def model_lanes_for_lookup(model) when is_map(model), do: legacy_lanes(model)
+  def model_lanes_for_lookup(_), do: []
+
+  defp routes_lanes(routes) do
+    Enum.flat_map(routes, fn route ->
+      case route.provider_model do
+        %{provider: %{key: provider_key}, upstream_model: upstream_model}
+        when is_binary(provider_key) and is_binary(upstream_model) ->
+          [{provider_key, upstream_model}]
+
+        _ ->
+          []
       end
     end)
   end
 
-  defp model_lanes_for_lookup(_), do: []
+  defp legacy_lanes(model) do
+    case Map.get(model, :model_providers) do
+      lanes when is_list(lanes) ->
+        Enum.flat_map(lanes, fn lane ->
+          provider_key =
+            cond do
+              lane.credential && lane.credential.provider -> lane.credential.provider.key
+              lane.pool && lane.pool.provider -> lane.pool.provider.key
+              true -> nil
+            end
+
+          if is_binary(provider_key) and is_binary(lane.provider_model) do
+            [{provider_key, lane.provider_model}]
+          else
+            []
+          end
+        end)
+
+      _ ->
+        []
+    end
+  end
 
   defp changed_market_prices?(model, attrs) do
     not decimal_eq?(model.market_input_price_per_1m, attrs.market_input_price_per_1m) or

@@ -204,6 +204,7 @@ defmodule TokengateWeb.Router do
       # Catálogo — qué se sirve y a qué costo.
       live "/catalog/providers", ProvidersLive
       live "/catalog/providers/:id/keys", ProviderKeysLive
+      live "/catalog/providers/:id/models", ProviderModelsLive
       live "/catalog/router", RouterLive
       live "/catalog/models", ModelsLive
       live "/catalog/models/:id", ModelProvidersLive

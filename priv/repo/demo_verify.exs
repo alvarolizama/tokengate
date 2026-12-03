@@ -137,7 +137,13 @@ ok.("monitoring · filtro de errores", "#{length(errors_only)} filas")
 top_models_1m = Logs.top_models_last_minutes(1, 3)
 ok.("monitoring · top modelos (1 min)", "#{length(top_models_1m)}")
 
-export = Logs.list_logs_for_export(%{from: bounds_30d.from, limit: 5_000})
+{:ok, export} =
+  Tokengate.Repo.transaction(fn ->
+    Logs.stream_logs_for_export(%{from: bounds_30d.from})
+    |> Tokengate.Repo.stream()
+    |> Enum.take(5_000)
+  end)
+
 ok.("monitoring · export CSV 30d", "#{length(export)} filas")
 
 realtime = Logs.realtime_summary(%{}, 300)
@@ -163,7 +169,7 @@ ok.(
   "#{member_stats.request_count} req · #{length(member_stats.top_models)} top modelos"
 )
 
-service_stats = Logs.service_stats(Enum.at(services, 0).id)
+service_stats = Logs.service_stats(Enum.at(services, 0).id, from: bounds_30d.from)
 ok.("service stats · service_stats", "#{service_stats.request_count} req")
 
 # --- /budget (perfiles de límites + top-ups) ------------------------------------
@@ -216,7 +222,7 @@ providers = Providers.list_providers()
 custom = Enum.filter(providers, &(&1.key == nil))
 ok.("catálogo · proveedores custom", Enum.map_join(custom, ", ", & &1.name))
 
-error_creds = Providers.count_error_credentials()
+error_creds = Providers.count_error_api_keys()
 ok.("catálogo · credenciales en error", error_creds)
 
 models = Providers.list_models()
@@ -227,7 +233,8 @@ ok.(
 )
 
 exclusives =
-  Providers.list_model_providers()
+  models
+  |> Enum.flat_map(&Providers.list_all_routes(&1.id))
   |> Enum.filter(
     &(&1.exclusive_to_group_id || &1.exclusive_to_group_member_id || &1.exclusive_to_service_id)
   )

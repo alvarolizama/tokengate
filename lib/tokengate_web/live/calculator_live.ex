@@ -1,28 +1,29 @@
 defmodule TokengateWeb.CalculatorLive do
   @moduledoc """
   Cost calculator: contrasts the REAL spend reported by the upstream with an
-  ESTIMATE computed from the selected lane's prices (or from hand-typed ones).
+  ESTIMATE computed from the selected route's prices (or from hand-typed ones).
 
-  A model opens up into lanes (`Providers.list_model_providers/1`): picking a
-  lane prefills its four prices and narrows the real spend to that lane; when
-  the lane lives in a pool, the operator can narrow down to ONE of its keys.
-  With no lane selected the real spend is the sum of every provider of the
-  model.
+  A model opens up into routes (`Providers.list_routes/1`): each option is one
+  offer — `provider.name · provider_models.upstream_model` — and picking one
+  prefills its four prices and narrows the real spend to that route. The route
+  may mount several API keys (`provider_model_api_keys`, or the provider's
+  default key), so the operator can narrow down to ONE of its keys. With no
+  route selected the real spend is the sum of every provider of the model.
 
   The real number uses the same source as StatsLive (`Logs.cost_summary/1`,
   with `model_id`/`model_provider_id`/`credential_id`), and the hourly series
   comes from `Rollup.hourly_series_for_model/2` with the SAME filters, so the
   numbers match the stats page for the same period and timezone.
 
-  A lane that does not bill tokens (`Pricing.token_unit?/1` false: per request,
-  per image, per minute…) has no estimable cost: the form warns and the
+  A route whose offer does not bill tokens (`Pricing.token_unit?/1` false: per
+  request, per image, per minute…) has no estimable cost: the form warns and the
   estimate card/line/column are not rendered. The real number still renders.
 
   The estimate always applies the four typed rates. `CostCalculator` has a
-  fallback that prices the whole prompt at the input rate when a lane declares
-  no cache price; this page does not replicate it, so a lane without a cache
-  price prefills an EMPTY field and the form says which rates carry no price
-  (an empty field is not "free": it is flagged and counted as $0).
+  fallback that prices the whole prompt at the input rate when an offer
+  declares no cache price; this page does not replicate it, so an offer without
+  a cache price prefills an EMPTY field and the form says which rates carry no
+  price (an empty field is not "free": it is flagged and counted as $0).
 
   Money is rendered with `TokengateWeb.StatsHelpers.money/1` — the same source
   as the rest of the repo — so a sub-cent spend stays visible instead of
@@ -38,6 +39,7 @@ defmodule TokengateWeb.CalculatorLive do
   alias Tokengate.Periods
   alias Tokengate.Providers
   alias Tokengate.Providers.{Model, Pricing}
+  alias Tokengate.Repo
   alias TokengateWeb.StatsHelpers
 
   import TokengateWeb.KpiHelpers, only: [kpi_card: 1, format_compact: 1]
@@ -129,7 +131,7 @@ defmodule TokengateWeb.CalculatorLive do
       cond do
         not model_changed -> socket.assigns.lanes
         model_id == "" -> []
-        true -> Providers.list_model_providers(model_id)
+        true -> load_lanes(model_id)
       end
 
     # Changing the model repaints the lane select: the previous model's lane
@@ -152,8 +154,8 @@ defmodule TokengateWeb.CalculatorLive do
         keep_typed_prices(socket, params)
       end
 
-    # The key can only be a member of the selected lane's pool; any other id
-    # (or a lane without a pool) is dropped.
+    # The key can only be one of the selected route's effective keys; any other
+    # id (or a route without keys) is dropped.
     credential_id =
       if model_changed or lane_changed, do: "", else: params["credential_id"] || ""
 
@@ -213,6 +215,40 @@ defmodule TokengateWeb.CalculatorLive do
 
   # ── Lane selection ────────────────────────────────────────────────────────
 
+  # Cada opción del selector es una RUTA (`model_routes`) con su oferta
+  # (`provider_models`): el par proveedor · modelo upstream que de verdad sirve
+  # el alias. La ruta aporta prioridad; la oferta aporta precios, unidad y las
+  # keys efectivas (default del proveedor o el pool ordenado).
+  #
+  # `Providers.list_routes/1` preloadea sólo `provider_model.provider`; el
+  # formulario necesita además la oferta completa con sus keys, así que se
+  # completa el preload aquí (una query por asociación, no por ruta).
+  defp load_lanes(model_id) do
+    model_id
+    |> Providers.list_routes()
+    |> Repo.preload(provider_model: [api_key_links: :api_key, provider: :default_api_key])
+    |> Enum.map(&lane_from_route/1)
+  end
+
+  defp lane_from_route(route) do
+    offer = route.provider_model
+
+    %{
+      id: route.id,
+      provider_model_id: offer.id,
+      provider_model: offer.upstream_model,
+      priority: route.priority,
+      provider: offer.provider,
+      pricing_unit: offer.pricing_unit,
+      input_cost_per_million: offer.input_cost_per_million,
+      output_cost_per_million: offer.output_cost_per_million,
+      cache_cost_per_million: offer.cache_cost_per_million,
+      cache_write_cost_per_million: offer.cache_write_cost_per_million,
+      unit_cost: offer.unit_cost,
+      api_keys: Providers.effective_api_keys(offer)
+    }
+  end
+
   # No lane: the typed prices belonged to a lane that is gone, so the form
   # returns to the defaults along with the unit (a previous per_request lane
   # cannot leave the whole model without an estimate).
@@ -271,13 +307,13 @@ defmodule TokengateWeb.CalculatorLive do
     }
   end
 
-  # The key is only valid when it belongs to the selected lane's pool.
+  # The key is only valid when it is one of the selected lane's effective keys
+  # (the provider's default key or a key mounted on the offer's ordered pool).
   defp pool_credential_id(_lanes, _lane_id, ""), do: nil
 
   defp pool_credential_id(lanes, lane_id, credential_id) do
-    with %{pool: %{members: members}} when is_list(members) <-
-           Enum.find(lanes, &(&1.id == lane_id)),
-         true <- Enum.any?(members, &(&1.credential_id == credential_id)) do
+    with %{api_keys: keys} when is_list(keys) <- Enum.find(lanes, &(&1.id == lane_id)),
+         true <- Enum.any?(keys, &(&1.id == credential_id)) do
       credential_id
     else
       _ -> nil
@@ -545,47 +581,40 @@ defmodule TokengateWeb.CalculatorLive do
   defdelegate period_label(period), to: TokengateWeb.StatsHelpers
 
   @doc """
-  Lane label: `provider — provider_model (P<priority>)`, and when the lane
-  lives in a pool, `· Pool <name> (<n> keys)`.
+  Lane label: `provider — upstream model (P<priority>)`, plus `· <n> keys` when
+  the offer mounts an ordered key pool (more than one effective key).
   """
   def lane_label(lane) do
-    provider = lane_provider(lane)
-    provider_name = if provider, do: provider.name, else: "—"
+    provider_name = lane_provider_name(lane)
 
     base = "#{provider_name} — #{lane.provider_model} (P#{lane.priority || 0})"
 
-    case lane.pool do
-      %{name: name, members: members} when is_list(members) ->
-        base <> " · Pool #{name} (#{length(members)} keys)"
+    case lane.api_keys do
+      keys when is_list(keys) and length(keys) > 1 ->
+        base <> " · #{length(keys)} keys"
 
       _ ->
         base
     end
   end
 
-  defp lane_provider(%{credential: %{provider: %{} = provider}}), do: provider
-
-  defp lane_provider(%{pool: %{members: [%{credential: %{provider: %{} = provider}} | _]}}),
-    do: provider
-
-  defp lane_provider(_lane), do: nil
+  defp lane_provider_name(%{provider: %{name: name}}) when is_binary(name), do: name
+  defp lane_provider_name(_lane), do: "—"
 
   @doc """
-  The selected lane, only when it lives in a pool (nil otherwise). A pool
-  ALWAYS has at least one member, so the pool's presence is what decides
-  whether the form offers narrowing down to a key.
+  The selected lane, only when it has effective keys to choose from (nil
+  otherwise). A route with no key can never serve traffic, so the absence of
+  keys is what decides whether the form offers narrowing down to a key.
   """
   def selected_pool_lane(lanes, lane_id) do
     case Enum.find(lanes, &(&1.id == lane_id)) do
-      %{pool_id: pool_id} = lane when is_binary(pool_id) -> lane
+      %{api_keys: [_ | _]} = lane -> lane
       _ -> nil
     end
   end
 
-  @doc "Pool keys of a lane, in the order the pool keeps them."
-  def pool_credentials(%{pool: %{members: members}}) when is_list(members) do
-    Enum.map(members, & &1.credential)
-  end
+  @doc "Effective keys of a lane, in the order the offer mounts them."
+  def pool_credentials(%{api_keys: keys}) when is_list(keys), do: keys
 
   def pool_credentials(_lane), do: []
 

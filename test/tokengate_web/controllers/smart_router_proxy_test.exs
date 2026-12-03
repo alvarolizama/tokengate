@@ -196,6 +196,31 @@ defmodule TokengateWeb.SmartRouterProxyTest do
 
   defp unique, do: System.unique_integer([:positive])
 
+  # Mounts `model` on `api_key`'s provider through a ROUTE (one offer, one key)
+  # and returns it. `attrs` may carry `:upstream_model`, pricing and an
+  # exclusive scope id.
+  defp mount_lane(model, api_key, attrs) do
+    {:ok, provider_model} =
+      Providers.create_provider_model(
+        %{
+          provider_id: api_key.provider_id,
+          upstream_model: Map.get(attrs, :upstream_model, "upstream-#{unique()}"),
+          model_type: model.model_type,
+          use_default_api_key: false,
+          input_cost_per_million: Map.get(attrs, :input_cost_per_million),
+          output_cost_per_million: Map.get(attrs, :output_cost_per_million)
+        },
+        [api_key.id]
+      )
+
+    Providers.create_route(%{
+      model_id: model.id,
+      provider_model_id: provider_model.id,
+      priority: Map.get(attrs, :priority, 1),
+      exclusive_to_group_id: Map.get(attrs, :exclusive_to_group_id)
+    })
+  end
+
   defp upstream_url(path) do
     "http://localhost:#{:persistent_term.get({__MODULE__, :port})}#{path}"
   end
@@ -207,7 +232,7 @@ defmodule TokengateWeb.SmartRouterProxyTest do
       )
 
     {:ok, credential} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: provider.id,
         api_key_encrypted: "sk-#{name}"
       })
@@ -220,11 +245,8 @@ defmodule TokengateWeb.SmartRouterProxyTest do
       })
 
     {:ok, model_provider} =
-      Providers.create_model_provider(%{
-        model_id: model.id,
-        credential_id: credential.id,
-        provider_model: "upstream-#{name}",
-        priority: 1,
+      mount_lane(model, credential, %{
+        upstream_model: "upstream-#{name}",
         input_cost_per_million: Decimal.new(prices.input),
         output_cost_per_million: Decimal.new(prices.output)
       })
@@ -348,6 +370,18 @@ defmodule TokengateWeb.SmartRouterProxyTest do
     Repo.all(
       from l in RequestLog, where: l.group_member_id == ^member.id, order_by: l.inserted_at
     )
+  end
+
+  # The row of the attempt that actually SERVED the request.
+  #
+  # A failed attempt of a router hop is booked with `client_status: 200` too
+  # (the client did get a 200 — from another destination), so `status_code`
+  # alone is ambiguous when both rows land in the same second. `error_reason`
+  # is what tells them apart: only a served attempt has none.
+  defp served_row(logs) do
+    Enum.find(logs, fn log ->
+      log.status_code == 200 and log.request_type == "chat" and is_nil(log.error_reason)
+    end)
   end
 
   ## GET /v1/models ############################################################
@@ -571,7 +605,7 @@ defmodule TokengateWeb.SmartRouterProxyTest do
 
     drain_logs()
     logs = logs_for(member)
-    served = Enum.find(logs, &(&1.status_code == 200))
+    served = served_row(logs)
 
     assert served.model_id == fallback.model.id
     assert served.model_resolved == fallback.model.name
@@ -628,7 +662,7 @@ defmodule TokengateWeb.SmartRouterProxyTest do
 
     drain_logs()
     logs = logs_for(member)
-    served = Enum.find(logs, &(&1.status_code == 200 and &1.request_type == "chat"))
+    served = served_row(logs)
     decision_row = Enum.find(logs, &(&1.request_type == "router_decision"))
 
     assert served.model_resolved == alive.model.name
@@ -693,11 +727,8 @@ defmodule TokengateWeb.SmartRouterProxyTest do
     # A cheap lane exclusive to a DIFFERENT group: it must never be selected,
     # not even though the router bypasses the model ACL.
     {:ok, _exclusive} =
-      Providers.create_model_provider(%{
-        model_id: global.model.id,
-        credential_id: foreign.credential.id,
-        provider_model: "upstream-exclusive",
-        priority: 1,
+      mount_lane(global.model, foreign.credential, %{
+        upstream_model: "upstream-exclusive",
         exclusive_to_group_id: other.group_id,
         input_cost_per_million: Decimal.new("0.01"),
         output_cost_per_million: Decimal.new("0.01")
@@ -717,18 +748,15 @@ defmodule TokengateWeb.SmartRouterProxyTest do
     # The router door itself: the ACL bypass stops at the model, never at the
     # credential. Routing the SAME model picks this subject's lane...
     assert {:ok, route} = Router.route_by_model_id(global.model.id, member)
-    assert route.credential.id == global.credential.id
+    assert route.api_key.id == global.credential.id
 
     # ...and a model whose only lane belongs to another group is unroutable
     # for this subject instead of leaking that lane.
     {:ok, locked} = Providers.create_model(%{name: "locked-#{unique()}", context_window: 128_000})
 
     {:ok, _exclusive} =
-      Providers.create_model_provider(%{
-        model_id: locked.id,
-        credential_id: foreign.credential.id,
-        provider_model: "upstream-locked",
-        priority: 1,
+      mount_lane(locked, foreign.credential, %{
+        upstream_model: "upstream-locked",
         exclusive_to_group_id: other.group_id
       })
 

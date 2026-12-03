@@ -5,19 +5,28 @@ defmodule TokengateWeb.ProviderKeysLive do
   The index (`ProvidersLive`) lists providers and owns everything provider-wide:
   identity, status, limits and per-service paths. This page owns the key
   lifecycle: create, rotate the secret, enable/disable, reactivate after an
-  upstream 401/402/403, reset the circuit breaker, delete.
+  upstream 401/402/403, reset the circuit breaker, mark one as the provider's
+  default and delete.
 
-  A credential is deliberately thin — an alias plus a secret. The operational
-  limits (RPM, concurrency, per-user concurrency, receive timeout) belong to the
-  provider and every one of its keys inherits them, so they show here read-only.
+  A key is deliberately thin — an alias plus a secret. The operational limits
+  (RPM, concurrency, per-user concurrency, receive timeout) belong to the
+  provider and every one of its keys inherits them, so they show here read-only;
+  each model offered by the provider can override them on its own page
+  (`/catalog/providers/:id/models`).
+
+  ## Default key vs the ordered pool
+
+  `providers.default_api_key_id` is the key a model inherits when its
+  `use_default_api_key` is true. A model can instead mount an ORDERED pool of
+  keys (`provider_model_api_keys`), which is why every row here lists the
+  models it serves: deleting a key leaves those models without a lane, and the
+  context disables them — the flash says how many.
   """
 
   use TokengateWeb, :live_view
 
-  import Ecto.Query, only: [from: 2]
   alias Tokengate.Providers
-  alias Tokengate.Providers.{Credential, ModelProvider}
-  alias Tokengate.Repo
+  alias Tokengate.Providers.ProviderApiKey
 
   @impl true
   def mount(%{"id" => provider_id}, _session, socket) do
@@ -29,7 +38,7 @@ defmodule TokengateWeb.ProviderKeysLive do
          |> redirect(to: ~p"/catalog/providers")}
 
       provider ->
-        # Live in-flight counts per credential (open upstream connections),
+        # Live in-flight counts per key (open upstream connections),
         # recomputed on every `:inflight_started`/`:inflight_done` PubSub event
         # without a DB hit.
         if connected?(socket) do
@@ -94,40 +103,48 @@ defmodule TokengateWeb.ProviderKeysLive do
   defp load_keys(socket) do
     provider = socket.assigns.provider
 
-    credentials =
-      from(c in Credential,
-        where: c.provider_id == ^provider.id,
-        order_by: [asc: c.inserted_at, asc: c.id]
-      )
-      |> Repo.all()
+    api_keys = Providers.list_api_keys_for_provider(provider.id)
+    provider_models = Providers.list_provider_models(provider.id)
 
-    credential_ids = Enum.map(credentials, & &1.id)
-
-    # Model count per key in ONE query, not one per row.
-    model_counts =
-      if credential_ids == [] do
-        %{}
-      else
-        from(mp in ModelProvider,
-          where: mp.credential_id in ^credential_ids,
-          group_by: mp.credential_id,
-          select: {mp.credential_id, count(mp.id)}
-        )
-        |> Repo.all()
-        |> Map.new()
-      end
-
-    # One Registry sweep for every breaker state instead of a call per
-    # credential; unknown credentials default to :closed.
+    # One Registry sweep for every breaker state instead of a call per key;
+    # unknown keys default to :closed.
     breaker_statuses =
       Tokengate.Routing.CircuitBreakerManager.status_all()
-      |> then(fn all -> Map.new(credentials, &{&1.id, Map.get(all, &1.id, :closed)}) end)
+      |> then(fn all -> Map.new(api_keys, &{&1.id, Map.get(all, &1.id, :closed)}) end)
 
     socket
-    |> assign(:credentials, credentials)
-    |> assign(:credential_model_counts, model_counts)
+    |> assign(:api_keys, api_keys)
+    |> assign(:api_key_usage, key_usage(provider_models))
     |> assign(:breaker_statuses, breaker_statuses)
     |> assign_inflight()
+  end
+
+  # Which models each key serves: an explicit pool mount
+  # (`provider_model_api_keys`, preloaded in order) or the provider's default
+  # key inherited by a `use_default_api_key: true` model. Built in one pass over
+  # the offers, never a query per row.
+  defp key_usage(provider_models) do
+    Enum.reduce(provider_models, %{}, fn provider_model, acc ->
+      keys =
+        if provider_model.use_default_api_key do
+          case provider_model.provider && provider_model.provider.default_api_key do
+            %ProviderApiKey{} = key -> [key]
+            _ -> []
+          end
+        else
+          provider_model.api_key_links
+          |> Enum.sort_by(& &1.position)
+          |> Enum.map(& &1.api_key)
+          |> Enum.reject(&is_nil/1)
+        end
+
+      Enum.reduce(keys, acc, fn key, inner ->
+        Map.update(inner, key.id, [provider_model.upstream_model], fn models ->
+          [provider_model.upstream_model | models]
+        end)
+      end)
+    end)
+    |> Map.new(fn {key_id, models} -> {key_id, Enum.reverse(Enum.uniq(models))} end)
   end
 
   @inflight_refresh_ms 250
@@ -169,21 +186,20 @@ defmodule TokengateWeb.ProviderKeysLive do
 
   def handle_info(_msg, socket), do: {:noreply, socket}
 
-  ## Events — credential management ----------------------------------------
+  ## Events — key management -----------------------------------------------
 
   @impl true
   def handle_event("new_credential", _params, socket) do
     {:noreply, open_new_credential_form(socket, true)}
   end
 
-  # Every handler that names a credential goes through `fetch_credential/2`:
-  # the id is cast (a hand-typed or non-UUID id is an ordinary miss, not a
-  # CastError that kills the LiveView) and the row must belong to THIS page's
-  # provider — an id from another provider is not a key the operator can see,
-  # let alone toggle or delete. A miss answers with a flash and the socket
-  # survives.
-  def handle_event("edit_credential", %{"id" => cred_id}, socket) do
-    with_credential(socket, cred_id, &open_edit_credential_form/2)
+  # Every handler that names a key goes through `with_api_key/3`: the id is
+  # cast (a hand-typed or non-UUID id is an ordinary miss, not a CastError that
+  # kills the LiveView) and the row must belong to THIS page's provider — an id
+  # from another provider is not a key the operator can see, let alone toggle or
+  # delete. A miss answers with a flash and the socket survives.
+  def handle_event("edit_credential", %{"id" => key_id}, socket) do
+    with_api_key(socket, key_id, &open_edit_credential_form/2)
   end
 
   def handle_event("cancel_credential", _params, socket) do
@@ -200,9 +216,9 @@ defmodule TokengateWeb.ProviderKeysLive do
       nil ->
         {:noreply, create_credential(socket, attrs)}
 
-      cred_id ->
-        with_credential(socket, cred_id, fn socket, credential ->
-          update_credential(socket, credential, attrs)
+      key_id ->
+        with_api_key(socket, key_id, fn socket, key ->
+          update_credential(socket, key, attrs)
         end)
     end
   end
@@ -211,20 +227,27 @@ defmodule TokengateWeb.ProviderKeysLive do
     {:noreply, put_flash(socket, :error, gettext("The credential form is missing."))}
   end
 
-  def handle_event("toggle_credential", %{"id" => cred_id}, socket) do
-    with_credential(socket, cred_id, &toggle_credential/2)
+  # The provider's default key is what every `use_default_api_key: true` model
+  # inherits: pointing it at another key is a provider-level change, not a key
+  # edit, so it has its own event.
+  def handle_event("set_default_key", %{"id" => key_id}, socket) do
+    with_api_key(socket, key_id, &set_default_key/2)
   end
 
-  def handle_event("reactivate_credential", %{"id" => cred_id}, socket) do
-    with_credential(socket, cred_id, &reactivate_credential/2)
+  def handle_event("toggle_credential", %{"id" => key_id}, socket) do
+    with_api_key(socket, key_id, &toggle_credential/2)
   end
 
-  def handle_event("reset_breaker", %{"id" => cred_id}, socket) do
-    with_credential(socket, cred_id, &reset_breaker/2)
+  def handle_event("reactivate_credential", %{"id" => key_id}, socket) do
+    with_api_key(socket, key_id, &reactivate_credential/2)
   end
 
-  def handle_event("delete_credential", %{"id" => cred_id}, socket) do
-    with_credential(socket, cred_id, &delete_credential/2)
+  def handle_event("reset_breaker", %{"id" => key_id}, socket) do
+    with_api_key(socket, key_id, &reset_breaker/2)
+  end
+
+  def handle_event("delete_credential", %{"id" => key_id}, socket) do
+    with_api_key(socket, key_id, &delete_credential/2)
   end
 
   def handle_event("edit_provider_limits", _params, socket) do
@@ -270,12 +293,12 @@ defmodule TokengateWeb.ProviderKeysLive do
   # crash the page.
   def handle_event(_event, _params, socket), do: {:noreply, socket}
 
-  ## Credential actions ----------------------------------------------------
+  ## Key actions -----------------------------------------------------------
 
-  defp open_edit_credential_form(socket, credential) do
+  defp open_edit_credential_form(socket, key) do
     socket
-    |> assign(:credential_form, to_form(edit_changeset(credential), as: :credential))
-    |> assign(:editing_credential_id, credential.id)
+    |> assign(:credential_form, to_form(edit_changeset(key), as: :credential))
+    |> assign(:editing_credential_id, key.id)
   end
 
   defp create_credential(socket, attrs) do
@@ -283,11 +306,11 @@ defmodule TokengateWeb.ProviderKeysLive do
     # under another provider would hand it the operator's secret.
     attrs = Map.put(attrs, "provider_id", socket.assigns.provider.id)
 
-    case Providers.create_credential(attrs) do
-      {:ok, credential} ->
-        audit(socket, "credential.create", "credential", credential.id, %{
-          "provider_id" => credential.provider_id,
-          "name" => credential.name
+    case Providers.create_api_key(attrs) do
+      {:ok, key} ->
+        audit(socket, "credential.create", "credential", key.id, %{
+          "provider_id" => key.provider_id,
+          "name" => key.name
         })
 
         socket
@@ -300,13 +323,13 @@ defmodule TokengateWeb.ProviderKeysLive do
     end
   end
 
-  defp update_credential(socket, credential, attrs) do
+  defp update_credential(socket, key, attrs) do
     # A blank secret on edit means "keep the current one": the field is dropped
     # instead of cast, so an empty submit never overwrites the stored key.
     rotated? = present?(attrs["api_key_encrypted"])
     attrs = if rotated?, do: attrs, else: Map.drop(attrs, ["api_key_encrypted"])
 
-    case Providers.update_credential(credential, attrs) do
+    case Providers.update_api_key(key, attrs) do
       {:ok, updated} ->
         audit(socket, "credential.update", "credential", updated.id, %{
           "provider_id" => updated.provider_id,
@@ -324,19 +347,37 @@ defmodule TokengateWeb.ProviderKeysLive do
     end
   end
 
-  # Credentials in "error" state cannot be toggled — they must be reactivated.
-  defp toggle_credential(socket, %Credential{status: "error"}) do
+  defp set_default_key(socket, key) do
+    case Providers.set_default_api_key(socket.assigns.provider, key) do
+      {:ok, provider} ->
+        audit(socket, "credential.set_default", "credential", key.id, %{
+          "provider_id" => key.provider_id,
+          "name" => key.name
+        })
+
+        socket
+        |> assign(:provider, provider)
+        |> put_flash(:info, "API key marcada como default.")
+        |> load_keys()
+
+      {:error, _reason} ->
+        put_flash(socket, :error, gettext("Could not set the default API key."))
+    end
+  end
+
+  # Keys in "error" state cannot be toggled — they must be reactivated.
+  defp toggle_credential(socket, %ProviderApiKey{status: "error"}) do
     put_flash(socket, :error, gettext("This credential is in error. Use Reactivate."))
   end
 
-  defp toggle_credential(socket, credential) do
-    new_status = if credential.status == "active", do: "disabled", else: "active"
+  defp toggle_credential(socket, key) do
+    new_status = if key.status == "active", do: "disabled", else: "active"
 
-    case Providers.update_credential(credential, %{status: new_status}) do
+    case Providers.update_api_key(key, %{status: new_status}) do
       {:ok, _} ->
-        audit(socket, "credential.toggle_status", "credential", credential.id, %{
-          "provider_id" => credential.provider_id,
-          "name" => credential.name,
+        audit(socket, "credential.toggle_status", "credential", key.id, %{
+          "provider_id" => key.provider_id,
+          "name" => key.name,
           "status" => new_status
         })
 
@@ -352,12 +393,12 @@ defmodule TokengateWeb.ProviderKeysLive do
     end
   end
 
-  defp reactivate_credential(socket, %Credential{status: "error"} = credential) do
-    case Providers.reactivate_credential(credential) do
+  defp reactivate_credential(socket, %ProviderApiKey{status: "error"} = key) do
+    case Providers.reactivate_api_key(key) do
       {:ok, _} ->
-        audit(socket, "credential.reactivate", "credential", credential.id, %{
-          "provider_id" => credential.provider_id,
-          "name" => credential.name
+        audit(socket, "credential.reactivate", "credential", key.id, %{
+          "provider_id" => key.provider_id,
+          "name" => key.name
         })
 
         socket
@@ -369,16 +410,16 @@ defmodule TokengateWeb.ProviderKeysLive do
     end
   end
 
-  defp reactivate_credential(socket, _credential) do
+  defp reactivate_credential(socket, _key) do
     put_flash(socket, :error, gettext("Only credentials in error can be reactivated."))
   end
 
-  defp reset_breaker(socket, credential) do
-    Tokengate.Routing.CircuitBreakerManager.reset(credential.id)
+  defp reset_breaker(socket, key) do
+    Tokengate.Routing.CircuitBreakerManager.reset(key.id)
 
-    audit(socket, "credential.breaker_reset", "credential", credential.id, %{
-      "provider_id" => credential.provider_id,
-      "name" => credential.name
+    audit(socket, "credential.breaker_reset", "credential", key.id, %{
+      "provider_id" => key.provider_id,
+      "name" => key.name
     })
 
     socket
@@ -386,70 +427,82 @@ defmodule TokengateWeb.ProviderKeysLive do
     |> load_keys()
   end
 
-  defp delete_credential(socket, credential) do
-    case Providers.delete_credential(credential) do
+  # `delete_api_key/1` clears the links and the provider's default pointer in
+  # one transaction and then disables every offer left without keys. That
+  # silent side effect is the one thing the operator must know: the flash says
+  # how many offers were disabled.
+  defp delete_credential(socket, key) do
+    case Providers.delete_api_key(key) do
       {:ok, _} ->
-        audit(socket, "credential.delete", "credential", credential.id, %{
-          "provider_id" => credential.provider_id,
-          "name" => credential.name
+        audit(socket, "credential.delete", "credential", key.id, %{
+          "provider_id" => key.provider_id,
+          "name" => key.name
         })
 
         socket
-        |> put_flash(:info, "Credencial eliminada.")
+        |> put_flash(:info, delete_flash(socket.assigns.provider.id))
         |> load_keys()
-
-      {:error, :credential_in_pool} ->
-        # The membership is part of a lane's credential source (RESTRICT
-        # FK): deleting the key would leave the pool smaller than the operator
-        # thinks. It is refused with a message, not with a 500.
-        put_flash(
-          socket,
-          :error,
-          gettext("This API key belongs to a pool. Remove it from the pool first.")
-        )
 
       {:error, _} ->
         put_flash(socket, :error, gettext("Could not delete the credential."))
     end
   end
 
-  ## Private helpers -------------------------------------------------------
+  defp delete_flash(provider_id) do
+    disabled =
+      provider_id
+      |> Providers.list_provider_models()
+      |> Enum.count(&(not &1.enabled and Providers.effective_api_keys(&1) == []))
 
-  defp with_credential(socket, cred_id, fun) do
-    case fetch_credential(socket, cred_id) do
-      {:ok, credential} -> {:noreply, fun.(socket, credential)}
-      :error -> {:noreply, credential_missing(socket)}
+    case disabled do
+      0 ->
+        "Credencial eliminada."
+
+      n ->
+        ngettext(
+          "Credencial eliminada. %{count} modelo quedó sin keys y fue desactivado.",
+          "Credencial eliminada. %{count} modelos quedaron sin keys y fueron desactivados.",
+          n,
+          count: n
+        )
     end
   end
 
-  # Resolves a credential id against THIS page's provider. The cast happens
-  # first because `Repo.get/2` raises `Ecto.Query.CastError` on a non-UUID id;
+  ## Private helpers -------------------------------------------------------
+
+  defp with_api_key(socket, key_id, fun) do
+    case fetch_api_key(socket, key_id) do
+      {:ok, key} -> {:noreply, fun.(socket, key)}
+      :error -> {:noreply, key_missing(socket)}
+    end
+  end
+
+  # Resolves a key id against THIS page's provider. The cast happens first
+  # because `Repo.get/2` raises `Ecto.Query.CastError` on a non-UUID id;
   # ownership is checked here so no handler can be pointed at another
   # provider's key. Missing and foreign ids answer the same way on purpose: the
   # client learns nothing about keys it cannot see.
-  defp fetch_credential(socket, cred_id) do
-    with {:ok, uuid} <- Ecto.UUID.cast(cred_id),
-         %Credential{provider_id: provider_id} = credential <-
-           Providers.get_credential(uuid),
+  defp fetch_api_key(socket, key_id) do
+    with {:ok, uuid} <- Ecto.UUID.cast(key_id),
+         %ProviderApiKey{provider_id: provider_id} = key <- Providers.get_api_key(uuid),
          true <- provider_id == socket.assigns.provider.id do
-      {:ok, credential}
+      {:ok, key}
     else
       _ -> :error
     end
   end
 
-  defp credential_missing(socket) do
+  defp key_missing(socket) do
     put_flash(socket, :error, gettext("This API key does not belong to this provider."))
   end
 
   # The edit form is built from the row with the secret field cleared: the
-  # stored key never reaches the DOM. `update_credential/3` rebuilds the
-  # changeset from the submitted params, so clearing it here cannot erase the
-  # stored secret — a blank field keeps the current key (and the password input
-  # drops `value` on top of this, see `CoreComponents.input/1`).
-  defp edit_changeset(credential) do
-    credential
-    |> Providers.change_credential()
+  # stored key never reaches the DOM. `update_credential/3` drops a blank
+  # secret, so clearing it here cannot erase the stored one (and the password
+  # input drops `value` on top of this, see `CoreComponents.input/1`).
+  defp edit_changeset(key) do
+    key
+    |> Providers.change_api_key()
     |> Ecto.Changeset.force_change(:api_key_encrypted, nil)
   end
 
@@ -466,7 +519,7 @@ defmodule TokengateWeb.ProviderKeysLive do
   # away from typing the secret instead of having to find the button.
   defp open_new_credential_form(socket, true) do
     changeset =
-      Providers.change_credential(%Credential{
+      Providers.change_api_key(%ProviderApiKey{
         provider_id: socket.assigns.provider.id,
         status: "active"
       })
@@ -496,19 +549,25 @@ defmodule TokengateWeb.ProviderKeysLive do
   def breaker_label(:half_open), do: "Half-Open"
   def breaker_label(_), do: "—"
 
-  @doc "Human-readable label for the lifecycle status of a credential."
+  @doc "Human-readable label for the lifecycle status of a key."
   def credential_status_label("active"), do: gettext("Active")
   def credential_status_label("disabled"), do: gettext("Disabled")
   def credential_status_label("error"), do: gettext("Error")
   def credential_status_label(_), do: "—"
 
   @doc """
-  Badge class for the lifecycle status of a credential: error is red (the key
-  was rejected upstream and needs Reactivate), disabled is muted, active green.
+  Badge class for the lifecycle status of a key: error is red (the key was
+  rejected upstream and needs Reactivate), disabled is muted, active green.
   """
   def credential_status_class("error"), do: "badge-error"
   def credential_status_class("disabled"), do: "badge-warning"
   def credential_status_class(_), do: "badge-success"
+
+  @doc "True when this key is the provider's default (inherited by its models)."
+  def default_key?(provider, key), do: provider.default_api_key_id == key.id
+
+  @doc "The models a key serves, as a human list ([] when it serves none)."
+  def usage_for(usage_map, key_id), do: Map.get(usage_map, key_id, [])
 
   ## Render ----------------------------------------------------------------
 
@@ -537,6 +596,13 @@ defmodule TokengateWeb.ProviderKeysLive do
               >
                 <.icon name="hero-arrow-left" class="w-4 h-4" /> {gettext("Providers")}
               </.link>
+              <.link
+                navigate={~p"/catalog/providers/#{@provider.id}/models"}
+                class="btn btn-ghost btn-sm"
+                id="keys-models-link"
+              >
+                <.icon name="hero-cpu-chip" class="w-4 h-4" /> {gettext("Models")}
+              </.link>
               <.button
                 phx-click="new_credential"
                 phx-value-provider_id={@provider.id}
@@ -549,11 +615,12 @@ defmodule TokengateWeb.ProviderKeysLive do
           </:actions>
         </.header>
 
-        <%!-- Provider-level limits: every key below inherits them; operators can
-             tune them inline via the Edit button. --%>
+        <%!-- Provider-level limits: every key below inherits them and each model
+             may override them on its own page. Operators can tune the defaults
+             inline via the Edit button. --%>
         <div class="flex flex-wrap items-center gap-1.5" id="keys-provider-limits">
           <span class="text-[10px] uppercase tracking-wide text-base-content/40">
-            {gettext("Inherited limits")}
+            {gettext("Default limits")}
           </span>
           <span class="badge badge-ghost badge-sm" title={gettext("Requests per minute")}>
             RPM {@provider.max_rpm || "∞"}
@@ -572,10 +639,18 @@ defmodule TokengateWeb.ProviderKeysLive do
             phx-click="edit_provider_limits"
             class="btn btn-xs btn-ghost ml-1"
             id="edit-provider-limits"
-            title={gettext("Edit inherited limits")}
+            title={gettext("Edit default limits")}
           >
             <.icon name="hero-pencil-square" class="w-3.5 h-3.5" /> {gettext("Edit")}
           </button>
+          <span class="text-[11px] text-base-content/40 ml-2">
+            {gettext("each model can override them on its own page")} ·
+            <.link
+              navigate={~p"/catalog/providers/#{@provider.id}/models"}
+              class="link link-hover"
+              id="keys-provider-limits-models-link"
+            >{gettext("Models")}</.link>
+          </span>
         </div>
 
         <.modal
@@ -587,7 +662,7 @@ defmodule TokengateWeb.ProviderKeysLive do
         >
           <p class="text-xs text-base-content/50 mb-3">
             {gettext(
-              "They apply to every API key of this provider, which inherits them. Empty = no limit."
+              "They are the provider defaults: every API key inherits them and each model can override them. Empty = no limit."
             )}
           </p>
           <.form for={@limits_form} id="provider-limits-form" phx-submit="save_provider_limits">
@@ -686,37 +761,57 @@ defmodule TokengateWeb.ProviderKeysLive do
           </.form>
         </.modal>
 
-        <%!-- Las keys de ESTE proveedor, en tabla: alias, secreto enmascarado,
-             modelos, tráfico y breaker. El secreto NUNCA se renderiza
-             completo: `mask_key/1` deja solo los últimos 4 caracteres. --%>
+        <%!-- The keys of THIS provider, in a table: alias, masked secret, the
+             models it serves, traffic and breaker. The secret is NEVER rendered
+             whole: `mask_key/1` leaves only the last 4 characters. --%>
         <div
           class="card bg-base-100 border border-base-300 shadow-sm overflow-x-auto"
           id={"keys-panel-#{@provider.id}"}
         >
           <.table
             id="keys-table"
-            rows={@credentials}
-            row_id={fn cred -> "credential-#{cred.id}" end}
+            rows={@api_keys}
+            row_id={fn key -> "credential-#{key.id}" end}
             row_class="align-top"
           >
-            <:col :let={cred} label={gettext("Alias")}>
-              <div id={"credential-alias-#{cred.id}"}>
-                <p class="font-medium text-sm">{cred.name || "—"}</p>
-                <span class={["badge badge-xs mt-1", credential_status_class(cred.status)]}>
-                  {credential_status_label(cred.status)}
+            <:col :let={key} label={gettext("Alias")}>
+              <div id={"credential-alias-#{key.id}"}>
+                <div class="flex items-center gap-1.5">
+                  <p class="font-medium text-sm">{key.name || "—"}</p>
+                  <span
+                    :if={default_key?(@provider, key)}
+                    id={"default-badge-#{key.id}"}
+                    class="badge badge-xs badge-primary"
+                    title={gettext("Models that inherit the default key use this one")}
+                  >
+                    {gettext("Default")}
+                  </span>
+                </div>
+                <span class={["badge badge-xs mt-1", credential_status_class(key.status)]}>
+                  {credential_status_label(key.status)}
                 </span>
               </div>
             </:col>
-            <:col :let={cred} label={gettext("Key")}>
-              <code class="text-sm font-mono">{mask_key(cred.api_key_encrypted)}</code>
+            <:col :let={key} label={gettext("Key")}>
+              <code class="text-sm font-mono">{mask_key(key.api_key_encrypted)}</code>
             </:col>
-            <:col :let={cred} label={gettext("Models")} align="right">
-              <span class="badge badge-ghost badge-sm">
-                {Map.get(@credential_model_counts, cred.id, 0)}
+            <:col :let={key} label={gettext("Models")}>
+              <% models = usage_for(@api_key_usage, key.id) %>
+              <div
+                :if={models != []}
+                class="text-[11px] leading-snug text-base-content/60 max-w-[16rem]"
+                id={"credential-usage-#{key.id}"}
+              >
+                <%= for model <- models do %>
+                  <div class="truncate">{model}</div>
+                <% end %>
+              </div>
+              <span :if={models == []} class="text-base-content/30" id={"credential-usage-#{key.id}"}>
+                —
               </span>
             </:col>
-            <:col :let={cred} label={gettext("In flight")} align="right">
-              <% inflight = Map.get(@credential_inflight, cred.id, 0) %>
+            <:col :let={key} label={gettext("In flight")} align="right">
+              <% inflight = Map.get(@credential_inflight, key.id, 0) %>
               <span class={[
                 "badge badge-sm",
                 if(inflight > 0, do: "badge-primary", else: "badge-ghost")
@@ -724,8 +819,8 @@ defmodule TokengateWeb.ProviderKeysLive do
                 {inflight}
               </span>
             </:col>
-            <:col :let={cred} label={gettext("Breaker")}>
-              <% breaker = Map.get(@breaker_statuses, cred.id, :closed) %>
+            <:col :let={key} label={gettext("Breaker")}>
+              <% breaker = Map.get(@breaker_statuses, key.id, :closed) %>
               <div class="flex items-center gap-2">
                 <span
                   class={[
@@ -734,16 +829,16 @@ defmodule TokengateWeb.ProviderKeysLive do
                     breaker == :open && "badge-error",
                     breaker == :half_open && "badge-warning"
                   ]}
-                  id={"credential-breaker-#{cred.id}"}
+                  id={"credential-breaker-#{key.id}"}
                 >
                   {breaker_label(breaker)}
                 </span>
                 <button
                   :if={breaker != :closed}
                   phx-click="reset_breaker"
-                  phx-value-id={cred.id}
+                  phx-value-id={key.id}
                   class="btn btn-xs btn-ghost"
-                  id={"reset-breaker-#{cred.id}"}
+                  id={"reset-breaker-#{key.id}"}
                   title={gettext("Reset circuit breaker")}
                   aria-label={gettext("Reset circuit breaker")}
                 >
@@ -751,13 +846,24 @@ defmodule TokengateWeb.ProviderKeysLive do
                 </button>
               </div>
             </:col>
-            <:action :let={cred}>
-              <%= if cred.status == "error" do %>
+            <:action :let={key}>
+              <button
+                :if={!default_key?(@provider, key)}
+                phx-click="set_default_key"
+                phx-value-id={key.id}
+                class="btn btn-xs btn-ghost"
+                id={"set-default-#{key.id}"}
+                title={gettext("Set as default")}
+                aria-label={gettext("Set as default")}
+              >
+                <.icon name="hero-star" class="w-3.5 h-3.5" />
+              </button>
+              <%= if key.status == "error" do %>
                 <button
                   phx-click="reactivate_credential"
-                  phx-value-id={cred.id}
+                  phx-value-id={key.id}
                   class="btn btn-xs btn-ghost text-warning"
-                  id={"reactivate-credential-#{cred.id}"}
+                  id={"reactivate-credential-#{key.id}"}
                   title={gettext("Reactivate")}
                   aria-label={gettext("Reactivate")}
                 >
@@ -766,31 +872,31 @@ defmodule TokengateWeb.ProviderKeysLive do
               <% else %>
                 <button
                   phx-click="toggle_credential"
-                  phx-value-id={cred.id}
+                  phx-value-id={key.id}
                   class="btn btn-xs btn-ghost"
-                  id={"toggle-credential-btn-#{cred.id}"}
+                  id={"toggle-credential-btn-#{key.id}"}
                   title={
-                    if cred.status == "active",
+                    if key.status == "active",
                       do: gettext("Disable"),
                       else: gettext("Enable")
                   }
                   aria-label={
-                    if cred.status == "active",
+                    if key.status == "active",
                       do: gettext("Disable"),
                       else: gettext("Enable")
                   }
                 >
                   <.icon
-                    name={if cred.status == "active", do: "hero-pause", else: "hero-play"}
+                    name={if key.status == "active", do: "hero-pause", else: "hero-play"}
                     class="w-3.5 h-3.5"
                   />
                 </button>
               <% end %>
               <button
                 phx-click="edit_credential"
-                phx-value-id={cred.id}
+                phx-value-id={key.id}
                 class="btn btn-xs btn-ghost"
-                id={"edit-credential-#{cred.id}"}
+                id={"edit-credential-#{key.id}"}
                 title={gettext("Edit")}
                 aria-label={gettext("Edit")}
               >
@@ -798,10 +904,10 @@ defmodule TokengateWeb.ProviderKeysLive do
               </button>
               <button
                 phx-click="delete_credential"
-                phx-value-id={cred.id}
+                phx-value-id={key.id}
                 data-confirm={gettext("Delete this credential?")}
                 class="btn btn-xs btn-ghost text-error"
-                id={"delete-credential-#{cred.id}"}
+                id={"delete-credential-#{key.id}"}
                 title={gettext("Delete")}
                 aria-label={gettext("Delete")}
               >

@@ -334,7 +334,7 @@ defmodule Tokengate.Providers.CatalogRefreshWorker do
 
   defp credential_count(key) do
     from(p in Provider,
-      join: c in assoc(p, :credentials),
+      join: c in assoc(p, :api_keys),
       where: p.key == ^key,
       select: count(c.id)
     )

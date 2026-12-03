@@ -9,8 +9,8 @@ defmodule Tokengate.Proxy.CostCalculator do
 
       1. Upstream-reported cost — `usage.cost` in the body or
          `x-litellm-response-cost` header. The upstream is the source of truth.
-      2. Manual pricing fallback, in the unit the LANE declared
-         (`model_providers.pricing_unit`):
+      2. Manual pricing fallback, in the unit the OFFER declared
+         (`provider_models.pricing_unit`):
            * **token units** (`per_1m_tokens`, `per_1k_tokens`) —
              `input_cost_per_million`, `cache_cost_per_million`,
              `cache_write_cost_per_million` and `output_cost_per_million`

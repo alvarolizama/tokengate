@@ -1,20 +1,25 @@
-defmodule Tokengate.Providers.CredentialTest do
+defmodule Tokengate.Providers.ProviderApiKeyTest do
   @moduledoc """
-  A credential's fields split in two trust levels: `name`/`api_key_encrypted`
-  are the operator-editable surface (cast from form params) while
-  `provider_id`, `status` and the `error_*` bookkeeping are lifecycle state
-  assigned explicitly by server code. These are changeset tests — no database.
+  An API key's fields split in two trust levels: `name`/`api_key_encrypted` are
+  the operator-editable surface (cast from form params) while `provider_id`,
+  `status` and the `error_*` bookkeeping are lifecycle state assigned
+  explicitly by server code. These are changeset tests — no database.
+
+  `provider_api_keys` replaces the retired `credentials`: same secret + status
+  contract, but the key is no longer what a routing lane points at — an offer
+  (`provider_models`) either inherits the provider's default key or mounts an
+  ordered pool through `provider_model_api_keys`.
   """
 
   use ExUnit.Case, async: true
 
-  alias Tokengate.Providers.Credential
+  alias Tokengate.Providers.ProviderApiKey
 
   defp new_id, do: Ecto.UUID.generate()
 
   defp persisted(attrs \\ []) do
     struct(
-      %Credential{
+      %ProviderApiKey{
         id: new_id(),
         provider_id: new_id(),
         name: "Producción",
@@ -34,7 +39,7 @@ defmodule Tokengate.Providers.CredentialTest do
       provider_id = new_id()
 
       changeset =
-        Credential.create_changeset(%Credential{}, %{
+        ProviderApiKey.create_changeset(%ProviderApiKey{}, %{
           provider_id: provider_id,
           name: "Producción",
           api_key_encrypted: "sk-test-abcd"
@@ -50,7 +55,7 @@ defmodule Tokengate.Providers.CredentialTest do
     end
 
     test "requires a provider and a secret" do
-      changeset = Credential.create_changeset(%Credential{}, %{name: "Sin secretos"})
+      changeset = ProviderApiKey.create_changeset(%ProviderApiKey{}, %{name: "Sin secretos"})
 
       refute changeset.valid?
 
@@ -62,7 +67,7 @@ defmodule Tokengate.Providers.CredentialTest do
       provider_id = new_id()
 
       changeset =
-        Credential.create_changeset(%Credential{}, %{
+        ProviderApiKey.create_changeset(%ProviderApiKey{}, %{
           "provider_id" => provider_id,
           "api_key_encrypted" => "sk-test-abcd"
         })
@@ -75,8 +80,8 @@ defmodule Tokengate.Providers.CredentialTest do
       provider_id = new_id()
 
       changeset =
-        Credential.create_changeset(
-          %Credential{provider_id: provider_id},
+        ProviderApiKey.create_changeset(
+          %ProviderApiKey{provider_id: provider_id},
           %{"provider_id" => new_id(), "api_key_encrypted" => "sk-test-abcd"}
         )
 
@@ -86,7 +91,7 @@ defmodule Tokengate.Providers.CredentialTest do
 
     test "rejects a status outside the vocabulary" do
       changeset =
-        Credential.create_changeset(%Credential{}, %{
+        ProviderApiKey.create_changeset(%ProviderApiKey{}, %{
           provider_id: new_id(),
           api_key_encrypted: "sk-test-abcd",
           status: "banned"
@@ -98,7 +103,7 @@ defmodule Tokengate.Providers.CredentialTest do
 
     test "a status forged through string-keyed params never reaches the row" do
       changeset =
-        Credential.create_changeset(%Credential{}, %{
+        ProviderApiKey.create_changeset(%ProviderApiKey{}, %{
           "provider_id" => new_id(),
           "api_key_encrypted" => "sk-test-abcd",
           "status" => "error",
@@ -115,7 +120,7 @@ defmodule Tokengate.Providers.CredentialTest do
     test "casts the operator fields from form params" do
       changeset =
         persisted()
-        |> Credential.update_changeset(%{
+        |> ProviderApiKey.update_changeset(%{
           "name" => "Staging",
           "api_key_encrypted" => "sk-new-1234"
         })
@@ -125,14 +130,14 @@ defmodule Tokengate.Providers.CredentialTest do
     end
 
     # The edit modal submits string-keyed params. None of the lifecycle fields
-    # may move from there: a forged `credential[status]` would reactivate a key
-    # the gateway disabled, and a forged `provider_id` would hand another
-    # provider's lanes this secret.
+    # may move from there: a forged `provider_api_key[status]` would reactivate
+    # a key the gateway disabled, and a forged `provider_id` would hand another
+    # provider's offers this secret.
     test "ignores provider_id, status and error bookkeeping coming from form params" do
-      credential = persisted()
+      api_key = persisted()
 
       changeset =
-        Credential.update_changeset(credential, %{
+        ProviderApiKey.update_changeset(api_key, %{
           "provider_id" => new_id(),
           "status" => "error",
           "error_reason" => "unauthorized",
@@ -142,29 +147,29 @@ defmodule Tokengate.Providers.CredentialTest do
 
       assert changeset.valid?
       assert changeset.changes == %{}
-      assert Ecto.Changeset.get_field(changeset, :provider_id) == credential.provider_id
+      assert Ecto.Changeset.get_field(changeset, :provider_id) == api_key.provider_id
       assert Ecto.Changeset.get_field(changeset, :status) == "active"
     end
 
-    test "never re-parents a credential, not even from programmatic attrs" do
-      credential = persisted()
+    test "never re-parents a key, not even from programmatic attrs" do
+      api_key = persisted()
 
-      changeset = Credential.update_changeset(credential, %{provider_id: new_id()})
+      changeset = ProviderApiKey.update_changeset(api_key, %{provider_id: new_id()})
 
       assert changeset.valid?
       refute Map.has_key?(changeset.changes, :provider_id)
-      assert Ecto.Changeset.get_field(changeset, :provider_id) == credential.provider_id
+      assert Ecto.Changeset.get_field(changeset, :provider_id) == api_key.provider_id
     end
 
     # The gateway disables a key after a 401/402/403 by calling
-    # `Providers.update_credential/2` with atom-keyed attrs; the admin
+    # `Providers.update_api_key/2` with atom-keyed attrs; the admin
     # reactivation clears them the same way.
     test "applies lifecycle state set programmatically with atom keys" do
       error_at = ~U[2026-11-17 10:00:00Z]
 
       changeset =
         persisted()
-        |> Credential.update_changeset(%{
+        |> ProviderApiKey.update_changeset(%{
           status: "error",
           error_reason: "unauthorized",
           error_message: "401 from upstream",
@@ -182,7 +187,7 @@ defmodule Tokengate.Providers.CredentialTest do
     end
 
     test "reactivation clears the error bookkeeping with explicit nils" do
-      credential =
+      api_key =
         persisted(
           status: "error",
           error_reason: "unauthorized",
@@ -191,7 +196,7 @@ defmodule Tokengate.Providers.CredentialTest do
         )
 
       changeset =
-        Credential.update_changeset(credential, %{
+        ProviderApiKey.update_changeset(api_key, %{
           status: "active",
           error_reason: nil,
           error_message: nil,
@@ -209,16 +214,16 @@ defmodule Tokengate.Providers.CredentialTest do
     end
 
     test "rejects a programmatic status outside the vocabulary" do
-      changeset = Credential.update_changeset(persisted(), %{status: "banned"})
+      changeset = ProviderApiKey.update_changeset(persisted(), %{status: "banned"})
 
       refute changeset.valid?
       assert %{status: ["is invalid"]} = errors_on(changeset)
     end
 
     test "keeps the stored secret when the edit submits no new one" do
-      credential = persisted()
+      api_key = persisted()
 
-      changeset = Credential.update_changeset(credential, %{"name" => "Staging"})
+      changeset = ProviderApiKey.update_changeset(api_key, %{"name" => "Staging"})
 
       assert changeset.valid?
       assert changeset.changes == %{name: "Staging"}

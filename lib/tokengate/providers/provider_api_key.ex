@@ -1,12 +1,11 @@
-defmodule Tokengate.Providers.Credential do
+defmodule Tokengate.Providers.ProviderApiKey do
   @moduledoc """
-  API credentials for a provider. The `api_key_encrypted` field stores
-  the key as-is for now; encryption-at-rest is a post-MVP concern.
+  An API key belonging to a provider (`provider_api_keys`).
 
-  A credential is deliberately thin: an alias plus a secret. The operational
-  limits (RPM, concurrency, per-user concurrency, receive timeout) belong to
-  the provider (`Tokengate.Providers.Provider`) and are inherited by every
-  credential attached to it.
+  Replaces the retired `Tokengate.Providers.Credential`: same secret + status
+  contract, but the key is no longer what a routing lane points at. A lane
+  (`provider_models`) either inherits the provider's default key or mounts an
+  ordered pool of keys through `provider_model_api_keys`.
 
   ## Field ownership
 
@@ -17,14 +16,14 @@ defmodule Tokengate.Providers.Credential do
     * programmatic fields — `provider_id`, `status`, `error_reason`,
       `error_message`, `error_at`. They are assigned explicitly from server
       code (`put_change/3`), never cast from params: a forged
-      `credential[status]=active` (or a `provider_id` pointing at another
+      `provider_api_key[status]=active` (or a `provider_id` pointing at another
       provider) in an edit submit is not a change. The gateway disables a key
-      by calling `Tokengate.Providers.update_credential/2` with atom-keyed
-      attrs; a form submit is always string-keyed, so it cannot reach them.
+      by calling `Tokengate.Providers.update_api_key/2` with atom-keyed attrs;
+      a form submit is always string-keyed, so it cannot reach them.
 
   ## Status
 
-    * `active`   – credential is eligible for routing.
+    * `active`   – key is eligible for routing.
     * `disabled` – manually disabled by an admin; excluded from routing.
     * `error`    – automatically disabled after a provider returned a
                    401/402/403 (auth or billing failure). Must be
@@ -46,7 +45,7 @@ defmodule Tokengate.Providers.Credential do
   # gateway disables a key and cleared when an admin reactivates it.
   @state_fields ~w(status error_reason error_message error_at)a
 
-  schema "provider_credentials" do
+  schema "provider_api_keys" do
     field :name, :string
     field :api_key_encrypted, :string
     field :status, :string, default: "active"
@@ -55,14 +54,16 @@ defmodule Tokengate.Providers.Credential do
     field :error_at, :utc_datetime
 
     belongs_to :provider, Tokengate.Providers.Provider
-    has_many :model_providers, Tokengate.Providers.ModelProvider
+
+    has_many :provider_model_links, Tokengate.Providers.ProviderModelApiKey,
+      foreign_key: :api_key_id
 
     timestamps(type: :utc_datetime)
   end
 
   @doc false
-  def create_changeset(credential, attrs) do
-    credential
+  def create_changeset(api_key, attrs) do
+    api_key
     |> cast(attrs, @operator_fields)
     |> put_provider_id(attrs)
     |> put_state(attrs)
@@ -73,8 +74,8 @@ defmodule Tokengate.Providers.Credential do
   end
 
   @doc false
-  def update_changeset(credential, attrs) do
-    credential
+  def update_changeset(api_key, attrs) do
+    api_key
     |> cast(attrs, @operator_fields)
     |> put_state(attrs)
     |> validate_required([:provider_id, :status])
@@ -83,14 +84,14 @@ defmodule Tokengate.Providers.Credential do
   end
 
   @doc false
-  def changeset(credential, attrs), do: create_changeset(credential, attrs)
+  def changeset(api_key, attrs), do: create_changeset(api_key, attrs)
 
   @doc "List of valid status values"
   def statuses, do: @statuses
 
-  # A credential is created under a provider and never moves. The id comes from
-  # the caller (the LiveView overwrites it with the page's provider, so the
-  # hidden form field cannot point at another one) and stays out of the cast
+  # A key is created under a provider and never moves. The id comes from the
+  # caller (the LiveView overwrites it with the page's provider, so the hidden
+  # form field cannot point at another one) and stays out of the cast
   # allowlist, so no update can re-parent an existing key.
   defp put_provider_id(changeset, attrs) do
     provider_id = changeset.data.provider_id || explicit_param(attrs, :provider_id)

@@ -1,17 +1,30 @@
 defmodule Tokengate.Routing.Router do
   @moduledoc """
-  Resolves a requested model name to a concrete provider credential, applying
-  access control, strategy-based provider selection, and circuit-breaker
-  availability filtering.
+  Resolves a requested model name to a concrete upstream destination: the
+  `model_route`, the `provider_model` (offer) that serves it, the provider and
+  the API KEY that goes on the wire.
 
   ## Public API
 
-    * `route/3`  – resolve a `model_requested` for a `group_member`, returning a
-      route map with the selected `model_provider`, `credential`, and
-      `model_responded` (the upstream model string).
-    * `record_outcome/2` – record a success or failure against the selected
-      credential's circuit breaker.
-    * `models_for/1` – shape the accessible models for the `/v1/models` API.
+    * `route/3` — resolve a `model_requested` for a `group_member`.
+    * `route_by_model_id/4` — resolve a concrete model id (SmartRouter door).
+    * `record_outcome/2` — record a success or failure against the serving API
+      key's circuit breaker.
+    * `models_for/1` — shape the accessible models for the `/v1/models` API.
+
+  ## Shape of a route
+
+      %{
+        model: %Model{},
+        model_route: %ModelRoute{},
+        provider_model: %ProviderModel{},
+        provider: %Provider{},
+        api_key: %ProviderApiKey{},
+        model_responded: "upstream-model-id"
+      }
+
+  `model` is the ALIAS the client asked for; `model_responded` is the id that
+  travels in the body (`provider_models.upstream_model`, verbatim).
 
   ## Access control
 
@@ -19,57 +32,48 @@ defmodule Tokengate.Routing.Router do
   `Tokengate.Providers.list_accessible_models/1` — the union of models
   granted to their group plus any extra models granted to them individually.
 
-  ## Provider selection
+  ## Route selection
 
-  Priority-based selection with sticky routing: the first available
-  provider (by priority ASC) is chosen, and the same API key sticks to
-  the same provider to preserve prompt caches. Strategies receive an
-  `available?` predicate built from the circuit breaker so they never
-  call the breaker directly.
-
-  ### Credential pools
-
-  A lane mounted on a credential pool (`pool_id`) carries no credential of
-  its own: it stands for N keys of the same provider. Before the credential,
-  status, `exclude` and visibility filters run, every lane is materialized
-  into one candidate per pool member — a COPY of the lane with the member's
-  credential and the lane's `id` (`Tokengate.Routing.Pools.expand/1`) — so the
-  filters and the breaker run per member while priority, price, scope and
-  `provider_model` stay on the lane. Candidates are then grouped back by lane
-  id (`Pools.group/1`) and `Priority.select_groups/2` picks the group first
-  (health, priority) and the member second (rotation per request, no sticky).
-  The route is built from the chosen copy, so `route.model_provider.credential`
-  is the member that served and `route.model_provider.id` is still the lane.
+  `Tokengate.Routing.Priority` ranks `model_routes` (healthy first, then
+  `priority` ASC, then route id) and, inside the winning route, picks the FIRST
+  eligible key of its `provider_model` — the provider's default key or its own
+  ordered pool (`position ASC`). So one offer can serve N keys: a failed key is
+  retried with the next key of the SAME offer before the cascade moves to
+  another `provider_model`.
 
   ### Exclusive scope
 
-  Providers can be scoped to serve only specific consumers:
+  Routes can be scoped to serve only specific consumers:
+
     * Global (no scope) — available to all members with access.
     * Member-exclusive — only the specified group member sees it.
     * Group-exclusive — only members of the specified group see it.
+    * Service-exclusive — only the specified service sees it.
 
-  A credential can appear in multiple scope rows for the same model
-  (global + multiple group-exclusive + multiple member-exclusive).
-  Exclusive providers are injected with priority -1 (always first) for
-  the matching scope. If they fail, the normal fallback pool takes over.
+  A model can carry a global route plus several exclusive ones. Exclusive
+  routes are injected with priority -1 (always first) for the matching scope;
+  if they fail, the normal fallback pool takes over.
 
   ## Fallback / retry
 
-  Callers may pass `:exclude_credential_ids` in `request_context` (or as a
-  keyword option to `route/3`) to drop credentials from the candidate set —
-  used to retry on a different provider after a failure without re-selecting
-  the same (now failed) credential.
+  Callers thread `:exclude_api_key_ids` (API key ids the cascade already
+  tried) and `:exclude_provider_model_ids` (offers already rejected by their
+  own limits) in `request_context` or as keyword options to `route/3`. Both
+  drop candidates before selection, so a retry never re-picks what just failed.
+  The proxy threads ONE list of ids through both slots: an id belongs to
+  exactly one table, so a key id never matches an offer and vice versa.
   """
+
   alias Tokengate.Providers
-  alias Tokengate.Routing.CircuitBreakerManager
-  alias Tokengate.Routing.CredentialHealth
-  alias Tokengate.Routing.Pools
-  alias Tokengate.Routing.Priority
+  alias Tokengate.Providers.ModelRoute
+  alias Tokengate.Routing.{Cache, Candidates, CircuitBreakerManager, CredentialHealth, Priority}
 
   @type route :: %{
           model: Tokengate.Providers.Model.t(),
-          model_provider: Tokengate.Providers.ModelProvider.t(),
-          credential: Tokengate.Providers.Credential.t(),
+          model_route: ModelRoute.t(),
+          provider_model: Tokengate.Providers.ProviderModel.t(),
+          provider: Tokengate.Providers.Provider.t(),
+          api_key: Tokengate.Providers.ProviderApiKey.t(),
           model_responded: String.t()
         }
 
@@ -82,11 +86,12 @@ defmodule Tokengate.Routing.Router do
 
     * `:api_key_hash` – opaque hash identifying the API key (for sticky
       routing under the priority strategy). May be nil.
-    * `:exclude_credential_ids` – list of credential ids to exclude from
-      candidates (retry-after-failure fallback). May also be passed as a
-      keyword option to `route/3`.
+    * `:exclude_api_key_ids` – API key ids the cascade already tried (may be
+      passed as `:exclude_credential_ids`, the pre-S2 name).
+    * `:exclude_provider_model_ids` – offer ids already rejected by their own
+      limits.
     * `:breaker` – a module implementing the breaker API
-      (`allow?/1`, `record_success/1`, `record_failure/2`) used in place of
+      (`usable?/1`, `record_success/1`, `record_failure/2`) used in place of
       `CircuitBreakerManager` (test injection). Defaults to the real manager.
     * `:capability` – the required `model_type` of the model (`"llm"`,
       `"embedding"`). Defaults to `"llm"` (chat completions).
@@ -99,9 +104,10 @@ defmodule Tokengate.Routing.Router do
     * `{:error, :model_not_found}` – no accessible model with that name.
     * `{:error, :model_type_mismatch}` – model exists but serves a
       different capability than requested.
-    * `{:error, :no_providers_configured}` – model has no configured model providers.
+    * `{:error, :no_providers_configured}` – model has no enabled route to an
+      enabled offer of an active provider.
     * `{:error, :no_available_provider}` – all candidates were filtered out
-      (no active credential, breaker open, or excluded).
+      (no active key, breaker open, or excluded).
 
   """
   @spec route(String.t(), map(), map(), keyword()) ::
@@ -113,7 +119,6 @@ defmodule Tokengate.Routing.Router do
              | :no_available_provider}
   def route(model_requested, group_member, request_context \\ %{}, opts \\ []) do
     breaker = Keyword.get(opts, :breaker, Map.get(request_context, :breaker, @default_breaker))
-    exclude = exclude_ids(request_context, opts)
 
     capability =
       request_context
@@ -132,7 +137,7 @@ defmodule Tokengate.Routing.Router do
 
       %{model_type: type} = model ->
         if is_binary(type) and type in capability do
-          route_model(model, group_member, accessible, request_context, breaker, exclude)
+          route_model(model, group_member, request_context, breaker, opts)
         else
           {:error, :model_type_mismatch}
         end
@@ -149,9 +154,9 @@ defmodule Tokengate.Routing.Router do
 
     * the model's `model_type` is checked against `:capability` (an LLM-only
       alias never lands on an embedding model);
-    * `route_model/6` still runs `visible_to_member?/2`, so a lane exclusive to
-      another member, group or service is NEVER leaked — the ACL bypass stops at
-      the model, not at the credential.
+    * `visible_to_member?/2` still runs, so a route exclusive to another
+      member, group or service is NEVER leaked — the ACL bypass stops at the
+      model, not at the key.
 
   Returns the same route map and error vocabulary as `route/4`;
   `:model_not_found` now means "no such model row", not "not granted".
@@ -165,7 +170,6 @@ defmodule Tokengate.Routing.Router do
              | :no_available_provider}
   def route_by_model_id(model_id, group_member, request_context \\ %{}, opts \\ []) do
     breaker = Keyword.get(opts, :breaker, Map.get(request_context, :breaker, @default_breaker))
-    exclude = exclude_ids(request_context, opts)
 
     capability =
       request_context
@@ -181,7 +185,7 @@ defmodule Tokengate.Routing.Router do
 
       %{model_type: type} = model ->
         if is_binary(type) and type in capability do
-          route_model(model, group_member, nil, request_context, breaker, exclude)
+          route_model(model, group_member, request_context, breaker, opts)
         else
           {:error, :model_type_mismatch}
         end
@@ -203,13 +207,13 @@ defmodule Tokengate.Routing.Router do
   end
 
   @doc """
-  The pricing of the lane `route_by_model_id(model_id, group_member)` would
-  serve FIRST for this member (highest priority among the lanes visible to
-  them), or `nil` when the model has no visible lane.
+  The pricing of the route `route_by_model_id(model_id, group_member)` would
+  serve FIRST for this member (highest priority among the routes visible to
+  them), or `nil` when the model has no visible servable route.
 
   Used for the router's frozen counterfactual: the savings baseline is priced
-  with the BASELINE model's own primary lane rates and the request's real
-  usage. `nil` when there is no lane — a baseline is never invented.
+  with the BASELINE model's own primary route rates and the request's real
+  usage. `nil` when there is no route — a baseline is never invented.
   """
   @spec primary_tariff(String.t(), map() | nil) ::
           %{
@@ -225,63 +229,44 @@ defmodule Tokengate.Routing.Router do
   def primary_tariff(model_id, group_member) do
     group_member = maybe_preload_group(group_member)
 
-    enabled_global_ids = Tokengate.Routing.Cache.disabled_credential_ids()
-
-    case model_by_id(model_id) do
-      nil ->
-        nil
-
-      model ->
-        model
-        |> model_providers_for(group_member)
-        |> Pools.expand()
-        |> Enum.filter(fn mp ->
-          mp.enabled != false and
-            mp.credential != nil and
-            mp.credential.status == "active" and
-            not MapSet.member?(enabled_global_ids, mp.credential.id) and
-            visible_to_member?(mp, group_member)
-        end)
-        |> Enum.min_by(& &1.priority, fn -> nil end)
-        |> case do
-          nil ->
-            nil
-
-          lane ->
-            %{
-              input_cost_per_million: lane.input_cost_per_million,
-              output_cost_per_million: lane.output_cost_per_million,
-              cache_cost_per_million: lane.cache_cost_per_million,
-              cache_write_cost_per_million: lane.cache_write_cost_per_million,
-              pricing_unit: lane.pricing_unit,
-              unit_cost: lane.unit_cost,
-              provider_model: lane.provider_model
-            }
-        end
+    with model when not is_nil(model) <- model_by_id(model_id),
+         %ModelRoute{provider_model: provider_model} <-
+           primary_route(model, group_member) do
+      %{
+        input_cost_per_million: provider_model.input_cost_per_million,
+        output_cost_per_million: provider_model.output_cost_per_million,
+        cache_cost_per_million: provider_model.cache_cost_per_million,
+        cache_write_cost_per_million: provider_model.cache_write_cost_per_million,
+        pricing_unit: provider_model.pricing_unit,
+        unit_cost: provider_model.unit_cost,
+        provider_model: provider_model.upstream_model
+      }
+    else
+      _ -> nil
     end
   end
 
   @doc """
-  Records the outcome of a routed request against the selected credential's
-  circuit breaker, and — for successes — against the credential's soft
-  health (`Tokengate.Routing.CredentialHealth`).
+  Records the outcome of a routed request against the serving API key's
+  circuit breaker, and — for successes — against the key's soft health
+  (`Tokengate.Routing.CredentialHealth`).
 
-    * `:success` → `breaker.record_success(credential.id)`. When
-      `:latency_ms` is passed in `opts`, a slow success degrades the
-      credential (it sinks below healthy candidates) and a fast one heals it.
-    * `{:failure, reason}` → `breaker.record_failure(credential.id, reason)`.
+    * `:success` → `breaker.record_success(key.id)`. When `:latency_ms` is
+      passed in `opts`, a slow success degrades the key (it sinks below healthy
+      candidates) and a fast one heals it.
+    * `{:failure, reason}` → `breaker.record_failure(key.id, reason)`.
     * `{:failure, reason, error_message}` → same, also storing the upstream
       error message in the breaker state for observability.
 
   ### Rate limits
 
   A `:rate_limited` failure feeds the circuit breaker like any other failure
-  reason — routing no longer distinguishes a subscription provider. A 429 is
-  a provider signal, and the breaker's cooldown/fallback handles it.
+  reason — routing does not distinguish a subscription provider. A 429 is a
+  provider signal, and the breaker's cooldown/fallback handles it.
 
   Always returns `:ok`. The caller decides whether to re-route (using
-  `:exclude_credential_ids` to skip the failed credential) or surface the
-  error to the client.
+  `:exclude_api_key_ids` / `:exclude_provider_model_ids` to skip what failed)
+  or surface the error to the client.
 
   `reason` is one of `:server_error`, `:timeout`, `:rate_limited`,
   `:client_error`, `:bad_request`, `:auth_error`.
@@ -298,12 +283,12 @@ defmodule Tokengate.Routing.Router do
         ) ::
           :ok
   def record_outcome(route, outcome, opts \\ []) do
-    credential_id = route.credential.id
+    key_id = api_key_id(route)
     breaker_opts = Keyword.take(opts, [:epoch, :retry_after_ms, :source])
 
     case outcome do
       :success ->
-        @default_breaker.record_success(credential_id, breaker_opts)
+        @default_breaker.record_success(key_id, breaker_opts)
 
         case Keyword.get(opts, :latency_ms) do
           nil ->
@@ -311,17 +296,17 @@ defmodule Tokengate.Routing.Router do
 
           latency_ms ->
             CredentialHealth.record_success(
-              credential_id,
+              key_id,
               latency_ms,
               Keyword.take(opts, [:streaming])
             )
         end
 
       {:failure, reason} ->
-        record_failure_outcome(route, reason, nil, breaker_opts)
+        record_failure_outcome(key_id, reason, nil, breaker_opts)
 
       {:failure, reason, error_message} ->
-        record_failure_outcome(route, reason, error_message, breaker_opts)
+        record_failure_outcome(key_id, reason, error_message, breaker_opts)
     end
 
     :ok
@@ -329,10 +314,16 @@ defmodule Tokengate.Routing.Router do
 
   # Every failure reason feeds the breaker — billing surface no longer makes a
   # 429 special. The breaker's cooldown and the routing cascade provide the
-  # fallback a saturated credential needs.
-  defp record_failure_outcome(route, reason, error_message, breaker_opts) do
-    @default_breaker.record_failure(route.credential.id, reason, error_message, breaker_opts)
+  # fallback a saturated key needs.
+  defp record_failure_outcome(key_id, reason, error_message, breaker_opts) do
+    @default_breaker.record_failure(key_id, reason, error_message, breaker_opts)
   end
+
+  # The key that served, tolerating the pre-S2 shapes (`route.credential`) and
+  # a bare id/struct so an old caller never crashes here.
+  defp api_key_id(%{api_key: %{id: id}}), do: id
+  defp api_key_id(%{credential: %{id: id}}), do: id
+  defp api_key_id(%{id: id}), do: id
 
   @doc """
   Returns the accessible models for `group_member` shaped for the
@@ -398,7 +389,7 @@ defmodule Tokengate.Routing.Router do
         _ -> nil
       end
 
-    Tokengate.Routing.Cache.fetch_accessible_models(group_id, member_id, fn ->
+    Cache.fetch_accessible_models(group_id, member_id, fn ->
       Providers.list_accessible_models(group_member)
     end)
   end
@@ -407,63 +398,43 @@ defmodule Tokengate.Routing.Router do
   # Internal: model resolution
   # ---------------------------------------------------------------------------
 
-  defp route_model(model, group_member, _accessible, request_context, breaker, exclude) do
-    # Load model_providers visible to this member (global + their exclusives).
-    # The heavy part (join credential + provider, order by priority) is cached
-    # per (model_id, group_id) for 60s; disabled credentials are a
-    # separate ETS set refreshed every 60s. Both are stale-tolerant because
-    # the fallback matrix re-routes on a dead credential anyway.
-    model_providers = model_providers_for(model, group_member)
+  defp route_model(model, group_member, request_context, breaker, opts) do
+    routes = routes_for(model, group_member)
 
-    if model_providers == [] do
-      {:error, :no_providers_configured}
-    else
-      disabled_ids = Tokengate.Routing.Cache.disabled_credential_ids()
+    visible =
+      routes
+      |> Enum.filter(&Candidates.servable?/1)
+      |> Enum.filter(&visible_to_member?(&1, group_member))
 
-      # Expansion comes FIRST: a lane mounted on a credential pool is one row
-      # that stands for N keys, so it becomes one candidate per member — a copy
-      # of the lane with the member's credential and the lane's id — before the
-      # credential/status/exclude/visibility filter and before the breaker is
-      # ever asked. Every member is therefore filtered (and breaker-checked) as
-      # its own credential, while priority, provider_model, price and scope stay
-      # on the lane. A single-key lane expands to itself.
-      #
-      # Filter out candidates whose credential is excluded, disabled, or
-      # missing. Disabled credentials are checked against the cached set so
-      # a freshly-disabled credential stops receiving traffic within 60s
-      # instead of waiting for the next credential-health sweep.
-      # Member-exclusive rows are also dropped for non-owners: the cached
-      # list is keyed by group, so without this filter a groupmate would see
-      # the owner's exclusive provider.
-      candidates =
-        model_providers
-        |> Pools.expand()
-        |> Enum.filter(fn mp ->
-          mp.credential != nil and
-            mp.credential.status == "active" and
-            not MapSet.member?(disabled_ids, mp.credential.id) and
-            mp.credential.id not in exclude and
-            visible_to_member?(mp, group_member)
-        end)
+    cond do
+      routes == [] or visible == [] ->
+        {:error, :no_providers_configured}
 
-      if candidates == [] do
-        {:error, :no_available_provider}
-      else
-        select_and_build_route(model, candidates, request_context, breaker, exclude)
-      end
+      true ->
+        excluded_offers = exclude_provider_model_ids(request_context, opts)
+
+        candidates =
+          Enum.reject(visible, &(&1.provider_model.id in excluded_offers))
+
+        if candidates == [] do
+          {:error, :no_available_provider}
+        else
+          select_and_build_route(model, candidates, request_context, breaker, opts)
+        end
     end
   end
 
-  # The lane list of `model` as `group_member` may see it, cached per scope.
-  # Extracted from `route_model/6` so the router's baseline tariff reads the
-  # exact same rows (and cache entry) the route does.
+  # The route list of `model` as `group_member` may see it, cached per scope.
+  # Exclusive rows of ANOTHER consumer may still arrive in a shared cache entry
+  # (a group entry carries every member's exclusive row), so
+  # `visible_to_member?/2` filters them per request.
   #
   # The scope is `{:service, service_id}` for a service, the group id for a
   # group member and `:global` only when neither applies. A service MUST NOT
   # share the `:global` entry: two services with their own service-exclusive
-  # lane for the same model would otherwise overwrite each other's list for a
-  # minute and one of them would see the other's lane.
-  defp model_providers_for(model, group_member) do
+  # route for the same model would otherwise overwrite each other's list for a
+  # minute and one of them would see the other's route.
+  defp routes_for(model, group_member) do
     group_id = group_id_of(group_member)
     service_id = service_id_of(group_member)
 
@@ -474,43 +445,44 @@ defmodule Tokengate.Routing.Router do
         true -> :global
       end
 
-    Tokengate.Routing.Cache.fetch_model_providers(model.id, scope, fn ->
+    Cache.fetch_routes(model.id, scope, fn ->
+      list_routes(model.id, group_member, group_id, service_id)
+    end)
+  end
+
+  defp list_routes(model_id, group_member, group_id, service_id) do
+    routes =
       cond do
         service_id ->
           # Services are group-independent: global rows + their own
           # service-exclusive rows (no group/member exclusives).
-          Providers.list_model_providers_for_service(model.id, service_id)
+          Providers.list_routes_for_service(model_id, service_id)
 
         group_id ->
-          # NOTE: the cached list is shared by every member of the group. The
-          # member-exclusive provider rows are filtered per-member below in
-          # `visible_to_member?/2`, so caching by group_id is safe.
-          Providers.list_model_providers_for_member(
-            model.id,
-            group_member.id,
-            group_id
-          )
+          Providers.list_routes_for_member(model_id, group_member.id, group_id)
 
         true ->
-          # No group, no service: only the GLOBAL lanes belong in this entry.
-          # `list_model_providers/1` returns every row of the model, so an
-          # unfiltered list would cache another group's/service's exclusive
-          # lane into `:global` and leak it to whoever reads that key.
-          Providers.list_model_providers(model.id)
-          |> Enum.filter(&global_lane?/1)
+          # No group, no service: only the GLOBAL routes belong in this entry.
+          # An unfiltered list would cache another group's/service's exclusive
+          # route into `:global` and leak it to whoever reads that key.
+          model_id
+          |> Providers.list_routes()
+          |> Enum.filter(&ModelRoute.global_scope?/1)
       end
-    end)
+
+    Tokengate.Repo.preload(routes, route_preloads())
   end
 
-  # A lane with no exclusive scope: routable by any subject with access.
-  defp global_lane?(mp) do
-    mp.exclusive_to_group_id == nil and mp.exclusive_to_group_member_id == nil and
-      mp.exclusive_to_service_id == nil
+  # The keys of an offer live behind `provider.default_api_key` (inherit) or
+  # `api_key_links` (its own ordered pool), so the routing cache entry is
+  # complete: no per-request query for keys, pricing or limits.
+  defp route_preloads do
+    [provider_model: [provider: :default_api_key, api_key_links: :api_key]]
   end
 
   # The model row behind `route_by_model_id/4`, cached for a minute. The router
   # resolves by id on every attempted hop of its fallback chain, so without the
-  # cache a cascading request would pay one query per lane instead of none
+  # cache a cascading request would pay one query per hop instead of none
   # (the model ACL path already reads a cached list).
   @model_cache_ttl_ms 60_000
 
@@ -524,52 +496,35 @@ defmodule Tokengate.Routing.Router do
 
   defp model_by_id(_), do: nil
 
-  defp select_and_build_route(model, candidates, request_context, breaker, exclude) do
-    # Use side-effect-free usable?/1 when supported so Priority (Enum.filter on
-    # pools, sticky checks) never consumes a :half_open probe slot during
-    # selection. Probe lease acquisition happens right before the upstream HTTP
-    # call in ProxyController.
+  defp select_and_build_route(model, candidates, request_context, breaker, opts) do
+    # Use side-effect-free usable?/1 when supported so Priority never consumes a
+    # :half_open probe slot during selection. Probe lease acquisition happens
+    # right before the upstream HTTP call in ProxyController.
     use_usable? = Code.ensure_loaded?(breaker) and function_exported?(breaker, :usable?, 1)
 
-    available? = fn ap ->
-      if use_usable?,
-        do: breaker.usable?(ap.credential.id),
-        else: breaker.allow?(ap.credential.id)
+    available? = fn api_key_id ->
+      if use_usable?, do: breaker.usable?(api_key_id), else: breaker.allow?(api_key_id)
     end
-
-    # Mark exclusive providers with priority -1 so they always come first.
-    # The boost lands on the copies (a pool lane's members inherit it), so an
-    # exclusive lane mounted on a pool still outranks every global lane.
-    candidates = inject_exclusive_priority(candidates)
-
-    # Group back by lane: the selector ranks lanes (health, priority) and only
-    # then chooses inside the winning lane — rotation for a pool, sticky for a
-    # single key.
-    groups = Pools.group(candidates)
 
     strategy_opts = %{
       api_key_hash: Map.get(request_context, :api_key_hash),
       model_id: model.id,
       available?: available?,
-      # Las credenciales que la cascada ya intentó: los candidatos ya se
-      # filtraron arriba, pero el selector necesita los ids para contar los
-      # MIEMBROS del pool que quedaron fuera y saltar el grupo agotado
-      # (`Pools.exhausted?/2`). Sale del MISMO `exclude` que alimentó el
-      # filtro (request_context + opts), no de una relectura del contexto.
-      exclude_ids: exclude
+      exclude_api_key_ids: exclude_api_key_ids(request_context, opts)
     }
 
-    case Priority.select_groups(groups, strategy_opts) do
-      {:ok, model_provider} ->
-        credential = model_provider.credential
+    case Priority.select(inject_exclusive_priority(candidates), strategy_opts) do
+      {:ok, model_route, api_key} ->
+        provider_model = model_route.provider_model
 
         {:ok,
          %{
            model: model,
-           model_provider: model_provider,
-           credential: credential,
-           model_responded:
-             normalize_model_responded(model_provider.provider_model, credential.provider)
+           model_route: model_route,
+           provider_model: provider_model,
+           provider: provider_model.provider,
+           api_key: api_key,
+           model_responded: provider_model.upstream_model
          }}
 
       {:error, :no_available_provider} = error ->
@@ -577,16 +532,22 @@ defmodule Tokengate.Routing.Router do
     end
   end
 
-  # Inject exclusive providers with priority -1 so they are always selected
-  # first by the priority strategy. Global providers keep their configured priority.
+  # The primary route for a member: the same list and cache entry `route/3`
+  # reads, ranked the way selection ranks (health first, then priority).
+  defp primary_route(model, group_member) do
+    model
+    |> routes_for(group_member)
+    |> Enum.filter(&Candidates.servable?/1)
+    |> Enum.filter(&(Candidates.eligible_keys(&1, %{}) != []))
+    |> Enum.filter(&visible_to_member?(&1, group_member))
+    |> Enum.min_by(&Candidates.sort_key(&1, Candidates.eligible_keys(&1, %{})), fn -> nil end)
+  end
+
+  # Inject exclusive routes with priority -1 so they are always selected first
+  # by the priority strategy. Global routes keep their configured priority.
   defp inject_exclusive_priority(candidates) do
-    Enum.map(candidates, fn mp ->
-      if mp.exclusive_to_group_member_id != nil || mp.exclusive_to_group_id != nil ||
-           mp.exclusive_to_service_id != nil do
-        %{mp | priority: -1}
-      else
-        mp
-      end
+    Enum.map(candidates, fn route ->
+      if ModelRoute.global_scope?(route), do: route, else: %{route | priority: -1}
     end)
   end
 
@@ -594,40 +555,32 @@ defmodule Tokengate.Routing.Router do
   # Helpers
   # ---------------------------------------------------------------------------
 
-  # El id que viaja en el body del upstream, tal como el proveedor lo publica.
-  # El prefijo de lab de models.dev NO se desprefija: para los proveedores
-  # cuyo prefijo ES parte del id (OpenRouter: `z-ai/glm-5.2` es su forma
-  # canónica) quitarlo rompería la petición.
-  defp normalize_model_responded(provider_model, _provider), do: provider_model
-
   defp find_alias_by_name(accessible, name) do
     Enum.find(accessible, fn model_ -> model_.name == name end)
   end
 
-  # Exclusive scoping for the cached provider list. A cached entry is keyed by
-  # (model_id, scope), so the raw list may still contain providers exclusive to
-  # ANOTHER consumer: the group entry may carry a provider exclusive to a
-  # different member of the group, and `:global`/a corrupted entry may carry
-  # one exclusive to any group or service. Global rows (all exclusive fields
-  # nil) and group-exclusive rows of the SAME group are visible to everyone in
-  # that group; member-exclusive rows only to their owner; group-exclusive rows
-  # only to a member of that group; service-exclusive rows only to their
-  # service.
-  defp visible_to_member?(mp, group_member) do
-    cond do
-      mp.exclusive_to_service_id != nil ->
-        service_id_of(group_member) == mp.exclusive_to_service_id
+  # Exclusive scoping for the cached route list. A cached entry is keyed by
+  # (model_id, scope), so the raw list may still contain routes exclusive to
+  # ANOTHER consumer: the group entry may carry a route exclusive to a
+  # different member of the group, and `:global`/a corrupted entry may carry one
+  # exclusive to any group or service. Global rows and group-exclusive rows of
+  # the SAME group are visible to everyone in that group; member-exclusive rows
+  # only to their owner; service-exclusive rows only to their service.
+  defp visible_to_member?(%ModelRoute{} = route, group_member) do
+    case ModelRoute.scope(route) do
+      :global ->
+        true
 
-      # Same rule `service_id` and `group_member_id` already follow: a lane
+      :service ->
+        service_id_of(group_member) == route.exclusive_to_service_id
+
+      # Same rule `service_id` and `group_member_id` already follow: a route
       # scoped to a group is invisible outside it, whatever list it arrived in.
-      mp.exclusive_to_group_id != nil ->
-        group_id_of(group_member) == mp.exclusive_to_group_id
+      :group ->
+        group_id_of(group_member) == route.exclusive_to_group_id
 
-      true ->
-        case mp.exclusive_to_group_member_id do
-          nil -> true
-          member_id -> group_member != nil and group_member.id == member_id
-        end
+      :member ->
+        group_member != nil and group_member.id == route.exclusive_to_group_member_id
     end
   end
 
@@ -638,7 +591,7 @@ defmodule Tokengate.Routing.Router do
   defp service_id_of(_), do: nil
 
   # The group a member routes as. A service virtual member has NO group even
-  # when a caller passes one: its lanes are service/global scoped only.
+  # when a caller passes one: its routes are service/global scoped only.
   defp group_id_of(%{service_name: name}) when is_binary(name), do: nil
 
   defp group_id_of(%{group: %{id: id}}), do: id
@@ -657,10 +610,24 @@ defmodule Tokengate.Routing.Router do
     end
   end
 
-  defp exclude_ids(request_context, opts) do
-    from_opts = Keyword.get(opts, :exclude_credential_ids, [])
-    from_ctx = Map.get(request_context, :exclude_credential_ids, [])
+  # ONE flat list reaches both slots on purpose: the proxy threads a single
+  # `exclude` list through the cascade, and an id belongs to exactly one table
+  # (a key id never equals an offer id), so nothing is excluded twice by
+  # accident.
+  defp exclude_api_key_ids(request_context, opts) do
+    from_opts =
+      List.wrap(Keyword.get(opts, :exclude_api_key_ids, [])) ++
+        List.wrap(Keyword.get(opts, :exclude_credential_ids, []))
 
-    List.wrap(from_opts) ++ List.wrap(from_ctx)
+    from_ctx =
+      List.wrap(Map.get(request_context, :exclude_api_key_ids, [])) ++
+        List.wrap(Map.get(request_context, :exclude_credential_ids, []))
+
+    from_opts ++ from_ctx ++ MapSet.to_list(Cache.disabled_api_key_ids())
+  end
+
+  defp exclude_provider_model_ids(request_context, opts) do
+    List.wrap(Keyword.get(opts, :exclude_provider_model_ids, [])) ++
+      List.wrap(Map.get(request_context, :exclude_provider_model_ids, []))
   end
 end

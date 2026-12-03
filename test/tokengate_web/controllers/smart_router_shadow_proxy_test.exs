@@ -91,8 +91,8 @@ defmodule TokengateWeb.SmartRouterShadowProxyTest do
     {:ok, provider} =
       Providers.create_provider(%{name: "P #{name}", base_url: upstream_url()})
 
-    {:ok, credential} =
-      Providers.create_credential(%{
+    {:ok, api_key} =
+      Providers.create_api_key(%{
         provider_id: provider.id,
         api_key_encrypted: "sk-#{name}"
       })
@@ -100,14 +100,25 @@ defmodule TokengateWeb.SmartRouterShadowProxyTest do
     {:ok, model} =
       Providers.create_model(%{name: name, model_type: "llm", context_window: 128_000})
 
-    {:ok, _model_provider} =
-      Providers.create_model_provider(%{
+    {:ok, provider_model} =
+      Providers.create_provider_model(
+        %{
+          provider_id: provider.id,
+          upstream_model: "upstream-#{name}",
+          model_type: "llm",
+          use_default_api_key: false,
+          input_cost_per_million: Decimal.new(prices.input),
+          output_cost_per_million: Decimal.new(prices.output)
+        },
+        [api_key.id]
+      )
+
+    {:ok, _route} =
+      Providers.create_route(%{
         model_id: model.id,
-        credential_id: credential.id,
-        provider_model: "upstream-#{name}",
+        provider_model_id: provider_model.id,
         priority: 1,
-        input_cost_per_million: Decimal.new(prices.input),
-        output_cost_per_million: Decimal.new(prices.output)
+        enabled: true
       })
 
     model

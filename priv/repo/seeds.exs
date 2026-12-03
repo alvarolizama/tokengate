@@ -1,6 +1,6 @@
 # Seeds for development. Creates one admin user plus a full demo dataset:
-# users, groups, a service, topups, models of every type, provider
-# credentials (DUMMY keys), model grants and proxy API keys.
+# users, groups, a service, topups, models of every type, provider API keys
+# (DUMMY keys), model routes, model grants and proxy API keys.
 #
 # DEV ONLY — never runs in production (see the guard below). Production boots
 # evaluate priv/repo/seeds_prod.exs instead (admin user only).
@@ -225,72 +225,108 @@ embed = seed_model.("text-embedding", %{"context_window" => 8_192, "model_type" 
 tts = seed_model.("qwen3-tts", %{"context_window" => 512, "model_type" => "tts"})
 
 # ---------------------------------------------------------------------------
-# Provider credentials — DUMMY keys, replace from the Providers page
+# Provider API keys — DUMMY keys, replace from the Providers page
 # ---------------------------------------------------------------------------
 
-seed_credential = fn provider_key, name ->
+# Una key es del PROVEEDOR (`provider_api_keys`), no de la ruta: la oferta
+# (`provider_models`) la hereda cuando `use_default_api_key` está prendido, o
+# monta su propio pool ordenado. Aquí se crea una key por proveedor y se marca
+# como su key por defecto.
+seed_api_key = fn provider_key, name ->
   provider = Repo.get_by(Tokengate.Providers.Provider, key: provider_key)
 
   if provider do
-    case Repo.get_by(Tokengate.Providers.Credential, provider_id: provider.id, name: name) do
-      nil ->
-        {:ok, cred} =
-          Providers.create_credential(%{
-            provider_id: provider.id,
-            name: name,
-            api_key_encrypted: "sk-seed-#{provider_key}-replace-me",
-            status: "active"
-          })
+    api_key =
+      case Repo.get_by(Tokengate.Providers.ProviderApiKey,
+             provider_id: provider.id,
+             name: name
+           ) do
+        nil ->
+          {:ok, api_key} =
+            Providers.create_api_key(%{
+              provider_id: provider.id,
+              name: name,
+              api_key_encrypted: "sk-seed-#{provider_key}-replace-me",
+              status: "active"
+            })
 
-        IO.puts("Seeded credential: #{name} (#{provider_key})")
-        cred
+          IO.puts("Seeded API key: #{name} (#{provider_key})")
+          api_key
 
-      cred ->
-        cred
-    end
+        api_key ->
+          api_key
+      end
+
+    # La key por defecto del proveedor es lo que mantiene PRENDIDAS las ofertas
+    # que la heredan: sin ella `sync_provider_model_activation/1` las apaga.
+    {:ok, _provider} = Providers.set_default_api_key(provider, api_key)
+    api_key
   else
-    IO.puts("Provider #{provider_key} not materialized — skipped its credential")
+    IO.puts("Provider #{provider_key} not materialized — skipped its API key")
     nil
   end
 end
 
-openrouter_cred = seed_credential.("openrouter", "seed-openrouter")
-fireworks_cred = seed_credential.("fireworks-ai", "seed-fireworks")
-alibaba_cred = seed_credential.("alibaba", "seed-alibaba")
+openrouter_key = seed_api_key.("openrouter", "seed-openrouter")
+fireworks_key = seed_api_key.("fireworks-ai", "seed-fireworks")
+alibaba_key = seed_api_key.("alibaba", "seed-alibaba")
 
 # ---------------------------------------------------------------------------
-# Model ↔ provider bindings (which upstream serves each alias)
+# Offers + routes (which upstream serves each alias, and in what order)
 # ---------------------------------------------------------------------------
 
-seed_mp = fn model, provider_key, cred, provider_model, priority ->
+seed_route = fn model, provider_key, _key, upstream_model, priority ->
+  provider = Repo.get_by(Tokengate.Providers.Provider, key: provider_key)
+
+  offer =
+    case Repo.get_by(Tokengate.Providers.ProviderModel,
+           provider_id: provider.id,
+           upstream_model: upstream_model
+         ) do
+      nil ->
+        {:ok, offer} =
+          Providers.create_provider_model(%{
+            provider_id: provider.id,
+            upstream_model: upstream_model,
+            model_type: model.model_type || "llm",
+            use_default_api_key: true,
+            enabled: true
+          })
+
+        IO.puts("Seeded offer: #{provider_key} → #{upstream_model}")
+        offer
+
+      offer ->
+        offer
+    end
+
   existing =
-    Repo.get_by(Tokengate.Providers.ModelProvider,
+    Repo.get_by(Tokengate.Providers.ModelRoute,
       model_id: model.id,
-      credential_id: cred && cred.id
+      provider_model_id: offer.id
     )
 
   case existing do
     nil ->
-      {:ok, _mp} =
-        Providers.create_model_provider(%{
+      {:ok, _route} =
+        Providers.create_route(%{
           model_id: model.id,
-          credential_id: cred.id,
-          provider_model: provider_model,
+          provider_model_id: offer.id,
           priority: priority,
           enabled: true
         })
 
-      IO.puts("Seeded binding: #{model.name} ← #{provider_key} (#{provider_model})")
+      IO.puts("Seeded route: #{model.name} ← #{provider_key} (#{upstream_model})")
 
-    _mp ->
+    _route ->
       :ok
   end
 end
 
-seed_mp.(gpt, "openrouter", openrouter_cred, "openai/gpt-5-nano", 1)
-seed_mp.(glm, "openrouter", openrouter_cred, "z-ai/glm-5.2", 1)
-seed_mp.(embed, "fireworks-ai", fireworks_cred, "fireworks/nomic-embed", 1)
-seed_mp.(tts, "alibaba", alibaba_cred, "qwen3-tts-flash", 1)
+seed_route.(gpt, "openrouter", openrouter_key, "openai/gpt-5-nano", 1)
+seed_route.(glm, "openrouter", openrouter_key, "z-ai/glm-5.2", 1)
+seed_route.(embed, "fireworks-ai", fireworks_key, "fireworks/nomic-embed", 1)
+seed_route.(tts, "alibaba", alibaba_key, "qwen3-tts-flash", 1)
 
 # ---------------------------------------------------------------------------
 # Grants — who can route to what
@@ -373,6 +409,6 @@ Seeds complete.
   Login (dev):    dev@tokengate.local / #{demo_password}
   Login (tester): tester@tokengate.local / #{demo_password}
 
-  Provider credentials are PLACEHOLDERS (sk-seed-...) — replace them from
+  Provider API keys are PLACEHOLDERS (sk-seed-...) — replace them from
   the Providers page before proxying real traffic.
 """)

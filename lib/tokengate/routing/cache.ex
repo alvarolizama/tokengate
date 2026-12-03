@@ -5,17 +5,18 @@ defmodule Tokengate.Routing.Cache do
 
   ## What is cached
 
-    * `{:model_providers, model_id, scope}` — the ordered list of
-      `ModelProvider` structs (with credential + provider preloaded) visible to
-      that scope. `scope` is a group id, `{:service, service_id}` or `:global`
-      (group-less/service-less members, global lanes only).
+    * `{:model_routes, model_id, scope}` — the ordered list of
+      `ModelRoute` structs (with `provider_model` → provider, default key and
+      ordered key pool preloaded) visible to that scope. `scope` is a group id,
+      `{:service, service_id}` or `:global` (group-less/service-less members,
+      global routes only).
     * `{:accessible_models, group_id, member_id}` — the list of `Model`
       structs a group member may route to (group grants ∪ individual extra
       grants ∪ service grants). `group_id`/`member_id` may be `:global` for
       service/virtual members.
-    * `{:disabled_credentials, MapSet.t()}` — credential ids that are NOT
+    * `{:disabled_api_keys, MapSet.t()}` — API key ids that are NOT
       `status == "active"`. A request only reads this set; the write side
-      (Oban job, admin UI) invalidates it.
+      (admin UI, the proxy's auto-disable) invalidates it.
 
   ## Invalidation
 
@@ -24,12 +25,12 @@ defmodule Tokengate.Routing.Cache do
   `invalidate_all/0`) after a successful DB write. The proxy hot path never
   invalidates; it only reads and lazily re-populates on a miss.
 
-  Catalog writes (provider, credential, pool, lane) call `invalidate_all/0`,
+  Catalog writes (provider, api key, offer, route) call `invalidate_all/0`,
   which used to wipe the table: every model in every group then re-queried
   Postgres on the next request — a herd of K simultaneous scans for K models.
   Instead, `invalidate_all/0` REWRITES the deadline of the routing entries so
   they expire inside a short, deterministic per-key stagger window (≤1s), and
-  drops correctness-critical singletons (`:disabled_credentials`) immediately.
+  drops correctness-critical singletons (`:disabled_api_keys`) immediately.
   Keys still expire, just not on the same millisecond.
 
   ## Concurrency
@@ -70,24 +71,24 @@ defmodule Tokengate.Routing.Cache do
   end
 
   @doc """
-  Returns the cached model providers for the given scope, computing and
+  Returns the cached model routes for the given scope, computing and
   caching the result on a miss.
 
   `scope` is the routing scope the list belongs to:
 
-    * a group id — the lanes visible to a member of that group;
-    * `{:service, service_id}` — the global lanes plus that service's own
-      exclusive lanes. Services MUST NOT share the `:global` entry: two
-      services with a service-exclusive lane for the SAME model would
+    * a group id — the routes visible to a member of that group;
+    * `{:service, service_id}` — the global routes plus that service's own
+      exclusive routes. Services MUST NOT share the `:global` entry: two
+      services with a service-exclusive route for the SAME model would
       otherwise overwrite each other's list for a whole TTL;
-    * `nil` / `:global` — the group-less, service-less scope (global lanes
+    * `nil` / `:global` — the group-less, service-less scope (global routes
       only).
 
   `fun` is the DB query — it is only executed on a cache miss.
   """
-  @spec fetch_model_providers(binary(), term(), (-> [term()])) :: [term()]
-  def fetch_model_providers(model_id, scope, fun) when is_function(fun, 0) do
-    fetch_fresh({:model_providers, model_id, scope_key(scope)}, fun)
+  @spec fetch_routes(binary(), term(), (-> [term()])) :: [term()]
+  def fetch_routes(model_id, scope, fun) when is_function(fun, 0) do
+    fetch_fresh({:model_routes, model_id, scope_key(scope)}, fun)
   end
 
   # `{:service, id}` stays a tuple (it is a first-class scope); everything else
@@ -125,19 +126,22 @@ defmodule Tokengate.Routing.Cache do
     do: dispatch({:accessible_models, group_id, member_id})
 
   @doc """
-  Returns a `MapSet` of credential ids that are currently NOT `status ==
+  Returns a `MapSet` of API key ids that are currently NOT `status ==
   "active"`. Computed from the DB on first call; cached for `@ttl_ms`.
   """
-  @spec disabled_credential_ids() :: MapSet.t()
-  def disabled_credential_ids do
-    fetch_fresh(:disabled_credentials, &query_disabled_credentials/0)
+  @spec disabled_api_key_ids() :: MapSet.t()
+  def disabled_api_key_ids do
+    fetch_fresh(:disabled_api_keys, &query_disabled_api_keys/0)
   end
 
   @doc """
-  Invalidates a specific cache key (`{:model_providers, model_id, group_id}`)
-  or the whole `:disabled_credentials` set — on this node and the others.
+  Invalidates a specific cache key (`{:model_routes, model_id, scope}`) or the
+  whole `:disabled_api_keys` set — on this node and the others.
+
+  `:disabled_credentials` is accepted as an alias of `:disabled_api_keys` (the
+  pre-S2 name): the set holds key ids either way, and old callers keep working.
   """
-  @spec invalidate(tuple() | :disabled_credentials) :: :ok
+  @spec invalidate(tuple() | :disabled_api_keys | :disabled_credentials) :: :ok
   def invalidate(key), do: dispatch({:invalidate, key})
 
   @doc """
@@ -156,7 +160,7 @@ defmodule Tokengate.Routing.Cache do
   @doc false
   @spec apply_local(term()) :: :ok
   def apply_local({:invalidate, key}) do
-    if :ets.whereis(@table) != :undefined, do: :ets.delete(@table, key)
+    if :ets.whereis(@table) != :undefined, do: :ets.delete(@table, canonical_key(key))
     :ok
   end
 
@@ -169,12 +173,15 @@ defmodule Tokengate.Routing.Cache do
   end
 
   # Catalog write: stagger the expiry of the routing entries instead of
-  # wiping them (see the moduledoc). The disabled-credentials singleton is
-  # dropped at once — it decides whether a credential may be used at all.
+  # wiping them (see the moduledoc). The disabled-keys singleton is dropped at
+  # once — it decides whether a key may be used at all.
   def apply_local(:all) do
     if :ets.whereis(@table) == :undefined do
       :ok
     else
+      :ets.delete(@table, :disabled_api_keys)
+      # Pre-S2 name: a node still running the old code keeps its own copy in
+      # sync through this key until the rolling deploy finishes.
       :ets.delete(@table, :disabled_credentials)
       stagger_expiry()
       :ok
@@ -182,6 +189,10 @@ defmodule Tokengate.Routing.Cache do
   end
 
   def apply_local(_op), do: :ok
+
+  # The disabled set changed names in S2; both names address the same set.
+  defp canonical_key(:disabled_credentials), do: :disabled_api_keys
+  defp canonical_key(key), do: key
 
   defp dispatch(op), do: Tokengate.CacheInvalidation.dispatch(:routing_cache, op)
 
@@ -386,13 +397,13 @@ defmodule Tokengate.Routing.Cache do
   # same slot.
   defp stagger_ms(key), do: 1 + :erlang.phash2(key, @invalidate_stagger_ms)
 
-  defp query_disabled_credentials do
+  defp query_disabled_api_keys do
     import Ecto.Query, only: [from: 2]
 
     Tokengate.Repo.all(
-      from(c in Tokengate.Providers.Credential,
-        where: c.status != "active",
-        select: c.id
+      from(k in Tokengate.Providers.ProviderApiKey,
+        where: k.status != "active",
+        select: k.id
       )
     )
     |> MapSet.new()

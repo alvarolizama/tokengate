@@ -51,34 +51,42 @@ defmodule TokengateWeb.RouterLiveTest do
     login(conn, user, password)
   end
 
-  # A priced llm model with one active global lane: the snapshot loader needs
-  # both to rank a destination (an unpriced lane ranks but cannot be priced).
+  # A priced llm model with one active global ROUTE: the snapshot loader needs
+  # both to rank a destination (an unpriced route ranks but cannot be priced).
   defp create_priced_model(name) do
     u = unique()
 
     {:ok, provider} =
       Providers.create_provider(%{name: "Router Prov #{u}", base_url: "http://localhost:1"})
 
-    {:ok, credential} =
-      Providers.create_credential(%{
+    {:ok, api_key} =
+      Providers.create_api_key(%{
         provider_id: provider.id,
         api_key_encrypted: "sk-#{u}",
         status: "active"
       })
 
+    {:ok, _provider} = Providers.set_default_api_key(provider, api_key)
+
     {:ok, model} =
       Providers.create_model(%{name: name, context_window: 128_000})
 
-    {:ok, _lane} =
-      Providers.create_model_provider(%{
-        model_id: model.id,
-        credential_id: credential.id,
-        provider_model: "#{name}-upstream",
-        priority: 1,
-        enabled: true,
+    {:ok, offer} =
+      Providers.create_provider_model(%{
+        provider_id: provider.id,
+        upstream_model: "#{name}-upstream",
+        model_type: "llm",
         pricing_unit: "per_1m_tokens",
         input_cost_per_million: "1.0",
         output_cost_per_million: "2.0"
+      })
+
+    {:ok, _route} =
+      Providers.create_route(%{
+        model_id: model.id,
+        provider_model_id: offer.id,
+        priority: 1,
+        enabled: true
       })
 
     model
@@ -253,8 +261,8 @@ defmodule TokengateWeb.RouterLiveTest do
     assert has_element?(view, "#router-switch-state", "Activo")
   end
 
-  test "the baseline warning appears when the baseline lane has no price", %{conn: conn} do
-    # Un modelo sin model_providers: no hay lane que pueda llevar precio.
+  test "the baseline warning appears when the baseline route has no price", %{conn: conn} do
+    # Un modelo sin rutas: no hay oferta que pueda llevar precio.
     {:ok, model} =
       Providers.create_model(%{name: "baseline-#{unique()}", context_window: 128_000})
 

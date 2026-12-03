@@ -373,10 +373,27 @@ defmodule TokengateWeb.ProxyControllerTest do
           Process.sleep(5_000)
           json(conn, 500, %{"error" => %{"message" => "eventually"}})
 
+        # Falla SÓLO las requests que llevan la key indicada, con el status
+        # indicado (`:persistent_term` {ProviderPlug, :key_fail}). Es la única
+        # forma de manejar la cascada key por key: 401 desactiva la key, 429 la
+        # excluye del request, 5xx la reintenta una vez.
+        path_prefixed?(conn, "keyfail") ->
+          case :persistent_term.get({__MODULE__, :key_fail}, nil) do
+            {status, rejected} ->
+              if auth_bearer(conn) == rejected do
+                json(conn, status, %{"error" => %{"message" => "key scoped failure"}})
+              else
+                chat_ok(conn)
+              end
+
+            nil ->
+              chat_ok(conn)
+          end
+
         # Un upstream que se cae UNA vez (5xx) y después contesta bien. El
         # reintento contra la MISMA key también acabaría en 200, así que un 200
-        # servido por OTRA key del pool sólo puede venir de que la cascada
-        # excluyó al miembro que falló — y de que lo intentó una sola vez.
+        # servido por OTRA key sólo puede venir de que la cascada excluyó la key
+        # que falló — y de que lo intentó una sola vez.
         path_prefixed?(conn, "flaky") ->
           if first_hit?(conn.request_path) do
             json(conn, 500, %{"error" => %{"message" => "provider exploded once"}})
@@ -426,6 +443,16 @@ defmodule TokengateWeb.ProxyControllerTest do
       case conn.path_info do
         [segment | _] -> String.starts_with?(segment, prefix)
         [] -> false
+      end
+    end
+
+    # La key que el cliente mandó como Bearer (la que el gateway reescribió por
+    # la key del proveedor que sirvió el intento).
+    defp auth_bearer(conn) do
+      case Plug.Conn.get_req_header(conn, "authorization") do
+        ["Bearer " <> key] -> key
+        [key] -> key
+        _ -> nil
       end
     end
 
@@ -656,6 +683,90 @@ defmodule TokengateWeb.ProxyControllerTest do
 
   defp unique, do: System.unique_integer([:positive])
 
+  # Mounts `model` on the provider of `keys` — one OFFER (`provider_models`)
+  # with `keys` as its ordered pool, published through a global ROUTE — and
+  # returns `{:ok, view}`, where `view` is the route view the assertions read
+  # (see `route_view/1`).
+  defp mount_model(model, keys, attrs) do
+    keys = List.wrap(keys)
+    [first | _] = keys
+
+    {:ok, provider_model} =
+      Providers.create_provider_model(
+        %{
+          provider_id: first.provider_id,
+          upstream_model: Map.get(attrs, :upstream_model, "upstream-#{unique()}"),
+          model_type: model.model_type,
+          use_default_api_key: false,
+          enabled: Map.get(attrs, :enabled, true),
+          input_cost_per_million: Map.get(attrs, :input_cost_per_million),
+          output_cost_per_million: Map.get(attrs, :output_cost_per_million)
+        },
+        Enum.map(keys, & &1.id)
+      )
+
+    {:ok, route} =
+      Providers.create_route(%{
+        model_id: model.id,
+        provider_model_id: provider_model.id,
+        priority: Map.get(attrs, :priority, 1),
+        enabled: true
+      })
+
+    route =
+      Repo.preload(route, provider_model: [provider: :default_api_key, api_key_links: :api_key])
+
+    {:ok, route_view(route)}
+  end
+
+  # The upstream destinations of `model` (enabled and disabled), priority
+  # order: one view per ROUTE, with the FIRST key of its offer under
+  # `credential` (the pre-S2 name these tests read).
+  defp list_model_providers(model_id) do
+    model_id
+    |> Providers.list_all_routes()
+    |> Repo.preload(provider_model: [provider: :default_api_key, api_key_links: :api_key])
+    |> Enum.sort_by(& &1.priority)
+    |> Enum.map(&route_view/1)
+  end
+
+  defp route_view(route) do
+    provider_model = route.provider_model
+    keys = Providers.effective_api_keys(provider_model)
+    key = List.first(keys)
+
+    %{
+      id: route.id,
+      route_id: route.id,
+      model_id: route.model_id,
+      priority: route.priority,
+      enabled: route.enabled,
+      provider_id: provider_model.provider_id,
+      provider: provider_model.provider,
+      provider_model_id: provider_model.id,
+      provider_model: provider_model.upstream_model,
+      provider_model_struct: provider_model,
+      api_key_ids: Enum.map(keys, & &1.id),
+      credential_id: key && key.id,
+      credential: key && Map.merge(Map.from_struct(key), %{provider: provider_model.provider})
+    }
+  end
+
+  # Updates the OFFER behind a route view (`provider_model` → `upstream_model`,
+  # pricing, payload overrides). Route fields (priority/enabled) have their own
+  # door (`Providers.update_route/2`).
+  defp update_model_provider(%{provider_model_id: provider_model_id}, attrs) do
+    attrs =
+      case Map.pop(attrs, :provider_model) do
+        {nil, rest} -> rest
+        {upstream_model, rest} -> Map.put(rest, :upstream_model, upstream_model)
+      end
+
+    provider_model_id
+    |> Providers.get_provider_model!()
+    |> Providers.update_provider_model(attrs)
+  end
+
   defp proxy_fixture(opts \\ %{}) do
     u = unique()
 
@@ -725,7 +836,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       })
 
     {:ok, credential} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: provider.id,
         api_key_encrypted: "sk-provider-#{u}"
       })
@@ -740,12 +851,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     {:ok, _grant} = Providers.grant_model_to_group(group.id, model.id)
 
     {:ok, model_provider} =
-      Providers.create_model_provider(%{
-        model_id: model.id,
-        credential_id: credential.id,
-        provider_model: "gpt-4o-real-#{u}",
-        priority: 1
-      })
+      mount_model(model, credential, %{upstream_model: "gpt-4o-real-#{u}", priority: 1})
 
     %{
       group: group,
@@ -1052,10 +1158,9 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     # Saturate the provider's RPM so every route attempt is rejected with
     # provider_rate_limited — the cascade then exhausts on rate limits.
-    [mp] = Providers.list_model_providers(model.id)
-    {:ok, _provider} = Providers.update_provider(mp.credential.provider, %{max_rpm: 1})
-    cred = mp.credential
-    :ok = Limits.acquire(cred.id, %{rpm_limit: 1, concurrency_limit: nil})
+    [mp] = list_model_providers(model.id)
+    {:ok, _provider} = Providers.update_provider(mp.provider, %{max_rpm: 1})
+    :ok = Limits.acquire({:pm, mp.provider_model_id}, %{rpm_limit: 1, concurrency_limit: nil})
 
     conn =
       conn
@@ -1064,7 +1169,7 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert %{"error" => %{"code" => "provider_rate_limited"}} = json_response(conn, 429)
 
-    Limits.release(cred.id)
+    Limits.release({:pm, mp.provider_model_id})
   end
 
   test "404 for a model the key cannot access", %{conn: conn} do
@@ -1101,15 +1206,10 @@ defmodule TokengateWeb.ProxyControllerTest do
       })
 
     {:ok, cred2} =
-      Providers.create_credential(%{provider_id: provider2.id, api_key_encrypted: "sk-healthy"})
+      Providers.create_api_key(%{provider_id: provider2.id, api_key_encrypted: "sk-healthy"})
 
     {:ok, _ap2} =
-      Providers.create_model_provider(%{
-        model_id: model.id,
-        credential_id: cred2.id,
-        provider_model: "gpt-4o-healthy",
-        priority: 2
-      })
+      mount_model(model, cred2, %{upstream_model: "gpt-4o-healthy", priority: 2})
 
     conn =
       conn
@@ -1131,15 +1231,10 @@ defmodule TokengateWeb.ProxyControllerTest do
       })
 
     {:ok, cred2} =
-      Providers.create_credential(%{provider_id: provider2.id, api_key_encrypted: "sk-healthy"})
+      Providers.create_api_key(%{provider_id: provider2.id, api_key_encrypted: "sk-healthy"})
 
     {:ok, _ap2} =
-      Providers.create_model_provider(%{
-        model_id: model.id,
-        credential_id: cred2.id,
-        provider_model: "gpt-4o-healthy",
-        priority: 2
-      })
+      mount_model(model, cred2, %{upstream_model: "gpt-4o-healthy", priority: 2})
 
     conn =
       conn
@@ -1215,18 +1310,13 @@ defmodule TokengateWeb.ProxyControllerTest do
       })
 
     {:ok, cred2} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: provider2.id,
         api_key_encrypted: "sk-healthy-#{u}"
       })
 
     {:ok, _ap2} =
-      Providers.create_model_provider(%{
-        model_id: model.id,
-        credential_id: cred2.id,
-        provider_model: "gpt-4o-healthy-#{u}",
-        priority: 2
-      })
+      mount_model(model, cred2, %{upstream_model: "gpt-4o-healthy-#{u}", priority: 2})
 
     cred2
   end
@@ -1241,7 +1331,7 @@ defmodule TokengateWeb.ProxyControllerTest do
   # other attempt.
   defp make_first_provider_hang(model) do
     [model_provider] =
-      Providers.list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
+      list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
 
     port = start_hang_upstream()
 
@@ -1274,7 +1364,7 @@ defmodule TokengateWeb.ProxyControllerTest do
   # fallback candidate serves it. Returns the credential id.
   defp make_first_provider_reject(model) do
     [model_provider] =
-      Providers.list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
+      list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
 
     {:ok, _provider} =
       Providers.update_provider(model_provider.credential.provider, %{
@@ -1363,7 +1453,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     # retried the same provider 3× before excluding it) and the healthy
     # candidate's request is the one that follows it.
     [first, second] =
-      Providers.list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
+      list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
 
     assert [first.provider_model, second.provider_model] ==
              collect_provider_hits() |> Enum.map(& &1["model"])
@@ -1382,7 +1472,7 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     # Old policy: 3 attempts × 200ms against the same provider. New policy:
     # exactly one attempt, then the pool is empty → 503.
-    [only] = Providers.list_model_providers(model.id)
+    [only] = list_model_providers(model.id)
 
     assert [only.provider_model] == collect_provider_hits() |> Enum.map(& &1["model"])
   end
@@ -1416,31 +1506,50 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert down_hits >= 2, "expected the down provider to be retried, got #{down_hits} hit(s)"
   end
 
-  ## Cascada intra-pool y tope del 80% #########################################
+  ## Cascada de dos niveles: key -> key -> siguiente oferta ####################
 
-  # Convierte el lane de una sola key de `proxy_fixture/1` en un lane de pool:
-  # crea el pool en el provider del lane, mete su key y `:extra_members` keys
-  # nuevas, y deja el lane apuntando al pool (XOR: el lane pierde su
-  # `credential_id`). El pool hereda el `base_url` del provider del fixture.
-  defp mount_pool(%{provider: provider, model_provider: lane, credential: first}, opts) do
-    {:ok, pool} = Providers.create_pool(provider, %{name: "pool-#{unique()}"})
-    {:ok, _member} = Providers.add_pool_member(pool, first)
+  # Monta `extra_members` keys MÁS en la oferta del fixture: un solo
+  # `provider_model` servido por varias keys ordenadas. Es el nivel "key" de la
+  # cascada: la key que falla se excluye y la SIGUIENTE key de la MISMA oferta
+  # intenta antes de cambiar de upstream.
+  defp mount_extra_keys(%{provider: provider, model_provider: view}, opts) do
+    offered = Providers.get_provider_model!(view.provider_model_id)
 
-    extra_credentials =
+    extra_keys =
       Enum.map(1..Keyword.get(opts, :extra_members, 0)//1, fn i ->
-        {:ok, credential} =
-          Providers.create_credential(%{
+        {:ok, api_key} =
+          Providers.create_api_key(%{
             provider_id: provider.id,
-            api_key_encrypted: "sk-pool-#{i}-#{unique()}"
+            api_key_encrypted: "sk-extra-#{i}-#{unique()}"
           })
 
-        {:ok, _member} = Providers.add_pool_member(pool, credential)
-        credential
+        api_key
       end)
 
-    {:ok, lane} = Providers.update_model_provider(lane, %{credential_id: nil, pool_id: pool.id})
+    existing =
+      offered.id
+      |> Providers.get_provider_model!()
+      |> Repo.preload(api_key_links: :api_key)
+      |> Providers.effective_api_keys()
+      |> Enum.map(& &1.id)
 
-    %{pool: pool, lane: lane, credentials: [first | extra_credentials]}
+    {:ok, _} =
+      Providers.set_provider_model_api_keys(offered, existing ++ Enum.map(extra_keys, & &1.id))
+
+    keys =
+      offered.id
+      |> Providers.get_provider_model!()
+      |> Repo.preload(api_key_links: :api_key)
+      |> Providers.effective_api_keys()
+
+    %{keys: keys, view: view}
+  end
+
+  # Le dice al upstream de prueba que falle SÓLO las requests de `api_key`, con
+  # `status`. Sin esto no hay forma de separar "la key falló" de "el upstream
+  # falló para todos".
+  defp reject_api_key(status, api_key) do
+    :persistent_term.put({ProviderPlug, :key_fail}, {status, api_key.api_key_encrypted})
   end
 
   # Las api keys que viajaron en el header Authorization, una por intento
@@ -1455,9 +1564,11 @@ defmodule TokengateWeb.ProxyControllerTest do
     end)
   end
 
-  test "a 5xx in one pool member excludes it at once and another member serves", %{conn: conn} do
-    f = proxy_fixture(%{provider_path: "flaky-#{unique()}"})
-    %{credentials: members} = mount_pool(f, extra_members: 1)
+  test "a 401 on the first key disables it and the offer's second key serves", %{conn: conn} do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+    %{keys: [first, second]} = mount_extra_keys(f, extra_members: 1)
+
+    reject_api_key(401, first)
 
     conn =
       conn
@@ -1466,33 +1577,39 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert json_response(conn, 200)
 
+    # Dos intentos con dos keys DISTINTAS de la MISMA oferta: la 401 quedó
+    # desactivada y el reintento lo sirvió la siguiente key ordenada.
     keys = upstream_api_keys()
+    assert keys == [first.api_key_encrypted, second.api_key_encrypted]
 
-    # Dos intentos con dos keys DISTINTAS: el miembro que devolvió el 500 quedó
-    # excluido y el siguiente intento fue a otro miembro del mismo pool.
-    assert length(keys) == 2, "esperaba 2 intentos, hubo #{length(keys)}: #{inspect(keys)}"
-    assert length(Enum.uniq(keys)) == 2
-
-    [failed_key, served_key] = keys
-    member_keys = Enum.map(members, & &1.api_key_encrypted)
-
-    assert failed_key in member_keys
-    assert served_key in member_keys
-
-    # La key fallida se intentó UNA sola vez: el miembro quedó excluido en el
-    # acto y el 200 lo sirvió el otro miembro del pool. (El caso en que la
-    # política vieja reintentaba la misma key —hasta 4 veces— lo cubre el test
-    # del pool de un solo miembro.)
-    assert Enum.count(keys, &(&1 == failed_key)) == 1
+    assert Providers.get_api_key!(first.id).status == "error"
+    assert Providers.get_api_key!(second.id).status == "active"
   end
 
-  test "a failed pool member is never retried: a one-member pool falls to the next lane", %{
-    conn: conn
-  } do
-    u = unique()
-    f = proxy_fixture(%{provider_path: "flaky-#{unique()}"})
-    %{credentials: [pooled]} = mount_pool(f, extra_members: 0)
-    fallback = add_healthy_fallback(f.model, u)
+  test "a 429 on the first key excludes it at once: no same-key retry", %{conn: conn} do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+    %{keys: [first, second]} = mount_extra_keys(f, extra_members: 1)
+
+    reject_api_key(429, first)
+
+    conn =
+      conn
+      |> authed_conn(f.token)
+      |> post(~p"/v1/chat/completions", chat_body(f.model.name))
+
+    assert json_response(conn, 200)
+    assert upstream_api_keys() == [first.api_key_encrypted, second.api_key_encrypted]
+
+    # A 429 is a provider signal, not a dead key: the breaker takes the hit but
+    # the key is NOT deactivated.
+    assert Providers.get_api_key!(first.id).status == "active"
+  end
+
+  test "a 500 retries the same key once, then the offer's next key serves", %{conn: conn} do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+    %{keys: [first, second]} = mount_extra_keys(f, extra_members: 1)
+
+    reject_api_key(500, first)
 
     conn =
       conn
@@ -1501,36 +1618,19 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert json_response(conn, 200)
 
-    # Un pool de un miembro: el tope es 1. El 500 del único miembro lo excluye
-    # y agota el grupo, así que el siguiente intento es el lane suelto. Con los
-    # reintentos por credencial de un lane de una key, la misma key se habría
-    # intentado hasta 4 veces (y el reintento habría devuelto 200 desde ELLA).
-    assert upstream_api_keys() == [pooled.api_key_encrypted, fallback.api_key_encrypted]
+    # A 5xx is transient: the SAME key gets its per-provider retry, and only
+    # then is it excluded in favour of the sibling key.
+    assert upstream_api_keys() == [
+             first.api_key_encrypted,
+             first.api_key_encrypted,
+             second.api_key_encrypted
+           ]
   end
 
-  test "a 429 in one pool member also excludes it at once", %{conn: conn} do
-    f = proxy_fixture(%{provider_path: "ratelimited-#{unique()}"})
-    %{credentials: members} = mount_pool(f, extra_members: 1)
-
-    conn =
-      conn
-      |> authed_conn(f.token)
-      |> post(~p"/v1/chat/completions", chat_body(f.model.name))
-
-    assert json_response(conn, 200)
-
-    keys = upstream_api_keys()
-    member_keys = Enum.map(members, & &1.api_key_encrypted)
-
-    assert length(keys) == 2, "esperaba 2 intentos, hubo #{length(keys)}: #{inspect(keys)}"
-    assert length(Enum.uniq(keys)) == 2
-    assert Enum.all?(keys, fn key -> key in member_keys end)
-  end
-
-  test "a five-member pool stops at four attempts and hands over to the next lane", %{conn: conn} do
+  test "every key of the offer failing hands the request to the next route", %{conn: conn} do
     u = unique()
     f = proxy_fixture(%{provider_path: "down"})
-    %{credentials: members} = mount_pool(f, extra_members: 4)
+    %{keys: keys} = mount_extra_keys(f, extra_members: 1)
     fallback = add_healthy_fallback(f.model, u)
 
     conn =
@@ -1540,23 +1640,14 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert json_response(conn, 200)
 
-    keys = upstream_api_keys()
-    member_keys = Enum.map(members, & &1.api_key_encrypted)
+    attempted = upstream_api_keys()
+    dead_keys = Enum.map(keys, & &1.api_key_encrypted)
 
-    # Exactamente cuatro miembros del pool (el 80% de cinco) y después el lane
-    # de una key en prioridad 2: cinco intentos, por debajo de los 9 del
-    # request. El quinto miembro NUNCA se intenta.
-    assert length(keys) == 5, "esperaba 5 intentos, hubo #{length(keys)}: #{inspect(keys)}"
-    assert length(keys) <= 9
-
-    {pool_attempts, [last_key]} = Enum.split(keys, 4)
-
-    assert Enum.all?(pool_attempts, &(&1 in member_keys)),
-           "el pool intentó una key ajena: #{inspect(pool_attempts)}"
-
-    assert length(Enum.uniq(pool_attempts)) == 4, "el pool repitió miembro"
-    assert last_key == fallback.api_key_encrypted
-    refute last_key in member_keys
+    # The walk stays inside the request budget (@max_attempts 9): each dead key
+    # costs its initial attempt plus one 5xx retry.
+    assert length(attempted) <= 9
+    assert List.last(attempted) == fallback.api_key_encrypted
+    assert Enum.count(attempted, &(&1 in dead_keys)) == 4
   end
 
   ## Idempotency-Key #########################################################
@@ -1653,9 +1744,9 @@ defmodule TokengateWeb.ProxyControllerTest do
   # can be any key the client put in the body (the gateway attaches none).
   test "omit_body_fields strips a client-supplied field for the strict upstream", %{conn: conn} do
     %{token: token, model: model} = proxy_fixture(%{})
-    [mp] = Providers.list_model_providers(model.id)
+    [mp] = list_model_providers(model.id)
 
-    {:ok, _} = Providers.update_model_provider(mp, %{omit_body_fields: ["prompt_cache_key"]})
+    {:ok, _} = update_model_provider(mp, %{omit_body_fields: ["prompt_cache_key"]})
     :persistent_term.put({ProviderPlug, :reject_body_fields}, ["prompt_cache_key"])
 
     conn =
@@ -2287,7 +2378,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert length(collect_provider_hits()) == 3
     assert elapsed < 1_000, "expected immediate 400 retries, took #{elapsed}ms"
 
-    assert Providers.get_credential!(credential_id).status == "active"
+    assert Providers.get_api_key!(credential_id).status == "active"
     assert CircuitBreakerManager.status(credential_id) == :closed
     assert CircuitBreakerManager.details(credential_id).failures == 0
   end
@@ -2334,7 +2425,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert rejects == 6, "expected 6 rejections from the primary provider, got #{rejects}"
     assert served == 2, "expected 2 answers from the fallback, got #{served}"
 
-    assert Providers.get_credential!(credential_id).status == "active"
+    assert Providers.get_api_key!(credential_id).status == "active"
     assert CircuitBreakerManager.status(credential_id) == :closed
     assert CircuitBreakerManager.details(credential_id).failures == 0
   end
@@ -2386,8 +2477,8 @@ defmodule TokengateWeb.ProxyControllerTest do
   # identity-locked (they point at the real upstream endpoint), so the
   # builtin is dropped and the local provider row gets stamped with the key.
   defp make_provider_keyed(model, catalog_key) do
-    [mp] = Providers.list_model_providers(model.id)
-    credential = Repo.get!(Tokengate.Providers.Credential, mp.credential_id)
+    [mp] = list_model_providers(model.id)
+    credential = Repo.get!(Tokengate.Providers.ProviderApiKey, mp.credential_id)
     provider = Repo.get!(Tokengate.Providers.Provider, credential.provider_id)
 
     case Repo.get_by(Tokengate.Providers.Provider, key: catalog_key) do
@@ -2444,9 +2535,9 @@ defmodule TokengateWeb.ProxyControllerTest do
   # provider?".
   test "the per-row omit_body_fields override still rescues a strict upstream", %{conn: conn} do
     %{token: token, model: model} = proxy_fixture(%{})
-    [mp] = Providers.list_model_providers(model.id)
+    [mp] = list_model_providers(model.id)
 
-    {:ok, _} = Providers.update_model_provider(mp, %{omit_body_fields: ["session_id"]})
+    {:ok, _} = update_model_provider(mp, %{omit_body_fields: ["session_id"]})
     :persistent_term.put({ProviderPlug, :reject_body_fields}, ["session_id"])
 
     conn =
@@ -2475,10 +2566,10 @@ defmodule TokengateWeb.ProxyControllerTest do
 
   test "extra_body merges operator fields into the upstream payload", %{conn: conn} do
     %{token: token, model: model} = proxy_fixture(%{})
-    [mp] = Providers.list_model_providers(model.id)
+    [mp] = list_model_providers(model.id)
 
     {:ok, _} =
-      Providers.update_model_provider(mp, %{extra_body: %{"service_tier" => "priority"}})
+      update_model_provider(mp, %{extra_body: %{"service_tier" => "priority"}})
 
     conn =
       conn
@@ -2499,9 +2590,9 @@ defmodule TokengateWeb.ProxyControllerTest do
 
   test "omit_headers removes forwarded hints for the upstream", %{conn: conn} do
     %{token: token, model: model} = proxy_fixture(%{})
-    [mp] = Providers.list_model_providers(model.id)
+    [mp] = list_model_providers(model.id)
 
-    {:ok, _} = Providers.update_model_provider(mp, %{omit_headers: ["x-session-id"]})
+    {:ok, _} = update_model_provider(mp, %{omit_headers: ["x-session-id"]})
 
     conn =
       conn
@@ -2544,11 +2635,11 @@ defmodule TokengateWeb.ProxyControllerTest do
     %{token: token, model: model} = proxy_fixture(%{})
 
     # Saturate the first credential's only concurrency slot
-    mp1 = hd(Providers.list_model_providers(model.id))
-    {:ok, _provider1} = Providers.update_provider(mp1.credential.provider, %{max_concurrent: 1})
-    cred1 = mp1.credential
+    mp1 = hd(list_model_providers(model.id))
+    {:ok, _provider1} = Providers.update_provider(mp1.provider, %{max_concurrent: 1})
 
-    :ok = Limits.acquire(cred1.id, %{rpm_limit: nil, concurrency_limit: 1})
+    :ok =
+      Limits.acquire({:pm, mp1.provider_model_id}, %{rpm_limit: nil, concurrency_limit: 1})
 
     # Second credential at lower priority (higher number), on a provider that
     # still has headroom.
@@ -2560,18 +2651,13 @@ defmodule TokengateWeb.ProxyControllerTest do
       })
 
     {:ok, cred2} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: provider2.id,
         api_key_encrypted: "sk-healthy-#{u}"
       })
 
     {:ok, _ap2} =
-      Providers.create_model_provider(%{
-        model_id: model.id,
-        credential_id: cred2.id,
-        provider_model: "gpt-4o-healthy-#{u}",
-        priority: 2
-      })
+      mount_model(model, cred2, %{upstream_model: "gpt-4o-healthy-#{u}", priority: 2})
 
     conn =
       conn
@@ -2580,18 +2666,17 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert json_response(conn, 200)
 
-    Limits.release(cred1.id)
+    Limits.release({:pm, mp1.provider_model_id})
   end
 
   test "429 provider_concurrency_exceeded when all credentials are saturated", %{conn: conn} do
     %{token: token, model: model} = proxy_fixture(%{})
 
     # Saturate the only credential's concurrency slot
-    [mp] = Providers.list_model_providers(model.id)
+    [mp] = list_model_providers(model.id)
 
-    {:ok, _provider} = Providers.update_provider(mp.credential.provider, %{max_concurrent: 1})
-    cred = mp.credential
-    :ok = Limits.acquire(cred.id, %{rpm_limit: nil, concurrency_limit: 1})
+    {:ok, _provider} = Providers.update_provider(mp.provider, %{max_concurrent: 1})
+    :ok = Limits.acquire({:pm, mp.provider_model_id}, %{rpm_limit: nil, concurrency_limit: 1})
 
     conn =
       conn
@@ -2600,18 +2685,17 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert %{"error" => %{"code" => "provider_concurrency_exceeded"}} = json_response(conn, 429)
 
-    Limits.release(cred.id)
+    Limits.release({:pm, mp.provider_model_id})
   end
 
   test "gate error logs carry model_id so per-model stats see them", %{conn: conn} do
     %{token: token, model: model} = proxy_fixture(%{})
 
     # Saturate the only credential's concurrency slot → gate error
-    [mp] = Providers.list_model_providers(model.id)
+    [mp] = list_model_providers(model.id)
 
-    {:ok, _provider} = Providers.update_provider(mp.credential.provider, %{max_concurrent: 1})
-    cred = mp.credential
-    :ok = Limits.acquire(cred.id, %{rpm_limit: nil, concurrency_limit: 1})
+    {:ok, _provider} = Providers.update_provider(mp.provider, %{max_concurrent: 1})
+    :ok = Limits.acquire({:pm, mp.provider_model_id}, %{rpm_limit: nil, concurrency_limit: 1})
 
     conn =
       conn
@@ -2633,7 +2717,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert log.model_id == model.id
     assert log.model_requested == model.name
 
-    Limits.release(cred.id)
+    Limits.release({:pm, mp.provider_model_id})
   end
 
   ## Prompt pre-flight (mandatory for LLM models) #############################
@@ -2938,7 +3022,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     %{token: token, model: model} = proxy_fixture()
 
     # Repoint the provider at the slow stream endpoint
-    [model_provider] = Providers.list_model_providers(model.id)
+    [model_provider] = list_model_providers(model.id)
 
     {:ok, _provider} =
       Providers.update_provider(model_provider.credential.provider, %{
@@ -2973,7 +3057,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     %{token: token, model: model, member: member} =
       proxy_fixture(%{path_overrides: %{"chat" => "/stallstream"}})
 
-    [model_provider] = Providers.list_model_providers(model.id)
+    [model_provider] = list_model_providers(model.id)
     credential_id = model_provider.credential_id
 
     conn =
@@ -3044,7 +3128,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     %{token: token, model: model} = proxy_fixture()
 
     [model_provider] =
-      Providers.list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
+      list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
 
     credential_id = model_provider.credential_id
 
@@ -3067,7 +3151,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     # is no next key to try.
     assert length(collect_provider_hits()) == 1
 
-    assert Providers.get_credential!(credential_id).status == "active"
+    assert Providers.get_api_key!(credential_id).status == "active"
     assert CircuitBreakerManager.status(credential_id) == :closed
     assert CircuitBreakerManager.details(credential_id).failures == 0
   end
@@ -3081,7 +3165,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     %{token: token, model: model} = proxy_fixture()
     add_healthy_fallback(model, u)
 
-    [first | _] = Providers.list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
+    [first | _] = list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
     credential_id = first.credential_id
 
     {:ok, _provider} =
@@ -3100,7 +3184,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert length(collect_provider_hits()) == 2
 
     # La key que dio 404 sigue activa y sin breaker: el 404 no es su culpa.
-    assert Providers.get_credential!(credential_id).status == "active"
+    assert Providers.get_api_key!(credential_id).status == "active"
     assert CircuitBreakerManager.status(credential_id) == :closed
     assert CircuitBreakerManager.details(credential_id).failures == 0
   end
@@ -3110,7 +3194,7 @@ defmodule TokengateWeb.ProxyControllerTest do
   test "chat: a 404 from every candidate is surfaced as the upstream 4xx", %{conn: conn} do
     %{token: token, model: model} = proxy_fixture()
 
-    Providers.list_model_providers(model.id)
+    list_model_providers(model.id)
     |> Enum.each(fn mp ->
       Providers.update_provider(mp.credential.provider, %{
         base_url: upstream_url("/notfound")
@@ -3136,7 +3220,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     %{token: token, model: model} = proxy_fixture()
     add_healthy_fallback(model, u)
 
-    [first | _] = Providers.list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
+    [first | _] = list_model_providers(model.id) |> Enum.sort_by(& &1.priority)
 
     {:ok, _provider} =
       Providers.update_provider(first.credential.provider, %{
@@ -3187,7 +3271,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     # dos reintentos de la última, el cascade se queda sin candidatos.
     assert length(collect_provider_hits()) == 6
 
-    assert Providers.get_credential!(credential_id).status == "active"
+    assert Providers.get_api_key!(credential_id).status == "active"
     assert CircuitBreakerManager.status(credential_id) == :closed
     assert CircuitBreakerManager.details(credential_id).failures == 0
   end
@@ -3214,7 +3298,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     # política de 400) + uno servido por el fallback.
     assert length(collect_provider_hits()) == 4
 
-    assert Providers.get_credential!(credential_id).status == "active"
+    assert Providers.get_api_key!(credential_id).status == "active"
     assert CircuitBreakerManager.details(credential_id).failures == 0
   end
 
@@ -3232,7 +3316,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     %{token: token, model: model} = proxy_fixture()
 
     # First provider streams too slowly (300ms > 100ms first-token budget)
-    [model_provider] = Providers.list_model_providers(model.id)
+    [model_provider] = list_model_providers(model.id)
 
     {:ok, _provider} =
       Providers.update_provider(model_provider.credential.provider, %{
@@ -3308,7 +3392,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     update_alias_type(model, "embedding")
 
     {:ok, _} =
-      Providers.update_model_provider(model_provider, %{
+      update_model_provider(model_provider, %{
         input_cost_per_million: "1.00",
         cache_cost_per_million: "0.10",
         output_cost_per_million: "0.00"
@@ -3339,7 +3423,7 @@ defmodule TokengateWeb.ProxyControllerTest do
   test "embeddings: a 400 falls back to the next provider without punishing it", %{conn: conn} do
     u = unique()
     %{token: token, model: model} = proxy_fixture()
-    update_alias_type(model, "embedding")
+    model = update_alias_type(model, "embedding")
     credential_id = make_first_provider_reject(model)
     add_healthy_fallback(model, u)
 
@@ -3357,7 +3441,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert Enum.count(hits, &(&1["model"] =~ "gpt-4o-real")) == 3
     assert Enum.count(hits, &(&1["model"] =~ "gpt-4o-healthy")) == 1
 
-    assert Providers.get_credential!(credential_id).status == "active"
+    assert Providers.get_api_key!(credential_id).status == "active"
     assert CircuitBreakerManager.details(credential_id).failures == 0
   end
 
@@ -3651,7 +3735,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     } = proxy_fixture(%{credit_units: 100, model_type: "image"})
 
     {:ok, _} =
-      Providers.update_model_provider(model_provider, %{
+      update_model_provider(model_provider, %{
         input_cost_per_million: "1.00",
         output_cost_per_million: "2.00"
       })
@@ -3691,7 +3775,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     # Los precios de token TAMBIÉN están puestos: el resultado demuestra cuál
     # de las dos rutas manda cuando la unidad no es de token.
     {:ok, _} =
-      Providers.update_model_provider(model_provider, %{
+      update_model_provider(model_provider, %{
         input_cost_per_million: "1.00",
         output_cost_per_million: "2.00",
         pricing_unit: "per_image",
@@ -3721,7 +3805,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       proxy_fixture(%{credit_units: 100, model_type: "image"})
 
     {:ok, _} =
-      Providers.update_model_provider(model_provider, %{
+      update_model_provider(model_provider, %{
         pricing_unit: "per_megapixel",
         unit_cost: "0.0200"
       })
@@ -3746,7 +3830,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       proxy_fixture(%{credit_units: 100, model_type: "tts"})
 
     {:ok, _} =
-      Providers.update_model_provider(model_provider, %{
+      update_model_provider(model_provider, %{
         pricing_unit: "per_1k_characters",
         unit_cost: "0.0150"
       })
@@ -3900,7 +3984,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       proxy_fixture(%{credit_units: 100, model_type: "image"})
 
     {:ok, _} =
-      Providers.update_model_provider(model_provider, %{pricing_unit: "per_image"})
+      update_model_provider(model_provider, %{pricing_unit: "per_image"})
 
     conn =
       conn
@@ -3948,7 +4032,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       proxy_fixture(%{credit_units: 100, model_type: "stt"})
 
     {:ok, _lane} =
-      Providers.update_model_provider(lane, %{pricing_unit: "per_second", unit_cost: "0.0060"})
+      update_model_provider(lane, %{pricing_unit: "per_second", unit_cost: "0.0060"})
 
     # 160_000 bytes at the documented 128 kbps = 10 s → 10 × $0.006 = $0.06.
     body = multipart_body_of_size(model.name, audio_of_bytes(160_000))
@@ -3975,7 +4059,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       proxy_fixture(%{credit_units: 100, model_type: "stt"})
 
     {:ok, _lane} =
-      Providers.update_model_provider(lane, %{pricing_unit: "per_minute", unit_cost: "0.1200"})
+      update_model_provider(lane, %{pricing_unit: "per_minute", unit_cost: "0.1200"})
 
     body = multipart_body_of_size(model.name, audio_of_bytes(160_000))
 
@@ -4027,7 +4111,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     # observable here — it runs outside the sandbox ownership — so the broadcast
     # is the assertion that matters.)
     refute_receive {:credential_error, ^credential_id, _reason}, 150
-    assert Providers.get_credential!(credential.id).status == "active"
+    assert Providers.get_api_key!(credential.id).status == "active"
 
     # A scoped refusal is deterministic: one attempt, no same-key retry.
     assert_receive {:provider_request_path, "/tierrestricted/audio/transcriptions"}, 1_000
@@ -4069,7 +4153,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert conn.status == 503
 
     assert_receive {:credential_error, ^credential_id, "auth_error_403"}, 1_000
-    assert Providers.get_credential!(credential_id).status == "error"
+    assert Providers.get_api_key!(credential_id).status == "error"
   end
 
   # P13 (F25): a 524 is the upstream's own edge timing out. The credential is
@@ -4106,7 +4190,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       proxy_fixture(%{credit_units: 100, provider_path: "nocost"})
 
     {:ok, _} =
-      Providers.update_model_provider(model_provider, %{
+      update_model_provider(model_provider, %{
         pricing_unit: "per_request",
         unit_cost: "0.2500"
       })
@@ -4168,7 +4252,7 @@ defmodule TokengateWeb.ProxyControllerTest do
   # untouched.
   test "a multipart whose model already matches the lane crosses byte-for-byte", %{conn: conn} do
     %{token: token, model: model, model_provider: lane} = proxy_fixture(%{model_type: "stt"})
-    {:ok, _lane} = Providers.update_model_provider(lane, %{provider_model: model.name})
+    {:ok, _lane} = update_model_provider(lane, %{provider_model: model.name})
     body = multipart_body(model.name)
 
     conn =
@@ -4598,10 +4682,10 @@ defmodule TokengateWeb.ProxyControllerTest do
       # inyecta `service_tier` (extra_body) y omite `provider`, un campo crudo
       # que el cliente mandó.
       %{token: token, model: model} = proxy_fixture(%{down: true})
-      [mp1] = Providers.list_model_providers(model.id)
+      [mp1] = list_model_providers(model.id)
 
       {:ok, _} =
-        Providers.update_model_provider(mp1, %{
+        update_model_provider(mp1, %{
           extra_body: %{"service_tier" => "priority"},
           omit_body_fields: ["provider"]
         })
@@ -4648,10 +4732,10 @@ defmodule TokengateWeb.ProxyControllerTest do
     test "streaming: el fallback tampoco hereda el body del intento anterior", %{conn: conn} do
       u = unique()
       %{token: token, model: model} = proxy_fixture(%{down: true})
-      [mp1] = Providers.list_model_providers(model.id)
+      [mp1] = list_model_providers(model.id)
 
       {:ok, _} =
-        Providers.update_model_provider(mp1, %{
+        update_model_provider(mp1, %{
           extra_body: %{"service_tier" => "priority"},
           omit_body_fields: ["provider"]
         })
@@ -4850,7 +4934,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       # Precio manual: el upstream no reporta NADA, así que el costo del
       # request sale de la cadena de fallback y debe ser > 0.
       {:ok, _} =
-        Providers.update_model_provider(model_provider, %{
+        update_model_provider(model_provider, %{
           input_cost_per_million: "2.50",
           output_cost_per_million: "10.00"
         })
@@ -4956,8 +5040,13 @@ defmodule TokengateWeb.ProxyControllerTest do
     } do
       u = unique()
 
-      %{token: token, model: model, provider: prov1, credential: primary_cred} =
-        proxy_fixture(%{down: true})
+      %{
+        token: token,
+        model: model,
+        provider: prov1,
+        credential: primary_cred,
+        model_provider: primary
+      } = proxy_fixture(%{down: true})
 
       {:ok, _prov1} = Providers.update_provider(prov1, %{max_concurrent: 1})
 
@@ -4968,15 +5057,10 @@ defmodule TokengateWeb.ProxyControllerTest do
         })
 
       {:ok, cred2} =
-        Providers.create_credential(%{provider_id: prov2.id, api_key_encrypted: "sk-g2-#{u}"})
+        Providers.create_api_key(%{provider_id: prov2.id, api_key_encrypted: "sk-g2-#{u}"})
 
       {:ok, _mp2} =
-        Providers.create_model_provider(%{
-          model_id: model.id,
-          credential_id: cred2.id,
-          provider_model: "gpt-4o-g2",
-          priority: 2
-        })
+        mount_model(model, cred2, %{upstream_model: "gpt-4o-g2", priority: 2})
 
       conn =
         conn
@@ -4985,11 +5069,13 @@ defmodule TokengateWeb.ProxyControllerTest do
 
       assert json_response(conn, 200)
 
-      # Credential 1's Gate 2 concurrency slot must be back at 0 (no leak).
-      assert :ok =
-               Tokengate.Limits.Manager.acquire_concurrency(primary_cred.id, 1)
+      # Offer 1's per-user concurrency slot must be back at 0 (no leak): the
+      # gate is keyed by `{offer, api_key}`, so a leaked slot would be visible
+      # here as a second in-flight request over a limit of 1.
+      gate = {:pm_user, primary.provider_model_id, primary_cred.id}
 
-      Tokengate.Limits.Manager.release_concurrency(primary_cred.id)
+      assert :ok = Tokengate.Limits.Manager.acquire_concurrency(gate, 1)
+      Tokengate.Limits.Manager.release_concurrency(gate)
     end
 
     test "429 excludes credential immediately after 1st attempt without retrying same key", %{
@@ -5007,18 +5093,13 @@ defmodule TokengateWeb.ProxyControllerTest do
         })
 
       {:ok, cred2} =
-        Providers.create_credential(%{
+        Providers.create_api_key(%{
           provider_id: prov2.id,
           api_key_encrypted: "sk-429-fb-#{u}"
         })
 
       {:ok, _mp2} =
-        Providers.create_model_provider(%{
-          model_id: model.id,
-          credential_id: cred2.id,
-          provider_model: "gpt-4o-429-fb",
-          priority: 2
-        })
+        mount_model(model, cred2, %{upstream_model: "gpt-4o-429-fb", priority: 2})
 
       conn =
         conn

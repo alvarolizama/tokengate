@@ -1011,23 +1011,34 @@ defmodule Tokengate.Metrics.StatsQueriesTest do
     defp model_provider_fixture(model, provider) do
       unique = System.unique_integer([:positive])
 
-      {:ok, credential} =
-        Providers.create_credential(%{
+      {:ok, api_key} =
+        Providers.create_api_key(%{
           provider_id: provider.id,
           name: "key-#{unique}",
           api_key_encrypted: "sk-test-#{unique}",
           status: "active"
         })
 
-      {:ok, model_provider} =
-        Providers.create_model_provider(%{
+      {:ok, offer} =
+        Providers.create_provider_model(
+          %{
+            provider_id: provider.id,
+            upstream_model: "gpt-4o-#{unique}",
+            pricing_unit: "per_1m_tokens",
+            use_default_api_key: false
+          },
+          [api_key.id]
+        )
+
+      {:ok, route} =
+        Providers.create_route(%{
           model_id: model.id,
-          credential_id: credential.id,
-          provider_model: "gpt-4o-#{unique}",
+          provider_model_id: offer.id,
+          priority: 0,
           enabled: true
         })
 
-      model_provider
+      route
     end
 
     test "usage_by_hour_of_day_by_provider matches the raw profile" do

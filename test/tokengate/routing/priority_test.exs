@@ -1,379 +1,335 @@
 defmodule Tokengate.Routing.PriorityTest do
   use ExUnit.Case, async: false
-  alias Tokengate.Providers.ModelProvider
-  alias Tokengate.Routing.Priority
-  alias Tokengate.Routing.StickyTracker
+
+  alias Tokengate.Providers.{Provider, ProviderApiKey, ProviderModel}
+  alias Tokengate.Routing.{CredentialHealth, Priority, StickyTracker}
 
   # Priority uses the singleton StickyTracker (named GenServer + named ETS
-  # table). async: false avoids collisions.
+  # table) and the soft-health table. async: false avoids collisions.
 
   setup do
     pid = Process.whereis(StickyTracker) || start_supervised!(StickyTracker)
     _ = :sys.get_state(pid)
-    # Shared app-tree instance: clear sticky state between tests
+
     if :ets.whereis(:tokengate_sticky_routes) != :undefined do
       :ets.delete_all_objects(:tokengate_sticky_routes)
+    end
+
+    if :ets.whereis(:tokengate_credential_health) != :undefined do
+      :ets.delete_all_objects(:tokengate_credential_health)
     end
 
     {:ok, %{}}
   end
 
-  defp ap(id, opts \\ []) do
-    %ModelProvider{
+  ## Builders ---------------------------------------------------------------
+
+  defp key(id, opts \\ []) do
+    %ProviderApiKey{
       id: id,
-      priority: Keyword.get(opts, :priority),
-      enabled: Keyword.get(opts, :enabled, true),
-      provider_model: Keyword.get(opts, :provider_model, "model-#{id}"),
-      model_id: Keyword.get(opts, :model_id, "model-1"),
-      sticky_ttl_ms: Keyword.get(opts, :sticky_ttl_ms)
+      provider_id: Keyword.get(opts, :provider_id, "prov-1"),
+      name: "key-#{id}",
+      api_key_encrypted: "sk-#{id}",
+      status: Keyword.get(opts, :status, "active")
     }
   end
 
-  describe "priority ordering" do
-    test "sorts by priority ASC with nils last" do
+  # A candidate route: one ROUTE that mounts one OFFER, and the offer carries
+  # the keys that may serve it.
+  defp route(id, opts) do
+    keys = Keyword.get_lazy(opts, :keys, fn -> [key("key-#{id}")] end)
+
+    %Tokengate.Providers.ModelRoute{
+      id: id,
+      priority: Keyword.get(opts, :priority),
+      enabled: Keyword.get(opts, :enabled, true),
+      sticky_ttl_ms: Keyword.get(opts, :sticky_ttl_ms),
+      provider_model: %ProviderModel{
+        id: "pm-#{id}",
+        upstream_model: Keyword.get(opts, :provider_model, "model-#{id}"),
+        enabled: true,
+        use_default_api_key: false,
+        provider: %Provider{id: "prov-#{id}", name: "Provider #{id}", status: "active"},
+        api_key_links: Enum.map(keys, &%{api_key: &1, position: 0})
+      }
+    }
+  end
+
+  defp degrade(key) do
+    :ok = CredentialHealth.mark_slow(key.id)
+    _ = :sys.get_state(GenServer.whereis(CredentialHealth))
+    :ok
+  end
+
+  describe "route ordering" do
+    test "sorts by priority ASC and treats a nil priority as 0" do
       candidates = [
-        ap("p-nil-1", priority: nil),
-        ap("p-2", priority: 2),
-        ap("p-1", priority: 1),
-        ap("p-nil-2", priority: nil)
+        route("p-nil-2", priority: nil),
+        route("p-2", priority: 2),
+        route("p-1", priority: 1),
+        route("p-nil-1", priority: nil)
       ]
 
-      assert {:ok, selected} = Priority.select(candidates, %{})
-      assert selected.id == "p-1"
+      assert {:ok, selected, _key} = Priority.select(candidates, %{})
+      # Both nils compare equal to 0, so the id closes the order.
+      assert selected.id == "p-nil-1"
     end
 
-    test "stable within the same priority tier" do
-      # Two priority-1 candidates; the first in the input list wins ties.
-      first = ap("first", priority: 1)
-      second = ap("second", priority: 1)
-      candidates = [first, second]
+    test "the route id breaks a priority tie deterministically" do
+      candidates = [route("b", priority: 1), route("a", priority: 1)]
 
-      assert {:ok, selected} = Priority.select(candidates, %{})
-      assert selected.id == "first"
+      assert {:ok, selected, _key} = Priority.select(candidates, %{})
+      assert selected.id == "a"
     end
 
-    test "all-nil priorities preserve input order" do
-      candidates = [ap("a"), ap("b"), ap("c")]
+    test "input order does not change the winner" do
+      candidates = [route("c", priority: 3), route("a", priority: 1), route("b", priority: 2)]
 
-      assert {:ok, selected} = Priority.select(candidates, %{})
+      assert {:ok, selected, _key} = Priority.select(candidates, %{})
       assert selected.id == "a"
     end
   end
 
-  describe "without api_key_hash" do
-    test "pure priority order, no stickiness applied" do
+  describe "keys of the winning route" do
+    test "the first eligible key of the offer serves the request" do
+      first = key("k1")
+      second = key("k2")
+      candidates = [route("r1", keys: [first, second])]
+
+      assert {:ok, _route, selected_key} = Priority.select(candidates, %{})
+      assert selected_key.id == "k1"
+    end
+
+    test "an excluded key is skipped for the next one of the SAME offer" do
+      first = key("k1")
+      second = key("k2")
+
+      candidates = [route("r1", keys: [first, second])]
+
+      assert {:ok, route, selected_key} =
+               Priority.select(candidates, %{exclude_api_key_ids: ["k1"]})
+
+      assert route.id == "r1"
+      assert selected_key.id == "k2"
+    end
+
+    test "an unusable key (circuit open, still active) lets the sibling serve" do
+      first = key("k1")
+      second = key("k2")
+      candidates = [route("r1", keys: [first, second])]
+
+      opts = %{available?: fn id -> id != "k1" end}
+
+      assert {:ok, _route, selected_key} = Priority.select(candidates, opts)
+      assert selected_key.id == "k2"
+    end
+
+    test "a route whose keys are all ineligible is not a candidate at all" do
       candidates = [
-        ap("low", priority: 5),
-        ap("high", priority: 1)
+        route("dead", priority: 1, keys: [key("k1"), key("k2")]),
+        route("alive", priority: 5, keys: [key("k3")])
       ]
 
-      assert {:ok, selected} = Priority.select(candidates, %{})
-      assert selected.id == "high"
+      opts = %{exclude_api_key_ids: ["k1", "k2"]}
 
-      # Nothing should be stored in the sticky tracker.
-      assert StickyTracker.get("any-key", "model-1") == nil
+      assert {:ok, selected, selected_key} = Priority.select(candidates, opts)
+      assert selected.id == "alive"
+      assert selected_key.id == "k3"
+    end
+
+    test "only ACTIVE keys can serve" do
+      candidates = [
+        route("r1", priority: 1, keys: [key("k1", status: "disabled"), key("k2")])
+      ]
+
+      assert {:ok, _route, selected_key} = Priority.select(candidates, %{})
+      assert selected_key.id == "k2"
     end
   end
 
-  describe "with api_key_hash (sticky behavior)" do
-    test "sticky hit returns the stuck provider" do
-      candidates = [ap("high", priority: 1), ap("low", priority: 5)]
+  describe "health" do
+    test "a degraded key sinks below a healthy route" do
+      slow = route("slow", priority: 1, keys: [key("k-slow")])
+      fast = route("fast", priority: 5, keys: [key("k-fast")])
 
+      degrade(key("k-slow"))
+
+      assert {:ok, selected, _key} = Priority.select([slow, fast], %{})
+      assert selected.id == "fast"
+    end
+
+    test "a route with ONE healthy key stays healthy even if a sibling is degraded" do
+      mixed = route("mixed", priority: 1, keys: [key("k-1"), key("k-2")])
+      other = route("other", priority: 5, keys: [key("k-3")])
+
+      degrade(key("k-1"))
+
+      assert {:ok, selected, _key} = Priority.select([mixed, other], %{})
+      assert selected.id == "mixed"
+    end
+
+    test "a route is degraded only when ALL of its keys are degraded" do
+      both = route("both", priority: 1, keys: [key("k-a"), key("k-b")])
+      other = route("other", priority: 5, keys: [key("k-c")])
+
+      degrade(key("k-a"))
+      degrade(key("k-b"))
+
+      assert {:ok, selected, _key} = Priority.select([both, other], %{})
+      assert selected.id == "other"
+    end
+  end
+
+  describe "stickiness" do
+    test "a sticky hit wins over priority" do
+      candidates = [route("high", priority: 1), route("low", priority: 5)]
       opts = %{api_key_hash: "key-1", model_id: "model-1"}
 
-      # First selection sticks to the highest-priority provider.
-      assert {:ok, first} = Priority.select(candidates, opts)
+      assert {:ok, first, _key} = Priority.select(candidates, opts)
       assert first.id == "high"
 
       _ = :sys.get_state(StickyTracker)
       assert StickyTracker.get("key-1", "model-1") == "high"
 
-      # Even if candidate order changes, the sticky entry wins.
-      reordered = [ap("low", priority: 5), ap("high", priority: 1)]
+      # Reordered input: the live stick still wins.
+      reordered = [route("low", priority: 5), route("high", priority: 1)]
 
-      assert {:ok, second} = Priority.select(reordered, opts)
+      assert {:ok, second, _key} = Priority.select(reordered, opts)
       assert second.id == "high"
     end
 
-    test "sticky miss when stuck provider unavailable falls to next and re-sticks" do
-      candidates = [ap("high", priority: 1), ap("low", priority: 5)]
+    test "a stick to an unreachable route moves on and re-sticks" do
+      candidates = [route("high", priority: 1), route("low", priority: 5)]
       opts = %{api_key_hash: "key-2", model_id: "model-1"}
 
-      # Initial stick to "high".
-      assert {:ok, first} = Priority.select(candidates, opts)
+      assert {:ok, first, _key} = Priority.select(candidates, opts)
       assert first.id == "high"
       _ = :sys.get_state(StickyTracker)
 
-      # Now make "high" unavailable — should fall back to "low" and re-stick.
-      available? = fn ap -> ap.id != "high" end
+      # Both keys of the stuck route are excluded by the cascade.
+      opts = Map.put(opts, :exclude_api_key_ids, ["key-high"])
 
-      assert {:ok, second} = Priority.select(candidates, Map.put(opts, :available?, available?))
+      assert {:ok, second, _key} = Priority.select(candidates, opts)
       assert second.id == "low"
 
       _ = :sys.get_state(StickyTracker)
       assert StickyTracker.get("key-2", "model-1") == "low"
     end
 
-    test "sticks on first selection when no prior sticky entry" do
-      candidates = [ap("a", priority: 1), ap("b", priority: 2)]
-      opts = %{api_key_hash: "key-3", model_id: "model-1"}
+    test "a degraded stick is released and the request flows to a healthy route" do
+      slow = route("slow", priority: 1, keys: [key("k-slow")])
+      fast = route("fast", priority: 5, keys: [key("k-fast")])
+      opts = %{api_key_hash: "key-tier", model_id: "model-1"}
 
-      assert {:ok, selected} = Priority.select(candidates, opts)
-      assert selected.id == "a"
+      assert {:ok, first, _key} = Priority.select([slow, fast], opts)
+      assert first.id == "slow"
+      _ = :sys.get_state(StickyTracker)
+
+      degrade(key("k-slow"))
+
+      assert {:ok, second, _key} = Priority.select([slow, fast], opts)
+      assert second.id == "fast"
 
       _ = :sys.get_state(StickyTracker)
-      assert StickyTracker.get("key-3", "model-1") == "a"
+      assert StickyTracker.get("key-tier", "model-1") == "fast"
     end
 
     test "different api keys get independent stickies" do
-      candidates = [ap("high", priority: 1), ap("low", priority: 5)]
+      candidates = [route("high", priority: 1), route("low", priority: 5)]
 
-      opts_a = %{api_key_hash: "key-a", model_id: "model-1"}
-      opts_b = %{api_key_hash: "key-b", model_id: "model-1"}
-
-      assert {:ok, a} = Priority.select(candidates, opts_a)
-      assert {:ok, b} = Priority.select(candidates, opts_b)
+      assert {:ok, a, _} = Priority.select(candidates, %{api_key_hash: "key-a", model_id: "m"})
+      assert {:ok, b, _} = Priority.select(candidates, %{api_key_hash: "key-b", model_id: "m"})
       assert a.id == "high"
       assert b.id == "high"
 
       _ = :sys.get_state(StickyTracker)
-      assert StickyTracker.get("key-a", "model-1") == "high"
-      assert StickyTracker.get("key-b", "model-1") == "high"
+      assert StickyTracker.get("key-a", "m") == "high"
+      assert StickyTracker.get("key-b", "m") == "high"
     end
 
-    test "model provider's sticky_ttl_ms is forwarded to StickyTracker" do
-      # Two candidates, both with TTL — pick the higher-priority one and
-      # verify its TTL is what got stored (not the default 15 min).
-      candidates = [
-        ap("custom", priority: 1, sticky_ttl_ms: 60_000),
-        ap("default", priority: 2)
-      ]
-
+    test "the route's sticky_ttl_ms is what reaches StickyTracker" do
+      candidates = [route("custom", priority: 1, sticky_ttl_ms: 60_000)]
       opts = %{api_key_hash: "key-ttl", model_id: "model-1"}
-      key = {"key-ttl", "model-1"}
+      ets_key = {"key-ttl", "model-1"}
 
-      assert {:ok, selected} = Priority.select(candidates, opts)
+      assert {:ok, selected, _key} = Priority.select(candidates, opts)
       assert selected.id == "custom"
 
       _ = :sys.get_state(StickyTracker)
 
-      # The ETS row should carry the 60_000 TTL (not the 15-min default).
-      [{^key, {_id, _inserted_at, ttl_ms}}] = :ets.lookup(:tokengate_sticky_routes, key)
+      assert [{^ets_key, {_id, _inserted_at, ttl_ms}}] =
+               :ets.lookup(:tokengate_sticky_routes, ets_key)
+
       assert ttl_ms == 60_000
     end
 
-    test "nil sticky_ttl_ms falls back to the single config default (3 min)" do
-      # The default does not depend on the provider: both candidates below
-      # keep the same affinity window.
-      sub = ap_with_cred("sub", priority: 1)
-      pay = ap_with_cred("pay", priority: 1)
+    test "a nil sticky_ttl_ms falls back to the single config default (3 min)" do
+      candidates = [route("plain", priority: 1)]
+      opts = %{api_key_hash: "key-nil-ttl", model_id: "model-1"}
+      ets_key = {"key-nil-ttl", "model-1"}
 
-      opts_sub = %{api_key_hash: "key-sub-ttl", model_id: "model-1"}
-      opts_pay = %{api_key_hash: "key-pay-ttl", model_id: "model-1"}
-      key_sub = {"key-sub-ttl", "model-1"}
-      key_pay = {"key-pay-ttl", "model-1"}
-
-      assert {:ok, _} = Priority.select([sub], opts_sub)
-      _ = :sys.get_state(StickyTracker)
-      assert {:ok, _} = Priority.select([pay], opts_pay)
+      assert {:ok, _route, _key} = Priority.select(candidates, opts)
       _ = :sys.get_state(StickyTracker)
 
-      [{^key_sub, {_id, _inserted_at, ttl_sub}}] =
-        :ets.lookup(:tokengate_sticky_routes, key_sub)
+      assert [{^ets_key, {_id, _inserted_at, ttl_ms}}] =
+               :ets.lookup(:tokengate_sticky_routes, ets_key)
 
-      [{^key_pay, {_id, _inserted_at, ttl_pay}}] =
-        :ets.lookup(:tokengate_sticky_routes, key_pay)
-
-      assert ttl_sub == 3 * 60 * 1000
-      assert ttl_pay == 3 * 60 * 1000
+      assert ttl_ms == 3 * 60 * 1000
     end
 
-    test "nil sticky_ttl_ms on a credential-less candidate also lands on the config default" do
-      candidates = [ap("plain", priority: 1)]
-      opts = %{api_key_hash: "key-nil-ttl", model_id: "model-1"}
-      key = {"key-nil-ttl", "model-1"}
+    test "no api_key_hash means no stickiness at all" do
+      candidates = [route("low", priority: 5), route("high", priority: 1)]
 
-      assert {:ok, _} = Priority.select(candidates, opts)
-      _ = :sys.get_state(StickyTracker)
-
-      [{^key, {_id, _inserted_at, ttl_ms}}] = :ets.lookup(:tokengate_sticky_routes, key)
-
-      # No credential → no billing derivation → still the single config default.
-      assert ttl_ms == 3 * 60 * 1000
+      assert {:ok, selected, _key} = Priority.select(candidates, %{})
+      assert selected.id == "high"
+      assert StickyTracker.get("any-key", "model-1") == nil
     end
   end
 
   describe "available? predicate" do
-    test "skips unavailable candidates" do
-      candidates = [ap("a", priority: 1), ap("b", priority: 2), ap("c", priority: 3)]
-      available? = fn ap -> ap.id != "a" end
+    test "an unusable key is skipped" do
+      candidates = [
+        route("a", priority: 1, keys: [key("k-a")]),
+        route("b", priority: 2, keys: [key("k-b")])
+      ]
 
-      assert {:ok, selected} = Priority.select(candidates, %{available?: available?})
+      opts = %{available?: fn id -> id != "k-a" end}
+
+      assert {:ok, selected, selected_key} = Priority.select(candidates, opts)
       assert selected.id == "b"
+      assert selected_key.id == "k-b"
     end
 
-    test "all unavailable returns error" do
-      candidates = [ap("a", priority: 1), ap("b", priority: 2)]
-      available? = fn _ -> false end
+    test "every key unusable returns no_available_provider" do
+      candidates = [
+        route("a", priority: 1, keys: [key("k-a")]),
+        route("b", priority: 2, keys: [key("k-b")])
+      ]
 
       assert {:error, :no_available_provider} =
-               Priority.select(candidates, %{available?: available?})
+               Priority.select(candidates, %{available?: fn _ -> false end})
     end
   end
 
   describe "error cases" do
-    test "empty candidate list returns error" do
+    test "an empty candidate list returns no_available_provider" do
       assert {:error, :no_available_provider} = Priority.select([], %{})
     end
 
-    test "all unavailable returns error" do
-      candidates = [ap("a", priority: 1)]
-      available? = fn _ -> false end
-
-      assert {:error, :no_available_provider} =
-               Priority.select(candidates, %{available?: available?})
+    test "a route with no keys at all is not a candidate" do
+      assert {:error, :no_available_provider} = Priority.select([route("bare", keys: [])], %{})
     end
   end
 
   describe "tracker not running" do
-    test "continues without stickiness when StickyTracker is down" do
-      # Stop the supervised tracker so named table/GenServer don't exist.
+    test "selection continues without stickiness when StickyTracker is down" do
       stop_supervised(StickyTracker)
 
-      candidates = [ap("high", priority: 1), ap("low", priority: 5)]
+      candidates = [route("high", priority: 1), route("low", priority: 5)]
       opts = %{api_key_hash: "key-down", model_id: "model-1"}
 
-      # Should still work — just without stickiness.
-      assert {:ok, selected} = Priority.select(candidates, opts)
+      assert {:ok, selected, _key} = Priority.select(candidates, opts)
       assert selected.id == "high"
-    end
-  end
-
-  describe "health levels + priority" do
-    # Candidates here carry a loaded credential. `mark_slow` degrades a
-    # credential's soft health. The tests below pin that only health and
-    # priority influence the order.
-
-    defp ap_with_cred(id, opts) do
-      cred_id = Keyword.get(opts, :credential_id, "cred-#{id}")
-
-      %ModelProvider{
-        id: id,
-        priority: Keyword.get(opts, :priority),
-        enabled: true,
-        provider_model: "model-#{id}",
-        model_id: "model-1",
-        sticky_ttl_ms: nil,
-        credential: %Tokengate.Providers.Credential{
-          id: cred_id,
-          provider: %Tokengate.Providers.Provider{id: "prov-#{id}"}
-        }
-      }
-    end
-
-    setup do
-      if :ets.whereis(:tokengate_credential_health) != :undefined do
-        :ets.delete_all_objects(:tokengate_credential_health)
-      end
-
-      :ok
-    end
-
-    test "priority alone decides — the lower priority number wins" do
-      candidates = [
-        ap_with_cred("pay", priority: 1),
-        ap_with_cred("sub", priority: 9)
-      ]
-
-      assert {:ok, selected} = Priority.select(candidates, %{})
-      assert selected.id == "pay"
-    end
-
-    test "the candidate with the better priority wins" do
-      candidates = [
-        ap_with_cred("pay", priority: 9),
-        ap_with_cred("sub", priority: 1)
-      ]
-
-      assert {:ok, selected} = Priority.select(candidates, %{})
-      assert selected.id == "sub"
-    end
-
-    test "degraded credential sinks below healthy" do
-      sub =
-        ap_with_cred("sub", priority: 1, credential_id: "cred-sub")
-
-      pay = ap_with_cred("pay", priority: 5)
-
-      # Priority says sub first, but slowing it down hands the slot to pay.
-      :ok = Tokengate.Routing.CredentialHealth.mark_slow("cred-sub")
-      _ = :sys.get_state(GenServer.whereis(Tokengate.Routing.CredentialHealth))
-
-      assert {:ok, selected} = Priority.select([sub, pay], %{})
-      assert selected.id == "pay"
-    end
-
-    test "a degraded high-priority candidate sinks below a healthy low-priority one" do
-      sub =
-        ap_with_cred("sub", priority: 9, credential_id: "cred-s2")
-
-      pay =
-        ap_with_cred("pay", priority: 1, credential_id: "cred-p2")
-
-      :ok = Tokengate.Routing.CredentialHealth.mark_slow("cred-p2")
-      _ = :sys.get_state(GenServer.whereis(Tokengate.Routing.CredentialHealth))
-
-      assert {:ok, selected} = Priority.select([pay, sub], %{})
-      assert selected.id == "sub"
-    end
-
-    test "priority decides within the same health level" do
-      candidates = [
-        ap_with_cred("sub-b", priority: 5),
-        ap_with_cred("sub-a", priority: 1)
-      ]
-
-      assert {:ok, selected} = Priority.select(candidates, %{})
-      assert selected.id == "sub-a"
-    end
-
-    test "degraded stuck provider releases the stick and re-sticks to a healthy one" do
-      sub =
-        ap_with_cred("sub", priority: 1, credential_id: "cred-sub2")
-
-      pay = ap_with_cred("pay", priority: 5)
-      candidates = [sub, pay]
-      opts = %{api_key_hash: "key-tier", model_id: "model-1"}
-
-      # Stick to the better-priority subscription first.
-      assert {:ok, first} = Priority.select(candidates, opts)
-      assert first.id == "sub"
-      _ = :sys.get_state(StickyTracker)
-
-      # Degrade it: the stick is released and the next request flows to pay.
-      :ok = Tokengate.Routing.CredentialHealth.mark_slow("cred-sub2")
-      _ = :sys.get_state(GenServer.whereis(Tokengate.Routing.CredentialHealth))
-
-      assert {:ok, second} = Priority.select(candidates, opts)
-      assert second.id == "pay"
-
-      _ = :sys.get_state(StickyTracker)
-      assert StickyTracker.get("key-tier", "model-1") == "pay"
-    end
-
-    test "candidates without a loaded credential compete purely on priority" do
-      no_cred = %ModelProvider{
-        id: "bare",
-        priority: 1,
-        enabled: true,
-        provider_model: "m",
-        model_id: "model-1"
-      }
-
-      pay = ap_with_cred("pay", priority: 5)
-
-      assert {:ok, selected} = Priority.select([pay, no_cred], %{})
-      assert selected.id == "bare"
     end
   end
 end

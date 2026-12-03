@@ -82,23 +82,34 @@ defmodule Tokengate.Metrics.FinopsAndFixesTest do
   end
 
   defp model_provider_fixture(model, provider) do
-    {:ok, credential} =
-      Providers.create_credential(%{
+    {:ok, api_key} =
+      Providers.create_api_key(%{
         provider_id: provider.id,
         name: "key-#{unique()}",
         api_key_encrypted: "sk-test-#{unique()}",
         status: "active"
       })
 
-    {:ok, mp} =
-      Providers.create_model_provider(%{
+    {:ok, offer} =
+      Providers.create_provider_model(
+        %{
+          provider_id: provider.id,
+          upstream_model: "route-#{unique()}",
+          pricing_unit: "per_1m_tokens",
+          use_default_api_key: false
+        },
+        [api_key.id]
+      )
+
+    {:ok, route} =
+      Providers.create_route(%{
         model_id: model.id,
-        credential_id: credential.id,
-        provider_model: "route-#{unique()}",
+        provider_model_id: offer.id,
+        priority: 0,
         enabled: true
       })
 
-    mp
+    route
   end
 
   defp log!(inserted_at, attrs) do

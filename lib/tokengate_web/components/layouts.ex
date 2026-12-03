@@ -256,7 +256,7 @@ defmodule TokengateWeb.Layouts do
         creds =
           Tokengate.Metrics.DashboardCache.fetch_or_compute(
             {:sidebar_error_credentials},
-            fn -> Tokengate.Providers.count_error_credentials() end,
+            fn -> Tokengate.Providers.count_error_api_keys() end,
             ttl: 5_000
           )
 

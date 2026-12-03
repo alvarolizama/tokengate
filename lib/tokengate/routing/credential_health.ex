@@ -1,20 +1,21 @@
 defmodule Tokengate.Routing.CredentialHealth do
   @moduledoc """
-  ETS-backed soft health tracking per provider credential.
+  ETS-backed soft health tracking per API key (`provider_api_keys`).
 
   The circuit breaker answers the hard question ("is it alive?") — this
-  module answers the soft one ("is it fast enough to be a primary?"). A
-  credential that answers successfully but slower than `slow_threshold_ms`
-  is marked *degraded*; while degraded it sinks to the bottom of its
-  routing tier so subscriptions that are merely slow stop hogging traffic
+  module answers the soft one ("is it fast enough to be a primary?"). An API
+  key that answers successfully but slower than `slow_threshold_ms`
+  is marked *degraded*; while degraded it sinks its route to the bottom of the
+  ranking (a route is degraded only when EVERY eligible key of its offer is),
+  so upstreams that are merely slow stop hogging traffic
   without being taken out of rotation entirely. The next fast success (or
-  the natural `slow_penalty_ms` expiry) clears the mark and the credential
+  the natural `slow_penalty_ms` expiry) clears the mark and the route
   returns to its normal priority.
 
   ## Table
 
-    * `:tokengate_credential_health` — `credential_id => degraded_since_ms`
-      (monotonic). Only degraded credentials appear; healthy ones are absent.
+    * `:tokengate_credential_health` — `api_key_id => degraded_since_ms`
+      (monotonic). Only degraded keys appear; healthy ones are absent.
 
   ## Public API
 

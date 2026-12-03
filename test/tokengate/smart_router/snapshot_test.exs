@@ -15,8 +15,8 @@ defmodule Tokengate.SmartRouter.SnapshotTest do
         base_url: "https://router-#{unique}.example.com/v1"
       })
 
-    {:ok, credential} =
-      Providers.create_credential(%{
+    {:ok, api_key} =
+      Providers.create_api_key(%{
         provider_id: provider.id,
         name: "Router Key #{unique}",
         api_key_encrypted: "sk-router-#{unique}",
@@ -30,15 +30,25 @@ defmodule Tokengate.SmartRouter.SnapshotTest do
         model_type: "llm"
       })
 
-    {:ok, _lane} =
-      Providers.create_model_provider(%{
+    {:ok, provider_model} =
+      Providers.create_provider_model(
+        %{
+          provider_id: provider.id,
+          upstream_model: "upstream/#{unique}",
+          model_type: "llm",
+          use_default_api_key: false,
+          input_cost_per_million: Decimal.new("3"),
+          output_cost_per_million: Decimal.new("4")
+        },
+        [api_key.id]
+      )
+
+    {:ok, _route} =
+      Providers.create_route(%{
         model_id: model.id,
-        credential_id: credential.id,
-        provider_model: "upstream/#{unique}",
+        provider_model_id: provider_model.id,
         priority: 1,
-        enabled: true,
-        input_cost_per_million: Decimal.new("3"),
-        output_cost_per_million: Decimal.new("4")
+        enabled: true
       })
 
     {:ok, use_case} =
@@ -78,6 +88,7 @@ defmodule Tokengate.SmartRouter.SnapshotTest do
     %{
       config: config,
       model: model,
+      api_key: api_key,
       use_case: use_case,
       binding: binding,
       rule: rule
@@ -87,6 +98,7 @@ defmodule Tokengate.SmartRouter.SnapshotTest do
   test "loads config, use cases, destinations, rules and the decision model", %{
     config: config,
     model: model,
+    api_key: api_key,
     use_case: use_case,
     binding: binding,
     rule: rule
@@ -118,8 +130,8 @@ defmodule Tokengate.SmartRouter.SnapshotTest do
 
     assert {:ok, resolved} = SmartRouter.resolve_decision_lane(model.id)
     assert resolved.model_id == model.id
-    assert resolved.credential.id != nil
-    assert resolved.provider_model == lane.provider_model
+    assert resolved.api_key.id == api_key.id
+    assert resolved.provider_model.upstream_model == lane.provider_model
   end
 
   test "the snapshot is cached and invalidate/0 makes a write visible", %{use_case: use_case} do

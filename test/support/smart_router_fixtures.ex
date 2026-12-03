@@ -85,15 +85,23 @@ defmodule Tokengate.SmartRouterFixtures do
     )
   end
 
+  # One ROUTE of a model: the routing decision (priority) plus the rates of the
+  # offer it mounts. `credential_id` is the first key that may serve it and
+  # `api_key_ids` the full set — one healthy key keeps the lane alive.
   def lane(model_name, overrides \\ %{}) do
+    key_id = Map.get(overrides, :credential_id, "cred-#{model_name}")
+
     Map.merge(
       %{
-        credential_id: "cred-#{model_name}",
+        id: "route-#{model_name}",
+        credential_id: key_id,
+        api_key_ids: [key_id],
         provider_model: "upstream-#{model_name}",
         priority: 1,
         input_cost_per_million: Decimal.new("1"),
         output_cost_per_million: Decimal.new("1"),
         cache_cost_per_million: nil,
+        cache_write_cost_per_million: nil,
         pricing_unit: "per_1m_tokens",
         unit_cost: nil
       },

@@ -93,31 +93,42 @@ defmodule Tokengate.Metrics.RollupTest do
     ma
   end
 
+  # Oferta (`provider_models`) + ruta (`model_routes`) del modelo hacia ese
+  # proveedor, con una key propia. Devuelve la RUTA: su id es el
+  # `model_provider_id` que la fila de `request_logs` guarda.
   defp model_provider_fixture(model, provider, attrs) do
     unique = System.unique_integer([:positive])
+    attrs = Map.new(attrs)
+    upstream = Map.get(attrs, :provider_model) || "gpt-4o-#{unique}"
 
-    {:ok, credential} =
-      Providers.create_credential(%{
+    {:ok, api_key} =
+      Providers.create_api_key(%{
         provider_id: provider.id,
         name: "key-#{unique}",
         api_key_encrypted: "sk-test-#{unique}",
         status: "active"
       })
 
-    {:ok, model_provider} =
-      Providers.create_model_provider(
-        Map.merge(
-          %{
-            model_id: model.id,
-            credential_id: credential.id,
-            provider_model: "gpt-4o-#{unique}",
-            enabled: true
-          },
-          attrs
-        )
+    {:ok, offer} =
+      Providers.create_provider_model(
+        %{
+          provider_id: provider.id,
+          upstream_model: upstream,
+          pricing_unit: "per_1m_tokens",
+          use_default_api_key: false
+        },
+        [api_key.id]
       )
 
-    %{model_provider | credential: credential}
+    {:ok, route} =
+      Providers.create_route(%{
+        model_id: model.id,
+        provider_model_id: offer.id,
+        priority: Map.get(attrs, :priority, 0),
+        enabled: Map.get(attrs, :enabled, true)
+      })
+
+    %{id: route.id, provider_model: upstream, api_key: api_key, offer: offer}
   end
 
   defp log_request(group_member_id, inserted_at, overrides \\ %{}) do
@@ -749,6 +760,7 @@ defmodule Tokengate.Metrics.RollupTest do
         model_id: ma.id,
         provider_id: provider1.id,
         model_provider_id: mp1.id,
+        credential_id: mp1.api_key.id,
         cost_usd: Decimal.new("0.800000"),
         prompt_tokens: 100,
         completion_tokens: 50,
@@ -759,6 +771,7 @@ defmodule Tokengate.Metrics.RollupTest do
         model_id: ma.id,
         provider_id: provider2.id,
         model_provider_id: mp2.id,
+        credential_id: mp2.api_key.id,
         cost_usd: Decimal.new("1.500000"),
         prompt_tokens: 200,
         completion_tokens: 100,
@@ -771,9 +784,10 @@ defmodule Tokengate.Metrics.RollupTest do
       # Ranked by provider_cost descending — mp2 first
       [first, second] = results
       assert first.model_provider_id == mp2.id
+      assert first.provider_model_id == mp2.offer.id
       assert first.provider_name == "Azure"
       assert first.provider_model == "gpt-4o-azure"
-      assert first.credential_name == mp2.credential.name
+      assert first.credential_name == mp2.api_key.name
       assert first.request_count == 1
       assert Decimal.equal?(first.cost_usd, Decimal.new("1.500000"))
 
@@ -821,12 +835,14 @@ defmodule Tokengate.Metrics.RollupTest do
 
       log_request(tm.id, DateTime.add(DateTime.utc_now(), -0, :second), %{
         model_id: ma.id,
-        provider_id: provider.id
+        provider_id: provider.id,
+        model_responded: "gpt-4-turbo"
       })
 
       log_request(tm.id, DateTime.add(DateTime.utc_now(), -3600, :second), %{
         model_id: ma.id,
-        provider_id: provider.id
+        provider_id: provider.id,
+        model_responded: "gpt-4-turbo"
       })
 
       results = Rollup.breakdown_by_provider_for_model(ma.id, from: ~U[2026-07-01 00:00:00Z])
@@ -834,8 +850,11 @@ defmodule Tokengate.Metrics.RollupTest do
       assert length(results) == 1
       [row] = results
       assert row.model_provider_id == nil
-      assert row.provider_name == "—"
-      assert row.provider_model == nil
+      assert row.provider_model_id == nil
+      # Sin ruta ni oferta, el proveedor sale de la propia fila y el nombre del
+      # modelo de lo que el upstream respondió: history sin catálogo, no "—".
+      assert row.provider_name == "OpenAI"
+      assert row.provider_model == "gpt-4-turbo"
       assert row.request_count == 2
     end
 
@@ -866,6 +885,89 @@ defmodule Tokengate.Metrics.RollupTest do
       results = Rollup.breakdown_by_provider_for_model(ma1.id, from: ~U[2026-07-01 00:00:00Z])
       assert length(results) == 1
       assert hd(results).request_count == 1
+    end
+  end
+
+  # ---------------------------------------------------------------------
+  # Paridad histórica: filas viejas (sólo `model_provider_id`) + filas nuevas
+  # (`provider_model_id` seteado) leídas por las tres vistas del proveedor.
+  # ---------------------------------------------------------------------
+
+  describe "historical/new row parity" do
+    test "breakdown, flat rows and daily series resolve the provider without losing totals" do
+      {tm, _group} = group_member_fixture()
+      ma = model_fixture(%{"name" => "gpt-parity-#{System.unique_integer([:positive])}"})
+
+      {:ok, provider} =
+        Providers.create_provider(%{name: "ParityCo", base_url: "http://localhost:1"})
+
+      route = model_provider_fixture(ma, provider, %{provider_model: "gpt-parity-upstream"})
+
+      day = Date.add(Date.utc_today(), -1)
+      at = DateTime.new!(day, ~T[12:00:00], "Etc/UTC")
+      from = DateTime.new!(day, ~T[00:00:00], "Etc/UTC")
+      to = DateTime.new!(day, ~T[23:59:59], "Etc/UTC")
+
+      # Fila VIEJA: la ruta que sirvió ya no existe (id suelto, sin catálogo) y
+      # la columna nueva está en NULL. El proveedor y el modelo upstream sólo
+      # se pueden reconstruir desde la propia fila.
+      log_request(tm.id, at, %{
+        model_id: ma.id,
+        provider_id: provider.id,
+        model_provider_id: Ecto.UUID.generate(),
+        model_responded: "gpt-parity-legacy",
+        provider_cost_usd: Decimal.new("1.000000")
+      })
+
+      # Fila NUEVA: ruta viva + oferta (`provider_model_id`) seteada.
+      log_request(tm.id, DateTime.add(at, 60, :second), %{
+        model_id: ma.id,
+        provider_id: provider.id,
+        model_provider_id: route.id,
+        provider_model_id: route.offer.id,
+        model_responded: "gpt-parity-upstream",
+        provider_cost_usd: Decimal.new("2.000000")
+      })
+
+      # (a) breakdown por ruta/credencial: dos filas (dos rutas distintas), el
+      # MISMO proveedor, y el nombre del modelo resuelto en ambas.
+      breakdown = Rollup.breakdown_by_provider_for_model(ma.id, from: from, to: to)
+
+      assert length(breakdown) == 2
+      assert Enum.map(breakdown, & &1.provider_name) |> Enum.uniq() == ["ParityCo"]
+
+      legacy = Enum.find(breakdown, &is_nil(&1.provider_model_id))
+      live = Enum.find(breakdown, &(&1.provider_model_id == route.offer.id))
+
+      assert legacy.provider_model == "gpt-parity-legacy"
+      assert Decimal.equal?(legacy.cost_usd, Decimal.new("1.000000"))
+      assert live.provider_model == "gpt-parity-upstream"
+      assert live.model_provider_id == route.id
+      assert Decimal.equal?(live.cost_usd, Decimal.new("2.000000"))
+
+      assert Decimal.equal?(
+               Enum.reduce(breakdown, Decimal.new(0), &Decimal.add(&1.cost_usd, &2)),
+               Decimal.new("3.000000")
+             )
+
+      # (b) filas planas modelo × proveedor: UNA fila (el proveedor es el mismo
+      # en ambas generaciones) con el total exacto, y el id del PROVEEDOR en las
+      # dos columnas que el híbrido compara.
+      assert [flat] = Rollup.model_provider_flat_rows(from: from, to: to)
+      assert flat.model_id == ma.id
+      assert flat.provider_id == provider.id
+      assert flat.provider_stats_id == provider.id
+      assert flat.provider_name == "ParityCo"
+      assert flat.request_count == 2
+      assert Decimal.equal?(flat.cost_usd, Decimal.new("3.000000"))
+
+      # (c) serie diaria por proveedor: un bucket, sin perder la fila vieja.
+      daily = Rollup.daily_series_by_provider_for_model(ma.id, from: from, to: to)
+
+      assert [bucket] = daily
+      assert bucket.label == "ParityCo"
+      assert bucket.request_count == 2
+      assert Decimal.equal?(bucket.total_cost_usd, Decimal.new("3.000000"))
     end
   end
 

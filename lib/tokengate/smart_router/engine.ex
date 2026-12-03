@@ -1008,11 +1008,22 @@ defmodule Tokengate.SmartRouter.Engine do
   defp health_fun(opts), do: Keyword.get(opts, :health_fun, &default_health?/1)
 
   defp default_health?(lane) do
-    case field(lane, :credential_id) do
-      id when is_binary(id) -> Tokengate.Routing.CircuitBreakerManager.usable?(id)
-      _ -> true
+    case field(lane, :api_key_ids) do
+      ids when is_list(ids) and ids != [] ->
+        # One usable key keeps the lane alive: the router simply serves it with
+        # that key instead of the first one.
+        Enum.any?(ids, &Tokengate.Routing.CircuitBreakerManager.usable?(id_or_nil(&1)))
+
+      _ ->
+        case field(lane, :credential_id) do
+          id when is_binary(id) -> Tokengate.Routing.CircuitBreakerManager.usable?(id)
+          _ -> true
+        end
     end
   end
+
+  defp id_or_nil(id) when is_binary(id), do: id
+  defp id_or_nil(_), do: nil
 
   defp merge_context(opts, context) do
     opts

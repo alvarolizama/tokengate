@@ -1,0 +1,315 @@
+defmodule Tokengate.Providers.ProviderModel do
+  @moduledoc """
+  Una oferta upstream concreta: el nombre real del modelo en un proveedor
+  (`upstream_model`) junto con su tipo, su pricing y sus overrides de payload.
+
+  Antes esta información vivía mezclada con el ruteo por alias en
+  `model_providers`. Ahora `provider_models` es sólo la OFERTA y
+  `model_routes` es el RUTEO: un alias (`models`) monta una o más ofertas.
+
+  ## API keys
+
+  `use_default_api_key` decide de dónde salen las keys del lane:
+
+    * `true`  — hereda `provider.default_api_key`.
+    * `false` — usa el pool ordenado de `provider_model_api_keys`
+      (`position ASC`), que permite rotar varias keys del mismo proveedor.
+
+  Un `provider_model` sin keys efectivas no puede servir tráfico: el contexto
+  lo deja con `enabled: false` (`Tokengate.Providers.sync_provider_model_activation/1`).
+
+  ## Límites
+
+  Los límites override son opcionales: `nil` hereda el valor del proveedor
+  (`Tokengate.Providers.ProviderLimits.effective_limits/2`).
+
+  ## Overrides de payload
+
+  Los mismos que tenía un lane: `extra_body`, `omit_body_fields`,
+  `omit_headers`, más `service_tier_priority` como espejo de
+  `extra_body["service_tier"]` en el formulario.
+  """
+
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  alias Tokengate.Providers.{Model, Pricing}
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  @foreign_key_type :binary_id
+
+  schema "provider_models" do
+    field :upstream_model, :string
+    field :display_name, :string
+    field :model_type, :string, default: "llm"
+    field :enabled, :boolean, default: true
+    field :use_default_api_key, :boolean, default: true
+
+    # Manual pricing fallback (USD per the lane's token unit — see
+    # `pricing_unit`). Used when the upstream doesn't report a cost.
+    field :input_cost_per_million, :decimal
+    field :output_cost_per_million, :decimal
+    field :cache_cost_per_million, :decimal
+    field :cache_write_cost_per_million, :decimal
+    field :pricing_unit, :string, default: "per_1m_tokens"
+    field :unit_cost, :decimal
+
+    # Overrides operativos; NULL = hereda del proveedor.
+    field :max_rpm, :integer
+    field :max_concurrent, :integer
+    field :max_concurrent_per_user, :integer
+    field :receive_timeout_ms, :integer
+
+    # Per-upstream request overrides (defaults are no-ops).
+    field :extra_body, :map, default: %{}
+    field :omit_body_fields, {:array, :string}, default: []
+    field :omit_headers, {:array, :string}, default: []
+
+    # Form mirrors of the stored overrides.
+    field :extra_body_json, :string, virtual: true
+    field :omit_body_fields_csv, :string, virtual: true
+    field :omit_headers_csv, :string, virtual: true
+    field :service_tier_priority, :boolean, virtual: true, default: true
+
+    belongs_to :provider, Tokengate.Providers.Provider
+
+    has_many :api_key_links, Tokengate.Providers.ProviderModelApiKey,
+      foreign_key: :provider_model_id
+
+    has_many :api_keys, through: [:api_key_links, :api_key]
+
+    has_many :routes, Tokengate.Providers.ModelRoute, foreign_key: :provider_model_id
+
+    timestamps(type: :utc_datetime)
+  end
+
+  # Gateway-owned payload keys an operator override must never touch:
+  # model mapping, passthrough body and usage accounting depend on them.
+  @protected_body_keys ["model", "messages", "stream_options"]
+
+  @reserved_headers ["authorization", "content-type"]
+
+  @doc false
+  def changeset(provider_model, attrs) do
+    provider_model
+    |> cast(attrs, [
+      :upstream_model,
+      :display_name,
+      :model_type,
+      :enabled,
+      :use_default_api_key,
+      :extra_body,
+      :omit_body_fields,
+      :omit_headers,
+      :extra_body_json,
+      :service_tier_priority,
+      :omit_body_fields_csv,
+      :omit_headers_csv,
+      :input_cost_per_million,
+      :output_cost_per_million,
+      :cache_cost_per_million,
+      :cache_write_cost_per_million,
+      :pricing_unit,
+      :unit_cost,
+      :max_rpm,
+      :max_concurrent,
+      :max_concurrent_per_user,
+      :receive_timeout_ms
+    ])
+    |> validate_required([
+      :provider_id,
+      :upstream_model,
+      :model_type,
+      :enabled,
+      :use_default_api_key
+    ])
+    |> validate_inclusion(:model_type, Model.model_types())
+    |> validate_inclusion(:pricing_unit, Pricing.units())
+    |> validate_number(:max_rpm, greater_than: 0)
+    |> validate_number(:max_concurrent, greater_than: 0)
+    |> validate_number(:max_concurrent_per_user, greater_than: 0)
+    |> validate_number(:receive_timeout_ms, greater_than: 0)
+    # Ninguna tarifa puede ser negativa: una tarifa negativa produce un costo
+    # negativo, que RESTA del presupuesto del sujeto.
+    |> validate_number(:input_cost_per_million, greater_than_or_equal_to: 0)
+    |> validate_number(:output_cost_per_million, greater_than_or_equal_to: 0)
+    |> validate_number(:cache_cost_per_million, greater_than_or_equal_to: 0)
+    |> validate_number(:cache_write_cost_per_million, greater_than_or_equal_to: 0)
+    |> validate_number(:unit_cost, greater_than_or_equal_to: 0)
+    |> sync_override_fields()
+    |> foreign_key_constraint(:provider_id)
+    |> unique_constraint(:upstream_model,
+      name: :provider_models_provider_id_upstream_model_index,
+      message: "this model is already offered by this provider"
+    )
+  end
+
+  @doc """
+  Keys efectivas de un `provider_model`.
+
+  Con `use_default_api_key: true` devuelve la key por defecto del proveedor (o
+  `[]` si no tiene). Con `false` devuelve las keys del pool ordenadas por
+  `position ASC`. Requiere `api_key_links: :api_key` y
+  `provider: :default_api_key` preloadeados; si no lo están, el resultado se
+  limita a lo que esté disponible en memoria.
+  """
+  @spec effective_api_keys(%__MODULE__{}) :: [Tokengate.Providers.ProviderApiKey.t()]
+  def effective_api_keys(%__MODULE__{use_default_api_key: true} = provider_model) do
+    case provider_model.provider do
+      %Tokengate.Providers.Provider{default_api_key: %Tokengate.Providers.ProviderApiKey{} = key} ->
+        [key]
+
+      _ ->
+        []
+    end
+  end
+
+  def effective_api_keys(%__MODULE__{api_key_links: links}) when is_list(links) do
+    links
+    |> Enum.filter(&match?(%{api_key: %Tokengate.Providers.ProviderApiKey{}}, &1))
+    |> Enum.sort_by(& &1.position)
+    |> Enum.map(& &1.api_key)
+  end
+
+  def effective_api_keys(_provider_model), do: []
+
+  # -------------------------------------------------------------------
+  # Override parsing (same rules as the retired ModelProvider)
+  # -------------------------------------------------------------------
+
+  defp sync_override_fields(changeset) do
+    changeset
+    |> sync_extra_body()
+    # Header names are case-insensitive (normalized to lowercase); JSON
+    # body keys are case-sensitive and kept as typed.
+    |> sync_omit_list(:omit_body_fields_csv, :omit_body_fields, false)
+    |> sync_omit_list(:omit_headers_csv, :omit_headers, true)
+    |> sync_service_tier_priority()
+  end
+
+  defp sync_service_tier_priority(changeset) do
+    case param_submitted?(changeset, :service_tier_priority) do
+      checked when checked in [true, "true", "on"] ->
+        put_change(changeset, :extra_body, service_tier_merge(changeset, "priority"))
+
+      :not_submitted ->
+        changeset
+
+      _unchecked ->
+        put_change(changeset, :extra_body, service_tier_drop(changeset))
+    end
+  end
+
+  defp service_tier_merge(changeset, tier) do
+    (get_field(changeset, :extra_body) || %{})
+    |> Map.put("service_tier", tier)
+  end
+
+  defp service_tier_drop(changeset) do
+    (get_field(changeset, :extra_body) || %{})
+    |> Map.delete("service_tier")
+  end
+
+  defp sync_extra_body(changeset) do
+    case param_submitted?(changeset, :extra_body_json) do
+      :not_submitted ->
+        changeset
+
+      submitted ->
+        case json_extra_body(submitted) do
+          {:ok, map} ->
+            case Enum.find(Map.keys(map), &(&1 in @protected_body_keys)) do
+              nil -> put_change(changeset, :extra_body, map)
+              key -> add_error(changeset, :extra_body_json, "cannot overwrite %{key}", key: key)
+            end
+
+          {:error, reason} ->
+            add_error(changeset, :extra_body_json, "invalid JSON: %{reason}", reason: reason)
+        end
+    end
+  end
+
+  # cast/3 converts submitted "" to nil for string fields, so emptiness is
+  # indistinguishable from absence via get_field/2. The raw params keep the
+  # distinction: absent key = programmatic update that must not touch the
+  # stored value; present-but-empty = the form field was cleared.
+  defp param_submitted?(changeset, field) do
+    string_key = Atom.to_string(field)
+    params = changeset.params
+
+    cond do
+      Map.has_key?(params, field) -> Map.get(params, field)
+      Map.has_key?(params, string_key) -> Map.get(params, string_key)
+      true -> :not_submitted
+    end
+  end
+
+  defp json_extra_body(json) when is_binary(json) do
+    if String.trim(json) == "" do
+      {:ok, %{}}
+    else
+      parse_json_object(json)
+    end
+  end
+
+  defp json_extra_body(nil), do: {:ok, %{}}
+
+  defp json_extra_body(other) do
+    if is_map(other) and not Map.has_key?(other, :__struct__) do
+      {:ok, other}
+    else
+      {:error, "an object was expected"}
+    end
+  end
+
+  defp parse_json_object(json) do
+    case Jason.decode(String.trim(json)) do
+      {:ok, %{} = map} ->
+        {:ok, map}
+
+      {:ok, _other} ->
+        {:error, "an object was expected"}
+
+      {:error, %Jason.DecodeError{} = e} ->
+        {:error, Exception.message(e)}
+    end
+  end
+
+  defp sync_omit_list(changeset, csv_field, stored_field, downcase?) do
+    case param_submitted?(changeset, csv_field) do
+      :not_submitted ->
+        changeset
+
+      submitted when is_binary(submitted) ->
+        items =
+          submitted
+          |> String.split(",", trim: true)
+          |> Enum.map(&String.trim/1)
+          |> Enum.map(fn item -> if downcase?, do: String.downcase(item), else: item end)
+          |> Enum.reject(&(&1 == ""))
+          |> Enum.uniq()
+
+        cond do
+          stored_field == :omit_body_fields and Enum.any?(items, &(&1 in @protected_body_keys)) ->
+            blocked = Enum.find(items, &(&1 in @protected_body_keys))
+
+            add_error(changeset, csv_field, "cannot omit %{field}", field: blocked)
+
+          true ->
+            case Enum.find(items, &(&1 in @reserved_headers)) do
+              nil ->
+                put_change(changeset, stored_field, items)
+
+              reserved ->
+                add_error(changeset, csv_field, "cannot omit %{field}", field: reserved)
+            end
+        end
+
+      other when is_list(other) ->
+        items =
+          Enum.map(other, fn item -> if downcase?, do: String.downcase(item), else: item end)
+
+        put_change(changeset, stored_field, items)
+    end
+  end
+end

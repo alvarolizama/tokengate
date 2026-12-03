@@ -46,11 +46,12 @@ defmodule Tokengate.DemoSeeds do
   alias Tokengate.Providers
 
   alias Tokengate.Providers.{
-    Credential,
     GroupMemberExtraModel,
     Model,
-    ModelProvider,
+    ModelRoute,
     Provider,
+    ProviderApiKey,
+    ProviderModel,
     ServiceModel
   }
 
@@ -92,8 +93,8 @@ defmodule Tokengate.DemoSeeds do
     "text-embedding-3-large"
   ]
 
-  # Credenciales demo: clave del provider builtin → nombre de la credencial.
-  @credential_by_key %{
+  # API keys demo: clave del provider builtin → nombre de la key.
+  @api_key_name_by_provider %{
     "zai" => "prod",
     "moonshotai" => "prod",
     "opencode" => "prod",
@@ -101,8 +102,8 @@ defmodule Tokengate.DemoSeeds do
     "openrouter" => "overflow"
   }
 
-  # Credenciales extra (para probar `error` y `disabled`).
-  @extra_credentials [{"openrouter", "legacy-2024"}, {"zai", "overflow"}]
+  # API keys extra (para probar `error` y `disabled`).
+  @extra_api_keys [{"openrouter", "legacy-2024"}, {"zai", "overflow"}]
 
   @builtin_providers ["openrouter", "zai", "moonshotai", "opencode", "zai-coding-plan"]
 
@@ -203,7 +204,7 @@ defmodule Tokengate.DemoSeeds do
   # Wipe — borra la corrida anterior (y sólo esa)
   # ---------------------------------------------------------------------------
 
-  # El orden importa: las FK sin ON DELETE CASCADE (join tables, model_providers)
+  # El orden importa: las FK sin ON DELETE CASCADE (join tables, model_routes, provider_models)
   # se limpian antes de borrar sus padres, y los logs antes que sus sujetos.
   defp wipe! do
     demo_user_ids =
@@ -233,9 +234,7 @@ defmodule Tokengate.DemoSeeds do
           select: t.id
       )
 
-    demo_credential_ids = demo_credential_ids()
-
-    from = DateTime.new!(Date.add(Date.utc_today(), -@days), ~T[00:00:00], "Etc/UTC")
+    demo_api_key_ids = demo_api_key_ids()
 
     {logs, _} =
       from(rl in RequestLog,
@@ -278,19 +277,47 @@ defmodule Tokengate.DemoSeeds do
     {service_models, _} =
       from(sm in ServiceModel, where: sm.service_id in ^demo_service_ids) |> Repo.delete_all()
 
-    {model_providers, _} =
-      from(mp in ModelProvider,
-        where: mp.model_id in ^demo_model_ids or mp.credential_id in ^demo_credential_ids
+    # Las OFERTAS que la demo montó: las de sus propios proveedores custom y las
+    # que sus rutas montan. Se resuelven ANTES de borrar las rutas.
+    demo_offer_ids =
+      (Repo.all(
+         from(r in ModelRoute, where: r.model_id in ^demo_model_ids, select: r.provider_model_id)
+       ) ++
+         Repo.all(
+           from(pm in ProviderModel, where: pm.provider_id in ^demo_provider_ids, select: pm.id)
+         ))
+      |> Enum.uniq()
+
+    {routes, _} =
+      from(r in ModelRoute,
+        where: r.model_id in ^demo_model_ids or r.provider_model_id in ^demo_offer_ids
       )
       |> Repo.delete_all()
+
+    {offer_links, _} =
+      from(k in Providers.ProviderModelApiKey,
+        where: k.provider_model_id in ^demo_offer_ids
+      )
+      |> Repo.delete_all()
+
+    {offers, _} =
+      from(pm in ProviderModel, where: pm.id in ^demo_offer_ids) |> Repo.delete_all()
 
     {topups, _} =
       from(t in Topup, where: t.id in ^demo_topup_ids) |> Repo.delete_all()
 
     {models, _} = from(m in Model, where: m.id in ^demo_model_ids) |> Repo.delete_all()
 
-    {credentials, _} =
-      from(c in Credential, where: c.id in ^demo_credential_ids) |> Repo.delete_all()
+    # La key por defecto cuelga de `providers` y los pools de las ofertas de
+    # `provider_model_api_keys`: se sueltan antes del DELETE.
+    from(p in Provider, where: p.default_api_key_id in ^demo_api_key_ids)
+    |> Repo.update_all(set: [default_api_key_id: nil])
+
+    from(k in Providers.ProviderModelApiKey, where: k.api_key_id in ^demo_api_key_ids)
+    |> Repo.delete_all()
+
+    {api_keys, _} =
+      from(k in ProviderApiKey, where: k.id in ^demo_api_key_ids) |> Repo.delete_all()
 
     Enum.each(demo_provider_ids, fn id ->
       case Providers.get_provider(id) do
@@ -317,16 +344,18 @@ defmodule Tokengate.DemoSeeds do
     IO.puts(
       "· wipe: #{logs} logs · #{rollup} buckets · #{audit} audit · " <>
         "#{destinations} webhooks · #{users} usuarios · #{groups} grupos · #{services} servicios · " <>
-        "#{memberships} membresías · #{topups} top-ups · #{models} modelos · #{credentials} credenciales · " <>
-        "#{model_providers + extras + group_models + service_models} enlaces"
+        "#{memberships} membresías · #{topups} top-ups · #{models} modelos · #{api_keys} API keys · " <>
+        "#{routes + offers + offer_links + extras + group_models + service_models} enlaces"
     )
   end
 
-  defp demo_credential_ids do
+  defp demo_api_key_ids do
     # Marcador `sk-demo-` en `api_key_encrypted`: es el único filtro que
-    # distingue lo que creó la demo de una credencial del operador con el
-    # mismo nombre.
-    Repo.all(from(c in Credential, where: like(c.api_key_encrypted, "sk-demo-%"), select: c.id))
+    # distingue lo que creó la demo de una key del operador con el mismo
+    # nombre.
+    Repo.all(
+      from(k in ProviderApiKey, where: like(k.api_key_encrypted, "sk-demo-%"), select: k.id)
+    )
   end
 
   # ---------------------------------------------------------------------------
@@ -397,17 +426,17 @@ defmodule Tokengate.DemoSeeds do
     builtins =
       Repo.all(from p in Provider, where: p.key in ^@builtin_providers, order_by: [asc: p.key])
 
-    with_credentials =
+    with_api_keys =
       Enum.map(builtins ++ clients, fn provider ->
-        Map.put(provider, :demo_credential, ensure_credential(provider))
+        Map.put(provider, :demo_api_key, ensure_api_key(provider))
       end)
 
-    # Credencial en estado `error` (401 del upstream): para probar la
+    # API key en estado `error` (401 del upstream): para probar la
     # reactivación desde /catalog/providers.
-    openrouter = Enum.find(with_credentials, &(&1.key == "openrouter"))
+    openrouter = Enum.find(with_api_keys, &(&1.key == "openrouter"))
 
     if openrouter do
-      ensure_extra_credential(openrouter, "legacy-2024", %{
+      ensure_extra_api_key(openrouter, "legacy-2024", %{
         status: "error",
         error_reason: "auth_error",
         error_message: "401 invalid api key (rotada el 2025-11-02)",
@@ -416,35 +445,40 @@ defmodule Tokengate.DemoSeeds do
       })
     end
 
-    # Credencial deshabilitada a mano: excluida del routing, reactivable.
-    zai = Enum.find(with_credentials, &(&1.key == "zai"))
+    # API key deshabilitada a mano: excluida del routing, reactivable.
+    zai = Enum.find(with_api_keys, &(&1.key == "zai"))
 
     if zai do
-      ensure_extra_credential(zai, "overflow", %{status: "disabled"})
+      ensure_extra_api_key(zai, "overflow", %{status: "disabled"})
     end
 
-    IO.puts("· proveedores: #{length(with_credentials)} superficies (#{length(clients)} custom)")
+    IO.puts("· proveedores: #{length(with_api_keys)} superficies (#{length(clients)} custom)")
 
-    with_credentials
+    with_api_keys
   end
 
-  defp ensure_credential(%Provider{key: nil} = provider) do
-    ensure_extra_credential(provider, "on-prem", %{})
+  # La key demo de cada proveedor es además su key POR DEFECTO: una oferta que
+  # hereda (`use_default_api_key: true`) se queda prendida sólo si el proveedor
+  # tiene una.
+  defp ensure_api_key(%Provider{} = provider) do
+    api_key =
+      case provider.key do
+        nil -> ensure_extra_api_key(provider, "on-prem", %{})
+        key -> ensure_extra_api_key(provider, Map.fetch!(@api_key_name_by_provider, key), %{})
+      end
+
+    {:ok, _provider} = Providers.set_default_api_key(provider, api_key)
+    api_key
   end
 
-  defp ensure_credential(%Provider{key: key} = provider) do
-    name = Map.fetch!(@credential_by_key, key)
-    ensure_extra_credential(provider, name, %{})
-  end
-
-  defp ensure_extra_credential(%Provider{} = provider, name, extra) do
+  defp ensure_extra_api_key(%Provider{} = provider, name, extra) do
     marker = "sk-demo-#{provider.key || "custom"}-#{name}"
 
     case Repo.one(
-           from c in Credential,
+           from k in ProviderApiKey,
              where:
-               c.provider_id == ^provider.id and like(c.api_key_encrypted, ^"sk-demo-%") and
-                 c.name == ^name
+               k.provider_id == ^provider.id and like(k.api_key_encrypted, ^"sk-demo-%") and
+                 k.name == ^name
          ) do
       nil ->
         attrs =
@@ -456,11 +490,11 @@ defmodule Tokengate.DemoSeeds do
           }
           |> Map.merge(extra)
 
-        {:ok, credential} = Providers.create_credential(attrs)
-        credential
+        {:ok, api_key} = Providers.create_api_key(attrs)
+        api_key
 
-      credential ->
-        credential
+      api_key ->
+        api_key
     end
   end
 
@@ -585,24 +619,25 @@ defmodule Tokengate.DemoSeeds do
         model = upsert_model(spec)
 
         routes =
-          Enum.map(spec.routes, fn {provider, provider_model, priority, pricing, extra} ->
+          Enum.map(spec.routes, fn {provider, upstream_model, priority, pricing, extra} ->
             {inp, out, cache} = pricing || {nil, nil, nil}
 
-            attrs =
-              %{
-                model_id: model.id,
-                credential_id: provider.demo_credential.id,
-                provider_model: provider_model,
-                priority: priority,
-                enabled: true,
-                input_cost_per_million: price(inp),
-                output_cost_per_million: price(out),
-                cache_cost_per_million: price(cache)
-              }
-              |> Map.merge(Map.new(extra))
+            offer = upsert_offer(provider, model, upstream_model, inp, out, cache)
 
-            {:ok, mp} = Providers.create_model_provider(attrs)
-            %{name: model.name, model: model, mp: mp}
+            {:ok, route} =
+              Providers.create_route(
+                Map.merge(
+                  %{
+                    model_id: model.id,
+                    provider_model_id: offer.id,
+                    priority: priority,
+                    enabled: true
+                  },
+                  Map.new(extra)
+                )
+              )
+
+            %{name: model.name, model: model, mp: route, pm: offer}
           end)
 
         {model, routes}
@@ -614,11 +649,13 @@ defmodule Tokengate.DemoSeeds do
 
     reused_routes =
       for model <- reused,
-          mp <-
-            Repo.all(
-              from r in ModelProvider, where: r.model_id == ^model.id and r.enabled == true
-            ) do
-        %{name: model.name, model: model, mp: mp}
+          route <-
+            Repo.all(from r in ModelRoute, where: r.model_id == ^model.id and r.enabled == true),
+          offer =
+            Repo.preload(route,
+              provider_model: [provider: :default_api_key, api_key_links: :api_key]
+            ).provider_model do
+        %{name: model.name, model: model, mp: route, pm: offer}
       end
 
     all_routes = Enum.flat_map(models, fn {_model, routes} -> routes end) ++ reused_routes
@@ -647,6 +684,34 @@ defmodule Tokengate.DemoSeeds do
 
       model ->
         model
+    end
+  end
+
+  # La OFERTA es el nombre real del modelo en el proveedor, con su tipo y su
+  # tarifa manual. Una ruta sólo la MONTA. Se reutiliza por
+  # (proveedor, upstream_model), que es única en la DB.
+  defp upsert_offer(provider, model, upstream_model, inp, out, cache) do
+    case Repo.get_by(ProviderModel,
+           provider_id: provider.id,
+           upstream_model: upstream_model
+         ) do
+      nil ->
+        {:ok, offer} =
+          Providers.create_provider_model(%{
+            provider_id: provider.id,
+            upstream_model: upstream_model,
+            model_type: model.model_type || "llm",
+            use_default_api_key: true,
+            enabled: true,
+            input_cost_per_million: price(inp),
+            output_cost_per_million: price(out),
+            cache_cost_per_million: price(cache)
+          })
+
+        offer
+
+      offer ->
+        offer
     end
   end
 
@@ -974,35 +1039,39 @@ defmodule Tokengate.DemoSeeds do
   # ---------------------------------------------------------------------------
 
   defp seed_exclusives(models, org) do
-    create_exclusive(models, "gemini-3-pro", "google/gemini-3-pro", "openrouter", "overflow",
+    create_exclusive(models, "gemini-3-pro", "google/gemini-3-pro", "openrouter",
       exclusive_to_group_member_id: find_member(org, "marta").member.id
     )
 
-    create_exclusive(models, "kimi-k2", "moonshotai/kimi-k2-0905", "moonshotai", "prod",
+    create_exclusive(models, "kimi-k2", "moonshotai/kimi-k2-0905", "moonshotai",
       exclusive_to_group_id: org.groups.contractors.id
     )
 
     batch = Enum.find(org.services, &(&1.service.name == "batch-reports"))
 
-    create_exclusive(models, "glm-5.2", "GLM-5.2-AWQ", "VLLM Cluster", "on-prem",
+    create_exclusive(models, "glm-5.2", "GLM-5.2-AWQ", "VLLM Cluster",
       exclusive_to_service_id: batch.service.id
     )
 
     IO.puts("· rutas exclusivas: 1 de usuario, 1 de grupo, 1 de servicio")
   end
 
-  defp create_exclusive(models, model_name, provider_model, provider_ref, credential_name, scope) do
+  # Una ruta exclusiva es una ruta normal con un TARGET: la oferta es la misma
+  # (una oferta es única por proveedor + upstream) y el scope decide a quién
+  # sirve. `priority: 0` la pone delante de la global para ese target.
+  defp create_exclusive(models, model_name, upstream_model, provider_ref, scope) do
     model = find_model(models, model_name)
-    credential = credential_for(provider_ref, credential_name)
+    provider = provider_by_ref(provider_ref)
 
-    if model && credential do
+    if model && provider do
+      offer = upsert_offer(provider, model, upstream_model, nil, nil, nil)
+
       {:ok, _} =
-        Providers.create_model_provider(
+        Providers.create_route(
           Map.merge(
             %{
               model_id: model.id,
-              credential_id: credential.id,
-              provider_model: provider_model,
+              provider_model_id: offer.id,
               priority: 0,
               enabled: true
             },
@@ -1018,19 +1087,14 @@ defmodule Tokengate.DemoSeeds do
     end)
   end
 
-  defp credential_for(provider_ref, name) do
-    provider =
-      case provider_ref do
-        key when key in @builtin_providers -> Repo.get_by(Provider, key: key)
-        name -> Repo.get_by(Provider, name: name)
-      end
-
-    if provider do
-      Repo.one(from c in Credential, where: c.provider_id == ^provider.id and c.name == ^name)
+  defp provider_by_ref(provider_ref) do
+    case provider_ref do
+      key when key in @builtin_providers -> Repo.get_by(Provider, key: key)
+      name -> Repo.get_by(Provider, name: name)
     end
   end
 
-  defp seed_observability(org) do
+  defp seed_observability(_org) do
     {:ok, _} =
       Observability.create_destination(%{
         name: "Datadog · producción",
@@ -1136,33 +1200,34 @@ defmodule Tokengate.DemoSeeds do
   defp insert_audit(admin_id, org) do
     actions = [
       {"user.create", "user", "Alta de miembro", 29},
-      {"credential.create", "credential", "Credencial de Z.AI (prod)", 28},
-      {"credential.update", "credential", "Rotación de la credencial de OpenRouter", 24},
+      {"provider_api_key.create", "provider_api_key", "API key de Z.AI (prod)", 28},
+      {"provider_api_key.update", "provider_api_key", "Rotación de la API key de OpenRouter", 24},
       {"user.update", "user", "Cambio de zona horaria de Ana", 22},
       {"provider.update", "provider", "Límites RPM del proveedor interno", 21},
       {"settings.catalog_refresh", "catalog_providers", "Refresco manual del catálogo models.dev",
        20},
       {"user.create", "user", "Alta de miembro (Contractors)", 18},
       {"user.toggle_status", "user", "Suspensión de Bruno Kessler", 17},
-      {"credential.create", "credential", "Credencial de VLLM Cluster (on-prem)", 16},
+      {"provider_api_key.create", "provider_api_key", "API key de VLLM Cluster (on-prem)", 16},
       {"settings.reset_sticky_sessions", "sticky_sessions", "Reset de sesiones sticky", 15},
       {"model.update", "model", "Precios de mercado de gemini-3-pro", 14},
       {"user.reset_password", "user", "Reset de contraseña de Hugo", 12},
       {"impersonate.start", "user", "Impersonación para soporte", 10},
       {"impersonate.stop", "user", "Fin de impersonación", 10},
-      {"credential.toggle_status", "credential", "Credencial de Z.AI overflow deshabilitada", 9},
+      {"provider_api_key.toggle_status", "provider_api_key",
+       "API key de Z.AI overflow deshabilitada", 9},
       {"settings.reset_member_extra", "group_member", "Reset de extras de membresía", 8},
-      {"model_provider.create", "model_provider", "Ruta exclusiva para batch-reports", 7},
+      {"model_route.create", "model_route", "Ruta exclusiva para batch-reports", 7},
       {"user.create", "user", "Alta de miembro (Data Lab)", 6},
-      {"credential.create", "credential", "Credencial de Moonshot AI (prod)", 5},
+      {"provider_api_key.create", "provider_api_key", "API key de Moonshot AI (prod)", 5},
       {"settings.reset_logs", "request_logs", "Purga de logs de prueba", 4},
       {"user.delete", "user", "Baja de cuenta temporal", 3},
-      {"credential.update", "credential", "Rotación de la credencial de Fireworks", 1}
+      {"provider_api_key.update", "provider_api_key", "Rotación de la API key de Fireworks", 1}
     ]
 
     now = DateTime.utc_now() |> DateTime.truncate(:second)
     demo_member_ids = Enum.map(org.members, & &1.member.id)
-    credential_refs = Enum.map(@extra_credentials, fn {key, name} -> "#{key}:#{name}" end)
+    api_key_refs = Enum.map(@extra_api_keys, fn {key, name} -> "#{key}:#{name}" end)
 
     rows =
       actions
@@ -1170,7 +1235,7 @@ defmodule Tokengate.DemoSeeds do
       |> Enum.map(fn {{action, entity_type, note, days_ago}, index} ->
         entity_id =
           case entity_type do
-            "credential" -> Enum.random(credential_refs)
+            "provider_api_key" -> Enum.random(api_key_refs)
             "user" -> Enum.random(demo_member_ids)
             _ -> Ecto.UUID.generate()
           end
@@ -1517,10 +1582,11 @@ defmodule Tokengate.DemoSeeds do
   # Construcción de la fila
   # ---------------------------------------------------------------------------
 
-  defp build_log(subject, model_name, route, agent_type, client_agent, inserted_at, outcome, _ctx) do
-    model = route && route.model
-    mp = route && route.mp
-    credential = mp && Repo.preload(mp, :credential).credential
+  defp build_log(subject, model_name, entry, agent_type, client_agent, inserted_at, outcome, _ctx) do
+    model = entry && entry.model
+    route = entry && entry.mp
+    offer = entry && entry.pm
+    api_key = offer && List.first(Providers.effective_api_keys(offer))
     is_embedding = model != nil and model.model_type == "embedding"
 
     {prompt, completion, cache_read, cache_creation} = tokens(subject, model, is_embedding)
@@ -1531,12 +1597,13 @@ defmodule Tokengate.DemoSeeds do
       group_member_id: if(subject.kind == :member, do: subject.id),
       service_id: if(subject.kind == :service, do: subject.id),
       subject_type: if(subject.kind == :member, do: "user", else: "service"),
-      provider_id: credential && credential.provider_id,
-      model_provider_id: mp && mp.id,
-      credential_id: credential && credential.id,
+      provider_id: offer && offer.provider_id,
+      model_provider_id: route && route.id,
+      provider_model_id: offer && offer.id,
+      credential_id: api_key && api_key.id,
       model_id: model && model.id,
       model_requested: model_name,
-      model_responded: mp && mp.provider_model,
+      model_responded: offer && offer.upstream_model,
       agent_type: agent_type,
       client_agent: client_agent,
       status_code: 200,
@@ -1556,8 +1623,8 @@ defmodule Tokengate.DemoSeeds do
       effort: nil,
       api_key_prefix: subject.prefix,
       session_id: session_id(subject, inserted_at, is_embedding),
-      credential_name: credential_name(credential),
-      provider_key_prefix: provider_key_prefix(credential),
+      credential_name: credential_name(api_key),
+      provider_key_prefix: provider_key_prefix(api_key),
       credit_topup_id: credit_topup_for(subject, inserted_at)
     }
 
@@ -1565,7 +1632,7 @@ defmodule Tokengate.DemoSeeds do
     base = %{base | think: think, effort: effort}
 
     case outcome do
-      :ok -> success_row(base, mp, is_embedding)
+      :ok -> success_row(base, offer, is_embedding)
       :fallback -> fallback_row(base, is_embedding)
       :gate_rate_limited -> gate_error(base, 429, "rate_limited", nil)
       :gate_budget -> gate_error(base, 402, "budget_exceeded", nil)
@@ -1580,12 +1647,12 @@ defmodule Tokengate.DemoSeeds do
     end
   end
 
-  defp success_row(base, mp, is_embedding) do
+  defp success_row(base, offer, is_embedding) do
     {latency, ttft} = latency_for(base, is_embedding)
 
     %{
       base
-      | provider_cost_usd: cost_for(base, mp),
+      | provider_cost_usd: cost_for(base, offer),
         latency_ms: latency,
         ttft_ms: ttft
     }
@@ -1771,8 +1838,9 @@ defmodule Tokengate.DemoSeeds do
   # propósito, para poder probar el backfill de precios manuales.
   defp cost_for(_base, nil), do: Decimal.new(0)
 
-  defp cost_for(base, mp) do
-    with {input, output, cache} when not is_nil(input) <- Map.get(@pricing, mp.provider_model),
+  defp cost_for(base, offer) do
+    with {input, output, cache} when not is_nil(input) <-
+           Map.get(@pricing, offer.upstream_model),
          false <- :rand.uniform(1_000) <= 2 do
       non_cached = max(base.prompt_tokens - base.cache_read_tokens, 0)
 
@@ -1936,7 +2004,7 @@ defmodule Tokengate.DemoSeeds do
     · /budget/profiles           → perfiles de límites: techos, un ilimitado (Data Lab) y uno agotado (Contractors)
     · /budget/topups             → top-up activo (Ana, docs-rag), agotado (Luis) y vencido (Iván, archivado)
     · /calculator                → real vs estimado por modelo (hay logs con costo $0 para el backfill)
-    · /catalog/providers         → 2 proveedores custom, credencial en error y credencial deshabilitada
+    · /catalog/providers         → 2 proveedores custom, API key en error y API key deshabilitada
     · /budget/profiles/:id       → membresías, extras, suspensión de Bruno y servicios supervisados
     · /operations/observability  → 2 webhooks OTLP (Datadog / Grafana)
     · /catalog/labs              → lab custom "Acme Research" sobre el catálogo de models.dev

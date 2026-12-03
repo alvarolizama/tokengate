@@ -55,9 +55,9 @@ defmodule Tokengate.SmartRouter do
   """
 
   alias Tokengate.Providers
-  alias Tokengate.Providers.Model
+  alias Tokengate.Providers.{Model, ModelRoute}
   alias Tokengate.Repo
-  alias Tokengate.Routing.Pools
+  alias Tokengate.Routing.Candidates
   alias Tokengate.SmartRouter.{Config, Engine, Rule, UseCase, UseCaseModel}
 
   import Ecto.Query, only: [from: 2]
@@ -265,11 +265,21 @@ defmodule Tokengate.SmartRouter do
   end
 
   @doc """
-  Resolves a **global** lane for the decision model (`decision_model_id`).
+  Resolves a **global** route for the decision model (`decision_model_id`).
 
-  Never touches exclusive credentials: the classifier is a gateway-internal
-  call and must not consume a member's exclusive lane. Skips credentials that
-  are not `active` and lanes whose credential is circuit-open.
+  Never touches exclusive routes: the classifier is a gateway-internal call
+  and must not consume a member's exclusive route. Skips offers that are not
+  enabled, providers that are not `active`, keys that are not `"active"` and
+  keys whose circuit is open.
+
+  The returned map carries the whole destination:
+
+      %{model_route:, provider_model:, provider:, api_key:,
+        model_provider: provider_model, credential: api_key,
+        model_id:, model_type:}
+
+  (`model_provider`/`credential` are the S1-era keys: same values, kept so
+  callers that price a decision read one shape.)
   """
   @spec resolve_decision_lane(String.t()) :: {:ok, map()} | {:error, term()}
   def resolve_decision_lane(model_id) when is_binary(model_id) do
@@ -283,37 +293,65 @@ defmodule Tokengate.SmartRouter do
   # Lane resolution
   # ---------------------------------------------------------------------------
 
-  defp resolve_lane(model) do
+  # A "lane" in the snapshot vocabulary is one ROUTE of a model: the routing
+  # decision (priority) plus the pricing of the offer it mounts, reduced to the
+  # keys that may serve it right now. `credential_id` is the first of them (the
+  # engine only needs an id to ask the breaker about the lane; `api_key_ids`
+  # carries the full set so one healthy key keeps the lane alive).
+  @route_preloads [provider_model: [provider: :default_api_key, api_key_links: :api_key]]
+
+  defp routes_for(model) do
     model.id
-    |> Providers.list_model_providers()
-    |> Pools.expand()
-    |> Enum.filter(&global_lane?/1)
-    |> Enum.filter(fn lane ->
-      lane.credential != nil and lane.credential.status == "active" and
-        Tokengate.Routing.CircuitBreakerManager.usable?(lane.credential.id)
+    |> Providers.list_routes()
+    |> Repo.preload(@route_preloads)
+  end
+
+  defp resolve_lane(model) do
+    model
+    |> routes_for()
+    |> Enum.filter(&ModelRoute.global_scope?/1)
+    |> Enum.filter(&Candidates.servable?/1)
+    |> Enum.flat_map(fn route ->
+      case usable_keys(route) do
+        [] -> []
+        keys -> [{route, keys}]
+      end
     end)
-    |> List.first()
+    |> Enum.min_by(fn {route, _keys} -> {priority_value(route.priority), route.id} end, fn ->
+      nil
+    end)
     |> case do
       nil ->
         {:error, :no_available_lane}
 
-      lane ->
+      {route, [api_key | _]} ->
+        provider_model = route.provider_model
+
         {:ok,
          %{
-           model_provider: lane,
-           credential: lane.credential,
-           provider: lane.credential.provider,
-           provider_model: lane.provider_model,
+           model_route: route,
+           provider_model: provider_model,
+           upstream_model: provider_model.upstream_model,
+           provider: provider_model.provider,
+           api_key: api_key,
+           model_provider: provider_model,
+           credential: api_key,
            model_id: model.id,
            model_type: model.model_type
          }}
     end
   end
 
-  defp global_lane?(lane) do
-    lane.exclusive_to_group_member_id == nil and lane.exclusive_to_group_id == nil and
-      lane.exclusive_to_service_id == nil
+  defp usable_keys(route) do
+    route
+    |> Candidates.api_keys()
+    |> Enum.filter(fn key ->
+      key.status == "active" and Tokengate.Routing.CircuitBreakerManager.usable?(key.id)
+    end)
   end
+
+  defp priority_value(nil), do: 0
+  defp priority_value(priority) when is_integer(priority), do: priority
 
   # ---------------------------------------------------------------------------
   # Snapshot loader
@@ -405,7 +443,7 @@ defmodule Tokengate.SmartRouter do
     Repo.all(
       from(m in Model,
         where: m.id in ^model_ids,
-        preload: [model_providers: [:credential, pool: [members: [:credential]]]]
+        preload: [routes: ^@route_preloads]
       )
     )
     |> Enum.reduce(%{}, fn model, acc ->
@@ -421,28 +459,37 @@ defmodule Tokengate.SmartRouter do
     end)
   end
 
-  # Only GLOBAL, active lanes participate in cost ranking: an exclusive lane
-  # belongs to one consumer and must not price a decision for everybody else.
+  # Only GLOBAL, servable routes participate in cost ranking: an exclusive
+  # route belongs to one consumer and must not price a decision for everybody
+  # else. The rates come from the provider_model (the upstream offer), the
+  # priority from the route.
   defp lanes(model) do
-    model.model_providers
-    |> Pools.expand()
-    |> Enum.filter(fn lane ->
-      lane.enabled != false and global_lane?(lane) and lane.credential != nil and
-        lane.credential.status == "active"
+    model.routes
+    |> Enum.filter(&ModelRoute.global_scope?/1)
+    |> Enum.filter(&Candidates.servable?/1)
+    |> Enum.flat_map(fn route ->
+      keys = Enum.filter(Candidates.api_keys(route), &(&1.status == "active"))
+      if keys == [], do: [], else: [lane_map(route, keys)]
     end)
-    |> Enum.map(fn lane ->
-      %{
-        id: lane.id,
-        credential_id: lane.credential.id,
-        provider_model: lane.provider_model,
-        priority: lane.priority,
-        input_cost_per_million: lane.input_cost_per_million,
-        output_cost_per_million: lane.output_cost_per_million,
-        cache_cost_per_million: lane.cache_cost_per_million,
-        pricing_unit: lane.pricing_unit,
-        unit_cost: lane.unit_cost
-      }
-    end)
+  end
+
+  defp lane_map(route, keys) do
+    provider_model = route.provider_model
+
+    %{
+      id: route.id,
+      credential_id: hd(keys).id,
+      api_key_ids: Enum.map(keys, & &1.id),
+      provider_model: provider_model.upstream_model,
+      provider_model_id: provider_model.id,
+      priority: route.priority,
+      input_cost_per_million: provider_model.input_cost_per_million,
+      output_cost_per_million: provider_model.output_cost_per_million,
+      cache_cost_per_million: provider_model.cache_cost_per_million,
+      cache_write_cost_per_million: provider_model.cache_write_cost_per_million,
+      pricing_unit: provider_model.pricing_unit,
+      unit_cost: provider_model.unit_cost
+    }
   end
 
   defp use_case_snapshot(use_case, bindings, models) do

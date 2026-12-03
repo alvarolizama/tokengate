@@ -7,7 +7,7 @@ defmodule Tokengate.Providers.PricingTest do
   use ExUnit.Case, async: true
 
   alias Tokengate.Providers.Pricing
-  alias Tokengate.Providers.ModelProvider
+  alias Tokengate.Providers.ProviderModel
 
   @all_types ~w(llm embedding decision stt tts image)
 
@@ -163,14 +163,13 @@ defmodule Tokengate.Providers.PricingTest do
     end
   end
 
-  describe "model_provider: pricing_unit en el changeset" do
+  describe "provider_model: pricing_unit en el changeset" do
     test "acepta cualquier unidad del vocabulario" do
       for unit <- Pricing.units() do
         changeset =
-          ModelProvider.changeset(%ModelProvider{}, %{
-            model_id: Ecto.UUID.generate(),
-            credential_id: Ecto.UUID.generate(),
-            provider_model: "x",
+          ProviderModel.changeset(%ProviderModel{}, %{
+            provider_id: Ecto.UUID.generate(),
+            upstream_model: "x",
             enabled: true,
             pricing_unit: unit
           })
@@ -182,10 +181,9 @@ defmodule Tokengate.Providers.PricingTest do
 
     test "rechaza una unidad fuera del vocabulario" do
       changeset =
-        ModelProvider.changeset(%ModelProvider{}, %{
-          model_id: Ecto.UUID.generate(),
-          credential_id: Ecto.UUID.generate(),
-          provider_model: "x",
+        ProviderModel.changeset(%ProviderModel{}, %{
+          provider_id: Ecto.UUID.generate(),
+          upstream_model: "x",
           enabled: true,
           pricing_unit: "per_banana"
         })
@@ -195,10 +193,9 @@ defmodule Tokengate.Providers.PricingTest do
 
     test "un row sin pricing_unit toma la unidad por defecto" do
       changeset =
-        ModelProvider.changeset(%ModelProvider{}, %{
-          model_id: Ecto.UUID.generate(),
-          credential_id: Ecto.UUID.generate(),
-          provider_model: "x",
+        ProviderModel.changeset(%ProviderModel{}, %{
+          provider_id: Ecto.UUID.generate(),
+          upstream_model: "x",
           enabled: true
         })
 
@@ -207,10 +204,9 @@ defmodule Tokengate.Providers.PricingTest do
 
     test "unit_cost es opcional y persiste como Decimal" do
       changeset =
-        ModelProvider.changeset(%ModelProvider{}, %{
-          model_id: Ecto.UUID.generate(),
-          credential_id: Ecto.UUID.generate(),
-          provider_model: "x",
+        ProviderModel.changeset(%ProviderModel{}, %{
+          provider_id: Ecto.UUID.generate(),
+          upstream_model: "x",
           enabled: true,
           pricing_unit: "per_image",
           unit_cost: "0.0400"
@@ -221,10 +217,9 @@ defmodule Tokengate.Providers.PricingTest do
 
     test "cache_write_cost_per_million es opcional y se castera como Decimal" do
       changeset =
-        ModelProvider.changeset(%ModelProvider{}, %{
-          model_id: Ecto.UUID.generate(),
-          credential_id: Ecto.UUID.generate(),
-          provider_model: "x",
+        ProviderModel.changeset(%ProviderModel{}, %{
+          provider_id: Ecto.UUID.generate(),
+          upstream_model: "x",
           enabled: true,
           cache_write_cost_per_million: "0.175"
         })
@@ -234,10 +229,9 @@ defmodule Tokengate.Providers.PricingTest do
 
       # Ausente → nil: la fórmula histórica (sin término de escritura).
       changeset =
-        ModelProvider.changeset(%ModelProvider{}, %{
-          model_id: Ecto.UUID.generate(),
-          credential_id: Ecto.UUID.generate(),
-          provider_model: "x",
+        ProviderModel.changeset(%ProviderModel{}, %{
+          provider_id: Ecto.UUID.generate(),
+          upstream_model: "x",
           enabled: true
         })
 

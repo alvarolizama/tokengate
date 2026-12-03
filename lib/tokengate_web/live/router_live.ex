@@ -2600,33 +2600,31 @@ defmodule TokengateWeb.RouterLive do
     end
   end
 
-  # The baseline is a counterfactual for EVERY routed request, so only a lane
-  # every consumer can reach counts: an exclusive lane (member/group/service)
+  # The baseline is a counterfactual for EVERY routed request, so only a route
+  # every consumer can reach counts: an exclusive route (member/group/service)
   # prices just that target and would leave the rest of the traffic unpriced,
   # and a revoked key prices nothing at all — the row would look priced while
   # coverage stayed empty.
+  #
+  # A route serves only when the route itself is on, the OFFER it mounts is on,
+  # the provider is active and at least one effective API key is active.
   defp baseline_lanes(model_id) do
     model_id
-    |> Providers.list_all_model_providers()
-    |> Enum.filter(& &1.enabled)
-    |> Enum.filter(&global_lane?/1)
-    |> Enum.filter(&active_credential?/1)
+    |> Providers.list_all_routes()
+    |> Tokengate.Repo.preload(
+      provider_model: [provider: :default_api_key, api_key_links: :api_key]
+    )
+    |> Enum.filter(&active_route?/1)
+    |> Enum.map(& &1.provider_model)
   end
 
-  defp global_lane?(lane) do
-    is_nil(lane.exclusive_to_group_member_id) and is_nil(lane.exclusive_to_group_id) and
-      is_nil(lane.exclusive_to_service_id)
+  defp active_route?(route) do
+    pm = route.provider_model
+
+    route.enabled and
+      match?(%{enabled: true, provider: %{status: "active"}}, pm) and
+      Enum.any?(Providers.effective_api_keys(pm), &(&1.status == "active"))
   end
-
-  defp active_credential?(%{credential: %{status: "active"}}), do: true
-
-  # A pool lane has no single credential: it rotates over its members, so one
-  # live member is enough for the lane to serve.
-  defp active_credential?(%{pool: %{members: members}}) when is_list(members) do
-    Enum.any?(members, &match?(%{credential: %{status: "active"}}, &1))
-  end
-
-  defp active_credential?(_lane), do: false
 
   # Every token-denominated unit (`per_1m_tokens`, `per_1k_tokens`, …) is
   # priced by the three `*_cost_per_million` columns; anything else bills

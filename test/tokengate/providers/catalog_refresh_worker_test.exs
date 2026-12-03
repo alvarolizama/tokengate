@@ -103,7 +103,7 @@ defmodule Tokengate.Providers.CatalogRefreshWorkerTest do
     p = Repo.get_by!(Provider, key: key)
 
     {:ok, cred} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: p.id,
         name: "Producción",
         api_key_encrypted: "«redacted:sk-…»",
@@ -303,7 +303,7 @@ defmodule Tokengate.Providers.CatalogRefreshWorkerTest do
     end
 
     test "no warning when the provider has no credentials yet" do
-      Repo.delete_all(from(c in Tokengate.Providers.Credential))
+      Repo.delete_all(from(c in Tokengate.Providers.ProviderApiKey))
 
       serve!(%{
         "/api.json" => %{

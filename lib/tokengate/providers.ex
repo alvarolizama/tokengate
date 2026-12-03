@@ -2,8 +2,18 @@ defmodule Tokengate.Providers do
   @moduledoc """
   The Providers context.
 
-  Manages the routing domain: providers, credentials, models, model
-  providers, and group/member model grants.
+  Manages the catalog and routing domain:
+
+    * `provider_api_keys` — the keys of a provider (with a default pointer on
+      the provider itself);
+    * `provider_models` + `provider_model_api_keys` — what a provider offers
+      upstream (pricing, overrides, inheritable limits) and the ordered key
+      pool that serves each offer;
+    * `model_routes` — how a public alias (`models`) reaches those offers:
+      priority, enabled and exclusive scope;
+    * group/member/service model grants.
+
+  Uses `ProviderApiKey`, `ProviderModel`, `ProviderModelApiKey` and `ModelRoute`.
 
   ## Cost model (since 2026-07-30)
 
@@ -20,11 +30,11 @@ defmodule Tokengate.Providers do
 
   alias Tokengate.Providers.{
     Provider,
-    Credential,
-    CredentialPool,
-    CredentialPoolMember,
     Model,
-    ModelProvider,
+    ProviderApiKey,
+    ProviderModel,
+    ProviderModelApiKey,
+    ModelRoute,
     ServiceModel,
     GroupModel,
     GroupMemberExtraModel,
@@ -84,7 +94,7 @@ defmodule Tokengate.Providers do
     from(p in Provider,
       where: p.status == "active",
       order_by: [asc: p.name],
-      preload: [:credentials]
+      preload: [:api_keys]
     )
     |> Repo.all()
     |> Enum.filter(&declares?(&1, type))
@@ -118,10 +128,7 @@ defmodule Tokengate.Providers do
         models =
           Repo.delete_all(
             from(m in Model,
-              where:
-                m.id not in subquery(
-                  from(mp in Tokengate.Providers.ModelProvider, select: mp.model_id)
-                )
+              where: m.id not in subquery(from(r in ModelRoute, select: r.model_id))
             )
           )
 
@@ -130,9 +137,8 @@ defmodule Tokengate.Providers do
             from(p in Provider,
               where:
                 p.source != "custom" and
-                  p.id not in subquery(
-                    from(c in Tokengate.Providers.Credential, select: c.provider_id)
-                  )
+                  p.id not in subquery(from(k in ProviderApiKey, select: k.provider_id)) and
+                  p.id not in subquery(from(pm in ProviderModel, select: pm.provider_id))
             )
           )
 
@@ -265,47 +271,51 @@ defmodule Tokengate.Providers do
 
   # Runs inside the delete transaction: every statement here must roll back
   # with it, or a half-deleted provider would commit.
+  #
+  # Order matters: `model_routes` RESTRICTs `provider_models`, the key links
+  # CASCADE from both sides, and `providers.default_api_key_id` is cleared
+  # before the keys go.
   defp delete_provider_rows(%Provider{} = provider) do
-    credential_ids =
-      from(c in Credential, where: c.provider_id == ^provider.id, select: c.id)
+    provider_model_ids =
+      from(pm in ProviderModel, where: pm.provider_id == ^provider.id, select: pm.id)
       |> Repo.all()
 
-    pool_ids =
-      from(p in CredentialPool, where: p.provider_id == ^provider.id, select: p.id)
-      |> Repo.all()
-
-    # Collect the lane ids BEFORE deleting: the sticky tracker is keyed by
+    # Collect the route ids BEFORE deleting: the sticky tracker is keyed by
     # them and the rows are gone by the time it runs.
-    model_provider_ids =
-      from(mp in ModelProvider,
-        where: mp.credential_id in ^credential_ids or mp.pool_id in ^pool_ids,
-        select: mp.id
-      )
-      |> Repo.all()
+    route_ids =
+      if provider_model_ids == [] do
+        []
+      else
+        from(r in ModelRoute,
+          where: r.provider_model_id in ^provider_model_ids,
+          select: r.id
+        )
+        |> Repo.all()
+      end
 
-    if model_provider_ids != [] do
-      from(mp in ModelProvider, where: mp.id in ^model_provider_ids)
+    if route_ids != [] do
+      from(r in ModelRoute, where: r.id in ^route_ids) |> Repo.delete_all()
+    end
+
+    if provider_model_ids != [] do
+      from(k in ProviderModelApiKey, where: k.provider_model_id in ^provider_model_ids)
+      |> Repo.delete_all()
+
+      from(pm in ProviderModel, where: pm.id in ^provider_model_ids)
       |> Repo.delete_all()
     end
 
-    if pool_ids != [] do
-      from(m in CredentialPoolMember, where: m.pool_id in ^pool_ids)
-      |> Repo.delete_all()
+    from(p in Provider, where: p.id == ^provider.id)
+    |> Repo.update_all(set: [default_api_key_id: nil])
 
-      from(p in CredentialPool, where: p.id in ^pool_ids)
-      |> Repo.delete_all()
-    end
-
-    if credential_ids != [] do
-      from(c in Credential, where: c.provider_id == ^provider.id)
-      |> Repo.delete_all()
-    end
+    from(k in ProviderApiKey, where: k.provider_id == ^provider.id)
+    |> Repo.delete_all()
 
     case Repo.delete(provider) do
       {:ok, _} ->
-        # Clear sticky routing entries pointing at deleted model providers
-        if model_provider_ids != [] do
-          Tokengate.Routing.StickyTracker.clear_all_for_provider(model_provider_ids)
+        # Clear sticky routing entries pointing at deleted routes
+        if route_ids != [] do
+          Tokengate.Routing.StickyTracker.clear_all_for_provider(route_ids)
         end
 
         {:ok, provider}
@@ -315,17 +325,13 @@ defmodule Tokengate.Providers do
     end
   end
 
-  # Lanes served by this provider's credentials or mounted on its pools.
+  # Routes mounted on any of this provider's offers.
   defp provider_in_use?(provider_id) do
-    credential_lanes =
-      from(c in Credential, where: c.provider_id == ^provider_id, select: c.id)
-
-    pool_ids = from(p in CredentialPool, where: p.provider_id == ^provider_id, select: p.id)
+    provider_model_ids =
+      from(pm in ProviderModel, where: pm.provider_id == ^provider_id, select: pm.id)
 
     Repo.exists?(
-      from(mp in ModelProvider,
-        where: mp.credential_id in subquery(credential_lanes) or mp.pool_id in subquery(pool_ids)
-      )
+      from(r in ModelRoute, where: r.provider_model_id in subquery(provider_model_ids))
     )
   end
 
@@ -471,115 +477,6 @@ defmodule Tokengate.Providers do
   end
 
   # ---------------------------------------------------------------------------
-  # Provider Credentials
-  # ---------------------------------------------------------------------------
-
-  @doc "Count of credentials in `error` status (auto-disabled after auth/billing failures)."
-  def count_error_credentials do
-    Repo.aggregate(from(c in Credential, where: c.status == "error"), :count)
-  end
-
-  def list_credentials_for_provider(provider_id) do
-    Repo.all(from(c in Credential, where: c.provider_id == ^provider_id))
-  end
-
-  def get_credential!(id), do: Repo.get!(Credential, id)
-  def get_credential(id), do: Repo.get(Credential, id)
-
-  @doc """
-  Returns the first active credential for `provider_id` (status "active",
-  ordered by inserted_at ASC). Returns nil when none is active.
-  """
-  def active_credential(provider_id) do
-    Repo.one(
-      from(c in Credential,
-        where: c.provider_id == ^provider_id and c.status == "active",
-        order_by: [asc: c.inserted_at],
-        limit: 1
-      )
-    )
-  end
-
-  def create_credential(attrs) do
-    %Credential{}
-    |> Credential.changeset(attrs)
-    |> Repo.insert()
-    |> case do
-      {:ok, cred} ->
-        Tokengate.Routing.Cache.invalidate(:disabled_credentials)
-        {:ok, cred}
-
-      {:error, changeset} ->
-        {:error, changeset}
-    end
-  end
-
-  def update_credential(%Credential{} = credential, attrs) do
-    credential
-    |> Credential.update_changeset(attrs)
-    |> Repo.update()
-    |> case do
-      {:ok, cred} ->
-        Tokengate.Routing.Cache.invalidate(:disabled_credentials)
-        Tokengate.Routing.Cache.invalidate_all()
-        {:ok, cred}
-
-      {:error, changeset} ->
-        {:error, changeset}
-    end
-  end
-
-  @doc """
-  Reactivates a credential that was automatically disabled (status "error")
-  after a 401/402/403 from the provider. Clears the error fields and sets the
-  status back to "active". Also resets the circuit breaker so the credential
-  is immediately eligible for routing.
-  """
-  def reactivate_credential(%Credential{} = credential) do
-    case update_credential(credential, %{
-           status: "active",
-           error_reason: nil,
-           error_message: nil,
-           error_at: nil
-         }) do
-      {:ok, cred} ->
-        Tokengate.Routing.CircuitBreakerManager.reset(credential.id)
-        {:ok, cred}
-
-      {:error, changeset} ->
-        {:error, changeset}
-    end
-  end
-
-  @doc """
-  Deletes a credential.
-
-  A key that lives in a credential pool is refused with
-  `{:error, :credential_in_pool}`: the membership is part of a lane's
-  credential source (the composite FK is RESTRICT), so deleting the key
-  silently would leave the pool smaller than the operator thinks. Remove it
-  from the pool first.
-  """
-  def delete_credential(%Credential{} = credential) do
-    if pool_membership?(credential.id) do
-      {:error, :credential_in_pool}
-    else
-      case Repo.delete(credential) do
-        {:ok, cred} ->
-          Tokengate.Routing.Cache.invalidate(:disabled_credentials)
-          Tokengate.Routing.Cache.invalidate_all()
-          {:ok, cred}
-
-        {:error, changeset} ->
-          {:error, changeset}
-      end
-    end
-  end
-
-  def change_credential(%Credential{} = credential, attrs \\ %{}),
-    do: Credential.changeset(credential, attrs)
-
-  # ---------------------------------------------------------------------------
   # Model Aliases
   # ---------------------------------------------------------------------------
 
@@ -674,613 +571,6 @@ defmodule Tokengate.Providers do
 
   def change_model(%Model{} = model, attrs \\ %{}),
     do: Model.changeset(model, attrs)
-
-  # ---------------------------------------------------------------------------
-  # Alias Providers
-  # ---------------------------------------------------------------------------
-
-  def list_model_providers, do: Repo.all(ModelProvider)
-
-  def get_model_provider!(id), do: Repo.get!(ModelProvider, id)
-  def get_model_provider(id), do: Repo.get(ModelProvider, id)
-
-  @doc """
-  Crea varios model_providers en una sola transacción (los targets múltiples
-  de un scope exclusivo). Si alguno choca con el índice de exclusividad única
-  por (modelo, target) — o con cualquier otra restricción — no se inserta
-  ninguno: nunca queda un estado parcial con la mitad de los targets.
-
-  Devuelve `{:ok, count}` o `{:error, changeset}` con el primer error real.
-  """
-  def create_model_providers_transactional(params_list) when is_list(params_list) do
-    result =
-      Repo.transaction(fn ->
-        Enum.reduce_while(params_list, 0, fn params, acc ->
-          case %ModelProvider{}
-               |> ModelProvider.changeset(params)
-               |> Repo.insert() do
-            {:ok, _mp} -> {:cont, acc + 1}
-            {:error, changeset} -> Repo.rollback(changeset)
-          end
-        end)
-      end)
-
-    case result do
-      {:ok, count} ->
-        Tokengate.Routing.Cache.invalidate_all()
-        {:ok, count}
-
-      {:error, changeset} ->
-        {:error, changeset}
-    end
-  end
-
-  def create_model_provider(attrs) do
-    %ModelProvider{}
-    |> ModelProvider.changeset(attrs)
-    |> Repo.insert()
-    |> case do
-      {:ok, mp} ->
-        Tokengate.Routing.Cache.invalidate_all()
-        {:ok, mp}
-
-      {:error, changeset} ->
-        {:error, changeset}
-    end
-  end
-
-  def update_model_provider(%ModelProvider{} = model_provider, attrs) do
-    model_provider
-    |> ModelProvider.changeset(attrs)
-    |> Repo.update()
-    |> case do
-      {:ok, mp} ->
-        Tokengate.Routing.Cache.invalidate_all()
-        {:ok, mp}
-
-      {:error, changeset} ->
-        {:error, changeset}
-    end
-  end
-
-  def delete_model_provider(%ModelProvider{} = model_provider) do
-    Repo.transaction(fn ->
-      case Repo.delete(model_provider) do
-        {:ok, _} ->
-          # Clear sticky routing entries pointing at the deleted model provider
-          Tokengate.Routing.StickyTracker.clear_all_for_provider([model_provider.id])
-          Tokengate.Routing.Cache.invalidate_all()
-
-          {:ok, model_provider}
-
-        {:error, changeset} ->
-          Repo.rollback(changeset)
-      end
-    end)
-    |> case do
-      {:ok, model_provider} -> {:ok, model_provider}
-      {:error, changeset} -> {:error, changeset}
-    end
-  end
-
-  def change_model_provider(%ModelProvider{} = model_provider, attrs \\ %{}),
-    do: ModelProvider.changeset(model_provider, attrs)
-
-  @doc """
-  Reorders `ModelProvider` priorities for `model_id` in a single UPDATE statement
-  and invalidates `Tokengate.Routing.Cache`.
-  """
-  def reorder_model_providers(model_id, ids) when is_binary(model_id) and is_list(ids) do
-    with {:ok, model_id} <- Ecto.UUID.cast(model_id),
-         true <- ids != [] do
-      valid_ids =
-        from(ap in ModelProvider, where: ap.model_id == ^model_id, select: ap.id)
-        |> Repo.all()
-        |> MapSet.new()
-
-      if Enum.all?(ids, &MapSet.member?(valid_ids, &1)) do
-        now = DateTime.truncate(DateTime.utc_now(), :second)
-
-        {:ok, _} =
-          Repo.transaction(fn ->
-            from(ap in ModelProvider,
-              where: ap.model_id == ^model_id and ap.id in ^ids,
-              update: [
-                set: [
-                  priority: fragment("array_position(?::text[], ?::text)", ^ids, ap.id),
-                  updated_at: ^now
-                ]
-              ]
-            )
-            |> Repo.update_all([])
-          end)
-
-        Tokengate.Routing.Cache.invalidate_all()
-        {:ok, :reordered}
-      else
-        {:error, :invalid_order}
-      end
-    else
-      _ -> {:error, :invalid_order}
-    end
-  end
-
-  def reorder_model_providers(_model_id, _ids), do: {:error, :invalid_order}
-
-  @doc """
-  Returns enabled model_providers for a model, ordered by priority ASC
-  with NULLS LAST, preloading credential (with provider) and — for lanes
-  mounted on a pool — the pool with its members and each member's credential
-  and provider.
-
-  The pool preload is batched by Ecto: one query per association for the whole
-  list, never one per lane. Everything comes from this single read, so the
-  model page (and the routing cache miss) pays for it once.
-  Used by the admin UI — shows all providers regardless of scope.
-  """
-  def list_model_providers(model_id) when is_binary(model_id) do
-    from(mp in ModelProvider,
-      where: mp.model_id == ^model_id and mp.enabled == true,
-      order_by: [asc_nulls_last: mp.priority, asc: mp.credential_id],
-      preload: [credential: :provider, pool: [members: [credential: :provider]]]
-    )
-    |> Repo.all()
-  end
-
-  @doc """
-  Returns ALL model_providers for a model (enabled and disabled),
-  preloading credential (with provider) and the pool with its members when the
-  lane is mounted on one. Ordered by priority ASC with NULLS LAST.
-  """
-  def list_all_model_providers(model_id) when is_binary(model_id) do
-    from(mp in ModelProvider,
-      where: mp.model_id == ^model_id,
-      order_by: [asc_nulls_last: mp.priority],
-      preload: [credential: :provider, pool: [members: [credential: :provider]]]
-    )
-    |> Repo.all()
-  end
-
-  # ---------------------------------------------------------------------------
-  # Exclusive Model Providers — routing queries
-  # ---------------------------------------------------------------------------
-
-  @doc """
-  Returns model_providers visible to a specific group member for routing.
-
-  Includes:
-  - Global providers (no exclusive scope)
-  - Providers exclusive to this member
-  - Providers exclusive to this member's group
-
-  Returns providers ordered by `exclusive_to_group_member_id` ASC with NULLS
-  LAST (member-exclusive rows sort before the NULL `global` rows), then
-  priority ASC. The router uses this to inject exclusive
-  providers with priority -1.
-  """
-  def list_model_providers_for_member(model_id, group_member_id, group_id)
-      when is_binary(model_id) and is_binary(group_member_id) and is_binary(group_id) do
-    model_id
-    |> base_query()
-    |> scoped_query(group_member_id, group_id)
-    |> Repo.all()
-  end
-
-  @doc """
-  Returns model_providers visible to a **service**: global rows (no exclusive
-  scope) plus rows exclusive to that service. Group- and member-exclusive
-  rows never apply — services are group-independent.
-  """
-  def list_model_providers_for_service(model_id, service_id)
-      when is_binary(model_id) and is_binary(service_id) do
-    model_id
-    |> base_query()
-    |> where_service_exclusive_only(service_id)
-    |> Repo.all()
-  end
-
-  defp base_query(model_id) do
-    from(mp in ModelProvider,
-      where: mp.model_id == ^model_id and mp.enabled == true,
-      preload: [credential: :provider, pool: [members: [credential: :provider]]]
-    )
-  end
-
-  defp scoped_query(base, group_member_id, group_id) do
-    from(mp in base,
-      where:
-        (is_nil(mp.exclusive_to_group_member_id) and is_nil(mp.exclusive_to_group_id) and
-           is_nil(mp.exclusive_to_service_id)) or
-          mp.exclusive_to_group_member_id == ^group_member_id or
-          mp.exclusive_to_group_id == ^group_id,
-      order_by: [
-        asc_nulls_last: mp.exclusive_to_group_member_id,
-        asc_nulls_last: mp.priority,
-        # Deterministic tiebreaker: rows sharing scope+priority keep a stable
-        # order across cache refreshes, so sticky routing (prompt-cache
-        # affinity) doesn't flip between equally-prioritized providers.
-        asc: mp.credential_id
-      ]
-    )
-  end
-
-  # Service scope: global rows + rows exclusive to this service only. Group-
-  # and member-exclusive rows are excluded — services don't inherit them.
-  defp where_service_exclusive_only(query, service_id) do
-    from(mp in query,
-      where:
-        (is_nil(mp.exclusive_to_group_member_id) and is_nil(mp.exclusive_to_group_id) and
-           is_nil(mp.exclusive_to_service_id)) or
-          mp.exclusive_to_service_id == ^service_id,
-      order_by: [
-        asc_nulls_last: mp.priority,
-        # Deterministic tiebreaker: rows sharing scope+priority keep a stable
-        # order across cache refreshes, so sticky routing (prompt-cache
-        # affinity) doesn't flip between equally-prioritized providers.
-        asc: mp.credential_id
-      ]
-    )
-  end
-
-  @doc """
-  Checks whether a credential is already busy: assigned to a model_provider
-  lane or sitting as a member of a credential pool. Returns the lane, the pool
-  membership, or nil when the credential is free.
-
-  Both uses matter: a lane points at the credential directly, and a pool lane
-  reaches it through `credential_pool_members` — deleting either one would
-  break a lane that is serving traffic.
-  """
-  def credential_in_use?(credential_id) do
-    case Repo.one(
-           from(mp in ModelProvider,
-             where: mp.credential_id == ^credential_id,
-             limit: 1
-           )
-         ) do
-      nil ->
-        Repo.one(
-          from(m in CredentialPoolMember,
-            where: m.credential_id == ^credential_id,
-            limit: 1
-          )
-        )
-
-      model_provider ->
-        model_provider
-    end
-  end
-
-  @doc """
-  Returns active credentials available for scope assignment.
-
-  A credential can now serve multiple scope buckets for the same model
-  (global + group-exclusive + member-exclusive), so we no longer exclude
-  credentials simply because they appear in another model_provider row.
-
-  Filters:
-  - Only active credentials
-  - Excludes credentials already assigned to the **same scope bucket**
-    for this model model (preventing exact-duplicate rows). When editing
-    an existing model_provider, the row being edited is excluded from
-    the duplicate check.
-  """
-  def list_available_credentials_for_scope(model_id, scope, opts \\ []) do
-    exclude_model_provider_id = Keyword.get(opts, :exclude_model_provider_id)
-
-    # Convert string UUIDs to binaries so fragment EXISTS checks match the
-    # binary_id columns without Postgrex encode errors.
-    ma_id = dump_uuid!(model_id)
-    exclude_id = exclude_model_provider_id && dump_uuid!(exclude_model_provider_id)
-
-    base_query =
-      from(c in Credential,
-        where: c.status == "active",
-        preload: [:provider]
-      )
-
-    # Exclude credentials already in the SAME scope bucket for this model,
-    # preventing exact-duplicate rows within one bucket. Cross-bucket reuse
-    # (global + group-exclusive + member-exclusive) is allowed.
-    case scope do
-      "member" ->
-        if exclude_id do
-          from(c in base_query,
-            where:
-              not fragment(
-                "EXISTS (SELECT 1 FROM model_providers mp WHERE mp.credential_id = ? AND mp.model_id = ? AND mp.exclusive_to_group_member_id IS NOT NULL AND mp.id != ?)",
-                c.id,
-                ^ma_id,
-                ^exclude_id
-              )
-          )
-        else
-          from(c in base_query,
-            where:
-              not fragment(
-                "EXISTS (SELECT 1 FROM model_providers mp WHERE mp.credential_id = ? AND mp.model_id = ? AND mp.exclusive_to_group_member_id IS NOT NULL)",
-                c.id,
-                ^ma_id
-              )
-          )
-        end
-
-      "group" ->
-        if exclude_id do
-          from(c in base_query,
-            where:
-              not fragment(
-                "EXISTS (SELECT 1 FROM model_providers mp WHERE mp.credential_id = ? AND mp.model_id = ? AND mp.exclusive_to_group_id IS NOT NULL AND mp.id != ?)",
-                c.id,
-                ^ma_id,
-                ^exclude_id
-              )
-          )
-        else
-          from(c in base_query,
-            where:
-              not fragment(
-                "EXISTS (SELECT 1 FROM model_providers mp WHERE mp.credential_id = ? AND mp.model_id = ? AND mp.exclusive_to_group_id IS NOT NULL)",
-                c.id,
-                ^ma_id
-              )
-          )
-        end
-
-      _ ->
-        # Global scope
-        if exclude_id do
-          from(c in base_query,
-            where:
-              not fragment(
-                "EXISTS (SELECT 1 FROM model_providers mp WHERE mp.credential_id = ? AND mp.model_id = ? AND mp.exclusive_to_group_member_id IS NULL AND mp.exclusive_to_group_id IS NULL AND mp.id != ?)",
-                c.id,
-                ^ma_id,
-                ^exclude_id
-              )
-          )
-        else
-          from(c in base_query,
-            where:
-              not fragment(
-                "EXISTS (SELECT 1 FROM model_providers mp WHERE mp.credential_id = ? AND mp.model_id = ? AND mp.exclusive_to_group_member_id IS NULL AND mp.exclusive_to_group_id IS NULL)",
-                c.id,
-                ^ma_id
-              )
-          )
-        end
-    end
-    |> Repo.all()
-    |> Enum.sort_by(fn credential ->
-      {String.downcase(credential.provider.name), String.downcase(credential.name || "")}
-    end)
-  end
-
-  # ---------------------------------------------------------------------------
-  # Credential Pools
-  # ---------------------------------------------------------------------------
-
-  @doc """
-  Pools of one provider, ordered by name, with their members and each member's
-  credential (whose provider is preloaded too).
-
-  Everything comes back from ONE query with batched preloads: a query per pool
-  or per member would be an N+1 on a read that runs on every routing cache
-  miss and on every render of the model page.
-  """
-  @spec list_pools_for_provider(binary()) :: [CredentialPool.t()]
-  def list_pools_for_provider(provider_id) when is_binary(provider_id) do
-    from(p in CredentialPool,
-      where: p.provider_id == ^provider_id,
-      order_by: [asc: p.name],
-      preload: [members: [credential: :provider]]
-    )
-    |> Repo.all()
-  end
-
-  @doc "A pool by id (nil when unknown)."
-  @spec get_pool(binary()) :: CredentialPool.t() | nil
-  def get_pool(id), do: Repo.get(CredentialPool, id)
-
-  @doc "A pool by id, raising when unknown."
-  @spec get_pool!(binary()) :: CredentialPool.t()
-  def get_pool!(id), do: Repo.get!(CredentialPool, id)
-
-  @doc """
-  Creates a pool owned by `provider`.
-
-  The provider is part of the pool's identity: it is set on the struct and
-  never cast from `attrs` (the changeset does not accept `provider_id`). Only
-  `name` is editable, and it is unique within the provider — the same name in
-  another provider is a different pool.
-  """
-  @spec create_pool(Provider.t(), map()) ::
-          {:ok, CredentialPool.t()} | {:error, Ecto.Changeset.t()}
-  def create_pool(%Provider{} = provider, attrs) do
-    %CredentialPool{provider_id: provider.id}
-    |> CredentialPool.changeset(attrs)
-    |> Repo.insert()
-    |> invalidate_all_on_ok()
-  end
-
-  @doc """
-  Renames a pool.
-
-  `provider_id` is not editable here (the changeset drops it), so a rename can
-  never move a pool — and with it every member — to another provider.
-  """
-  @spec update_pool(CredentialPool.t(), map()) ::
-          {:ok, CredentialPool.t()} | {:error, Ecto.Changeset.t()}
-  def update_pool(%CredentialPool{} = pool, attrs) do
-    pool
-    |> CredentialPool.changeset(attrs)
-    |> Repo.update()
-    |> invalidate_all_on_ok()
-  end
-
-  @doc """
-  Deletes a pool that no lane mounts.
-
-  A mounted pool returns `{:error, :pool_in_use}` instead of a constraint
-  error: `model_providers.pool_id` is a RESTRICT foreign key, so letting the
-  delete reach Postgres unchecked would surface as a 500 in the UI. Members go
-  with the pool (their FK cascades).
-
-  The check and the delete share one transaction, and the pool row is locked
-  `FOR UPDATE` before the check: a lane cannot be mounted between the two
-  statements. If a concurrent writer still wins the race, the RESTRICT FK is
-  translated to the same `{:error, :pool_in_use}`. A pool that is already gone
-  returns `{:error, :not_found}` instead of raising `Ecto.StaleEntryError`.
-  """
-  @spec delete_pool(CredentialPool.t()) ::
-          {:ok, CredentialPool.t()}
-          | {:error, :pool_in_use | :not_found}
-          | {:error, Ecto.Changeset.t()}
-  def delete_pool(%CredentialPool{} = pool) do
-    result =
-      Repo.transaction(fn ->
-        case lock_pool(pool.id) do
-          nil ->
-            Repo.rollback(:not_found)
-
-          _pool_id ->
-            if pool_in_use?(pool.id) do
-              Repo.rollback(:pool_in_use)
-            else
-              delete_pool_row(pool)
-            end
-        end
-      end)
-
-    case result do
-      {:ok, deleted} -> invalidate_all_on_ok({:ok, deleted})
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp lock_pool(pool_id) do
-    from(p in CredentialPool, where: p.id == ^pool_id, select: p.id, lock: "FOR UPDATE")
-    |> Repo.one()
-  end
-
-  # The FK is the last line of defence: a lane mounted right after the check
-  # aborts the delete here, and the caller sees the same reason as a mounted
-  # pool instead of a Postgrex exception.
-  defp delete_pool_row(pool) do
-    case Repo.delete(pool) do
-      {:ok, deleted} -> deleted
-      {:error, changeset} -> Repo.rollback(changeset)
-    end
-  rescue
-    e in Postgrex.Error ->
-      if foreign_key_violation?(e),
-        do: Repo.rollback(:pool_in_use),
-        else: reraise(e, __STACKTRACE__)
-  end
-
-  @doc """
-  Adds a credential to a pool.
-
-  Both sides must belong to the same provider: this function fails fast with
-  `{:error, :provider_mismatch}`, and the composite FK
-  `credential_pool_members_credential_id_provider_id_fkey` repeats the check in
-  the DB for any writer that bypasses the context.
-
-  The member's `provider_id` is COPIED from the pool on the struct — the schema
-  does not cast it — so attrs cannot smuggle a different provider. Adding the
-  same credential twice returns a changeset error.
-  """
-  @spec add_pool_member(CredentialPool.t(), Credential.t()) ::
-          {:ok, CredentialPoolMember.t()}
-          | {:error, :provider_mismatch}
-          | {:error, Ecto.Changeset.t()}
-  def add_pool_member(%CredentialPool{} = pool, %Credential{} = credential) do
-    if credential.provider_id == pool.provider_id do
-      %CredentialPoolMember{pool_id: pool.id, provider_id: pool.provider_id}
-      |> CredentialPoolMember.changeset(%{pool_id: pool.id, credential_id: credential.id})
-      |> Repo.insert()
-      |> invalidate_all_on_ok()
-    else
-      {:error, :provider_mismatch}
-    end
-  end
-
-  @doc """
-  Removes a member from its pool.
-
-  The LAST member cannot be removed (`{:error, :last_member}`): an empty pool
-  is a lane with no credential to serve, which neither the router nor the UI
-  can represent. Delete the lane or the pool instead.
-  """
-  @spec remove_pool_member(CredentialPoolMember.t()) ::
-          {:ok, CredentialPoolMember.t()}
-          | {:error, :last_member}
-          | {:error, Ecto.Changeset.t()}
-  def remove_pool_member(%CredentialPoolMember{} = member) do
-    # Contar y borrar dentro de una transacción con la fila del pool bloqueada:
-    # dos requests concurrentes quitando los DOS últimos miembros no pueden
-    # dejar el pool vacío (la invariante "un pool siempre tiene miembros" es
-    # dura; un pool vacío es un lane que no sirve nada).
-    result =
-      Repo.transaction(fn ->
-        case Repo.one(
-               from p in CredentialPool,
-                 where: p.id == ^member.pool_id,
-                 select: p.id,
-                 lock: "FOR UPDATE"
-             ) do
-          nil ->
-            Repo.rollback(:last_member)
-
-          _pool_id ->
-            if member_count(member.pool_id) <= 1 do
-              Repo.rollback(:last_member)
-            else
-              case Repo.delete(member) do
-                {:ok, deleted} -> deleted
-                {:error, changeset} -> Repo.rollback(changeset)
-              end
-            end
-        end
-      end)
-
-    case result do
-      {:ok, deleted} -> invalidate_all_on_ok({:ok, deleted})
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  @doc """
-  Members of a pool, oldest first, with each credential and its provider
-  preloaded.
-  """
-  @spec list_pool_members(CredentialPool.t() | binary()) :: [CredentialPoolMember.t()]
-  def list_pool_members(%CredentialPool{id: pool_id}), do: list_pool_members(pool_id)
-
-  def list_pool_members(pool_id) when is_binary(pool_id) do
-    from(m in CredentialPoolMember,
-      where: m.pool_id == ^pool_id,
-      order_by: [asc: m.inserted_at, asc: m.id],
-      preload: [credential: :provider]
-    )
-    |> Repo.all()
-  end
-
-  @doc """
-  Pools that contain `credential_id` (empty when the key is not pooled).
-
-  Membership side of `delete_credential/1`'s guard.
-  """
-  @spec pools_for_credential(binary()) :: [CredentialPool.t()]
-  def pools_for_credential(credential_id) when is_binary(credential_id) do
-    from(p in CredentialPool,
-      join: m in assoc(p, :members),
-      where: m.credential_id == ^credential_id,
-      distinct: true,
-      order_by: [asc: p.name]
-    )
-    |> Repo.all()
-  end
 
   # ---------------------------------------------------------------------------
   # Group Member Extra Aliases
@@ -1823,38 +1113,739 @@ defmodule Tokengate.Providers do
   end
 
   # ---------------------------------------------------------------------------
-  # Helpers
+  # Provider API keys (provider_api_keys)
   # ---------------------------------------------------------------------------
 
-  # A pool mounted by at least one lane cannot be deleted: `pool_id` on
-  # `model_providers` is RESTRICT.
-  defp pool_in_use?(pool_id) do
-    Repo.exists?(from(mp in ModelProvider, where: mp.pool_id == ^pool_id))
+  @doc "Count of API keys in `error` status (auto-disabled after auth/billing failures)."
+  def count_error_api_keys do
+    Repo.aggregate(from(k in ProviderApiKey, where: k.status == "error"), :count)
   end
 
-  defp foreign_key_violation?(%Postgrex.Error{postgres: %{code: :foreign_key_violation}}),
-    do: true
-
-  defp foreign_key_violation?(_error), do: false
-
-  # A credential that is a member of any pool cannot be deleted: the composite
-  # membership FK is RESTRICT.
-  defp pool_membership?(credential_id) do
-    Repo.exists?(from(m in CredentialPoolMember, where: m.credential_id == ^credential_id))
+  @doc "Keys of a provider, oldest first."
+  def list_api_keys_for_provider(provider_id) when is_binary(provider_id) do
+    Repo.all(
+      from(k in ProviderApiKey,
+        where: k.provider_id == ^provider_id,
+        order_by: [asc: k.inserted_at, asc: k.id]
+      )
+    )
   end
 
-  defp member_count(pool_id) do
-    Repo.aggregate(from(m in CredentialPoolMember, where: m.pool_id == ^pool_id), :count)
+  def get_api_key!(id), do: Repo.get!(ProviderApiKey, id)
+  def get_api_key(id), do: Repo.get(ProviderApiKey, id)
+
+  @doc """
+  First active key of a provider (status "active", oldest first), or nil.
+  """
+  def active_api_key(provider_id) when is_binary(provider_id) do
+    Repo.one(
+      from(k in ProviderApiKey,
+        where: k.provider_id == ^provider_id and k.status == "active",
+        order_by: [asc: k.inserted_at, asc: k.id],
+        limit: 1
+      )
+    )
   end
 
-  # Every pool/membership mutation changes what the routing snapshot sees, so it
-  # invalidates the whole routing cache; errors leave the cache alone.
-  defp invalidate_all_on_ok({:ok, _} = result) do
+  def create_api_key(attrs) do
+    %ProviderApiKey{}
+    |> ProviderApiKey.changeset(attrs)
+    |> Repo.insert()
+    |> invalidate_keys_on_ok()
+  end
+
+  def update_api_key(%ProviderApiKey{} = api_key, attrs) do
+    api_key
+    |> ProviderApiKey.update_changeset(attrs)
+    |> Repo.update()
+    |> invalidate_keys_on_ok()
+  end
+
+  @doc """
+  Reactivates a key that was automatically disabled (status "error") after a
+  401/402/403 from the provider. Clears the error fields, sets the status back
+  to "active" and resets the circuit breaker.
+  """
+  def reactivate_api_key(%ProviderApiKey{} = api_key) do
+    case update_api_key(api_key, %{
+           status: "active",
+           error_reason: nil,
+           error_message: nil,
+           error_at: nil
+         }) do
+      {:ok, key} ->
+        Tokengate.Routing.CircuitBreakerManager.reset(api_key.id)
+        {:ok, key}
+
+      {:error, changeset} ->
+        {:error, changeset}
+    end
+  end
+
+  @doc """
+  Deletes a key and every link that mounted it.
+
+  In one transaction: clears `providers.default_api_key_id` when it pointed at
+  this key, deletes its `provider_model_api_keys`, deletes the key, and finally
+  runs `sync_provider_models_activation_for_provider/1` so every offer left
+  without effective keys is disabled instead of failing at request time.
+  """
+  def delete_api_key(%ProviderApiKey{} = api_key) do
+    result =
+      Repo.transaction(fn ->
+        now = now()
+
+        from(p in Provider, where: p.default_api_key_id == ^api_key.id)
+        |> Repo.update_all(set: [default_api_key_id: nil, updated_at: now])
+
+        from(k in ProviderModelApiKey, where: k.api_key_id == ^api_key.id)
+        |> Repo.delete_all()
+
+        case Repo.delete(api_key) do
+          {:ok, deleted} ->
+            sync_provider_models_activation_for_provider(api_key.provider_id)
+            deleted
+
+          {:error, changeset} ->
+            Repo.rollback(changeset)
+        end
+      end)
+
+    case result do
+      {:ok, deleted} -> invalidate_catalog({:ok, deleted})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def change_api_key(%ProviderApiKey{} = api_key, attrs \\ %{}),
+    do: ProviderApiKey.changeset(api_key, attrs)
+
+  @doc """
+  Points `providers.default_api_key_id` at `api_key`.
+
+  Refuses a key that belongs to another provider (`{:error, :provider_mismatch}`:
+  a default key is part of the provider's configuration, not a free pointer).
+  """
+  @spec set_default_api_key(Provider.t(), ProviderApiKey.t()) ::
+          {:ok, Provider.t()} | {:error, :provider_mismatch | Ecto.Changeset.t()}
+  def set_default_api_key(%Provider{} = provider, %ProviderApiKey{} = api_key) do
+    if api_key.provider_id == provider.id do
+      result =
+        provider
+        |> Ecto.Changeset.change(default_api_key_id: api_key.id)
+        |> Repo.update()
+
+      case result do
+        {:ok, updated} ->
+          sync_provider_models_activation_for_provider(provider.id)
+          invalidate_catalog({:ok, updated})
+
+        {:error, changeset} ->
+          {:error, changeset}
+      end
+    else
+      {:error, :provider_mismatch}
+    end
+  end
+
+  @doc """
+  Disables every offer of `provider_id` that has no effective keys.
+
+  An offer with `use_default_api_key: true` needs the provider to have a
+  default key; one with `use_default_api_key: false` needs at least one row in
+  `provider_model_api_keys`. Returns the number of offers disabled.
+  """
+  def sync_provider_models_activation_for_provider(provider_id) when is_binary(provider_id) do
+    now = now()
+
+    {links, _} =
+      Repo.update_all(
+        from(pm in ProviderModel,
+          where:
+            pm.provider_id == ^provider_id and pm.enabled == true and
+              pm.use_default_api_key == false,
+          where:
+            fragment(
+              "NOT EXISTS (SELECT 1 FROM provider_model_api_keys k WHERE k.provider_model_id = ?)",
+              pm.id
+            )
+        ),
+        set: [enabled: false, updated_at: now]
+      )
+
+    default_missing =
+      if Repo.one(from(p in Provider, where: p.id == ^provider_id, select: p.default_api_key_id)) do
+        0
+      else
+        {count, _} =
+          Repo.update_all(
+            from(pm in ProviderModel,
+              where:
+                pm.provider_id == ^provider_id and pm.enabled == true and
+                  pm.use_default_api_key == true
+            ),
+            set: [enabled: false, updated_at: now]
+          )
+
+        count
+      end
+
+    links + default_missing
+  end
+
+  def sync_provider_models_activation_for_provider(_provider_id), do: 0
+
+  # ---------------------------------------------------------------------------
+  # Provider models (provider_models)
+  # ---------------------------------------------------------------------------
+
+  @provider_model_preloads [api_key_links: :api_key, provider: :default_api_key]
+
+  @doc """
+  Offers of a provider, ordered by `upstream_model`, with their key links and
+  the provider's default key preloaded.
+  """
+  def list_provider_models(provider_id) when is_binary(provider_id) do
+    Repo.all(
+      from(pm in ProviderModel,
+        where: pm.provider_id == ^provider_id,
+        order_by: [asc: pm.upstream_model],
+        preload: ^@provider_model_preloads
+      )
+    )
+  end
+
+  @doc "Offers of a given model type across providers (order: upstream model)."
+  def list_provider_models_by_type(model_type) when is_binary(model_type) do
+    Repo.all(
+      from(pm in ProviderModel,
+        where: pm.model_type == ^model_type,
+        order_by: [asc: pm.upstream_model],
+        preload: ^@provider_model_preloads
+      )
+    )
+  end
+
+  def list_provider_models_for_model_type(model_type),
+    do: list_provider_models_by_type(model_type)
+
+  def get_provider_model!(id), do: Repo.get!(ProviderModel, id)
+  def get_provider_model(id), do: Repo.get(ProviderModel, id)
+
+  @doc """
+  Creates an offer for `attrs.provider_id`.
+
+  `api_key_ids` (optional) mounts keys in the given ORDER (`position` 1..N).
+  The offer is stored `enabled: false` when it has no effective keys:
+  `use_default_api_key: true` requires the provider to already have a default
+  key, and `use_default_api_key: false` requires a non-empty key list.
+  """
+  def create_provider_model(attrs, api_key_ids \\ [])
+
+  def create_provider_model(attrs, api_key_ids) when is_list(api_key_ids) do
+    provider_id = attrs_param(attrs, :provider_id)
+    attrs = drop_attrs(attrs, [:provider_id, :api_key_ids])
+
+    result =
+      Repo.transaction(fn ->
+        changeset =
+          %ProviderModel{provider_id: provider_id}
+          |> ProviderModel.changeset(attrs)
+
+        case Repo.insert(changeset) do
+          {:ok, provider_model} ->
+            with {:ok, provider_model} <- put_provider_model_keys(provider_model, api_key_ids) do
+              provider_model
+              |> force_activation_if_no_keys!()
+              |> Repo.preload(@provider_model_preloads)
+            else
+              {:error, reason} -> Repo.rollback(reason)
+            end
+
+          {:error, changeset} ->
+            Repo.rollback(changeset)
+        end
+      end)
+
+    case result do
+      {:ok, provider_model} -> invalidate_catalog({:ok, provider_model})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "Updates an offer's definition (keys untouched)."
+  def update_provider_model(%ProviderModel{} = provider_model, attrs) do
+    result =
+      provider_model
+      |> ProviderModel.changeset(attrs)
+      |> Repo.update()
+
+    case result do
+      {:ok, updated} ->
+        sync_provider_model_activation(updated)
+        invalidate_catalog({:ok, updated})
+
+      {:error, changeset} ->
+        {:error, changeset}
+    end
+  end
+
+  @doc """
+  Updates an offer AND replaces its key pool in one transaction. `api_key_ids`
+  is the final ordered list (`position` 1..N).
+  """
+  def update_provider_model_with_keys(%ProviderModel{} = provider_model, attrs, api_key_ids) do
+    result =
+      Repo.transaction(fn ->
+        case Repo.update(ProviderModel.changeset(provider_model, attrs)) do
+          {:ok, updated} ->
+            with {:ok, updated} <- put_provider_model_keys(updated, api_key_ids) do
+              updated
+              |> force_activation_if_no_keys!()
+              |> Repo.preload(@provider_model_preloads)
+            else
+              {:error, reason} -> Repo.rollback(reason)
+            end
+
+          {:error, changeset} ->
+            Repo.rollback(changeset)
+        end
+      end)
+
+    case result do
+      {:ok, updated} -> invalidate_catalog({:ok, updated})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Replaces the ordered key pool of an offer: deletes the current links and
+  inserts `api_key_ids` with `position` 1..N.
+
+  The offer is disabled when the resulting pool is empty.
+  """
+  def set_provider_model_api_keys(%ProviderModel{} = provider_model, api_key_ids)
+      when is_list(api_key_ids) do
+    result =
+      Repo.transaction(fn ->
+        with {:ok, provider_model} <- put_provider_model_keys(provider_model, api_key_ids) do
+          provider_model
+          |> force_activation_if_no_keys!()
+          |> Repo.preload(@provider_model_preloads)
+        else
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end)
+
+    case result do
+      {:ok, updated} -> invalidate_catalog({:ok, updated})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Disables `provider_model` when it has no effective keys. Returns
+  `{:ok, provider_model}` (disabled or untouched).
+  """
+  def sync_provider_model_activation(%ProviderModel{} = provider_model) do
+    provider_model =
+      Repo.get!(ProviderModel, provider_model.id)
+      |> Repo.preload(@provider_model_preloads)
+
+    if ProviderModel.effective_api_keys(provider_model) == [] and provider_model.enabled do
+      provider_model
+      |> Ecto.Changeset.change(enabled: false)
+      |> Repo.update()
+    else
+      {:ok, provider_model}
+    end
+  end
+
+  @doc """
+  Deletes an offer that no route mounts. A mounted offer returns
+  `{:error, :in_use}` (its routes are configuration, not garbage).
+  """
+  def delete_provider_model(%ProviderModel{} = provider_model) do
+    result =
+      Repo.transaction(fn ->
+        if Repo.exists?(from(r in ModelRoute, where: r.provider_model_id == ^provider_model.id)) do
+          Repo.rollback(:in_use)
+        else
+          from(k in ProviderModelApiKey, where: k.provider_model_id == ^provider_model.id)
+          |> Repo.delete_all()
+
+          case Repo.delete(provider_model) do
+            {:ok, deleted} -> deleted
+            {:error, changeset} -> Repo.rollback(changeset)
+          end
+        end
+      end)
+
+    case result do
+      {:ok, deleted} -> invalidate_catalog({:ok, deleted})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def change_provider_model(%ProviderModel{} = provider_model, attrs \\ %{}),
+    do: ProviderModel.changeset(provider_model, attrs)
+
+  @doc "Effective keys of an offer (provider default or the ordered pool)."
+  def effective_api_keys(%ProviderModel{} = provider_model) do
+    ProviderModel.effective_api_keys(provider_model)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Model routes (model_routes)
+  # ---------------------------------------------------------------------------
+
+  @route_preloads [provider_model: :provider]
+
+  @doc "Enabled routes of a model, ordered by priority."
+  def list_routes(model_id) when is_binary(model_id) do
+    from(r in ModelRoute,
+      where: r.model_id == ^model_id and r.enabled == true,
+      order_by: [asc: r.priority, asc: r.id],
+      preload: ^@route_preloads
+    )
+    |> Repo.all()
+  end
+
+  @doc "Every route of a model (enabled and disabled), ordered by priority."
+  def list_all_routes(model_id) when is_binary(model_id) do
+    from(r in ModelRoute,
+      where: r.model_id == ^model_id,
+      order_by: [asc: r.priority, asc: r.id],
+      preload: ^@route_preloads
+    )
+    |> Repo.all()
+  end
+
+  def get_route!(id), do: Repo.get!(ModelRoute, id)
+  def get_route(id), do: Repo.get(ModelRoute, id)
+
+  def create_route(attrs) do
+    attrs = attach_route_refs(%ModelRoute{}, attrs)
+
+    %ModelRoute{}
+    |> ModelRoute.changeset(attrs)
+    |> Repo.insert()
+    |> invalidate_catalog()
+  end
+
+  @doc """
+  Creates several routes in one transaction (the multiple targets of an
+  exclusive scope). Any conflict rolls the whole batch back.
+  """
+  def create_routes_transactional(params_list) when is_list(params_list) do
+    result =
+      Repo.transaction(fn ->
+        Enum.reduce_while(params_list, 0, fn params, acc ->
+          attrs = attach_route_refs(%ModelRoute{}, params)
+
+          case %ModelRoute{} |> ModelRoute.changeset(attrs) |> Repo.insert() do
+            {:ok, _route} -> {:cont, acc + 1}
+            {:error, changeset} -> Repo.rollback(changeset)
+          end
+        end)
+      end)
+
+    case result do
+      {:ok, count} -> invalidate_catalog({:ok, count})
+      {:error, changeset} -> {:error, changeset}
+    end
+  end
+
+  def update_route(%ModelRoute{} = route, attrs) do
+    attrs = attach_route_refs(route, attrs)
+
+    route
+    |> ModelRoute.changeset(attrs)
+    |> Repo.update()
+    |> invalidate_catalog()
+  end
+
+  defp attach_route_refs(%ModelRoute{} = route, attrs) when is_map(attrs) do
+    model_id = Map.get(attrs, :model_id) || Map.get(attrs, "model_id") || route.model_id
+
+    pm_id =
+      Map.get(attrs, :provider_model_id) || Map.get(attrs, "provider_model_id") ||
+        route.provider_model_id
+
+    model =
+      Map.get(attrs, :model) || Map.get(attrs, "model") ||
+        (is_binary(model_id) && get_model(model_id)) || nil
+
+    pm =
+      Map.get(attrs, :provider_model) || Map.get(attrs, "provider_model") ||
+        (is_binary(pm_id) && Repo.get(ProviderModel, pm_id)) || nil
+
+    string_keys? = Enum.any?(Map.keys(attrs), &is_binary/1)
+
+    attrs
+    |> put_ref(if(string_keys?, do: "model", else: :model), model)
+    |> put_ref(if(string_keys?, do: "provider_model", else: :provider_model), pm)
+  end
+
+  defp attach_route_refs(_route, attrs), do: attrs
+
+  defp put_ref(attrs, _key, nil), do: attrs
+  defp put_ref(attrs, key, value), do: Map.put_new(attrs, key, value)
+
+  def delete_route(%ModelRoute{} = route) do
+    result =
+      Repo.transaction(fn ->
+        case Repo.delete(route) do
+          {:ok, deleted} ->
+            Tokengate.Routing.StickyTracker.clear_all_for_provider([route.id])
+            deleted
+
+          {:error, changeset} ->
+            Repo.rollback(changeset)
+        end
+      end)
+
+    case result do
+      {:ok, deleted} -> invalidate_catalog({:ok, deleted})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "Reorders a model's routes: `ids` is the final order (priority 1..N)."
+  def reorder_routes(model_id, ids) when is_binary(model_id) and is_list(ids) do
+    with {:ok, model_id} <- Ecto.UUID.cast(model_id),
+         true <- ids != [] do
+      valid_ids =
+        from(r in ModelRoute, where: r.model_id == ^model_id, select: r.id)
+        |> Repo.all()
+        |> MapSet.new()
+
+      if Enum.all?(ids, &MapSet.member?(valid_ids, &1)) do
+        now = now()
+
+        {:ok, _} =
+          Repo.transaction(fn ->
+            from(r in ModelRoute,
+              where: r.model_id == ^model_id and r.id in ^ids,
+              update: [
+                set: [
+                  priority: fragment("array_position(?::text[], ?::text)", ^ids, r.id),
+                  updated_at: ^now
+                ]
+              ]
+            )
+            |> Repo.update_all([])
+          end)
+
+        invalidate_catalog({:ok, :reordered})
+      else
+        {:error, :invalid_order}
+      end
+    else
+      _ -> {:error, :invalid_order}
+    end
+  end
+
+  def reorder_routes(_model_id, _ids), do: {:error, :invalid_order}
+
+  def change_route(%ModelRoute{} = route, attrs \\ %{}), do: ModelRoute.changeset(route, attrs)
+
+  @doc """
+  Routes visible to a group member: global + member-exclusive + their
+  group's exclusive. Member-exclusive rows sort first.
+  """
+  def list_routes_for_member(model_id, group_member_id, group_id)
+      when is_binary(model_id) and is_binary(group_member_id) and is_binary(group_id) do
+    from(r in ModelRoute,
+      where: r.model_id == ^model_id and r.enabled == true,
+      where:
+        (is_nil(r.exclusive_to_group_member_id) and is_nil(r.exclusive_to_group_id) and
+           is_nil(r.exclusive_to_service_id)) or
+          r.exclusive_to_group_member_id == ^group_member_id or
+          r.exclusive_to_group_id == ^group_id,
+      order_by: [asc_nulls_last: r.exclusive_to_group_member_id, asc: r.priority, asc: r.id],
+      preload: ^@route_preloads
+    )
+    |> Repo.all()
+  end
+
+  @doc "Routes visible to a service: global + service-exclusive."
+  def list_routes_for_service(model_id, service_id)
+      when is_binary(model_id) and is_binary(service_id) do
+    from(r in ModelRoute,
+      where: r.model_id == ^model_id and r.enabled == true,
+      where:
+        (is_nil(r.exclusive_to_group_member_id) and is_nil(r.exclusive_to_group_id) and
+           is_nil(r.exclusive_to_service_id)) or
+          r.exclusive_to_service_id == ^service_id,
+      order_by: [asc: r.priority, asc: r.id],
+      preload: ^@route_preloads
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  Enabled offers that can still be routed for `model_id` in `scope`
+  (`"global" | "member" | "group" | "service"`): same model type, keyed, and
+  not already mounted in that scope for this model.
+
+  Options: `:exclude_route_id` ignores the route being edited.
+  """
+  def list_available_provider_models_for_scope(model_id, scope, opts \\ []) do
+    model = Repo.get(Model, model_id)
+    exclude_route_id = Keyword.get(opts, :exclude_route_id)
+
+    taken =
+      from(r in ModelRoute,
+        where: r.model_id == ^model_id,
+        select: r.provider_model_id
+      )
+      |> maybe_exclude_route(exclude_route_id)
+      |> scope_filter(scope)
+
+    query =
+      from(pm in ProviderModel,
+        where: pm.enabled == true,
+        order_by: [asc: pm.upstream_model],
+        preload: ^@provider_model_preloads
+      )
+      |> maybe_filter_model_type(model && model.model_type)
+
+    from(pm in query, where: pm.id not in subquery(taken))
+    |> Repo.all()
+    |> Enum.filter(&(ProviderModel.effective_api_keys(&1) != []))
+  end
+
+  # ---------------------------------------------------------------------------
+  # New-model helpers
+  # ---------------------------------------------------------------------------
+
+  defp scope_filter(query, "member"),
+    do: from(r in query, where: not is_nil(r.exclusive_to_group_member_id))
+
+  defp scope_filter(query, "group"),
+    do: from(r in query, where: not is_nil(r.exclusive_to_group_id))
+
+  defp scope_filter(query, "service"),
+    do: from(r in query, where: not is_nil(r.exclusive_to_service_id))
+
+  defp scope_filter(query, _global),
+    do:
+      from(r in query,
+        where:
+          is_nil(r.exclusive_to_group_member_id) and is_nil(r.exclusive_to_group_id) and
+            is_nil(r.exclusive_to_service_id)
+      )
+
+  defp maybe_filter_model_type(query, type) when is_binary(type),
+    do: from(pm in query, where: pm.model_type == ^type)
+
+  defp maybe_filter_model_type(query, _type), do: query
+
+  defp maybe_exclude_route(query, nil), do: query
+
+  defp maybe_exclude_route(query, route_id),
+    do: from(r in query, where: r.id != ^route_id)
+
+  defp put_provider_model_keys(provider_model, api_key_ids) do
+    ids = Enum.uniq(api_key_ids)
+    keys = Repo.all(from(k in ProviderApiKey, where: k.id in ^ids))
+
+    cond do
+      length(keys) != length(ids) ->
+        {:error, :api_key_not_found}
+
+      Enum.any?(keys, &(&1.provider_id != provider_model.provider_id)) ->
+        {:error, :provider_mismatch}
+
+      true ->
+        now = now()
+
+        from(k in ProviderModelApiKey, where: k.provider_model_id == ^provider_model.id)
+        |> Repo.delete_all()
+
+        entries =
+          ids
+          |> Enum.with_index(1)
+          |> Enum.map(fn {api_key_id, position} ->
+            %{
+              id: Ecto.UUID.generate(),
+              provider_model_id: provider_model.id,
+              api_key_id: api_key_id,
+              provider_id: provider_model.provider_id,
+              position: position,
+              inserted_at: now,
+              updated_at: now
+            }
+          end)
+
+        if entries != [], do: Repo.insert_all(ProviderModelApiKey, entries)
+
+        {:ok, provider_model}
+    end
+  end
+
+  # Stored `enabled` must never promise a lane that cannot authenticate.
+  #
+  # The row is RE-READ from the database: the struct passed in may still carry
+  # the associations it had before the keys were replaced, and `Repo.preload/2`
+  # never reloads an already-loaded association — keeping the stale links would
+  # make a just-emptied offer look like it still has keys.
+  defp force_activation_if_no_keys!(%ProviderModel{id: id}) do
+    provider_model =
+      case Repo.get(ProviderModel, id) do
+        nil -> Repo.rollback(:not_found)
+        fresh -> Repo.preload(fresh, @provider_model_preloads)
+      end
+
+    if ProviderModel.effective_api_keys(provider_model) == [] do
+      case provider_model
+           |> Ecto.Changeset.change(enabled: false)
+           |> Repo.update() do
+        {:ok, updated} -> updated
+        {:error, changeset} -> Repo.rollback(changeset)
+      end
+    else
+      provider_model
+    end
+  end
+
+  defp attrs_param(attrs, field) when is_map(attrs) do
+    Map.get(attrs, field) || Map.get(attrs, Atom.to_string(field))
+  end
+
+  defp attrs_param(attrs, field) when is_list(attrs), do: Keyword.get(attrs, field)
+  defp attrs_param(_attrs, _field), do: nil
+
+  defp drop_attrs(attrs, fields) when is_map(attrs) do
+    Enum.reduce(fields, attrs, fn field, acc ->
+      acc |> Map.delete(field) |> Map.delete(Atom.to_string(field))
+    end)
+  end
+
+  defp drop_attrs(attrs, _fields), do: attrs
+
+  defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+
+  defp invalidate_keys_on_ok({:ok, _} = result) do
+    Tokengate.Routing.Cache.invalidate(:disabled_credentials)
+    invalidate_catalog(result)
+  end
+
+  defp invalidate_keys_on_ok({:error, _} = error), do: error
+
+  # A catalog/route mutation changes the routing snapshot: drop it. Errors
+  # leave the cache alone.
+  defp invalidate_catalog({:ok, value}) do
     Tokengate.Routing.Cache.invalidate_all()
-    result
+    {:ok, value}
   end
 
-  defp invalidate_all_on_ok({:error, _} = error), do: error
+  defp invalidate_catalog({:error, _} = error), do: error
+
+  # ---------------------------------------------------------------------------
+  # Helpers
+  # ---------------------------------------------------------------------------
 
   defp normalize_unique_error({:error, %{errors: [unique: _]}}),
     do: {:error, :already_granted}
@@ -1878,11 +1869,4 @@ defmodule Tokengate.Providers do
   end
 
   defp normalize_unique_error(error, _reason), do: error
-
-  # Convert a string UUID to its 16-byte binary representation so it can be
-  # used in raw SQL fragments against :binary_id columns.
-  defp dump_uuid!(uuid) do
-    {:ok, binary} = Ecto.UUID.dump(uuid)
-    binary
-  end
 end

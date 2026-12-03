@@ -73,7 +73,11 @@ defmodule Tokengate.Providers.Provider do
     # tunes where each service lives.
     field :path_overrides, :map, default: %{}
 
-    has_many :credentials, Tokengate.Providers.Credential
+    has_many :api_keys, Tokengate.Providers.ProviderApiKey
+    has_many :provider_models, Tokengate.Providers.ProviderModel
+
+    belongs_to :default_api_key, Tokengate.Providers.ProviderApiKey,
+      foreign_key: :default_api_key_id
 
     timestamps(type: :utc_datetime)
   end

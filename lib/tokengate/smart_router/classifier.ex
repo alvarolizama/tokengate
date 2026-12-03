@@ -319,9 +319,15 @@ defmodule Tokengate.SmartRouter.Classifier do
   end
 
   defp lane_provider_model(lane) do
-    value(lane, :provider_model) || value(value(lane, :model_provider), :provider_model) ||
-      "router"
+    value(lane, :upstream_model) || upstream_from(value(lane, :provider_model)) ||
+      value(value(lane, :model_provider), :provider_model) || "router"
   end
+
+  # The lane's `provider_model` is the OFFER struct (S1): the wire wants its
+  # `upstream_model`. Hand-built lane maps in tests carry the string directly.
+  defp upstream_from(upstream) when is_binary(upstream), do: upstream
+  defp upstream_from(%{upstream_model: upstream}) when is_binary(upstream), do: upstream
+  defp upstream_from(_offer), do: nil
 
   # ---------------------------------------------------------------------------
   # Transport (isolated, timeout-bounded)

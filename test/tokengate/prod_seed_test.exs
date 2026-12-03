@@ -7,15 +7,15 @@ defmodule Tokengate.ProdSeedTest do
   Regresión que esto fija: `Release.seed/0` apuntaba a `priv/repo/seeds.exs`, el
   dataset de desarrollo, así que cada deploy sembraba en prod
   `dev@tokengate.local` / `tester@tokengate.local` (contraseña pública en este
-  repo), el grupo `devs`/`qa`, el servicio `ci-bot`, modelos, credenciales
-  placeholder y API keys activas.
+  repo), el grupo `devs`/`qa`, el servicio `ci-bot`, modelos, API keys de
+  proveedor placeholder, ofertas y rutas.
   """
 
   use Tokengate.DataCase, async: false
 
   alias Tokengate.Accounts.{ApiKey, Group, GroupMember, Service, User}
   alias Tokengate.Credits.Topup
-  alias Tokengate.Providers.{Credential, Model}
+  alias Tokengate.Providers.{Model, ProviderApiKey, ProviderModel}
   alias Tokengate.Repo
 
   @admin_email "prod-admin@example.com"
@@ -68,7 +68,8 @@ defmodule Tokengate.ProdSeedTest do
 
     refute Repo.exists?(GroupMember)
     assert Repo.aggregate(ApiKey, :count) == 0
-    assert Repo.aggregate(Credential, :count) == 0
+    assert Repo.aggregate(ProviderApiKey, :count) == 0
+    assert Repo.aggregate(ProviderModel, :count) == 0
     assert Repo.aggregate(Topup, :count) == 0
   end
 

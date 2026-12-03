@@ -32,17 +32,18 @@ defmodule TokengateWeb.ProxyController do
        Limits are derived from group defaults + member overrides and keyed by
        the user's API key.
 
-    2. **Provider limits** — protects the provider API key from upstream
-       rate limits (provider-side). Limits are configured on the provider
+    2. **Provider limits** — protects the upstream from rate limits
+       (provider-side). Limits are configured on the provider
        (`max_rpm`, `max_concurrent`, `max_concurrent_per_user`) and inherited
-       by every credential — an API key is just an alias + secret. The global
-       gates are keyed by credential.id; the per-user concurrency gate is
-       keyed by {credential.id, api_key_id} so one heavy user can't swallow
-       every slot of a shared subscription provider — when it trips, only
-       that user falls back to the next provider.
+       by every offer (`provider_models`) mounted on it, which may override any
+       of them for itself. The global gates are keyed by the OFFER
+       (`{:pm, provider_model_id}`); the per-user concurrency gate is keyed by
+       `{:pm_user, provider_model_id, api_key_id}` so one heavy user can't
+       swallow every slot of a shared offer — when it trips, only that user
+       falls back to the next route.
 
   Both gates must pass for a request to proceed. Group limits are acquired
-  first; if routing succeeds, credential limits are acquired before execution.
+  first; if routing succeeds, offer limits are acquired before execution.
 
   Hot path discipline: auth, limits, budgets and routing read from
   ETS/atomics only. Postgres is touched asynchronously via Oban
@@ -68,7 +69,7 @@ defmodule TokengateWeb.ProxyController do
   alias Tokengate.Logs.WriteWorker
   alias Tokengate.Metrics.Collector
   alias Tokengate.Providers
-  alias Tokengate.Providers.{Credential, Provider, ProviderLimits}
+  alias Tokengate.Providers.ProviderLimits
   alias Tokengate.SmartRouter
   alias Tokengate.SmartRouter.ShadowEvaluator
 
@@ -166,7 +167,7 @@ defmodule TokengateWeb.ProxyController do
     # Borrarlo después de reservar descartaba justo el valor nuevo.
     Process.delete(:tg_budget_actual_cost)
     Process.delete(:tg_credit_topup_id)
-    Process.delete(:tg_acquired_credential)
+    Process.delete(:tg_acquired_limits)
     Process.delete(:tg_active_probe)
     Process.delete(:tg_deferred_fallback_logs)
     Process.delete(:tg_upstream_retry_after_ms)
@@ -447,9 +448,9 @@ defmodule TokengateWeb.ProxyController do
           cost: cost,
           model_id: model_id,
           model_name: router_model_name(model_id),
-          provider_id: lane.credential.provider_id,
-          credential_id: lane.credential.id,
-          credential_name: lane.credential.name,
+          provider_id: lane.api_key.provider_id,
+          credential_id: lane.api_key.id,
+          credential_name: lane.api_key.name,
           prompt_tokens: prompt,
           completion_tokens: completion
         }
@@ -495,16 +496,16 @@ defmodule TokengateWeb.ProxyController do
           {:ok, route} ->
             key_id = member.api_key.id
 
-            case acquire_credential_limits(route.credential, key_id) do
+            case acquire_provider_model_limits(route, key_id) do
               :ok ->
-                Process.put(:tg_acquired_credential, {route.credential, key_id})
+                Process.put(:tg_acquired_limits, {route.provider_model.id, key_id})
                 {:ok, route, %{ctx | position: position, last_reject: nil}}
 
               {:error, reject} ->
                 ctx = %{
                   ctx
                   | exclude:
-                      Map.put(ctx.exclude, entry.model_id, [route.credential.id | exclude]),
+                      Map.put(ctx.exclude, entry.model_id, [limit_exclusion_id(route) | exclude]),
                     last_reject: router_reject(reject)
                 }
 
@@ -518,11 +519,16 @@ defmodule TokengateWeb.ProxyController do
     end
   end
 
+  # The cascade threads ONE flat list of ids: an id belongs to exactly one
+  # table, so the router can look it up in both slots without ambiguity. A key
+  # id retries the same offer with its next key; an offer id (pushed by
+  # `limit_exclusion_id/1`) drops that upstream entirely.
   defp router_request_context(conn, payload, exclude) do
     %{
       "messages" => payload["messages"] || [],
       :api_key_hash => conn.assigns[:affinity_key] || conn.assigns.api_key_hash,
-      :exclude_credential_ids => exclude,
+      :exclude_api_key_ids => exclude,
+      :exclude_provider_model_ids => exclude,
       :capability => @router_capabilities
     }
   end
@@ -555,7 +561,7 @@ defmodule TokengateWeb.ProxyController do
     release_active_credential_limits()
 
     model_id = route.model.id
-    exclude = [route.credential.id | Map.get(ctx.exclude, model_id, [])]
+    exclude = [route.api_key.id | Map.get(ctx.exclude, model_id, [])]
     ctx = %{ctx | exclude: Map.put(ctx.exclude, model_id, exclude)}
 
     case acquire_router_route(ctx, member, payload, conn, ctx.position, 0) do
@@ -903,7 +909,7 @@ defmodule TokengateWeb.ProxyController do
   # Alibaba Token Plan take the audio as a JSON field (`audio_url`, `url`), so
   # their bodies are never touched. See `Tokengate.Proxy.AudioMultipart`.
   defp canonical_upload(conn, :stt, route) do
-    provider = route.model_provider.credential.provider
+    provider = route.provider
     raw_body = conn.private[MediaBodyParser.raw_body_key()]
     raw_content_type = conn.private[MediaBodyParser.raw_content_type_key()]
 
@@ -1028,7 +1034,7 @@ defmodule TokengateWeb.ProxyController do
     # Borrarlo después de reservar descartaba justo el valor nuevo.
     Process.delete(:tg_budget_actual_cost)
     Process.delete(:tg_credit_topup_id)
-    Process.delete(:tg_acquired_credential)
+    Process.delete(:tg_acquired_limits)
     Process.delete(:tg_active_probe)
     Process.delete(:tg_deferred_fallback_logs)
     Process.delete(:tg_upstream_retry_after_ms)
@@ -1178,7 +1184,7 @@ defmodule TokengateWeb.ProxyController do
          route_opts,
          provider_retries: provider_retries
        ) do
-    provider = route.model_provider.credential.provider
+    provider = route.provider
     payload = Map.put(payload, "model", route.model_responded)
 
     # Gateway-local response cache: identical non-streaming requests hit
@@ -1203,7 +1209,7 @@ defmodule TokengateWeb.ProxyController do
              request_type: to_string(kind)
            }),
          {:ok, _epoch} <- claim_probe_for_attempt(route) do
-      receive_timeout = receive_timeout(route.credential)
+      receive_timeout = receive_timeout(route)
 
       # The media body travels in the route opts: a fallback or a same-key retry
       # resends the same bytes instead of losing them.
@@ -1217,14 +1223,14 @@ defmodule TokengateWeb.ProxyController do
 
       Process.delete(:tg_upstream_retry_after_ms)
 
-      case adapter_fun.(provider, route.credential, payload, adapter_opts) do
+      case adapter_fun.(provider, route.api_key, payload, adapter_opts) do
         {:ok, body, latency_ms, resp_headers} ->
           record_attempt_outcome(route, :success, latency_ms: latency_ms, streaming: false)
           cache_store(cache_key, body)
           finalize_simple_success(conn, route, body, latency_ms, member, kind, resp_headers)
 
         {:error, :auth_error, status, error_message} ->
-          disable_credential_async(route.credential, "auth_error_#{status}", error_message)
+          disable_api_key_async(route.api_key, "auth_error_#{status}", error_message)
           record_attempt_outcome(route, {:failure, :auth_error, error_message})
 
           if attempts_left > 1 do
@@ -1460,8 +1466,8 @@ defmodule TokengateWeb.ProxyController do
 
     Collector.record_request(%{
       model_id: route.model.id,
-      provider_id: route.model_provider.credential.provider_id,
-      credential_name: route.credential.name,
+      provider_id: route.provider.id,
+      credential_name: route.api_key.name,
       agent_type: conn.assigns.agent_type,
       status: 200,
       latency_ms: latency_ms,
@@ -1644,108 +1650,90 @@ defmodule TokengateWeb.ProxyController do
   end
 
   # Shared retry policy for all three execution paths (chat, streaming,
-  # embeddings). Decides whether the next attempt should re-select
-  # the same credential or exclude it so the router moves to the next
-  # provider.
+  # embeddings). Decides whether the next attempt should re-select the same
+  # API key or exclude it so the router tries the NEXT key of the same offer —
+  # and, once the offer has no keys left, the next `provider_model`.
   #
-  #   * pool lane — a lane mounted on a credential pool (`pool_id`) never
-  #     retries the same key. ANY failure that triggers the fallback excludes
-  #     the member at once (`provider_retries` back to 0), because the cap of
-  #     `max(1, round(n * 0.8))` members per request (Routing.Pools) only fits
-  #     in the @max_attempts 9 budget when each member costs ONE attempt: with
-  #     up to 4 attempts per credential (3 same-key retries + the excluding
-  #     failure) the 80% cap would be unreachable for n ≥ 4. Single-key lanes
-  #     keep their per-credential retries untouched — this clause is first only
-  #     for pool lanes.
+  # Two levels, one list: the cascade threads a flat `exclude` list and the
+  # router splits it by ownership (an id belongs to exactly one table), so
+  # pushing an API KEY id here retries the same offer with its next key, while
+  # pushing a PROVIDER_MODEL id (see `limit_exclusion_id/1`) drops the offer.
   #
   #   * `:timeout` — the provider hung for the full receive_timeout (or the
-  #     first_token_timeout in streaming). A hung provider won't recover in
-  #     the milliseconds a retry takes, and each retry would cost another
-  #     full timeout of client-perceived latency, so we exclude the
-  #     credential immediately and move on.
+  #     first_token_timeout in streaming). A hung upstream won't recover in the
+  #     milliseconds a retry takes, and each retry would cost another full
+  #     timeout of client-perceived latency, so we exclude the KEY immediately
+  #     and move on (its sibling key of the same offer may answer).
+  #   * `:auth_error` / `:billing_error` (401/402/403) — the KEY is the problem
+  #     (invalid, out of balance, forbidden). It is disabled in the background
+  #     and excluded at once, so the offer's NEXT key serves this very request
+  #     instead of resending the same rejected body to the same key.
   #   * `:bad_request` — the provider rejected the body (400). A 400 is often
   #     *route*-specific rather than body-specific: it names a field the
   #     resolved upstream refuses or a limit only that model enforces, and a
   #     marketplace can resolve a DIFFERENT upstream for the very next attempt.
-  #     So the same credential gets up to @max_bad_request_retries attempts,
-  #     back to back, before it is excluded and the cascade moves to the next
-  #     key. The rejection says
-  #     nothing about credential health: it is never counted as a failure (no
-  #     breaker penalty, no deactivation), so the key stays in the pool for
-  #     every other request.
+  #     So the same key gets up to @max_bad_request_retries attempts, back to
+  #     back, before it is excluded and the cascade moves on. The rejection says
+  #     nothing about key health: it is never counted as a failure (no breaker
+  #     penalty, no deactivation), so the key stays eligible for every other
+  #     request.
   #   * `:client_error` — a 404 from a marketplace/aggregator ("No available
-  #     sellers for this model") is ROUTE-specific: the credential is healthy
-  #     but THIS key has no upstream for the model right now, so it is excluded
-  #     from the cascade immediately and the next key tries (same treatment as
-  #     a timeout — no same-credential retries, sellers don't appear in
-  #     milliseconds). Still a NON-counting failure for the breaker.
+  #     sellers for this model") is ROUTE-specific: the key is healthy but THIS
+  #     key has no upstream for the model right now, so it is excluded from the
+  #     cascade immediately and the next key tries (same treatment as a timeout
+  #     — no same-key retries, sellers don't appear in milliseconds). Still a
+  #     NON-counting failure for the breaker.
   #   * any other reason — fast failures (5xx, 429, connection refused) are
-  #     often transient and cost almost nothing to retry, so the same
-  #     provider gets up to @max_retries_per_provider attempts before being
-  #     excluded.
-  # Lane de pool (ver la política arriba): CUALQUIER fallo que dispare el
-  # fallback excluye al miembro de inmediato y reinicia los reintentos por
-  # credencial. Va ANTES de todas las demás cláusulas — incluidas `:timeout` y
-  # `:bad_request` — para que un miembro cueste exactamente un intento y el
-  # tope del 80% del pool quepa en @max_attempts.
-  defp next_candidate(
-         %{model_provider: %{pool_id: pool_id}} = route,
-         exclude,
-         _provider_retries,
-         _reason
-       )
-       when not is_nil(pool_id) do
-    {[route.credential.id | exclude], 0}
-  end
-
+  #     often transient and cost almost nothing to retry, so the same key gets
+  #     up to @max_retries_per_provider attempts before being excluded.
   defp next_candidate(route, exclude, _provider_retries, :timeout) do
-    {[route.credential.id | exclude], 0}
+    {[route.api_key.id | exclude], 0}
   end
 
   defp next_candidate(route, exclude, _provider_retries, reason)
-       when reason in [:rate_limited, :probe_rejected] do
-    {[route.credential.id | exclude], 0}
+       when reason in [:rate_limited, :probe_rejected, :auth_error] do
+    {[route.api_key.id | exclude], 0}
   end
 
   # 524: the upstream's own edge gave up on the request (Helmcode/NaN document
-  # it for oversized audio). The credential is healthy and the same key would
-  # just wait out another gateway timeout, so it is excluded at once — exactly
-  # like a receive timeout, but the failure never counts against the breaker
+  # it for oversized audio). The key is healthy and the same key would just wait
+  # out another gateway timeout, so it is excluded at once — exactly like a
+  # receive timeout, but the failure never counts against the breaker
   # (`breaker_reason/1` keeps it out of @counting_reasons).
   defp next_candidate(route, exclude, _provider_retries, :gateway_timeout) do
-    {[route.credential.id | exclude], 0}
+    {[route.api_key.id | exclude], 0}
   end
 
   # 404 (marketplace sin sellers del modelo): ver la nota de política arriba —
-  # exclusión inmediata, la siguiente credencial de la lista intenta.
+  # exclusión inmediata, la siguiente key de la lista intenta.
   defp next_candidate(route, exclude, _provider_retries, :client_error) do
-    {[route.credential.id | exclude], 0}
+    {[route.api_key.id | exclude], 0}
   end
 
   # Scoped refusals — `403 tier_restricted` (model outside the plan) and `402`
-  # (out of balance). The credential is NOT dead, so it is never deactivated;
-  # but the refusal is deterministic, so this cascade excludes it at once
-  # instead of resending the same body to the same key.
+  # (out of balance). The key is NOT dead, so it is never deactivated; but the
+  # refusal is deterministic, so this cascade excludes it at once instead of
+  # resending the same body to the same key.
   defp next_candidate(route, exclude, _provider_retries, reason)
        when reason in [:model_not_available, :billing_error] do
-    {[route.credential.id | exclude], 0}
+    {[route.api_key.id | exclude], 0}
   end
 
-  # A lane whose row carries no upstream model id cannot serve ANY body: the
+  # An offer whose row carries no upstream model id cannot serve ANY body: the
   # refusal is local and deterministic (no byte left the gateway), so the
-  # cascade drops that lane at once instead of spending its three per-provider
-  # retries on the same configuration gap.
+  # cascade drops that OFFER at once instead of retrying its other keys on the
+  # same configuration gap.
   defp next_candidate(route, exclude, _provider_retries, :lane_not_servable) do
-    {[route.credential.id | exclude], 0}
+    {[limit_exclusion_id(route) | exclude], 0}
   end
 
-  # 400: retry the same credential before dropping it from this cascade (see the
+  # 400: retry the same key before dropping it from this cascade (see the
   # policy note above).
   defp next_candidate(route, exclude, provider_retries, :bad_request) do
     if provider_retries < @max_bad_request_retries do
       {exclude, provider_retries + 1}
     else
-      {[route.credential.id | exclude], 0}
+      {[route.api_key.id | exclude], 0}
     end
   end
 
@@ -1753,41 +1741,42 @@ defmodule TokengateWeb.ProxyController do
     if provider_retries < @max_retries_per_provider do
       {exclude, provider_retries + 1}
     else
-      {[route.credential.id | exclude], 0}
+      {[route.api_key.id | exclude], 0}
     end
   end
 
-  # Two-level provider-side gate, keyed by credential.id globally and by
-  # {credential.id, api_key_id} per user. The limits themselves are owned by
-  # the PROVIDER (every key of a provider inherits them):
+  # Two-level provider-side gate for ONE route, keyed by the OFFER it mounts
+  # (`provider_models.id`) globally and by `{offer.id, api_key_id}` per user.
+  # The limits themselves are inherited: `ProviderLimits.effective_limits/2`
+  # reads the offer's override and falls back to the provider's value, so every
+  # key of an offer shares one gate.
   #
-  #   1. Global — `provider.max_rpm` / `provider.max_concurrent` protect the
-  #      upstream API key itself (quota and saturation). Shared by every user
-  #      of the credential.
-  #   2. Per user — `provider.max_concurrent_per_user` stops a single heavy
-  #      user from swallowing every slot of a shared subscription provider.
-  #      When it trips, only that user falls back to the next provider;
-  #      everyone else keeps using it. nil means unlimited (track but don't
-  #      block).
-  defp acquire_credential_limits(credential, key_id) do
-    provider = provider_of(credential)
+  #   1. Global — `max_rpm` / `max_concurrent` protect the upstream offer
+  #      (quota and saturation). Shared by every user of it.
+  #   2. Per user — `max_concurrent_per_user` stops a single heavy user from
+  #      swallowing every slot of a shared offer. When it trips, only that user
+  #      falls back to the next route; everyone else keeps using it. nil means
+  #      unlimited (track but don't block).
+  defp acquire_provider_model_limits(route, key_id) do
+    provider_model = route.provider_model
+    limits = ProviderLimits.effective_limits(route.provider, provider_model)
 
-    case Limits.acquire(credential.id, %{
-           rpm_limit: provider.max_rpm,
-           concurrency_limit: provider.max_concurrent
+    case Limits.acquire({:pm, provider_model.id}, %{
+           rpm_limit: limits.max_rpm,
+           concurrency_limit: limits.max_concurrent
          }) do
       :ok ->
         case Limits.acquire_concurrency(
-               {credential.id, key_id},
-               provider.max_concurrent_per_user
+               {:pm_user, provider_model.id, key_id},
+               limits.max_concurrent_per_user
              ) do
           :ok ->
             :ok
 
           {:error, :concurrency_exceeded} ->
             # Roll back the global slot so it doesn't leak while the user's
-            # request falls back to another provider.
-            Limits.release(credential.id)
+            # request falls back to another route.
+            Limits.release({:pm, provider_model.id})
             {:error, :provider_user_concurrency_exceeded}
         end
 
@@ -1799,10 +1788,17 @@ defmodule TokengateWeb.ProxyController do
     end
   end
 
-  defp release_credential_limits(credential, key_id) do
-    Limits.release(credential.id)
-    Limits.release_concurrency({credential.id, key_id})
+  defp release_provider_model_limits(provider_model_id, key_id) do
+    Limits.release({:pm, provider_model_id})
+    Limits.release_concurrency({:pm_user, provider_model_id, key_id})
   end
+
+  # A refused provider-side gate is a property of the OFFER, not of the key that
+  # happened to be first: the cascade excludes the `provider_model` so the next
+  # candidate is a different upstream. A refused upstream call (401/429/5xx) is
+  # a property of the KEY, so that path excludes `route.api_key.id` instead and
+  # the same offer is retried with its next key.
+  defp limit_exclusion_id(route), do: route.provider_model.id
 
   # Registers the request in the in-flight registry so the Logs UI shows it
   # as "Pending" while it executes. think/effort are already in conn assigns.
@@ -1823,11 +1819,11 @@ defmodule TokengateWeb.ProxyController do
             streaming: payload["stream"] == true,
             think: conn.assigns[:think] || false,
             effort: conn.assigns[:effort],
-            provider_name: route.model_provider.credential.provider.name,
+            provider_name: route.provider.name,
             api_key_prefix: member.api_key && member.api_key.key_prefix,
-            credential_name: route.credential.name,
-            credential_id: route.credential.id,
-            provider_key_suffix: provider_key_prefix(route.credential)
+            credential_name: route.api_key.name,
+            credential_id: route.api_key.id,
+            provider_key_suffix: provider_key_prefix(route.api_key)
           },
           inflight_router_fields(conn, route)
         )
@@ -1918,25 +1914,27 @@ defmodule TokengateWeb.ProxyController do
     request_context = %{
       "messages" => payload["messages"] || [],
       :api_key_hash => api_key_hash,
-      :exclude_credential_ids => exclude,
+      :exclude_api_key_ids => exclude,
+      :exclude_provider_model_ids => exclude,
       :capability => Keyword.get(route_opts, :capability, ["llm", "decision"])
     }
 
     with {:ok, route} <- Router.route(model_requested, member, request_context) do
-      case acquire_credential_limits(route.credential, key_id) do
+      case acquire_provider_model_limits(route, key_id) do
         :ok ->
-          Process.put(:tg_acquired_credential, {route.credential, key_id})
+          Process.put(:tg_acquired_limits, {route.provider_model.id, key_id})
           reserve_or_release(member, limits, route, key_id)
 
         {:error, :provider_concurrency_exceeded} ->
-          # Credencial saturada: fallback inmediato al siguiente candidato.
-          # No hay cola de espera por facturación — todo provider se trata igual.
+          # Oferta saturada: fallback inmediato a la siguiente ruta. La
+          # exclusión es del provider_model: las demás keys del MISMO upstream
+          # comparten el límite, así que reintentarlas sólo gasta intentos.
           route_and_acquire(
             member,
             payload,
             api_key_hash,
             limits,
-            [route.credential.id | exclude],
+            [limit_exclusion_id(route) | exclude],
             route_opts,
             {attempt + 1, :provider_concurrency_exceeded}
           )
@@ -1947,24 +1945,23 @@ defmodule TokengateWeb.ProxyController do
             payload,
             api_key_hash,
             limits,
-            [route.credential.id | exclude],
+            [limit_exclusion_id(route) | exclude],
             route_opts,
             {attempt + 1, :provider_concurrency_exceeded}
           )
 
         {:error, {:provider_rate_limited, _retry_ms}} ->
-          # Rate-limited on this credential: it is excluded from the cascade
-          # and the next candidate is tried IMMEDIATELY. No sleeping: the RPM
-          # window is enforced by `Limits` on every later request (which will
-          # exclude this same credential until the window frees), so making the
-          # current request wait only burned client latency with the group and
-          # credential slots still held.
+          # Rate-limited on this offer: it is excluded from the cascade and the
+          # next candidate is tried IMMEDIATELY. No sleeping: the RPM window is
+          # enforced by `Limits` on every later request (which will exclude this
+          # same offer until the window frees), so making the current request
+          # wait only burned client latency with the group slot still held.
           route_and_acquire(
             member,
             payload,
             api_key_hash,
             limits,
-            [route.credential.id | exclude],
+            [limit_exclusion_id(route) | exclude],
             route_opts,
             {attempt + 1, :provider_rate_limited}
           )
@@ -1990,8 +1987,8 @@ defmodule TokengateWeb.ProxyController do
         {:ok, route, hold}
 
       {:error, error} ->
-        Process.delete(:tg_acquired_credential)
-        release_credential_limits(route.credential, key_id)
+        Process.delete(:tg_acquired_limits)
+        release_provider_model_limits(route.provider_model.id, key_id)
         {:error, error}
     end
   end
@@ -2044,7 +2041,10 @@ defmodule TokengateWeb.ProxyController do
        ) do
     {next_exclude, next_retries} = next_candidate(route, exclude, provider_retries, reason)
 
-    if route.credential.id in next_exclude do
+    # The cascade may drop the KEY (`route.api_key.id`, an upstream failure) or
+    # the whole OFFER (`route.provider_model.id`, a provider-side refusal):
+    # either way the held slot must be released and the route re-resolved.
+    if route.api_key.id in next_exclude or route.provider_model.id in next_exclude do
       release_active_credential_limits()
       key_id = member.api_key.id
       affinity_key = conn.assigns[:affinity_key] || conn.assigns.api_key_hash
@@ -2099,14 +2099,15 @@ defmodule TokengateWeb.ProxyController do
     request_context = %{
       "messages" => payload["messages"] || [],
       :api_key_hash => affinity_key,
-      :exclude_credential_ids => exclude,
+      :exclude_api_key_ids => exclude,
+      :exclude_provider_model_ids => exclude,
       :capability => capability
     }
 
     with {:ok, new_route} <- Router.route(model_name, member, request_context) do
-      case acquire_credential_limits(new_route.credential, key_id) do
+      case acquire_provider_model_limits(new_route, key_id) do
         :ok ->
-          Process.put(:tg_acquired_credential, {new_route.credential, key_id})
+          Process.put(:tg_acquired_limits, {new_route.provider_model.id, key_id})
           {:ok, new_route, exclude}
 
         {:error, reject} ->
@@ -2123,7 +2124,7 @@ defmodule TokengateWeb.ProxyController do
             payload,
             affinity_key,
             key_id,
-            [new_route.credential.id | exclude],
+            [limit_exclusion_id(new_route) | exclude],
             capability,
             {attempt + 1, norm_reject}
           )
@@ -2138,9 +2139,9 @@ defmodule TokengateWeb.ProxyController do
   end
 
   defp claim_probe_for_attempt(route) do
-    case CircuitBreakerManager.claim_execution(route.credential.id, self()) do
+    case CircuitBreakerManager.claim_execution(route.api_key.id, self()) do
       {:ok, epoch} ->
-        Process.put(:tg_active_probe, {route.credential.id, epoch})
+        Process.put(:tg_active_probe, {route.api_key.id, epoch})
         {:ok, epoch}
 
       {:error, reason} ->
@@ -2151,7 +2152,7 @@ defmodule TokengateWeb.ProxyController do
   defp record_attempt_outcome(route, outcome, opts \\ []) do
     epoch =
       case Process.delete(:tg_active_probe) do
-        {cred_id, ep} when cred_id == route.credential.id -> ep
+        {cred_id, ep} when cred_id == route.api_key.id -> ep
         _ -> nil
       end
 
@@ -2178,8 +2179,8 @@ defmodule TokengateWeb.ProxyController do
   end
 
   defp release_active_credential_limits do
-    case Process.delete(:tg_acquired_credential) do
-      {credential, key_id} -> release_credential_limits(credential, key_id)
+    case Process.delete(:tg_acquired_limits) do
+      {provider_model_id, key_id} -> release_provider_model_limits(provider_model_id, key_id)
       _ -> :ok
     end
   end
@@ -2202,11 +2203,11 @@ defmodule TokengateWeb.ProxyController do
             streaming: payload["stream"] == true,
             think: conn.assigns[:think] || false,
             effort: conn.assigns[:effort],
-            provider_name: route.model_provider.credential.provider.name,
+            provider_name: route.provider.name,
             api_key_prefix: member.api_key && member.api_key.key_prefix,
-            credential_name: route.credential.name,
-            credential_id: route.credential.id,
-            provider_key_suffix: provider_key_prefix(route.credential)
+            credential_name: route.api_key.name,
+            credential_id: route.api_key.id,
+            provider_key_suffix: provider_key_prefix(route.api_key)
           },
           # A router hop moves `model_resolved` / `router_*` with the new
           # route: the live monitor must show the destination that is actually
@@ -2284,21 +2285,10 @@ defmodule TokengateWeb.ProxyController do
 
   ## Provider execution with fallback ##########################################
 
-  # Upstream receive timeout: the provider's own value wins when set; nil
-  # falls back to the global config default (see ProviderLimits).
-  defp receive_timeout(credential) do
-    credential |> provider_of() |> ProviderLimits.receive_timeout_ms()
-  end
-
-  # The limits are provider-owned, so every gate below needs the provider
-  # struct. Routing already preloads it (`credential: :provider`) and serves it
-  # from the 60s routing cache, so the normal path is a plain struct read with
-  # no DB hit. A credential that reaches us without it loaded (tests, direct
-  # callers) pays one query instead of silently applying no limits at all.
-  defp provider_of(%Credential{provider: %Provider{} = provider}), do: provider
-
-  defp provider_of(%Credential{} = credential) do
-    Tokengate.Repo.preload(credential, :provider).provider
+  # Upstream receive timeout: the offer's override wins, then the provider's own
+  # value, then the global config default (see ProviderLimits).
+  defp receive_timeout(route) do
+    ProviderLimits.receive_timeout_ms(route.provider, route.provider_model)
   end
 
   # Adapter seams for the chat family.
@@ -2425,8 +2415,8 @@ defmodule TokengateWeb.ProxyController do
 
     Collector.record_request(%{
       model_id: route.model.id,
-      provider_id: route.model_provider.credential.provider_id,
-      credential_name: route.credential.name,
+      provider_id: route.provider.id,
+      credential_name: route.api_key.name,
       agent_type: conn.assigns.agent_type,
       status: 200,
       latency_ms: 0,
@@ -2494,7 +2484,7 @@ defmodule TokengateWeb.ProxyController do
   end
 
   defp execute(conn, route, payload, member, attempts_left, exclude, provider_retries) do
-    provider = route.model_provider.credential.provider
+    provider = route.provider
 
     conn = capture_router_payload(conn, payload)
 
@@ -2540,11 +2530,11 @@ defmodule TokengateWeb.ProxyController do
              request_type: "chat"
            }),
          {:ok, _epoch} <- claim_probe_for_attempt(route) do
-      receive_timeout = receive_timeout(route.credential)
+      receive_timeout = receive_timeout(route)
       adapter = ProviderAdapter.dispatch(provider)
       Process.delete(:tg_upstream_retry_after_ms)
 
-      case adapter_chat_completion(adapter, provider, route.credential, attempt_payload,
+      case adapter_chat_completion(adapter, provider, route.api_key, attempt_payload,
              receive_timeout: receive_timeout,
              forwarded_headers: extract_forwarded_headers(conn, route)
            ) do
@@ -2554,7 +2544,7 @@ defmodule TokengateWeb.ProxyController do
           finalize_success(conn, route, body, latency_ms, member, resp_headers)
 
         {:error, :auth_error, status, error_message} ->
-          disable_credential_async(route.credential, "auth_error_#{status}", error_message)
+          disable_api_key_async(route.api_key, "auth_error_#{status}", error_message)
           record_attempt_outcome(route, {:failure, :auth_error, error_message})
 
           if attempts_left > 1 do
@@ -2652,7 +2642,7 @@ defmodule TokengateWeb.ProxyController do
 
         {:error, reason, status} ->
           if reason == :auth_error do
-            disable_credential_async(route.credential, "auth_error_#{status}")
+            disable_api_key_async(route.api_key, "auth_error_#{status}")
           end
 
           record_attempt_outcome(route, {:failure, breaker_reason(reason)})
@@ -2702,18 +2692,19 @@ defmodule TokengateWeb.ProxyController do
     end
   end
 
-  # Permanently disable a credential after an auth/billing failure (401/402/403).
-  # Runs in a background Task to avoid blocking the hot path. The credential's
-  # status is set to "error" so the router excludes it from the candidate pool.
+  # Permanently disable an API key after an auth/billing failure (401/402/403).
+  # Runs in a background Task to avoid blocking the hot path. The key's status
+  # is set to "error" so the router stops offering it (and `Providers`
+  # invalidates the routing cache, so its offer is re-read without it).
   #
   # `error_at` is a `:utc_datetime` column: `DateTime.utc_now/0` carries
   # microseconds and Ecto raises on them, so the value is truncated to the
-  # second. Without this the whole Task died inside `update_credential/2` and a
-  # dead credential was never actually disabled (the broadcast never fired
-  # either) — the disable path was silently a no-op.
-  defp disable_credential_async(credential, reason, error_message \\ nil) do
+  # second. Without this the whole Task died inside `update_api_key/2` and a
+  # dead key was never actually disabled (the broadcast never fired either) —
+  # the disable path was silently a no-op.
+  defp disable_api_key_async(api_key, reason, error_message \\ nil) do
     Task.start(fn ->
-      Providers.update_credential(credential, %{
+      Providers.update_api_key(api_key, %{
         status: "error",
         error_reason: reason,
         error_message: error_message,
@@ -2723,17 +2714,17 @@ defmodule TokengateWeb.ProxyController do
       Phoenix.PubSub.broadcast(
         Tokengate.PubSub,
         "alerts",
-        {:credential_error, credential.id, reason}
+        {:credential_error, api_key.id, reason}
       )
 
-      # Aviso de Telegram: una credencial de proveedor fuera de juego (401/402/403
+      # Aviso de Telegram: una API key de proveedor fuera de juego (401/402/403
       # — key inválida, sin saldo, prohibida) es exactamente el "se bloqueó una
       # API key de proveedor" que un operador quiere saber al instante. Corre en
       # esta Task para no tocar el camino caliente del proxy.
       Tokengate.Notifications.emit(:credential_disabled, %{
         entity_type: "credential",
-        entity_id: credential.id,
-        target_label: credential.name,
+        entity_id: api_key.id,
+        target_label: api_key.name,
         reason: reason,
         payload: %{reason: reason}
       })
@@ -2806,7 +2797,7 @@ defmodule TokengateWeb.ProxyController do
   end
 
   defp execute_stream(conn, route, payload, member, attempts_left, exclude, provider_retries) do
-    provider = route.model_provider.credential.provider
+    provider = route.provider
 
     conn = capture_router_payload(conn, payload)
 
@@ -2833,7 +2824,7 @@ defmodule TokengateWeb.ProxyController do
     # Measured just before the upstream call: TTFT is the time from this
     # point to the provider's first chunk.
     request_start = System.monotonic_time(:millisecond)
-    receive_timeout = receive_timeout(route.credential)
+    receive_timeout = receive_timeout(route)
 
     case claim_probe_for_attempt(route) do
       {:error, probe_reject} when probe_reject in [:breaker_open, :probe_in_flight] ->
@@ -2863,7 +2854,7 @@ defmodule TokengateWeb.ProxyController do
         case adapter_stream_chat_completion(
                adapter,
                provider,
-               route.credential,
+               route.api_key,
                attempt_payload,
                receive_timeout: receive_timeout,
                forwarded_headers: extract_forwarded_headers(conn, route)
@@ -2897,8 +2888,8 @@ defmodule TokengateWeb.ProxyController do
                 Process.demonitor(ref, [:flush])
 
                 if reason == :auth_error do
-                  disable_credential_async(
-                    route.credential,
+                  disable_api_key_async(
+                    route.api_key,
                     "auth_error_stream",
                     error_message
                   )
@@ -3021,7 +3012,7 @@ defmodule TokengateWeb.ProxyController do
          error_message
        ) do
     if reason == :auth_error do
-      disable_credential_async(route.credential, "auth_error_stream", error_message)
+      disable_api_key_async(route.api_key, "auth_error_stream", error_message)
     end
 
     record_attempt_outcome(route, {:failure, breaker_reason(reason), error_message})
@@ -3430,21 +3421,29 @@ defmodule TokengateWeb.ProxyController do
   end
 
   # The provider's catalog key, used to select the safe session-hint fields
-  # (and any other provider-specific behaviour). Tolerates structs or plain
-  # maps and a missing credential/provider — nil falls back to the tolerant
+  # (and any other provider-specific behaviour). A route carries the provider
+  # directly; the pre-flight ctx carries the offer (`:provider_model`), whose
+  # `provider` is preloaded. A missing provider — nil falls back to the tolerant
   # default field list.
   defp provider_key(route_ctx) do
-    mp = Map.get(route_ctx, :model_provider) || Map.get(route_ctx, "model_provider") || %{}
-    credential = Map.get(mp, :credential) || Map.get(mp, "credential") || %{}
-    provider = Map.get(credential, :provider) || Map.get(credential, "provider") || %{}
+    provider =
+      Map.get(route_ctx, :provider) ||
+        offer_provider(Map.get(route_ctx, :provider_model) || Map.get(route_ctx, :model_provider)) ||
+        %{}
 
     Map.get(provider, :key) || Map.get(provider, "key")
   end
 
-  # Reads a model_provider field tolerating structs or plain maps (the route
-  # may come from the routing cache) and atom or string keys.
+  defp offer_provider(%{provider: %_{} = provider}), do: provider
+  defp offer_provider(%{provider: provider}) when is_map(provider), do: provider
+  defp offer_provider(_offer), do: nil
+
+  # Reads a provider_model (offer) field tolerating structs or plain maps and
+  # atom or string keys. The route map carries the offer under `:provider_model`;
+  # the pre-flight ctx keeps it under `:model_provider` (its historical name),
+  # so both are accepted.
   defp model_provider_setting(route_ctx, key) do
-    mp = Map.get(route_ctx, :model_provider) || %{}
+    mp = Map.get(route_ctx, :provider_model) || Map.get(route_ctx, :model_provider) || %{}
 
     case Map.get(mp, key, :__missing__) do
       :__missing__ -> Map.get(mp, Atom.to_string(key))
@@ -3458,7 +3457,7 @@ defmodule TokengateWeb.ProxyController do
   defp optimize_ctx(conn, route) do
     %{
       model_type: route.model && route.model.model_type,
-      model_provider: route.model_provider,
+      model_provider: route.provider_model,
       # Operator effort policy of the logical model (nil/nil = no-op). A router
       # decision overrides it per destination: the use-case binding, not the
       # shared model row, decides the effort the request goes out with.
@@ -3638,7 +3637,7 @@ defmodule TokengateWeb.ProxyController do
 
         Logger.info(
           "proxy stream: client disconnected mid-stream " <>
-            "model_id=#{inspect(route.model.id)} credential_id=#{inspect(route.credential.id)}"
+            "model_id=#{inspect(route.model.id)} credential_id=#{inspect(route.api_key.id)}"
         )
 
         finish_stream(conn, route, member, acc, 499, "client_gone")
@@ -3756,8 +3755,8 @@ defmodule TokengateWeb.ProxyController do
 
     Collector.record_request(%{
       model_id: route.model.id,
-      provider_id: route.model_provider.credential.provider_id,
-      credential_name: route.credential.name,
+      provider_id: route.provider.id,
+      credential_name: route.api_key.name,
       agent_type: conn.assigns.agent_type,
       status: status,
       latency_ms: latency_ms,
@@ -3849,7 +3848,7 @@ defmodule TokengateWeb.ProxyController do
   #
   # Used by finalize_simple_success and finalize_success (non-streaming).
   defp cost_with_fallback(route, provider_reported, usage, quantities) do
-    mp = route.model_provider
+    mp = route.provider_model
 
     CostCalculator.provider_cost(provider_reported,
       manual_pricing: %{
@@ -3912,8 +3911,8 @@ defmodule TokengateWeb.ProxyController do
 
     Collector.record_request(%{
       model_id: route.model.id,
-      provider_id: route.model_provider.credential.provider_id,
-      credential_name: route.credential.name,
+      provider_id: route.provider.id,
+      credential_name: route.api_key.name,
       agent_type: conn.assigns.agent_type,
       status: 200,
       latency_ms: latency_ms,
@@ -4103,8 +4102,9 @@ defmodule TokengateWeb.ProxyController do
         "user_id" => member.user_id,
         "service_id" => subject.service_id,
         "subject_type" => subject.subject_type,
-        "provider_id" => route.model_provider.credential.provider_id,
-        "model_provider_id" => route.model_provider.id,
+        "provider_id" => route.provider.id,
+        "model_provider_id" => route.model_route.id,
+        "provider_model_id" => route.provider_model.id,
         "model_id" => route.model.id,
         # The client's own string: `"router"` when the alias was requested, so a
         # routed request is never disguised as a direct one.
@@ -4143,9 +4143,9 @@ defmodule TokengateWeb.ProxyController do
         "api_key_prefix" => member.api_key && member.api_key.key_prefix,
         "api_key_id" => member.api_key && member.api_key.id,
         "session_id" => Keyword.get(extra, :session_id),
-        "credential_name" => route.credential.name,
-        "credential_id" => route.credential.id,
-        "provider_key_prefix" => provider_key_prefix(route.credential),
+        "credential_name" => route.api_key.name,
+        "credential_id" => route.api_key.id,
+        "provider_key_prefix" => provider_key_prefix(route.api_key),
         # Idempotencia (C2): fijado UNA vez en enqueue — cada reintento de Oban
         # lleva la MISMA pareja (oban_job_id, inserted_at) y cae en la MISMA
         # partición. Sin esto, log_request regeneraría el timestamp por intento.
@@ -4160,7 +4160,7 @@ defmodule TokengateWeb.ProxyController do
       |> WriteWorker.new()
       |> insert_log_job(%{
         model_id: route.model.id,
-        provider_id: route.model_provider.credential.provider_id,
+        provider_id: route.provider.id,
         status: status,
         error_reason: Keyword.get(extra, :error_reason)
       })
@@ -4276,8 +4276,8 @@ defmodule TokengateWeb.ProxyController do
 
     Collector.record_request(%{
       model_id: route.model.id,
-      provider_id: route.model_provider.credential.provider_id,
-      credential_name: route.credential.name,
+      provider_id: route.provider.id,
+      credential_name: route.api_key.name,
       agent_type: conn.assigns.agent_type,
       status: client_status,
       latency_ms: Keyword.get(opts, :latency_ms, 0),
@@ -4332,8 +4332,9 @@ defmodule TokengateWeb.ProxyController do
       "user_id" => member.user_id,
       "service_id" => subject.service_id,
       "subject_type" => subject.subject_type,
-      "provider_id" => route.model_provider.credential.provider_id,
-      "model_provider_id" => route.model_provider.id,
+      "provider_id" => route.provider.id,
+      "model_provider_id" => route.model_route.id,
+      "provider_model_id" => route.provider_model.id,
       "model_id" => route.model.id,
       # A failed routed attempt is still a ROUTER request: the alias the client
       # asked for stays in `model_requested`, the resolved model in `model_id`.
@@ -4357,9 +4358,9 @@ defmodule TokengateWeb.ProxyController do
       "api_key_prefix" => member.api_key && member.api_key.key_prefix,
       "api_key_id" => member.api_key && member.api_key.id,
       "session_id" => conn.assigns[:session_key],
-      "credential_name" => route.credential.name,
-      "credential_id" => route.credential.id,
-      "provider_key_prefix" => provider_key_prefix(route.credential),
+      "credential_name" => route.api_key.name,
+      "credential_id" => route.api_key.id,
+      "provider_key_prefix" => provider_key_prefix(route.api_key),
       # Idempotencia (C2): fijado UNA vez en enqueue — cada reintento de Oban
       # lleva la MISMA pareja (oban_job_id, inserted_at) y cae en la MISMA
       # partición. Sin esto, log_request regeneraría el timestamp por intento.
@@ -4375,7 +4376,7 @@ defmodule TokengateWeb.ProxyController do
     |> WriteWorker.new()
     |> insert_log_job(%{
       model_id: route.model.id,
-      provider_id: route.model_provider.credential.provider_id,
+      provider_id: route.provider.id,
       status: Keyword.get(opts, :client_status),
       error_reason: Keyword.get(opts, :error_reason)
     })

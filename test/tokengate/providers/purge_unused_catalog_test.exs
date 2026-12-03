@@ -2,9 +2,12 @@ defmodule Tokengate.Providers.PurgeUnusedCatalogTest do
   @moduledoc """
   Regresión del "Full reset" de Mantenimiento: la purga del catálogo borra
   SOLO lo que no sirve tráfico y conserva lo activo.
+
+  Desde S1 la referencia es `model_routes` (no `model_providers`) y una key
+  vive en `provider_api_keys`.
   """
 
-  # `purge_unused_catalog/0` BORRA filas de models / providers / credentials a
+  # `purge_unused_catalog/0` BORRA filas de models / providers / api keys a
   # nivel global, así que no puede correr en paralelo con el resto de la suite:
   # bajo la suite completa la purga y otro test se bloquean entre sí y Postgres
   # responde `40P01 deadlock_detected` (pasaba aislado, fallaba en el gate).
@@ -20,43 +23,54 @@ defmodule Tokengate.Providers.PurgeUnusedCatalogTest do
     provider
   end
 
-  test "borra modelos sin despliegue y proveedores sin credencial; conserva el resto" do
-    # Proveedor ACTIVO: custom con credencial.
-    active = fixture_custom_provider("Active #{System.unique_integer([:positive])}")
-
-    {:ok, credential} =
-      Providers.create_credential(%{
-        provider_id: active.id,
+  defp api_key_fixture(provider) do
+    {:ok, key} =
+      Providers.create_api_key(%{
+        provider_id: provider.id,
         api_key_encrypted: "sk-#{System.unique_integer([:positive])}",
         status: "active"
       })
 
-    # Modelo ACTIVO: con despliegue sobre la credencial del activo.
-    {:ok, model_used} =
+    key
+  end
+
+  defp model_fixture(name) do
+    {:ok, model} =
       Providers.create_model(%{
-        name: "used-#{System.unique_integer([:positive])}",
+        name: name,
         context_window: 128_000
       })
 
-    {:ok, _mp} =
-      Providers.create_model_provider(%{
-        model_id: model_used.id,
-        credential_id: credential.id,
-        provider_model: "used",
-        priority: 1,
-        enabled: true
-      })
+    model
+  end
 
-    # Modelo HUÉRFANO: sin despliegue.
-    {:ok, model_orphan} =
-      Providers.create_model(%{
-        name: "orphan-#{System.unique_integer([:positive])}",
-        context_window: 128_000
-      })
+  test "borra modelos sin ruta y proveedores sin keys; conserva el resto" do
+    # Proveedor ACTIVO: custom con key y una oferta ruteada.
+    active = fixture_custom_provider("Active #{System.unique_integer([:positive])}")
+    key = api_key_fixture(active)
 
-    # Proveedor HUÉRFANO: builtin (materializado por el catálogo) sin
-    # credencial. El changeset bloquea la identidad de los builtin, así que
-    # se inserta directo — simula una fila materializada por CatalogSync.
+    model_used = model_fixture("used-#{System.unique_integer([:positive])}")
+
+    {:ok, provider_model} =
+      Providers.create_provider_model(
+        %{
+          provider_id: active.id,
+          upstream_model: "used",
+          model_type: "llm",
+          use_default_api_key: false
+        },
+        [key.id]
+      )
+
+    {:ok, _route} =
+      Providers.create_route(%{model_id: model_used.id, provider_model_id: provider_model.id})
+
+    # Modelo HUÉRFANO: sin ruta.
+    model_orphan = model_fixture("orphan-#{System.unique_integer([:positive])}")
+
+    # Proveedor HUÉRFANO: builtin (materializado por el catálogo) sin key ni
+    # oferta. El changeset bloquea la identidad de los builtin, así que se
+    # inserta directo — simula una fila materializada por CatalogSync.
     orphan_provider =
       Repo.insert!(%Providers.Provider{
         name: "Orphan #{System.unique_integer([:positive])}",
@@ -65,12 +79,8 @@ defmodule Tokengate.Providers.PurgeUnusedCatalogTest do
         dialect: "openai"
       })
 
-    # Proveedor custom SIN credencial pero CON despliegue vía otro provider:
-    # no existe ese caso (el despliegue exige credencial) — el custom sin
-    # credencial y sin despliegue es huérfano igual que los builtin.
-
-    # Acceso otorgado sobre el modelo huérfano: sin despliegue, es config
-    # muerta — debe irse EN CASCADA con el modelo (FK ON DELETE CASCADE).
+    # Acceso otorgado sobre el modelo huérfano: sin ruta, es config muerta —
+    # debe irse EN CASCADA con el modelo (FK ON DELETE CASCADE).
     {:ok, group} =
       Tokengate.Accounts.create_group(%{name: "Purge #{System.unique_integer([:positive])}"})
 
@@ -88,6 +98,8 @@ defmodule Tokengate.Providers.PurgeUnusedCatalogTest do
     # Conservados.
     assert Providers.get_provider(active.id) != nil
     assert Providers.get_model(model_used.id) != nil
+    assert Providers.get_provider_model(provider_model.id) != nil
+    assert Providers.get_api_key(key.id) != nil
 
     # Purgados.
     assert Providers.get_model(model_orphan.id) == nil

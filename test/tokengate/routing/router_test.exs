@@ -2,14 +2,19 @@ defmodule Tokengate.Routing.RouterTest do
   @moduledoc """
   Tests for `Tokengate.Routing.Router`.
 
+  A route is `model_route → provider_model → provider + api_key`: the model
+  alias mounts OFFERS (`provider_models`) through ROUTES (`model_routes`), and
+  each offer carries the keys that may serve it (the provider's default key or
+  its own ordered pool).
+
   Uses the real `CircuitBreakerManager` (started by the app tree) with unique
-  credential ids per test to avoid state leakage. The `StickyTracker` singleton
-  is also live (priority stickiness); tests that need determinism pass a nil
+  key ids per test to avoid state leakage. The `StickyTracker` singleton is also
+  live (priority stickiness); tests that need determinism pass a nil
   api_key_hash or unique hashes.
 
   async: false because the app-tree singletons (StickyTracker ETS table,
-  CircuitBreakerManager, round-robin ETS counter table) are shared process
-  state not isolated per-test.
+  CircuitBreakerManager, CredentialHealth) are shared process state not
+  isolated per-test.
   """
 
   use Tokengate.DataCase, async: false
@@ -18,12 +23,12 @@ defmodule Tokengate.Routing.RouterTest do
 
   setup do
     # The Routing.Cache ETS table persists across tests (it's owned by the
-    # app-tree GenServer, not the test). Clear it so provider fixtures from
-    # one test don't leak into the next through the 60s cache TTL.
+    # app-tree GenServer, not the test). Clear it so fixtures from one test
+    # don't leak into the next through the 60s cache TTL.
     Tokengate.Routing.Cache.invalidate_all()
 
     # Soft health is also app-tree state: a degraded mark from one test would
-    # sink a same-named credential in the next one.
+    # sink a same-named key in the next one.
     if :ets.whereis(:tokengate_credential_health) != :undefined do
       :ets.delete_all_objects(:tokengate_credential_health)
     end
@@ -155,16 +160,19 @@ defmodule Tokengate.Routing.RouterTest do
     provider
   end
 
-  defp credential_fixture(provider, attrs) do
+  defp api_key_fixture(provider, attrs \\ %{}) do
+    unique = System.unique_integer([:positive])
+
     attrs =
       Enum.into(attrs, %{
         provider_id: provider.id,
-        api_key_encrypted: "sk-test-#{System.unique_integer([:positive])}",
+        name: "key-#{unique}",
+        api_key_encrypted: "sk-test-#{unique}",
         status: "active"
       })
 
-    {:ok, credential} = Providers.create_credential(attrs)
-    credential
+    {:ok, api_key} = Providers.create_api_key(attrs)
+    api_key
   end
 
   defp model_fixture(attrs) do
@@ -180,24 +188,41 @@ defmodule Tokengate.Routing.RouterTest do
     model
   end
 
-  defp model_provider_fixture(model, provider, attrs) do
-    credential = Map.get_lazy(attrs, :credential, fn -> credential_fixture(provider, %{}) end)
-    attrs = Map.delete(attrs, :credential)
+  # One OFFER of `provider` (`upstream_model`) with `keys` as its ordered pool,
+  # mounted on `model` through a route. `attrs` may carry `:upstream_model`,
+  # `:priority`, `:enabled` and any exclusive scope id.
+  defp route_fixture(model, provider, keys, attrs \\ %{}) do
+    keys = List.wrap(keys)
+    unique = System.unique_integer([:positive])
 
-    attrs =
-      Enum.into(attrs, %{
+    {:ok, provider_model} =
+      Providers.create_provider_model(
+        %{
+          provider_id: provider.id,
+          upstream_model: Map.get(attrs, :upstream_model, "upstream-#{unique}"),
+          model_type: model.model_type,
+          use_default_api_key: false,
+          enabled: true
+        },
+        Enum.map(keys, & &1.id)
+      )
+
+    {:ok, route} =
+      Providers.create_route(%{
         model_id: model.id,
-        credential_id: credential.id,
-        provider_model: "upstream-model",
-        enabled: true
+        provider_model_id: provider_model.id,
+        priority: Map.get(attrs, :priority, 1),
+        enabled: Map.get(attrs, :enabled, true),
+        exclusive_to_group_id: Map.get(attrs, :exclusive_to_group_id),
+        exclusive_to_group_member_id: Map.get(attrs, :exclusive_to_group_member_id),
+        exclusive_to_service_id: Map.get(attrs, :exclusive_to_service_id)
       })
 
-    {:ok, ap} = Providers.create_model_provider(attrs)
-    ap
+    %{route: route, provider_model: provider_model, api_key: hd(keys)}
   end
 
   # Builds a full routing fixture: group, member, model (granted to group),
-  # provider + active credential, and an enabled model_provider.
+  # provider + active key, an offer for `upstream_model` and a global route.
   defp full_setup(opts \\ []) do
     group = group_fixture()
     member = group_member_fixture(group)
@@ -207,13 +232,12 @@ defmodule Tokengate.Routing.RouterTest do
     {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
 
     provider = provider_fixture()
-    credential = credential_fixture(provider, %{status: "active"})
+    api_key = api_key_fixture(provider, %{status: "active"})
 
-    ap =
-      model_provider_fixture(model, provider, %{
-        provider_model: Keyword.get(opts, :provider_model, "gpt-4-turbo"),
-        priority: Keyword.get(opts, :priority, 1),
-        credential: credential
+    mounted =
+      route_fixture(model, provider, [api_key], %{
+        upstream_model: Keyword.get(opts, :provider_model, "gpt-4-turbo"),
+        priority: Keyword.get(opts, :priority, 1)
       })
 
     member = Repo.preload(member, [:group])
@@ -223,8 +247,9 @@ defmodule Tokengate.Routing.RouterTest do
       member: member,
       model: model,
       provider: provider,
-      credential: credential,
-      model_provider: ap
+      api_key: api_key,
+      route: mounted.route,
+      provider_model: mounted.provider_model
     }
   end
 
@@ -259,39 +284,54 @@ defmodule Tokengate.Routing.RouterTest do
   end
 
   describe "route/3 happy path" do
-    test "resolves model, picks priority provider, attaches credential" do
+    test "resolves model, route, offer, provider and key" do
       f = full_setup()
 
       assert {:ok, route} = Router.route(f.model.name, f.member)
 
       assert route.model.id == f.model.id
-      assert route.model_provider.id == f.model_provider.id
-      assert route.credential.id == f.credential.id
+      assert route.model_route.id == f.route.id
+      assert route.provider_model.id == f.provider_model.id
+      assert route.provider.id == f.provider.id
+      assert route.api_key.id == f.api_key.id
       assert route.model_responded == "gpt-4-turbo"
     end
 
     test "works without group preloaded (preloads internally)" do
       f = full_setup()
-      # Strip the preloaded group
       member = Map.put(f.member, :group, nil)
 
       assert {:ok, route} = Router.route(f.model.name, member)
       assert route.model.id == f.model.id
     end
 
-    test "a lab-prefixed provider_model travels to the wire UNCHANGED (no stripping)" do
+    test "a lab-prefixed upstream id travels to the wire UNCHANGED (no stripping)" do
       f = full_setup()
 
-      # The id saved for the lane carries a lab prefix; the gateway must NOT
+      # The id saved for the offer carries a lab prefix; the gateway must NOT
       # de-prefix it — the upstream is the only authority on its own ids.
       {:ok, _} =
-        f.model_provider
-        |> Ecto.Changeset.change(provider_model: "zai/glm-5.3")
+        f.provider_model
+        |> Ecto.Changeset.change(upstream_model: "zai/glm-5.3")
         |> Repo.update()
 
       assert {:ok, route} = Router.route(f.model.name, f.member)
 
       assert route.model_responded == "zai/glm-5.3"
+    end
+
+    test "route_by_model_id resolves a model the member was not granted" do
+      f = full_setup()
+      other_group = group_fixture(%{name: "Other"})
+      stranger = group_member_fixture(other_group)
+      stranger = Repo.preload(stranger, [:group])
+
+      # Not in the stranger's ACL...
+      assert {:error, :model_not_found} = Router.route(f.model.name, stranger)
+
+      # ...but the SmartRouter door resolves it by id.
+      assert {:ok, route} = Router.route_by_model_id(f.model.id, stranger)
+      assert route.model.id == f.model.id
     end
   end
 
@@ -304,7 +344,6 @@ defmodule Tokengate.Routing.RouterTest do
       group = group_fixture()
       member = group_member_fixture(group)
 
-      # Alias exists but is NOT granted to the group.
       model = model_fixture(%{name: "claude"})
 
       member = Repo.preload(member, [:group])
@@ -312,22 +351,17 @@ defmodule Tokengate.Routing.RouterTest do
       assert {:error, :model_not_found} = Router.route(model.name, member)
     end
 
-    test "extra model grant makes an otherwise-unganted model accessible" do
+    test "extra model grant makes an otherwise-ungranted model accessible" do
       group = group_fixture()
       member = group_member_fixture(group)
 
-      # Alias not granted to group...
       model = model_fixture(%{name: "claude"})
-      # ...but granted as an extra model to the member directly.
       {:ok, _} = Providers.grant_extra_model(member.id, model.id)
 
       provider = provider_fixture()
-      credential = credential_fixture(provider, %{status: "active"})
+      api_key = api_key_fixture(provider, %{status: "active"})
 
-      model_provider_fixture(model, provider, %{
-        provider_model: "claude-3",
-        credential: credential
-      })
+      route_fixture(model, provider, [api_key], %{upstream_model: "claude-3"})
 
       member = Repo.preload(member, [:group])
 
@@ -358,6 +392,17 @@ defmodule Tokengate.Routing.RouterTest do
       assert Enum.any?(models, &(&1.id == f.model.id))
     end
 
+    test "route/3 caches the routes per (model, scope)" do
+      f = full_setup()
+
+      assert {:ok, _route} = Router.route(f.model.name, f.member)
+
+      key = {:model_routes, f.model.id, f.group.id}
+
+      assert [{^key, routes, _expires_at}] = :ets.lookup(Tokengate.Routing.Cache.table(), key)
+      assert Enum.any?(routes, &(&1.id == f.route.id))
+    end
+
     test "an expired entry is treated as a miss (TTL on read)" do
       table = Tokengate.Routing.Cache.table()
       stale_deadline = System.monotonic_time(:millisecond) - 1
@@ -377,23 +422,32 @@ defmodule Tokengate.Routing.RouterTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Routing rules
+  # no_providers_configured / no eligible key
   # ---------------------------------------------------------------------------
 
-  # ---------------------------------------------------------------------------
-  # no_providers_configured / no active credential
-  # ---------------------------------------------------------------------------
-
-  describe "provider / credential errors" do
-    test "returns no_providers_configured when model has no enabled model_providers" do
+  describe "provider / key errors" do
+    test "returns no_providers_configured when the model has no enabled route" do
       f = full_setup()
-      # Disable the only model provider.
-      {:ok, _} = Providers.update_model_provider(f.model_provider, %{enabled: false})
+      {:ok, _} = Providers.update_route(f.route, %{enabled: false})
 
       assert {:error, :no_providers_configured} = Router.route(f.model.name, f.member)
     end
 
-    test "model_provider without active credential is dropped" do
+    test "returns no_providers_configured when the only offer is disabled" do
+      f = full_setup()
+      {:ok, _} = Providers.update_provider_model(f.provider_model, %{enabled: false})
+
+      assert {:error, :no_providers_configured} = Router.route(f.model.name, f.member)
+    end
+
+    test "returns no_providers_configured when the provider is not active" do
+      f = full_setup()
+      {:ok, _} = Providers.update_provider(f.provider, %{status: "disabled"})
+
+      assert {:error, :no_providers_configured} = Router.route(f.model.name, f.member)
+    end
+
+    test "an offer without an active key is dropped" do
       group = group_fixture()
       member = group_member_fixture(group)
 
@@ -401,99 +455,156 @@ defmodule Tokengate.Routing.RouterTest do
       {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
 
       provider = provider_fixture()
-      # Only a disabled credential.
-      disabled_cred = credential_fixture(provider, %{status: "disabled"})
+      disabled = api_key_fixture(provider, %{status: "disabled"})
 
-      model_provider_fixture(model, provider, %{credential: disabled_cred})
+      route_fixture(model, provider, [disabled])
 
       member = Repo.preload(member, [:group])
 
       assert {:error, :no_available_provider} = Router.route(model.name, member)
     end
+
+    test "a key disabled AFTER the routes were cached stops serving" do
+      f = full_setup()
+      assert {:ok, _route} = Router.route(f.model.name, f.member)
+
+      # Auto-disabled by the proxy (401/402/403): the disabled set is read on
+      # every request, so the cached route list cannot resurrect it.
+      {:ok, _} = Providers.update_api_key(f.api_key, %{status: "error"})
+
+      assert {:error, :no_available_provider} = Router.route(f.model.name, f.member)
+    end
   end
 
   # ---------------------------------------------------------------------------
-  # Strategy dispatch
+  # Strategy: priority
   # ---------------------------------------------------------------------------
 
-  describe "strategy dispatch" do
-    test "priority strategy picks the highest-priority provider" do
+  describe "priority selection" do
+    test "picks the best-priority route" do
       f = full_setup()
 
-      # Add a second, lower-priority provider.
       provider2 = provider_fixture()
-      cred2 = credential_fixture(provider2, %{status: "active"})
+      key2 = api_key_fixture(provider2, %{status: "active"})
+      second = route_fixture(f.model, provider2, [key2], %{priority: 10})
 
-      model_provider_fixture(f.model, provider2, %{
-        priority: 10,
-        provider_model: "gpt-4-backup",
-        credential: cred2
-      })
-
-      # First provider has priority 1 (from full_setup default).
       assert {:ok, route} = Router.route(f.model.name, f.member)
-      assert route.model_provider.priority == 1
+      assert route.model_route.priority == 1
+      assert route.model_route.id == f.route.id
+      assert is_binary(second.route.id)
     end
   end
 
   # ---------------------------------------------------------------------------
-  # exclude_credential_ids (fallback)
+  # Two-level failover: key -> next key -> next offer
   # ---------------------------------------------------------------------------
 
-  describe "exclude_credential_ids (fallback)" do
-    test "drops the first credential and falls back to the second" do
-      f = full_setup()
+  describe "key-level failover" do
+    test "an offer with two keys serves the second once the first is excluded" do
+      group = group_fixture()
+      member = group_member_fixture(group)
+      model = model_fixture(%{name: "multi-key"})
+      {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
 
-      provider2 = provider_fixture()
-      cred2 = credential_fixture(provider2, %{status: "active"})
+      provider = provider_fixture()
+      key1 = api_key_fixture(provider)
+      key2 = api_key_fixture(provider)
 
-      ap2 =
-        model_provider_fixture(f.model, provider2, %{
-          priority: 10,
-          provider_model: "backup-model",
-          credential: cred2
-        })
+      mounted = route_fixture(model, provider, [key1, key2], %{upstream_model: "multi"})
 
-      # First call: picks priority-1 provider (cred1).
-      assert {:ok, route1} = Router.route(f.model.name, f.member)
-      assert route1.credential.id == f.credential.id
+      member = Repo.preload(member, [:group])
 
-      # Now exclude cred1 -> should fall back to cred2.
-      assert {:ok, route2} =
-               Router.route(f.model.name, f.member, %{
-                 exclude_credential_ids: [f.credential.id]
-               })
+      assert {:ok, first} = Router.route(model.name, member)
+      assert first.api_key.id == key1.id
+      assert first.model_route.id == mounted.route.id
+      assert first.model_responded == "multi"
 
-      assert route2.credential.id == cred2.id
-      assert route2.model_provider.id == ap2.id
+      # The first key failed upstream: the SAME offer answers with key #2.
+      assert {:ok, second} =
+               Router.route(model.name, member, %{exclude_api_key_ids: [key1.id]})
+
+      assert second.api_key.id == key2.id
+      assert second.model_route.id == mounted.route.id
     end
 
-    test "exclude via opts keyword" do
-      f = full_setup()
+    test "excluding both keys falls through to the next offer" do
+      group = group_fixture()
+      member = group_member_fixture(group)
+      model = model_fixture(%{name: "failover"})
+      {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
 
-      provider2 = provider_fixture()
-      cred2 = credential_fixture(provider2, %{status: "active"})
-      _ap2 = model_provider_fixture(f.model, provider2, %{priority: 10, credential: cred2})
+      provider_a = provider_fixture()
+      key1 = api_key_fixture(provider_a)
+      key2 = api_key_fixture(provider_a)
+      route_a = route_fixture(model, provider_a, [key1, key2], %{priority: 1})
+
+      provider_b = provider_fixture()
+      key_b = api_key_fixture(provider_b)
+      route_b = route_fixture(model, provider_b, [key_b], %{priority: 5})
+
+      member = Repo.preload(member, [:group])
 
       assert {:ok, route} =
-               Router.route(f.model.name, f.member, %{},
-                 exclude_credential_ids: [f.credential.id]
-               )
+               Router.route(model.name, member, %{
+                 exclude_api_key_ids: [key1.id, key2.id]
+               })
 
-      assert route.credential.id == cred2.id
+      assert route.model_route.id == route_b.route.id
+      assert route.api_key.id == key_b.id
+      refute route.model_route.id == route_a.route.id
     end
 
-    test "excluding all credentials returns no_available_provider" do
+    test "excluding the provider_model drops the whole offer, keys included" do
+      group = group_fixture()
+      member = group_member_fixture(group)
+      model = model_fixture(%{name: "pm-exclude"})
+      {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
+
+      provider_a = provider_fixture()
+      key_a1 = api_key_fixture(provider_a)
+      key_a2 = api_key_fixture(provider_a)
+      route_a = route_fixture(model, provider_a, [key_a1, key_a2], %{priority: 1})
+
+      provider_b = provider_fixture()
+      key_b = api_key_fixture(provider_b)
+      route_b = route_fixture(model, provider_b, [key_b], %{priority: 5})
+
+      member = Repo.preload(member, [:group])
+
+      # A provider-side limit (RPM/concurrency) is a property of the OFFER: its
+      # sibling key would hit the same gate, so the cascade skips it whole.
+      assert {:ok, route} =
+               Router.route(model.name, member, %{
+                 exclude_provider_model_ids: [route_a.provider_model.id]
+               })
+
+      assert route.model_route.id == route_b.route.id
+    end
+
+    test "excluding every candidate returns no_available_provider" do
       f = full_setup()
 
       provider2 = provider_fixture()
-      cred2 = credential_fixture(provider2, %{status: "active"})
-      _ap2 = model_provider_fixture(f.model, provider2, %{priority: 10, credential: cred2})
+      key2 = api_key_fixture(provider2, %{status: "active"})
+      route_fixture(f.model, provider2, [key2], %{priority: 10})
 
       assert {:error, :no_available_provider} =
                Router.route(f.model.name, f.member, %{
-                 exclude_credential_ids: [f.credential.id, cred2.id]
+                 exclude_api_key_ids: [f.api_key.id, key2.id]
                })
+    end
+
+    test "the legacy :exclude_credential_ids key still excludes keys" do
+      f = full_setup()
+
+      provider2 = provider_fixture()
+      key2 = api_key_fixture(provider2, %{status: "active"})
+      route_fixture(f.model, provider2, [key2], %{priority: 10})
+
+      assert {:ok, route} =
+               Router.route(f.model.name, f.member, %{}, exclude_credential_ids: [f.api_key.id])
+
+      assert route.api_key.id == key2.id
     end
   end
 
@@ -508,75 +619,51 @@ defmodule Tokengate.Routing.RouterTest do
       assert {:ok, route} = Router.route(f.model.name, f.member)
       assert :ok = Router.record_outcome(route, :success)
 
-      # Breaker should still be closed after a success.
-      assert CircuitBreakerManager.status(route.credential.id) == :closed
+      assert CircuitBreakerManager.status(route.api_key.id) == :closed
     end
 
     test "failure records to the breaker; consecutive server_errors trip it to :open" do
       f = full_setup()
 
       assert {:ok, route} = Router.route(f.model.name, f.member)
-      cred_id = route.credential.id
+      key_id = route.api_key.id
 
-      # Reset breaker for this credential id before recording failures.
-      CircuitBreakerManager.reset(cred_id)
+      CircuitBreakerManager.reset(key_id)
 
       for _ <- 1..15 do
         assert :ok = Router.record_outcome(route, {:failure, :server_error})
       end
 
-      assert CircuitBreakerManager.status(cred_id) == :open
-      assert CircuitBreakerManager.allow?(cred_id) == false
+      assert CircuitBreakerManager.status(key_id) == :open
+      assert CircuitBreakerManager.allow?(key_id) == false
     end
 
     test "rate_limited failures trip the breaker" do
       f = full_setup()
 
       assert {:ok, route} = Router.route(f.model.name, f.member)
-      cred_id = route.credential.id
+      key_id = route.api_key.id
 
-      CircuitBreakerManager.reset(cred_id)
-
-      for _ <- 1..15 do
-        assert :ok = Router.record_outcome(route, {:failure, :rate_limited})
-      end
-
-      assert CircuitBreakerManager.status(cred_id) == :open
-      assert CircuitBreakerManager.allow?(cred_id) == false
-    end
-
-    test "a 429 storm trips the breaker from a healthy credential" do
-      f = full_setup()
-
-      assert {:ok, route} = Router.route(f.model.name, f.member)
-      cred_id = route.credential.id
-
-      CircuitBreakerManager.reset(cred_id)
-      Tokengate.Routing.CredentialHealth.mark_healthy(cred_id)
+      CircuitBreakerManager.reset(key_id)
 
       for _ <- 1..15 do
         assert :ok = Router.record_outcome(route, {:failure, :rate_limited})
       end
 
-      assert CircuitBreakerManager.status(cred_id) == :open
-      assert CircuitBreakerManager.allow?(cred_id) == false
+      assert CircuitBreakerManager.status(key_id) == :open
+      assert CircuitBreakerManager.allow?(key_id) == false
     end
 
-    test "server_error trips the breaker" do
+    test "record_outcome tolerates the pre-S2 `credential` shape" do
       f = full_setup()
+      key_id = f.api_key.id
 
-      assert {:ok, route} = Router.route(f.model.name, f.member)
-      cred_id = route.credential.id
+      CircuitBreakerManager.reset(key_id)
 
-      CircuitBreakerManager.reset(cred_id)
+      assert :ok =
+               Router.record_outcome(%{credential: %{id: key_id}}, {:failure, :server_error})
 
-      for _ <- 1..15 do
-        assert :ok = Router.record_outcome(route, {:failure, :server_error})
-      end
-
-      # A dead credential is a dead credential.
-      assert CircuitBreakerManager.status(cred_id) == :open
-      assert CircuitBreakerManager.allow?(cred_id) == false
+      assert CircuitBreakerManager.details(key_id).failures == 1
     end
   end
 
@@ -589,16 +676,9 @@ defmodule Tokengate.Routing.RouterTest do
       group = group_fixture()
       member = group_member_fixture(group)
 
-      model1 =
-        model_fixture(%{name: "gpt-4", context_window: 128_000})
+      model1 = model_fixture(%{name: "gpt-4", context_window: 128_000})
+      _alias2 = model_fixture(%{name: "claude-3", context_window: 200_000})
 
-      _alias2 =
-        model_fixture(%{
-          name: "claude-3",
-          context_window: 200_000
-        })
-
-      # Grant only model1 to the group.
       {:ok, _} = Providers.grant_model_to_group(group.id, model1.id)
 
       member = Repo.preload(member, [:group])
@@ -619,22 +699,15 @@ defmodule Tokengate.Routing.RouterTest do
       group = group_fixture()
       member = group_member_fixture(group)
 
-      model1 =
-        model_fixture(%{name: "gpt-4", context_window: 128_000})
-
-      model2 =
-        model_fixture(%{
-          name: "claude-3",
-          context_window: 200_000
-        })
+      model1 = model_fixture(%{name: "gpt-4", context_window: 128_000})
+      model2 = model_fixture(%{name: "claude-3", context_window: 200_000})
 
       {:ok, _} = Providers.grant_model_to_group(group.id, model1.id)
       {:ok, _} = Providers.grant_extra_model(member.id, model2.id)
 
       member = Repo.preload(member, [:group])
 
-      models = Router.models_for(member)
-      ids = Enum.map(models, & &1.id) |> MapSet.new()
+      ids = Router.models_for(member) |> Enum.map(& &1.id) |> MapSet.new()
 
       assert MapSet.member?(ids, "gpt-4")
       assert MapSet.member?(ids, "claude-3")
@@ -642,11 +715,11 @@ defmodule Tokengate.Routing.RouterTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Exclusive scope (group/member-exclusive providers)
+  # Exclusive scope
   # ---------------------------------------------------------------------------
 
   describe "exclusive scope" do
-    test "a group-exclusive provider is never selected for a member of another group" do
+    test "a group-exclusive route is never selected for a member of another group" do
       group_a = group_fixture(%{name: "Group A"})
       group_b = group_fixture(%{name: "Group B"})
       member_b = group_member_fixture(group_b)
@@ -655,76 +728,66 @@ defmodule Tokengate.Routing.RouterTest do
       {:ok, _} = Providers.grant_model_to_group(group_a.id, model.id)
       {:ok, _} = Providers.grant_model_to_group(group_b.id, model.id)
 
-      # Global provider (fallback for everyone)
       global_provider = provider_fixture()
-      global_cred = credential_fixture(global_provider, %{status: "active"})
+      global_key = api_key_fixture(global_provider)
 
-      global_ap =
-        model_provider_fixture(model, global_provider, %{
-          provider_model: "gpt-4-global",
-          priority: 1,
-          credential: global_cred
+      global =
+        route_fixture(model, global_provider, [global_key], %{
+          upstream_model: "gpt-4-global",
+          priority: 1
         })
 
-      # Provider exclusive to Group A
       group_a_provider = provider_fixture()
-      group_a_cred = credential_fixture(group_a_provider, %{status: "active"})
+      group_a_key = api_key_fixture(group_a_provider)
 
-      model_provider_fixture(model, group_a_provider, %{
-        provider_model: "gpt-4-group-a",
+      route_fixture(model, group_a_provider, [group_a_key], %{
+        upstream_model: "gpt-4-group-a",
         priority: 1,
-        credential: group_a_cred,
         exclusive_to_group_id: group_a.id
       })
 
       member_b = Repo.preload(member_b, [:group])
 
-      # Member B must silently skip Group A's exclusive and land on the global.
       assert {:ok, route} = Router.route(model.name, member_b)
-      assert route.model_provider.id == global_ap.id
-      assert route.credential.id == global_cred.id
+      assert route.model_route.id == global.route.id
+      assert route.api_key.id == global_key.id
       assert route.model_responded == "gpt-4-global"
     end
 
-    test "a group-exclusive provider is picked first (priority -1) for its own group" do
+    test "a group-exclusive route is picked first (priority -1) for its own group" do
       group_a = group_fixture(%{name: "Group A"})
       member_a = group_member_fixture(group_a)
 
       model = model_fixture(%{name: "gpt-4"})
       {:ok, _} = Providers.grant_model_to_group(group_a.id, model.id)
 
-      # Global provider (would win by priority 1 without exclusive boost)
       global_provider = provider_fixture()
-      global_cred = credential_fixture(global_provider, %{status: "active"})
+      global_key = api_key_fixture(global_provider)
 
-      model_provider_fixture(model, global_provider, %{
-        provider_model: "gpt-4-global",
-        priority: 1,
-        credential: global_cred
+      route_fixture(model, global_provider, [global_key], %{
+        upstream_model: "gpt-4-global",
+        priority: 1
       })
 
-      # Provider exclusive to Group A
       group_a_provider = provider_fixture()
-      group_a_cred = credential_fixture(group_a_provider, %{status: "active"})
+      group_a_key = api_key_fixture(group_a_provider)
 
-      group_a_ap =
-        model_provider_fixture(model, group_a_provider, %{
-          provider_model: "gpt-4-group-a",
+      exclusive =
+        route_fixture(model, group_a_provider, [group_a_key], %{
+          upstream_model: "gpt-4-group-a",
           priority: 1,
-          credential: group_a_cred,
           exclusive_to_group_id: group_a.id
         })
 
       member_a = Repo.preload(member_a, [:group])
 
-      # Member A must use their group's exclusive provider first.
       assert {:ok, route} = Router.route(model.name, member_a)
-      assert route.model_provider.id == group_a_ap.id
-      assert route.credential.id == group_a_cred.id
+      assert route.model_route.id == exclusive.route.id
+      assert route.api_key.id == group_a_key.id
       assert route.model_responded == "gpt-4-group-a"
     end
 
-    test "member-exclusive provider is picked for the owner but skipped for groupmates" do
+    test "member-exclusive route is picked for the owner but skipped for groupmates" do
       group = group_fixture()
       owner = group_member_fixture(group)
       groupmate = group_member_fixture(group)
@@ -733,22 +796,20 @@ defmodule Tokengate.Routing.RouterTest do
       {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
 
       global_provider = provider_fixture()
-      global_cred = credential_fixture(global_provider, %{status: "active"})
+      global_key = api_key_fixture(global_provider)
 
-      global_ap =
-        model_provider_fixture(model, global_provider, %{
-          provider_model: "gpt-4-global",
-          priority: 1,
-          credential: global_cred
+      global =
+        route_fixture(model, global_provider, [global_key], %{
+          upstream_model: "gpt-4-global",
+          priority: 1
         })
 
       member_provider = provider_fixture()
-      member_cred = credential_fixture(member_provider, %{status: "active"})
+      member_key = api_key_fixture(member_provider)
 
-      model_provider_fixture(model, member_provider, %{
-        provider_model: "gpt-4-owner",
+      route_fixture(model, member_provider, [member_key], %{
+        upstream_model: "gpt-4-owner",
         priority: 1,
-        credential: member_cred,
         exclusive_to_group_member_id: owner.id
       })
 
@@ -758,280 +819,172 @@ defmodule Tokengate.Routing.RouterTest do
       assert {:ok, owner_route} = Router.route(model.name, owner)
       assert owner_route.model_responded == "gpt-4-owner"
 
-      # Groupmate silently skips the owner's exclusive and lands on the global.
       assert {:ok, mate_route} = Router.route(model.name, groupmate)
-      assert mate_route.model_provider.id == global_ap.id
+      assert mate_route.model_route.id == global.route.id
       assert mate_route.model_responded == "gpt-4-global"
     end
   end
 
   # ---------------------------------------------------------------------------
-  # Credential pools
+  # primary_tariff
   # ---------------------------------------------------------------------------
 
-  # A model mounted on a credential pool: ONE lane row and N keys of the same
-  # provider. The lane owns priority, provider_model, price and scope; the pool
-  # only contributes credentials.
-  defp pool_setup(opts) do
-    group = group_fixture()
-    member = group_member_fixture(group)
+  describe "primary_tariff/2" do
+    test "reads the rates of the top visible offer" do
+      f = full_setup()
 
-    model = model_fixture(%{name: "pool-model-#{System.unique_integer([:positive])}"})
-    {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
-
-    provider = provider_fixture()
-    pool_name = "pool-#{System.unique_integer([:positive])}"
-    {:ok, pool} = Providers.create_pool(provider, %{name: pool_name})
-
-    credentials =
-      for _ <- 1..Keyword.get(opts, :members, 3), do: pool_credential_fixture(provider, pool)
-
-    lane = pool_lane_fixture(model, pool, %{priority: Keyword.get(opts, :priority, 1)})
-
-    %{
-      group: group,
-      member: Repo.preload(member, [:group]),
-      model: model,
-      provider: provider,
-      pool: pool,
-      credentials: credentials,
-      lane: lane
-    }
-  end
-
-  defp pool_credential_fixture(provider, pool) do
-    credential = credential_fixture(provider, %{status: "active"})
-    {:ok, _member} = Providers.add_pool_member(pool, credential)
-    credential
-  end
-
-  defp pool_lane_fixture(model, pool, attrs) do
-    {:ok, lane} =
-      Providers.create_model_provider(
-        Enum.into(attrs, %{
-          model_id: model.id,
-          pool_id: pool.id,
-          provider_model: "pooled-model",
-          enabled: true,
-          priority: 1
+      {:ok, _} =
+        Providers.update_provider_model(f.provider_model, %{
+          input_cost_per_million: Decimal.new("3"),
+          output_cost_per_million: Decimal.new("15")
         })
-      )
 
-    lane
-  end
+      Tokengate.Routing.Cache.invalidate_all()
 
-  # Trips the real CircuitBreakerManager for one credential.
-  defp open_breaker(credential) do
-    CircuitBreakerManager.reset(credential.id)
+      assert %{provider_model: "gpt-4-turbo"} =
+               tariff = Router.primary_tariff(f.model.id, f.member)
 
-    for _ <- 1..15 do
-      :ok = CircuitBreakerManager.record_failure(credential.id, :server_error)
+      assert Decimal.equal?(tariff.input_cost_per_million, Decimal.new("3"))
+      assert Decimal.equal?(tariff.output_cost_per_million, Decimal.new("15"))
     end
 
-    refute CircuitBreakerManager.allow?(credential.id)
-    :ok
-  end
+    test "nil when the model has no visible route" do
+      group = group_fixture()
+      member = group_member_fixture(group)
+      member = Repo.preload(member, [:group])
 
-  # Marks one credential slow (soft health). Flush with `flush_health/0` before
-  # routing: `mark_slow` is a cast.
-  defp degrade(credential) do
-    :ok = CredentialHealth.mark_slow(credential.id)
-    :ok
-  end
+      model = model_fixture(%{name: "unrouted"})
 
-  defp flush_health do
-    _ = :sys.get_state(GenServer.whereis(CredentialHealth))
-    :ok
-  end
-
-  describe "credential pools" do
-    test "a pool of three members rotates: three consecutive routes use all three, same hash" do
-      f = pool_setup(members: 3)
-      hash = "pool-hash-#{System.unique_integer([:positive])}"
-
-      routes =
-        for _ <- 1..3 do
-          assert {:ok, route} = Router.route(f.model.name, f.member, %{api_key_hash: hash})
-          route
-        end
-
-      member_ids = MapSet.new(f.credentials, & &1.id)
-      served = MapSet.new(routes, & &1.credential.id)
-
-      # Rotación por request: tres peticiones, tres miembros distintos.
-      assert MapSet.size(served) == 3
-      assert MapSet.subset?(served, member_ids)
-
-      # El lane es uno solo: el id no cambia entre peticiones, sólo el miembro.
-      assert Enum.all?(routes, &(&1.model_provider.id == f.lane.id))
-      assert Enum.all?(routes, &(&1.model_provider.credential.id == &1.credential.id))
-      assert Enum.all?(routes, &(&1.model_responded == "pooled-model"))
-
-      # El sticky fija el LANE, y el lane del pool no se pega: no se escribe
-      # nada para el par (hash, modelo).
-      _ = :sys.get_state(StickyTracker)
-      assert StickyTracker.get(hash, f.model.id) == nil
+      assert Router.primary_tariff(model.id, member) == nil
     end
+  end
 
-    test "a single key at priority 1 beats a pool at priority 2" do
-      f = pool_setup(members: 2, priority: 2)
+  # ---------------------------------------------------------------------------
+  # Health
+  # ---------------------------------------------------------------------------
 
-      key_provider = provider_fixture()
-      key_credential = credential_fixture(key_provider, %{status: "active"})
+  describe "health-aware selection" do
+    test "a degraded offer sinks below a healthy one with worse priority" do
+      f = full_setup()
 
-      key_lane =
-        model_provider_fixture(f.model, key_provider, %{
-          priority: 1,
-          provider_model: "key-model",
-          credential: key_credential
-        })
+      provider2 = provider_fixture()
+      key2 = api_key_fixture(provider2, %{status: "active"})
+      route_fixture(f.model, provider2, [key2], %{priority: 5})
+
+      :ok = CredentialHealth.mark_slow(f.api_key.id)
+      _ = :sys.get_state(GenServer.whereis(CredentialHealth))
 
       assert {:ok, route} = Router.route(f.model.name, f.member)
-      assert route.model_provider.id == key_lane.id
-      assert route.credential.id == key_credential.id
-      assert route.model_responded == "key-model"
+      assert route.api_key.id == key2.id
     end
 
-    test "a pool seated behind a higher-priority key still serves all its members" do
-      f = pool_setup(members: 3, priority: 2)
+    test "a two-key offer stays healthy while one of its keys is degraded" do
+      group = group_fixture()
+      member = group_member_fixture(group)
+      model = model_fixture(%{name: "health"})
+      {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
 
-      key_provider = provider_fixture()
-      key_credential = credential_fixture(key_provider, %{status: "active"})
+      provider_a = provider_fixture()
+      key1 = api_key_fixture(provider_a)
+      key2 = api_key_fixture(provider_a)
+      multi = route_fixture(model, provider_a, [key1, key2], %{priority: 1})
 
-      model_provider_fixture(f.model, key_provider, %{
-        priority: 1,
-        provider_model: "key-model",
-        credential: key_credential
-      })
+      provider_b = provider_fixture()
+      key_b = api_key_fixture(provider_b)
+      route_fixture(model, provider_b, [key_b], %{priority: 5})
 
-      # La key de prioridad 1 queda fuera: el pool tiene que servir con TODOS
-      # sus miembros. Si la agrupación mezclara lanes, el pool quedaría con un
-      # solo candidato y las tres rutas repetirían la misma key.
-      open_breaker(key_credential)
+      # The better-priority offer loses its FIRST key, but key #2 is healthy:
+      # the offer is still healthy, so it keeps winning — and it serves with
+      # its first eligible key, in `position` order.
+      :ok = CredentialHealth.mark_slow(key1.id)
+      _ = :sys.get_state(GenServer.whereis(CredentialHealth))
 
-      served =
-        for _ <- 1..3 do
-          assert {:ok, route} = Router.route(f.model.name, f.member)
-          assert route.model_provider.id == f.lane.id
-          assert route.model_responded == "pooled-model"
-          route.credential.id
-        end
+      member = Repo.preload(member, [:group])
 
-      assert MapSet.size(MapSet.new(served)) == 3
+      assert {:ok, route} = Router.route(model.name, member)
+      assert route.model_route.id == multi.route.id
+      assert route.api_key.id == key1.id
     end
 
-    test "a live stick to a worse-priority key lane beats priority" do
+    test "an offer whose EVERY key is degraded loses to a healthy worse-priority route" do
+      group = group_fixture()
+      member = group_member_fixture(group)
+      model = model_fixture(%{name: "health-all"})
+      {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
+
+      provider_a = provider_fixture()
+      key1 = api_key_fixture(provider_a)
+      key2 = api_key_fixture(provider_a)
+      route_fixture(model, provider_a, [key1, key2], %{priority: 1})
+
+      provider_b = provider_fixture()
+      key_b = api_key_fixture(provider_b)
+      healthy = route_fixture(model, provider_b, [key_b], %{priority: 5})
+
+      :ok = CredentialHealth.mark_slow(key1.id)
+      :ok = CredentialHealth.mark_slow(key2.id)
+      _ = :sys.get_state(GenServer.whereis(CredentialHealth))
+
+      member = Repo.preload(member, [:group])
+
+      assert {:ok, route} = Router.route(model.name, member)
+      assert route.model_route.id == healthy.route.id
+      assert route.api_key.id == key_b.id
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Sticky routing
+  # ---------------------------------------------------------------------------
+
+  describe "sticky routing" do
+    defp open_breaker(api_key) do
+      CircuitBreakerManager.reset(api_key.id)
+
+      for _ <- 1..15 do
+        :ok = CircuitBreakerManager.record_failure(api_key.id, :server_error)
+      end
+
+      refute CircuitBreakerManager.allow?(api_key.id)
+      :ok
+    end
+
+    test "a live stick to a worse-priority route beats priority" do
       f = full_setup()
 
       other_provider = provider_fixture()
-      other_credential = credential_fixture(other_provider, %{status: "active"})
-
-      other_lane =
-        model_provider_fixture(f.model, other_provider, %{
-          priority: 5,
-          provider_model: "backup-model",
-          credential: other_credential
-        })
+      other_key = api_key_fixture(other_provider)
+      other = route_fixture(f.model, other_provider, [other_key], %{priority: 5})
 
       hash = "sticky-worse-#{System.unique_integer([:positive])}"
 
-      # Primera ruta con la key de prioridad 1 caída: se pega a la de 5.
-      open_breaker(f.credential)
+      # First route with the priority-1 key down: it sticks to the priority-5.
+      open_breaker(f.api_key)
       assert {:ok, first} = Router.route(f.model.name, f.member, %{api_key_hash: hash})
-      assert first.model_provider.id == other_lane.id
-      assert first.credential.id == other_credential.id
+      assert first.model_route.id == other.route.id
+      assert first.api_key.id == other_key.id
 
-      # La de prioridad 1 revive; el stick vivo la sigue prefiriendo a la 5,
-      # igual que hacía `Priority.select/2`.
-      CircuitBreakerManager.reset(f.credential.id)
+      # The priority-1 key recovers; the live stick still prefers the 5.
+      CircuitBreakerManager.reset(f.api_key.id)
       assert {:ok, second} = Router.route(f.model.name, f.member, %{api_key_hash: hash})
-      assert second.model_provider.id == other_lane.id
-      assert second.credential.id == other_credential.id
+      assert second.model_route.id == other.route.id
+      assert second.api_key.id == other_key.id
     end
 
-    test "a pool whose members all have open breakers is skipped for the priority-2 key" do
-      f = pool_setup(members: 2, priority: 1)
-      Enum.each(f.credentials, &open_breaker/1)
-
-      key_provider = provider_fixture()
-      key_credential = credential_fixture(key_provider, %{status: "active"})
-
-      key_lane =
-        model_provider_fixture(f.model, key_provider, %{
-          priority: 2,
-          provider_model: "key-model",
-          credential: key_credential
-        })
-
-      # El pool tiene mejor prioridad, pero ningún miembro disponible: el grupo
-      # se salta completo y gana la key.
-      assert {:ok, route} = Router.route(f.model.name, f.member)
-      assert route.model_provider.id == key_lane.id
-      assert route.credential.id == key_credential.id
-    end
-
-    test "a degraded member is skipped while another member stays healthy" do
-      f = pool_setup(members: 2)
-      [degraded, healthy] = f.credentials
-
-      degrade(degraded)
-      flush_health()
-
-      # Cuatro peticiones (más que miembros): la fase rota, la elección no.
-      for _ <- 1..4 do
-        assert {:ok, route} = Router.route(f.model.name, f.member)
-        assert route.credential.id == healthy.id
-        assert route.model_provider.id == f.lane.id
-      end
-    end
-
-    test "a pool with every member degraded loses to a healthy key of worse priority" do
-      f = pool_setup(members: 2, priority: 1)
-      Enum.each(f.credentials, &degrade/1)
-      flush_health()
-
-      key_provider = provider_fixture()
-      key_credential = credential_fixture(key_provider, %{status: "active"})
-
-      key_lane =
-        model_provider_fixture(f.model, key_provider, %{
-          priority: 5,
-          provider_model: "key-model",
-          credential: key_credential
-        })
-
-      # El pool tiene mejor prioridad, pero TODOS sus miembros están degraded:
-      # la salud del grupo (calculada de los candidatos) lo hunde bajo una key
-      # sana, aunque esa key tenga peor prioridad.
-      assert {:ok, route} = Router.route(f.model.name, f.member)
-      assert route.model_provider.id == key_lane.id
-      assert route.credential.id == key_credential.id
-    end
-
-    test "a single-key lane keeps its sticky across requests" do
+    test "a single-route model sticks across requests and stores the route id" do
       f = full_setup()
-
-      other_provider = provider_fixture()
-      other_credential = credential_fixture(other_provider, %{status: "active"})
-
-      model_provider_fixture(f.model, other_provider, %{
-        priority: 5,
-        provider_model: "backup-model",
-        credential: other_credential
-      })
 
       hash = "sticky-hash-#{System.unique_integer([:positive])}"
 
       assert {:ok, first} = Router.route(f.model.name, f.member, %{api_key_hash: hash})
       assert {:ok, second} = Router.route(f.model.name, f.member, %{api_key_hash: hash})
 
-      # Sin pool no hay rotación: el sticky sigue fijando el lane ganador.
-      assert first.credential.id == f.credential.id
-      assert second.credential.id == f.credential.id
-      assert second.model_provider.id == f.model_provider.id
+      assert first.api_key.id == f.api_key.id
+      assert second.api_key.id == f.api_key.id
+      assert second.model_route.id == f.route.id
 
       _ = :sys.get_state(StickyTracker)
-      assert StickyTracker.get(hash, f.model.id) == f.model_provider.id
+      assert StickyTracker.get(hash, f.model.id) == f.route.id
     end
   end
 end

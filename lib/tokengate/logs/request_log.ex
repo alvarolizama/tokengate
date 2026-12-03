@@ -39,6 +39,9 @@ defmodule Tokengate.Logs.RequestLog do
     field :oban_job_id, :integer
 
     field :model_provider_id, :binary_id
+    # La oferta upstream (`provider_models`) que sirvió la request. Sin FK:
+    # es evidencia histórica y `model_routes` puede desaparecer.
+    field :provider_model_id, :binary_id
     field :credential_id, :binary_id
     field :model_id, :binary_id
     # El usuario dueño de la fila, **en la fila**. Antes el sujeto solo se podía
@@ -155,7 +158,7 @@ defmodule Tokengate.Logs.RequestLog do
   # analítica de cambio de sesión nunca pudo leerlo. Entra junto con las
   # columnas del router (S1) para que el escritor no tenga que conocer una
   # segunda lista.
-  @permitted ~w(id group_member_id user_id service_id subject_type provider_id model_provider_id credential_id model_id
+  @permitted ~w(id group_member_id user_id service_id subject_type provider_id model_provider_id provider_model_id credential_id model_id
     model_requested model_responded agent_type status_code provider_status_code
     error_reason error_message prompt_tokens completion_tokens cache_read_tokens
     cache_creation_tokens provider_cost_usd credit_subscription_id credit_topup_id

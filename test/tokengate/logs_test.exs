@@ -1111,6 +1111,48 @@ defmodule Tokengate.LogsTest do
       assert Decimal.equal?(key_summary.total_cost_usd, Decimal.new("1.000000"))
       assert key_summary.request_count == 1
     end
+
+    # La OFERTA upstream (`provider_model_id`) es la dimension nueva: dos keys
+    # del mismo proveedor pueden compartir oferta, y una oferta puede servir
+    # varias rutas. El filtro aísla por oferta sin mirar la ruta.
+    test "filters by provider_model_id (upstream offer)" do
+      model_id = Ecto.UUID.generate()
+      offer_a = Ecto.UUID.generate()
+      offer_b = Ecto.UUID.generate()
+
+      {_, _} =
+        log_fixture(%{
+          model_id: model_id,
+          model_provider_id: Ecto.UUID.generate(),
+          provider_model_id: offer_a,
+          provider_cost_usd: Decimal.new("1.000000")
+        })
+
+      {_, _} =
+        log_fixture(%{
+          model_id: model_id,
+          model_provider_id: Ecto.UUID.generate(),
+          provider_model_id: offer_a,
+          provider_cost_usd: Decimal.new("2.500000")
+        })
+
+      {_, _} =
+        log_fixture(%{
+          model_id: model_id,
+          model_provider_id: Ecto.UUID.generate(),
+          provider_model_id: offer_b,
+          provider_cost_usd: Decimal.new("4.000000")
+        })
+
+      offer_a_summary = Logs.cost_summary(%{model_id: model_id, provider_model_id: offer_a})
+
+      assert Decimal.equal?(offer_a_summary.total_cost_usd, Decimal.new("3.500000"))
+      assert offer_a_summary.request_count == 2
+
+      logs = Logs.list_logs(%{model_id: model_id, provider_model_id: offer_b})
+      assert length(logs) == 1
+      assert hd(logs).provider_model_id == offer_b
+    end
   end
 
   describe "log_request/1 with ttft_ms" do

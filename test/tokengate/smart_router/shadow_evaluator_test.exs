@@ -48,8 +48,8 @@ defmodule Tokengate.SmartRouter.ShadowEvaluatorTest do
         base_url: "https://shadow-#{n}.example.com/v1"
       })
 
-    {:ok, credential} =
-      Providers.create_credential(%{
+    {:ok, api_key} =
+      Providers.create_api_key(%{
         provider_id: provider.id,
         name: "Shadow Key #{n}",
         api_key_encrypted: "sk-shadow-#{n}",
@@ -63,15 +63,25 @@ defmodule Tokengate.SmartRouter.ShadowEvaluatorTest do
         context_window: 128_000
       })
 
-    {:ok, _lane} =
-      Providers.create_model_provider(%{
+    {:ok, provider_model} =
+      Providers.create_provider_model(
+        %{
+          provider_id: provider.id,
+          upstream_model: "upstream/shadow-#{n}",
+          model_type: "llm",
+          use_default_api_key: false,
+          input_cost_per_million: Decimal.new(prices.input),
+          output_cost_per_million: Decimal.new(prices.output)
+        },
+        [api_key.id]
+      )
+
+    {:ok, _route} =
+      Providers.create_route(%{
         model_id: model.id,
-        credential_id: credential.id,
-        provider_model: "upstream/shadow-#{n}",
+        provider_model_id: provider_model.id,
         priority: 1,
-        enabled: true,
-        input_cost_per_million: Decimal.new(prices.input),
-        output_cost_per_million: Decimal.new(prices.output)
+        enabled: true
       })
 
     model

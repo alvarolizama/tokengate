@@ -9,7 +9,7 @@ defmodule Tokengate.Routing.RecoveryProber do
   request may touch it until a sticky TTL expires — leaving the primary idle
   in `:half_open` while traffic stays on expensive or degraded fallbacks.
 
-  This worker listens for `{:breaker_half_open, credential_id}` on PubSub
+  This worker listens for `{:breaker_half_open, api_key_id}` on PubSub
   `"alerts"` (plus a 60s sweep for any idle `:half_open` breaker) and executes a
   lightweight `health_check/2` in a supervised Task:
 
@@ -28,7 +28,7 @@ defmodule Tokengate.Routing.RecoveryProber do
 
   require Logger
 
-  alias Tokengate.Providers.Credential
+  alias Tokengate.Providers.ProviderApiKey
   alias Tokengate.Proxy.ProviderAdapter
   alias Tokengate.Repo
   alias Tokengate.Routing.CircuitBreakerManager
@@ -47,12 +47,12 @@ defmodule Tokengate.Routing.RecoveryProber do
   end
 
   @doc """
-  Triggers a background probe for `credential_id` immediately (used by tests
+  Triggers a background probe for `api_key_id` immediately (used by tests
   and manual recovery triggers). Returns `:ok`.
   """
   @spec probe_async(binary(), keyword()) :: :ok
-  def probe_async(credential_id, opts \\ []) when is_binary(credential_id) do
-    run_probe_task(credential_id, opts)
+  def probe_async(api_key_id, opts \\ []) when is_binary(api_key_id) do
+    run_probe_task(api_key_id, opts)
     :ok
   end
 
@@ -66,9 +66,9 @@ defmodule Tokengate.Routing.RecoveryProber do
   end
 
   @impl true
-  def handle_info({:breaker_half_open, credential_id}, state) when is_binary(credential_id) do
+  def handle_info({:breaker_half_open, api_key_id}, state) when is_binary(api_key_id) do
     if auto_probe_enabled?() do
-      run_probe_task(credential_id, [])
+      run_probe_task(api_key_id, [])
     end
 
     {:noreply, state}
@@ -96,8 +96,8 @@ defmodule Tokengate.Routing.RecoveryProber do
 
   ## Internal ################################################################
 
-  defp run_probe_task(credential_id, opts) do
-    fun = fn -> probe_credential(credential_id, opts) end
+  defp run_probe_task(api_key_id, opts) do
+    fun = fn -> probe_api_key(api_key_id, opts) end
 
     case Process.whereis(@task_sup) do
       nil -> Task.start(fun)
@@ -105,34 +105,34 @@ defmodule Tokengate.Routing.RecoveryProber do
     end
   end
 
-  defp probe_credential(credential_id, opts) do
-    case CircuitBreakerManager.claim_execution(credential_id, self()) do
+  defp probe_api_key(api_key_id, opts) do
+    case CircuitBreakerManager.claim_execution(api_key_id, self()) do
       {:ok, epoch} ->
-        execute_probe(credential_id, epoch, opts)
+        execute_probe(api_key_id, epoch, opts)
 
       {:error, _reason} ->
         :ok
     end
   end
 
-  defp execute_probe(credential_id, epoch, opts) do
+  defp execute_probe(api_key_id, epoch, opts) do
     health_check_fun =
       Keyword.get(opts, :health_check_fun) ||
         Application.get_env(:tokengate, :recovery_health_check_fun) ||
         (&default_health_check/2)
 
-    case load_active_credential(credential_id) do
-      {:ok, credential} ->
-        case health_check_fun.(credential.provider, credential) do
+    case load_active_api_key(api_key_id) do
+      {:ok, api_key} ->
+        case health_check_fun.(api_key.provider, api_key) do
           :ok ->
-            CircuitBreakerManager.record_success(credential_id,
+            CircuitBreakerManager.record_success(api_key_id,
               source: :health_check,
               epoch: epoch
             )
 
           {:error, reason} when reason in [:server_error, :timeout, :rate_limited] ->
             CircuitBreakerManager.record_failure(
-              credential_id,
+              api_key_id,
               reason,
               "background health_check failed (#{reason})",
               epoch: epoch
@@ -141,26 +141,29 @@ defmodule Tokengate.Routing.RecoveryProber do
           {:error, _non_counting} ->
             # E.g. provider returns 404/405 on GET /models — do not punish and do
             # not falsely close; release so live traffic can still probe.
-            CircuitBreakerManager.release_probe(credential_id, self())
+            CircuitBreakerManager.release_probe(api_key_id, self())
         end
 
       :skip ->
-        CircuitBreakerManager.release_probe(credential_id, self())
+        CircuitBreakerManager.release_probe(api_key_id, self())
     end
   rescue
     e ->
-      Logger.debug("recovery prober error for #{credential_id}: #{inspect(e)}")
-      CircuitBreakerManager.release_probe(credential_id, self())
+      Logger.debug("recovery prober error for #{api_key_id}: #{inspect(e)}")
+      CircuitBreakerManager.release_probe(api_key_id, self())
   catch
     :exit, _ ->
-      CircuitBreakerManager.release_probe(credential_id, self())
+      CircuitBreakerManager.release_probe(api_key_id, self())
   end
 
-  defp load_active_credential(credential_id) do
-    case Ecto.UUID.cast(credential_id) do
+  # Only an ACTIVE key of an active-or-inactive provider is worth probing: the
+  # router never routes to a key that is `disabled`/`error`, so closing its
+  # breaker would be meaningless work.
+  defp load_active_api_key(api_key_id) do
+    case Ecto.UUID.cast(api_key_id) do
       {:ok, uuid} ->
-        case Repo.get(Credential, uuid) |> Repo.preload(:provider) do
-          %Credential{status: "active", provider: %{} = _provider} = cred -> {:ok, cred}
+        case Repo.get(ProviderApiKey, uuid) |> Repo.preload(:provider) do
+          %ProviderApiKey{status: "active", provider: %{}} = key -> {:ok, key}
           _ -> :skip
         end
 
@@ -169,8 +172,8 @@ defmodule Tokengate.Routing.RecoveryProber do
     end
   end
 
-  defp default_health_check(provider, credential) do
-    ProviderAdapter.dispatch(provider).health_check(provider, credential)
+  defp default_health_check(provider, api_key) do
+    ProviderAdapter.dispatch(provider).health_check(provider, api_key)
   end
 
   defp subscribe_alerts do

@@ -207,23 +207,33 @@ defmodule TokengateWeb.StatsLiveTest do
       {:ok, provider} =
         Providers.create_provider(%{name: "Prov Extra #{u}", base_url: "http://localhost:1"})
 
-      {:ok, credential} =
-        Providers.create_credential(%{
+      {:ok, api_key} =
+        Providers.create_api_key(%{
           provider_id: provider.id,
           api_key_encrypted: "sk-#{u}",
           status: "active"
         })
 
-      {:ok, model_provider} =
-        Providers.create_model_provider(%{
+      {:ok, offer} =
+        Providers.create_provider_model(
+          %{
+            provider_id: provider.id,
+            upstream_model: "model-extra-#{u}",
+            pricing_unit: "per_1m_tokens",
+            use_default_api_key: false
+          },
+          [api_key.id]
+        )
+
+      {:ok, route} =
+        Providers.create_route(%{
           model_id: model.id,
-          credential_id: credential.id,
-          provider_model: "model-extra-#{u}",
+          provider_model_id: offer.id,
           priority: 1,
           enabled: true
         })
 
-      log_serving(member, provider, model, model_provider.id)
+      log_serving(member, provider, model, route.id)
     end)
 
     :ok

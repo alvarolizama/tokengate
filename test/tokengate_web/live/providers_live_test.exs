@@ -184,7 +184,7 @@ defmodule TokengateWeb.ProvidersLiveTest do
       |> Tokengate.Repo.insert()
 
     {:ok, _cred} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: builtin.id,
         name: "Producción",
         api_key_encrypted: "***",
@@ -440,7 +440,7 @@ defmodule TokengateWeb.ProvidersLiveTest do
       |> Tokengate.Repo.insert()
 
     {:ok, _cred} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: builtin.id,
         name: "Producción",
         api_key_encrypted: "«redacted:sk-…»",
@@ -643,7 +643,7 @@ defmodule TokengateWeb.ProvidersLiveTest do
     refute has_element?(view, "#edit-#{provider.id}")
   end
 
-  test "deleting a provider referenced by an model_provider is blocked", %{conn: conn} do
+  test "deleting a provider whose offer is routed is blocked", %{conn: conn} do
     provider = create_provider()
 
     u = unique()
@@ -654,18 +654,17 @@ defmodule TokengateWeb.ProvidersLiveTest do
         context_window: 128_000
       })
 
-    {:ok, credential} =
-      Providers.create_credential(%{
+    {:ok, provider_model} =
+      Providers.create_provider_model(%{
         provider_id: provider.id,
-        api_key_encrypted: "sk-blocked",
-        status: "active"
+        upstream_model: "gpt-4o",
+        model_type: "llm"
       })
 
-    {:ok, _ap} =
-      Providers.create_model_provider(%{
+    {:ok, _route} =
+      Providers.create_route(%{
         model_id: model_.id,
-        credential_id: credential.id,
-        provider_model: "gpt-4o",
+        provider_model_id: provider_model.id,
         priority: 1
       })
 
@@ -701,7 +700,7 @@ defmodule TokengateWeb.ProvidersLiveTest do
 
     # La tabla cuenta las keys del proveedor, incluidas las que están en error.
     {:ok, _cred} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: provider.id,
         name: "Producción",
         api_key_encrypted: "sk-table",
@@ -717,6 +716,46 @@ defmodule TokengateWeb.ProvidersLiveTest do
            )
 
     assert has_element?(view, "#provider-keys-#{empty_provider.id}", "0")
+  end
+
+  # Los modelos del proveedor también tienen su página, y la columna Models es
+  # el enlace directo: el contador sale de provider_models, no de los lanes
+  # retirados.
+  test "cada fila lleva a la pagina de modelos del proveedor", %{conn: conn} do
+    provider = create_provider()
+
+    {:ok, key} =
+      Providers.create_api_key(%{
+        provider_id: provider.id,
+        api_key_encrypted: "sk-models-link"
+      })
+
+    {:ok, _pm} =
+      Providers.create_provider_model(
+        %{
+          provider_id: provider.id,
+          upstream_model: "gpt-4o-mini",
+          model_type: "llm",
+          use_default_api_key: false
+        },
+        [key.id]
+      )
+
+    %{user: admin, password: password} = register_admin()
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live_providers(conn)
+
+    assert has_element?(
+             view,
+             "a#provider-models-#{provider.id}[href='/catalog/providers/#{provider.id}/models']",
+             "1"
+           )
+
+    assert has_element?(
+             view,
+             "a#provider-keys-#{provider.id}[href='/catalog/providers/#{provider.id}/keys']"
+           )
   end
 
   ## Builtin (catalog) providers ------------------------------------------------
@@ -843,7 +882,7 @@ defmodule TokengateWeb.ProvidersLiveTest do
       Tokengate.Repo.get_by!(Providers.Provider, key: "moonshotai")
 
     {:ok, _cred} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: provider.id,
         api_key_encrypted: "sk-live",
         status: "active"
@@ -879,7 +918,7 @@ defmodule TokengateWeb.ProvidersLiveTest do
 
     # Builtins only surface in the list once a credential exists
     {:ok, _cred} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: builtin.id,
         name: "Producción",
         api_key_encrypted: "sk-builtin-test",
@@ -1083,7 +1122,7 @@ defmodule TokengateWeb.ProvidersLiveTest do
       |> Tokengate.Repo.insert()
 
     {:ok, _cred} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: builtin.id,
         name: "Producción",
         api_key_encrypted: "«redacted:sk-…»",
@@ -1188,39 +1227,28 @@ defmodule TokengateWeb.ProvidersLiveTest do
     assert Providers.get_provider!(provider.id).path_overrides == %{"chat" => "/v1/chat"}
   end
 
-  # The old guard only counted lanes served by the provider's KEYS; a lane
-  # mounted on one of its credential pools (credential_id NULL) read as unused
-  # and took the whole provider with it.
-  test "borrar un proveedor con lanes por pool se bloquea", %{conn: conn} do
+  # An offer without a route is configuration, not traffic: deleting the
+  # provider takes its offers and their key pool with it (the catalog survives
+  # only while something routes to it).
+  test "borrar un proveedor con ofertas sin rutas las elimina en cascada", %{conn: conn} do
     provider = create_provider()
 
-    u = unique()
-
-    {:ok, model_} =
-      Providers.create_model(%{
-        name: "gpt-4o-pool-#{u}",
-        context_window: 128_000
-      })
-
-    {:ok, pool} = Providers.create_pool(provider, %{name: "pool-#{u}"})
-
-    {:ok, credential} =
-      Providers.create_credential(%{
+    {:ok, key} =
+      Providers.create_api_key(%{
         provider_id: provider.id,
-        api_key_encrypted: "sk-pooled",
-        status: "active"
+        api_key_encrypted: "sk-offer"
       })
 
-    {:ok, _member} = Providers.add_pool_member(pool, credential)
-
-    {:ok, _lane} =
-      Providers.create_model_provider(%{
-        model_id: model_.id,
-        pool_id: pool.id,
-        provider_model: "gpt-4-turbo",
-        enabled: true,
-        priority: 1
-      })
+    {:ok, provider_model} =
+      Providers.create_provider_model(
+        %{
+          provider_id: provider.id,
+          upstream_model: "gpt-4-turbo",
+          model_type: "llm",
+          use_default_api_key: false
+        },
+        [key.id]
+      )
 
     %{user: admin, password: password} = register_admin()
     conn = login(conn, admin, password)
@@ -1230,9 +1258,10 @@ defmodule TokengateWeb.ProvidersLiveTest do
     assert has_element?(view, "#delete-provider-modal")
     html = view |> element("#confirm-delete-provider") |> render_click()
 
-    assert html =~ "está en uso por uno o más modelos"
-    assert has_element?(view, "#edit-#{provider.id}")
-    assert Providers.get_provider(provider.id)
+    assert html =~ "Proveedor eliminado."
+    refute Providers.get_provider(provider.id)
+    refute Providers.get_provider_model(provider_model.id)
+    refute Providers.get_api_key(key.id)
   end
 
   test "borrar un proveedor que otro admin ya borró no revienta", %{conn: conn} do
@@ -1279,7 +1308,7 @@ defmodule TokengateWeb.ProvidersLiveTest do
     alert_p = create_provider(%{name: "Mid Alert #{u}"})
 
     {:ok, _cred} =
-      Providers.create_credential(%{
+      Providers.create_api_key(%{
         provider_id: alert_p.id,
         name: "Errored Key",
         api_key_encrypted: "sk-err-#{u}",

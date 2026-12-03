@@ -5,15 +5,13 @@ defmodule Tokengate.Routing.Supervisor do
   Supervises:
 
     * `Tokengate.Routing.StickyTracker` – ETS-backed sticky-route GenServer
-      (`{api_key_hash, model_id} -> model_provider_id`).
+      (`{api_key_hash, model_id} -> model_route_id`).
     * `Tokengate.Routing.CredentialHealth` – ETS-backed soft health tracker
-      per credential (slow-credential degradation).
-    * `Tokengate.Routing.PoolCounters` – ETS + `:atomics` counters, one per
-      pool lane, for per-request rotation inside a credential pool.
+      per API key (slow-key degradation).
     * `Registry` (`Tokengate.Routing.CircuitBreakerRegistry`) – name registry
-      for per-credential circuit breakers.
+      for per-key circuit breakers.
     * `Tokengate.Routing.CircuitBreakerManager` – DynamicSupervisor that
-      lazily starts one `Tokengate.Routing.CircuitBreaker` per credential.
+      lazily starts one `Tokengate.Routing.CircuitBreaker` per API key.
     * `Tokengate.SmartRouter.SessionPin` – ETS pin
       `{subject_id, session_key} -> destination` (Layer 0).
     * `Tokengate.SmartRouter.DecisionCache` – short-lived ETS cache of
@@ -35,7 +33,6 @@ defmodule Tokengate.Routing.Supervisor do
     children = [
       {Tokengate.Routing.StickyTracker, name: Tokengate.Routing.StickyTracker},
       {Tokengate.Routing.CredentialHealth, name: Tokengate.Routing.CredentialHealth},
-      {Tokengate.Routing.PoolCounters, name: Tokengate.Routing.PoolCounters},
       {Registry, keys: :unique, name: Tokengate.Routing.CircuitBreakerRegistry},
       Tokengate.Routing.CircuitBreakerManager,
       {Tokengate.SmartRouter.SessionPin, name: Tokengate.SmartRouter.SessionPin},

@@ -9,10 +9,10 @@ defmodule Tokengate.Proxy.ServiceUsage do
   sintetizados.
 
   Este módulo es ese extractor. Devuelve un MAPA de cantidades por unidad —
-  no una sola — porque la unidad es una decisión del LANE
-  (`model_providers.pricing_unit`), no del tipo: un proveedor puede cobrar la
+  no una sola — porque la unidad es una decisión de la OFERTA
+  (`provider_models.pricing_unit`), no del tipo: un proveedor puede cobrar la
   imagen fija y otro por megapíxel, y ambos son `model_type: "image"`. El
-  caller toma la cantidad de la unidad que ese lane declaró.
+  caller toma la cantidad de la unidad que esa oferta declaró.
 
   ## Qué es reportado y qué es estimado
 

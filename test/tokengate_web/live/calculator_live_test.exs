@@ -54,7 +54,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     provider
   end
 
-  defp credential_fixture(provider, attrs \\ %{}) do
+  defp api_key_fixture(provider, attrs \\ %{}) do
     attrs =
       Enum.into(attrs, %{
         provider_id: provider.id,
@@ -63,43 +63,75 @@ defmodule TokengateWeb.CalculatorLiveTest do
         status: "active"
       })
 
-    {:ok, credential} = Providers.create_credential(attrs)
-    credential
+    {:ok, api_key} = Providers.create_api_key(attrs)
+    api_key
   end
 
-  defp lane_fixture(model, credential, attrs \\ %{}) do
-    attrs =
-      Enum.into(attrs, %{
+  # Una ruta (`model_routes`) hacia una oferta (`provider_models`) que monta UNA
+  # key. Devuelve una forma plana con lo que el formulario y los logs leen: el
+  # `id` es el de la RUTA — lo que `request_logs.model_provider_id` guarda.
+  defp lane_fixture(model, api_key, attrs \\ %{}) do
+    provider = Providers.get_provider!(api_key.provider_id)
+    route_fixture(model, provider, [api_key], attrs)
+  end
+
+  # Ruta con las keys dadas, en ese orden (el "pool" de una oferta).
+  defp route_fixture(model, provider, api_keys, attrs) do
+    attrs = Map.new(attrs)
+    upstream = Map.get(attrs, :provider_model) || "upstream-#{unique()}"
+
+    offer_attrs =
+      %{
+        provider_id: provider.id,
+        upstream_model: upstream,
+        use_default_api_key: false,
+        pricing_unit: "per_1m_tokens"
+      }
+      |> put_offer_prices(attrs)
+
+    {:ok, offer} =
+      Providers.create_provider_model(offer_attrs, Enum.map(api_keys, & &1.id))
+
+    {:ok, route} =
+      Providers.create_route(%{
         model_id: model.id,
-        credential_id: credential.id,
-        provider_model: "upstream-#{unique()}",
-        priority: 0,
-        enabled: true
+        provider_model_id: offer.id,
+        priority: Map.get(attrs, :priority, 0),
+        enabled: Map.get(attrs, :enabled, true)
       })
 
-    {:ok, lane} = Providers.create_model_provider(attrs)
-    lane
+    %{
+      id: route.id,
+      route: route,
+      offer: offer,
+      provider: provider,
+      provider_model: upstream,
+      priority: route.priority,
+      api_keys: api_keys
+    }
   end
 
-  # Lane montado en un pool de N keys del mismo provider.
-  defp pool_lane_fixture(model, provider, credentials, attrs \\ %{}) do
-    {:ok, pool} = Providers.create_pool(provider, %{name: "pool-#{unique()}"})
+  @offer_price_fields [
+    :pricing_unit,
+    :input_cost_per_million,
+    :output_cost_per_million,
+    :cache_cost_per_million,
+    :cache_write_cost_per_million,
+    :unit_cost
+  ]
 
-    Enum.each(credentials, fn credential ->
-      {:ok, _member} = Providers.add_pool_member(pool, credential)
+  defp put_offer_prices(offer_attrs, attrs) do
+    Enum.reduce(@offer_price_fields, offer_attrs, fn field, acc ->
+      case Map.fetch(attrs, field) do
+        {:ok, value} -> Map.put(acc, field, value)
+        :error -> acc
+      end
     end)
+  end
 
-    attrs =
-      Enum.into(attrs, %{
-        model_id: model.id,
-        pool_id: pool.id,
-        provider_model: "pool-upstream-#{unique()}",
-        priority: 0,
-        enabled: true
-      })
-
-    {:ok, lane} = Providers.create_model_provider(attrs)
-    {lane, pool}
+  # Lane montado sobre una oferta con N keys del mismo provider.
+  defp pool_lane_fixture(model, provider, api_keys, attrs \\ %{}) do
+    route_fixture(model, provider, api_keys, attrs)
   end
 
   # ---------------------------------------------------------------------------
@@ -258,7 +290,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     %{user: admin, password: password} = register("admin")
     model_ = model_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
 
     lane =
       lane_fixture(model_, credential, %{
@@ -293,7 +325,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     %{user: admin, password: password} = register("admin")
     model_ = model_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
 
     lane =
       lane_fixture(model_, credential, %{
@@ -324,7 +356,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     %{user: admin, password: password} = register("admin")
     model_ = model_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
     member = group_member_fixture()
 
     lane =
@@ -361,7 +393,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     %{user: admin, password: password} = register("admin")
     model_ = model_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
     member = group_member_fixture()
 
     lane =
@@ -396,7 +428,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     %{user: admin, password: password} = register("admin")
     model_ = model_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
 
     lane =
       lane_fixture(model_, credential, %{
@@ -429,7 +461,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     %{user: admin, password: password} = register("admin")
     model_ = model_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
 
     lane =
       lane_fixture(model_, credential, %{
@@ -470,11 +502,11 @@ defmodule TokengateWeb.CalculatorLiveTest do
     member = group_member_fixture()
 
     provider_a = provider_fixture()
-    key_a = credential_fixture(provider_a)
+    key_a = api_key_fixture(provider_a)
     lane_a = lane_fixture(model_, key_a, %{provider_model: "lane-a-#{unique()}"})
 
     provider_b = provider_fixture()
-    key_b = credential_fixture(provider_b)
+    key_b = api_key_fixture(provider_b)
     lane_b = lane_fixture(model_, key_b, %{provider_model: "lane-b-#{unique()}"})
 
     log(member, model_, %{lane_id: lane_a.id, credential_id: key_a.id, cost: "1.00"})
@@ -500,9 +532,9 @@ defmodule TokengateWeb.CalculatorLiveTest do
     provider = provider_fixture()
     member = group_member_fixture()
 
-    key_a = credential_fixture(provider, %{name: "pool-key-a"})
-    key_b = credential_fixture(provider, %{name: "pool-key-b"})
-    {lane, _pool} = pool_lane_fixture(model_, provider, [key_a, key_b])
+    key_a = api_key_fixture(provider, %{name: "pool-key-a"})
+    key_b = api_key_fixture(provider, %{name: "pool-key-b"})
+    lane = pool_lane_fixture(model_, provider, [key_a, key_b])
 
     log(member, model_, %{lane_id: lane.id, credential_id: key_a.id, cost: "2.00"})
     log(member, model_, %{lane_id: lane.id, credential_id: key_b.id, cost: "3.00"})
@@ -510,8 +542,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     {:ok, view, _html} = live(login(conn, admin, password), ~p"/calculator?period=30d")
 
     html = change(view, %{model_id: model_.id})
-    assert html =~ "Pool"
-    assert html =~ "(2 keys)"
+    assert html =~ "keys"
 
     change(view, %{model_id: model_.id, lane_id: lane.id})
 
@@ -543,11 +574,11 @@ defmodule TokengateWeb.CalculatorLiveTest do
     member = group_member_fixture()
 
     provider_a = provider_fixture()
-    key_a = credential_fixture(provider_a)
+    key_a = api_key_fixture(provider_a)
     lane_a = lane_fixture(model_, key_a)
 
     provider_b = provider_fixture()
-    key_b = credential_fixture(provider_b)
+    key_b = api_key_fixture(provider_b)
     lane_b = lane_fixture(model_, key_b)
 
     log(member, model_, %{lane_id: lane_a.id, credential_id: key_a.id, cost: "1.25"})
@@ -568,7 +599,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     %{user: admin, password: password} = register("admin")
     model_ = model_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
     member = group_member_fixture()
 
     lane =
@@ -602,13 +633,13 @@ defmodule TokengateWeb.CalculatorLiveTest do
 
     model_a = model_fixture()
     provider_a = provider_fixture()
-    key_a = credential_fixture(provider_a, %{name: "model-a-key"})
-    {lane_a, _pool} = pool_lane_fixture(model_a, provider_a, [key_a])
+    key_a = api_key_fixture(provider_a, %{name: "model-a-key"})
+    lane_a = pool_lane_fixture(model_a, provider_a, [key_a])
 
     model_b = model_fixture()
     provider_b = provider_fixture()
-    key_b1 = credential_fixture(provider_b)
-    key_b2 = credential_fixture(provider_b)
+    key_b1 = api_key_fixture(provider_b)
+    key_b2 = api_key_fixture(provider_b)
     lane_b1 = lane_fixture(model_b, key_b1)
     lane_b2 = lane_fixture(model_b, key_b2)
 
@@ -678,7 +709,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     model_ = model_fixture()
     member = group_member_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
     lane = lane_fixture(model_, credential, %{provider_model: "period-lane-#{unique()}"})
 
     # Inside 30d, outside the current week (10 days ago).
@@ -722,7 +753,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     model_ = model_fixture()
     member = group_member_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
     lane = lane_fixture(model_, credential, %{provider_model: "tiny-lane-#{unique()}"})
 
     log(member, model_, %{
@@ -745,7 +776,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     %{user: admin, password: password} = register("admin")
     model_ = model_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
 
     lane =
       lane_fixture(model_, credential, %{
@@ -772,7 +803,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     model_ = model_fixture()
     member = group_member_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
 
     lane =
       lane_fixture(model_, credential, %{
@@ -811,7 +842,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     model_ = model_fixture()
     member = group_member_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
 
     lane =
       lane_fixture(model_, credential, %{
@@ -848,7 +879,7 @@ defmodule TokengateWeb.CalculatorLiveTest do
     model_ = model_fixture()
     member = group_member_fixture()
     provider = provider_fixture()
-    credential = credential_fixture(provider)
+    credential = api_key_fixture(provider)
 
     lane =
       lane_fixture(model_, credential, %{
@@ -884,8 +915,8 @@ defmodule TokengateWeb.CalculatorLiveTest do
     model_ = model_fixture()
     member = group_member_fixture()
     provider = provider_fixture()
-    key_a = credential_fixture(provider)
-    key_b = credential_fixture(provider)
+    key_a = api_key_fixture(provider)
+    key_b = api_key_fixture(provider)
 
     prices = %{
       pricing_unit: "per_1m_tokens",

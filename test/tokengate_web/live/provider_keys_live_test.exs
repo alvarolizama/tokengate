@@ -60,9 +60,9 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
     provider
   end
 
-  defp create_credential(provider, attrs) do
+  defp create_key(provider, attrs) do
     {:ok, credential} =
-      Providers.create_credential(
+      Providers.create_api_key(
         Map.merge(
           %{
             provider_id: provider.id,
@@ -118,8 +118,8 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
   test "the page lists the keys of THIS provider only", %{conn: conn} do
     provider = create_provider()
     other = create_provider()
-    credential = create_credential(provider, %{name: "Producción"})
-    foreign = create_credential(other, %{name: "Ajena"})
+    credential = create_key(provider, %{name: "Producción"})
+    foreign = create_key(other, %{name: "Ajena"})
 
     %{user: admin, password: password} = register_admin()
     conn = login(conn, admin, password)
@@ -195,7 +195,7 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
   # query string opens it too — and the rows load through that same path.
   test "?new=1 opens the modal through handle_params on a patch", %{conn: conn} do
     provider = create_provider()
-    credential = create_credential(provider, %{name: "Producción"})
+    credential = create_key(provider, %{name: "Producción"})
 
     %{user: admin, password: password} = register_admin()
     conn = login(conn, admin, password)
@@ -244,7 +244,7 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
     assert html =~ "Producción"
     assert html =~ "••••••abcd"
 
-    [cred] = Providers.list_credentials_for_provider(provider.id)
+    [cred] = Providers.list_api_keys_for_provider(provider.id)
 
     # Edit the credential — cambiar el alias y dejar API key vacío
     view |> element("#edit-credential-#{cred.id}") |> render_click()
@@ -259,7 +259,7 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
     assert html =~ "Staging"
 
     # Verificar que el API key NO se perdió
-    [updated] = Providers.list_credentials_for_provider(provider.id)
+    [updated] = Providers.list_api_keys_for_provider(provider.id)
     assert updated.api_key_encrypted == "sk-tes...abcd"
     assert updated.name == "Staging"
 
@@ -277,7 +277,7 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
   # Una key en error (401/402/403 del upstream) no se togglea: se reactiva.
   test "a key in error is reactivated, not toggled", %{conn: conn} do
     provider = create_provider()
-    credential = create_credential(provider, %{status: "error"})
+    credential = create_key(provider, %{status: "error"})
 
     %{user: admin, password: password} = register_admin()
     conn = login(conn, admin, password)
@@ -289,28 +289,129 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
     html = view |> element("#reactivate-credential-#{credential.id}") |> render_click()
 
     assert html =~ "Credencial reactivada."
-    assert Providers.get_credential!(credential.id).status == "active"
+    assert Providers.get_api_key!(credential.id).status == "active"
   end
 
-  # Una key que vive en un pool no se borra: la membresía es parte de la fuente
-  # de credenciales de un lane (FK RESTRICT). El contexto la rechaza y la UI lo
-  # dice, en vez de reventar con un 500.
-  test "una key que vive en un pool no se borra y se avisa", %{conn: conn} do
+  # Deleting a key that a model mounts leaves that offer without a lane. The
+  # context disables it, and the flash says so: the operator must know the
+  # model stopped serving because of the delete, not discover it later.
+  test "deleting a key warns when an offer is left without keys and disabled", %{conn: conn} do
     provider = create_provider()
-    credential = create_credential(provider, %{name: "Pooled"})
+    key = create_key(provider, %{name: "Mounted"})
 
-    {:ok, pool} = Providers.create_pool(provider, %{name: "Pool de keys"})
-    {:ok, _member} = Providers.add_pool_member(pool, credential)
+    {:ok, provider_model} =
+      Providers.create_provider_model(
+        %{
+          provider_id: provider.id,
+          upstream_model: "gpt-4o-mini",
+          model_type: "llm",
+          use_default_api_key: false
+        },
+        [key.id]
+      )
+
+    assert provider_model.enabled
 
     %{user: admin, password: password} = register_admin()
     conn = login(conn, admin, password)
     {:ok, view, _html} = live_keys(conn, provider)
 
-    html = view |> element("#delete-credential-#{credential.id}") |> render_click()
+    html = view |> element("#delete-credential-#{key.id}") |> render_click()
 
-    assert html =~ "Esta API key pertenece a un pool. Quítala del pool primero."
-    assert has_element?(view, "#credential-#{credential.id}")
-    assert Providers.get_credential(credential.id) != nil
+    assert html =~ "Credencial eliminada."
+    assert html =~ "quedó sin keys"
+    assert has_element?(view, "#keys-empty")
+
+    refute Providers.get_api_key(key.id)
+    refute Providers.get_provider_model!(provider_model.id).enabled
+    assert Providers.effective_api_keys(Providers.get_provider_model!(provider_model.id)) == []
+  end
+
+  ## Default key ------------------------------------------------------------
+
+  # `providers.default_api_key_id` is what every `use_default_api_key` model
+  # inherits: the page marks it and lets the operator point it at another key.
+  test "the default key is badged and another key can be set as default", %{conn: conn} do
+    provider = create_provider()
+    first = create_key(provider, %{name: "Primera"})
+    second = create_key(provider, %{name: "Segunda"})
+
+    {:ok, _provider} = Providers.set_default_api_key(provider, first)
+
+    %{user: admin, password: password} = register_admin()
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live_keys(conn, provider)
+
+    assert has_element?(view, "#default-badge-#{first.id}", "Default")
+    refute has_element?(view, "#default-badge-#{second.id}")
+    refute has_element?(view, "#set-default-#{first.id}")
+    assert has_element?(view, "#set-default-#{second.id}")
+
+    html = view |> element("#set-default-#{second.id}") |> render_click()
+
+    assert html =~ "default"
+    assert has_element?(view, "#default-badge-#{second.id}")
+    refute has_element?(view, "#set-default-#{second.id}")
+    assert Providers.get_provider!(provider.id).default_api_key_id == second.id
+  end
+
+  # The key row lists the offers it serves: the explicit pool mounts and the
+  # models that inherit it as the provider's default.
+  test "each key lists the models it serves", %{conn: conn} do
+    provider = create_provider()
+    default_key = create_key(provider, %{name: "Default"})
+    pool_key = create_key(provider, %{name: "Pool"})
+
+    {:ok, _provider} = Providers.set_default_api_key(provider, default_key)
+
+    {:ok, _inherited} =
+      Providers.create_provider_model(%{
+        provider_id: provider.id,
+        upstream_model: "inherited-model",
+        model_type: "llm"
+      })
+
+    {:ok, _pooled} =
+      Providers.create_provider_model(
+        %{
+          provider_id: provider.id,
+          upstream_model: "pooled-model",
+          model_type: "llm",
+          use_default_api_key: false
+        },
+        [pool_key.id]
+      )
+
+    %{user: admin, password: password} = register_admin()
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live_keys(conn, provider)
+
+    assert has_element?(view, "#credential-usage-#{default_key.id}", "inherited-model")
+    refute has_element?(view, "#credential-usage-#{default_key.id}", "pooled-model")
+    assert has_element?(view, "#credential-usage-#{pool_key.id}", "pooled-model")
+  end
+
+  # The limits block is the provider's defaults and says so, with a direct link
+  # to the page where each model overrides them.
+  test "the limits block links to the models page where overrides live", %{conn: conn} do
+    provider = create_provider(%{max_rpm: 100})
+    %{user: admin, password: password} = register_admin()
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live_keys(conn, provider)
+
+    assert has_element?(view, "#keys-provider-limits", "Límites por defecto")
+    assert has_element?(view, "#keys-provider-limits", "RPM 100")
+
+    assert has_element?(
+             view,
+             "#keys-provider-limits a[href='/catalog/providers/#{provider.id}/models']"
+           )
+
+    assert has_element?(
+             view,
+             "a#keys-models-link[href='/catalog/providers/#{provider.id}/models']"
+           )
   end
 
   ## The secret never comes back to the DOM --------------------------------
@@ -321,7 +422,7 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
   # `CoreComponents.input/1` renders no `value` for type=password).
   test "the edit modal never renders the stored secret", %{conn: conn} do
     provider = create_provider()
-    credential = create_credential(provider, %{api_key_encrypted: "sk-liv...eak"})
+    credential = create_key(provider, %{api_key_encrypted: "sk-liv...eak"})
 
     %{user: admin, password: password} = register_admin()
     conn = login(conn, admin, password)
@@ -373,9 +474,9 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
     assert html =~ "Credencial creada."
     refute html =~ "sk-test-wxyz"
 
-    assert [credential] = Providers.list_credentials_for_provider(provider.id)
+    assert [credential] = Providers.list_api_keys_for_provider(provider.id)
     assert credential.name == "Forjada"
-    assert Providers.list_credentials_for_provider(other.id) == []
+    assert Providers.list_api_keys_for_provider(other.id) == []
   end
 
   # A forged submit of the edit modal cannot move lifecycle state nor re-parent
@@ -384,7 +485,7 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
   test "a forged status or provider_id in the edit submit is ignored", %{conn: conn} do
     provider = create_provider()
     other = create_provider()
-    credential = create_credential(provider, %{name: "Producción", status: "disabled"})
+    credential = create_key(provider, %{name: "Producción", status: "disabled"})
 
     %{user: admin, password: password} = register_admin()
     conn = login(conn, admin, password)
@@ -406,7 +507,7 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
 
     assert html =~ "Credencial actualizada."
 
-    updated = Providers.get_credential!(credential.id)
+    updated = Providers.get_api_key!(credential.id)
     assert updated.name == "Staging"
     assert updated.status == "disabled"
     assert updated.provider_id == provider.id
@@ -421,7 +522,7 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
   } do
     provider = create_provider()
     other = create_provider()
-    foreign = create_credential(other, %{name: "Ajena"})
+    foreign = create_key(other, %{name: "Ajena"})
 
     %{user: admin, password: password} = register_admin()
     conn = login(conn, admin, password)
@@ -436,7 +537,7 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
     assert has_element?(view, "#keys-empty")
     refute has_element?(view, "#credential-form")
 
-    unchanged = Providers.get_credential!(foreign.id)
+    unchanged = Providers.get_api_key!(foreign.id)
     assert unchanged.status == "active"
     assert unchanged.name == "Ajena"
   end
@@ -445,7 +546,7 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
   # different crashes; they are now the same answer and the page survives.
   test "ids that are not UUIDs or do not exist do not kill the page", %{conn: conn} do
     provider = create_provider()
-    credential = create_credential(provider, %{name: "Producción"})
+    credential = create_key(provider, %{name: "Producción"})
 
     %{user: admin, password: password} = register_admin()
     conn = login(conn, admin, password)
@@ -460,14 +561,14 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
     end
 
     assert has_element?(view, "#credential-#{credential.id}", "Producción")
-    assert Providers.get_credential!(credential.id).name == "Producción"
+    assert Providers.get_api_key!(credential.id).name == "Producción"
   end
 
   test "header buttons are btn-sm and row actions use btn-xs btn-ghost with w-3.5 h-3.5 icons", %{
     conn: conn
   } do
     provider = create_provider()
-    credential = create_credential(provider, %{name: "Prod"})
+    credential = create_key(provider, %{name: "Prod"})
 
     %{user: admin, password: password} = register_admin()
     conn = login(conn, admin, password)

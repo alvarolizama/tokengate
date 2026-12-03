@@ -865,7 +865,7 @@ defmodule Tokengate.SmartRouter.EngineTest do
       assert Tokengate.Cache.fetch(key, ttl, fn -> :refetched end) == :refetched
     end
 
-    test "resolve_decision_lane expands a credential pool into a usable lane" do
+    test "resolve_decision_lane picks the first global route with a usable key" do
       unique = System.unique_integer([:positive])
 
       {:ok, provider} =
@@ -875,7 +875,7 @@ defmodule Tokengate.SmartRouter.EngineTest do
         })
 
       {:ok, key_a} =
-        Tokengate.Providers.create_credential(%{
+        Tokengate.Providers.create_api_key(%{
           provider_id: provider.id,
           name: "decider-a #{unique}",
           api_key_encrypted: "sk-a-#{unique}",
@@ -883,18 +883,12 @@ defmodule Tokengate.SmartRouter.EngineTest do
         })
 
       {:ok, key_b} =
-        Tokengate.Providers.create_credential(%{
+        Tokengate.Providers.create_api_key(%{
           provider_id: provider.id,
           name: "decider-b #{unique}",
           api_key_encrypted: "sk-b-#{unique}",
           status: "active"
         })
-
-      {:ok, pool} =
-        Tokengate.Providers.create_pool(provider, %{name: "decider-pool-#{unique}"})
-
-      {:ok, _} = Tokengate.Providers.add_pool_member(pool, key_a)
-      {:ok, _} = Tokengate.Providers.add_pool_member(pool, key_b)
 
       {:ok, model} =
         Tokengate.Providers.create_model(%{
@@ -903,21 +897,79 @@ defmodule Tokengate.SmartRouter.EngineTest do
           model_type: "decision"
         })
 
-      # A lane mounted on a pool: `credential_id` is NULL, the members are the keys.
-      {:ok, _lane} =
-        Tokengate.Providers.create_model_provider(%{
+      # One offer, two ordered keys: the classifier call is served by the FIRST
+      # usable key of the offer, exactly like the proxy's cascade would.
+      {:ok, provider_model} =
+        Tokengate.Providers.create_provider_model(
+          %{
+            provider_id: provider.id,
+            upstream_model: "upstream/#{unique}",
+            model_type: "decision",
+            use_default_api_key: false
+          },
+          [key_a.id, key_b.id]
+        )
+
+      {:ok, _route} =
+        Tokengate.Providers.create_route(%{
           model_id: model.id,
-          pool_id: pool.id,
-          provider_model: "upstream/#{unique}",
+          provider_model_id: provider_model.id,
           priority: 1,
           enabled: true
         })
 
       assert {:ok, lane} = SmartRouter.resolve_decision_lane(model.id)
-      assert lane.provider_model == "upstream/#{unique}"
-      assert lane.model_provider.pool_id == pool.id
-      assert lane.credential.id in [key_a.id, key_b.id]
+      assert lane.provider_model.upstream_model == "upstream/#{unique}"
+      assert lane.provider_model.id == provider_model.id
+      assert lane.api_key.id == key_a.id
+      assert lane.provider.id == provider.id
       assert lane.model_type == "decision"
+    end
+
+    test "resolve_decision_lane skips a route whose keys are all unusable" do
+      unique = System.unique_integer([:positive])
+
+      {:ok, provider} =
+        Tokengate.Providers.create_provider(%{
+          name: "Dead Prov #{unique}",
+          base_url: "https://dead-#{unique}.example.com/v1"
+        })
+
+      {:ok, disabled_key} =
+        Tokengate.Providers.create_api_key(%{
+          provider_id: provider.id,
+          name: "dead #{unique}",
+          api_key_encrypted: "sk-dead-#{unique}",
+          status: "disabled"
+        })
+
+      {:ok, model} =
+        Tokengate.Providers.create_model(%{
+          name: "dead-decider-#{unique}",
+          context_window: 8_000,
+          model_type: "decision"
+        })
+
+      {:ok, provider_model} =
+        Tokengate.Providers.create_provider_model(
+          %{
+            provider_id: provider.id,
+            upstream_model: "upstream/dead-#{unique}",
+            model_type: "decision",
+            use_default_api_key: false
+          },
+          [disabled_key.id]
+        )
+
+      {:ok, _route} =
+        Tokengate.Providers.create_route(%{
+          model_id: model.id,
+          provider_model_id: provider_model.id,
+          priority: 1,
+          enabled: true
+        })
+
+      assert {:error, :no_available_lane} = SmartRouter.resolve_decision_lane(model.id)
     end
   end
 
