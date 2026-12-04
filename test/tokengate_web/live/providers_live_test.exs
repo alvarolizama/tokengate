@@ -3,7 +3,6 @@ defmodule TokengateWeb.ProvidersLiveTest do
 
   import Phoenix.LiveViewTest
   alias Tokengate.{Accounts, Providers}
-  alias Tokengate.Providers.ProviderPaths
 
   defp unique, do: System.unique_integer([:positive])
 
@@ -125,8 +124,8 @@ defmodule TokengateWeb.ProvidersLiveTest do
     refute has_element?(view, "#providers-empty")
   end
 
-  # La lista es una TABLA: una fila por proveedor, y las API keys se gestionan
-  # en el drawer de cada fila, no embebidas en la tabla.
+  # La lista es una TABLA: una fila por proveedor, y las API keys viven en la
+  # página de detalle de cada fila, no embebidas en la tabla.
   test "la lista de proveedores es una tabla con una fila por proveedor", %{conn: conn} do
     provider = create_provider(%{name: "table-prov-#{unique()}"})
     %{user: admin, password: password} = register_admin()
@@ -420,99 +419,18 @@ defmodule TokengateWeb.ProvidersLiveTest do
     refute html =~ "Proveedor creado"
   end
 
-  # La edición ya no pasa por el wizard: el nombre de la fila abre el drawer y
-  # el tab General trae los dos forms. La identidad de un builtin es del
-  # catálogo y se pinta deshabilitada; sus límites siempre se pueden editar.
-  test "el drawer edita un custom y un builtin (identidad read-only en builtin)", %{conn: conn} do
-    custom = create_provider(%{capabilities: ["llm", "embedding"]})
-
-    {:ok, builtin} =
-      %Providers.Provider{}
-      |> Ecto.Changeset.change(
-        key: "catalog-wizard-#{unique()}",
-        name: "Catalog Wizard #{unique()}",
-        base_url: "https://catalog-#{unique()}.example.com/v1",
-        source: "builtin",
-        dialect: "openai",
-        capabilities: ["llm"],
-        status: "active"
-      )
-      |> Tokengate.Repo.insert()
-
-    {:ok, _cred} =
-      Providers.create_api_key(%{
-        provider_id: builtin.id,
-        name: "Producción",
-        api_key_encrypted: "«redacted:sk-…»",
-        status: "active"
-      })
-
-    %{user: admin, password: password} = register_admin()
-    conn = login(conn, admin, password)
-    {:ok, view, _html} = live_providers(conn)
-
-    # Custom: el nombre de la fila abre el drawer en General, con la identidad
-    # editable y sus capabilities precargadas.
-    view |> element("#provider-open-#{custom.id}") |> render_click()
-    assert_patch(view, "/catalog/providers?provider=#{custom.id}&tab=general")
-
-    assert has_element?(view, "#provider-drawer")
-    assert has_element?(view, "#drawer-tab-panel-general")
-    refute has_element?(view, "#provider-wizard-modal")
-
-    assert has_element?(
-             view,
-             "#drawer-provider-form input[name='provider[name]'][value='#{custom.name}']"
-           )
-
-    refute has_element?(view, "#drawer-provider-form input[name='provider[name]'][disabled]")
-    assert has_element?(view, "#drawer-provider-capabilities")
-    assert has_element?(view, "#drawer-provider-capabilities input[value='embedding'][checked]")
-
-    # Cerrar (el ✕) devuelve la lista limpia.
-    view |> element("#drawer-close") |> render_click()
-    assert_patch(view, "/catalog/providers")
-    refute has_element?(view, "#provider-drawer")
-
-    # Builtin: la identidad es del catálogo (deshabilitada), las capabilities
-    # fuera del form y los límites editables.
-    view |> element("#provider-open-#{builtin.id}") |> render_click()
-    assert has_element?(view, "#drawer-provider-form")
-    assert has_element?(view, "#drawer-provider-form input[name='provider[name]'][disabled]")
-    assert has_element?(view, "#drawer-provider-form input[name='provider[base_url]'][disabled]")
-    refute has_element?(view, "#drawer-provider-form input[name='provider[max_rpm]'][disabled]")
-    refute has_element?(view, "#drawer-provider-capabilities")
-    assert has_element?(view, "#drawer-identity-readonly")
-    assert has_element?(view, "#drawer-provider-key", builtin.key)
-  end
-
-  test "el drawer precarga las capabilities del custom y deja extenderlas", %{conn: conn} do
-    provider = create_provider(%{capabilities: ["llm", "embedding", "stt"]})
+  # El nombre de la fila lleva a la página de detalle.
+  test "el nombre del provider navega al detalle", %{conn: conn} do
+    provider = create_provider()
     %{user: admin, password: password} = register_admin()
 
     conn = login(conn, admin, password)
     {:ok, view, _html} = live_providers(conn)
 
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-    assert has_element?(view, "#drawer-provider-capabilities")
-    assert has_element?(view, "#drawer-provider-capabilities input[value='stt'][checked]")
-    refute has_element?(view, "#drawer-provider-capabilities input[value='decision'][checked]")
+    assert {:error, {:live_redirect, %{to: to}}} =
+             view |> element("#provider-open-#{provider.id}") |> render_click()
 
-    html =
-      view
-      |> form("#drawer-provider-form",
-        provider: %{
-          max_rpm: "60",
-          capabilities: ["llm", "embedding", "stt", "decision"]
-        }
-      )
-      |> render_submit()
-
-    assert html =~ "Proveedor actualizado."
-
-    reloaded = Providers.get_provider!(provider.id)
-    assert reloaded.max_rpm == 60
-    assert reloaded.capabilities == ["llm", "embedding", "stt", "decision"]
+    assert to == "/catalog/providers/#{provider.id}"
   end
 
   # The oMLX case: a local OpenAI-compatible server that also speaks the
@@ -578,59 +496,6 @@ defmodule TokengateWeb.ProvidersLiveTest do
     refute Providers.declares?(created, "decision")
   end
 
-  # The case with real consequence: a custom that ALREADY declares services
-  # loses them all on a deliberate uncheck-everything edit.
-  test "editar en el drawer y desmarcar todo guarda un set vacío", %{conn: conn} do
-    provider = create_provider(%{capabilities: ["llm", "embedding", "stt"]})
-    %{user: admin, password: password} = register_admin()
-
-    conn = login(conn, admin, password)
-    {:ok, view, _html} = live_providers(conn)
-
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-    assert has_element?(view, "#drawer-provider-capabilities input[value='stt'][checked]")
-
-    html =
-      view
-      |> form("#drawer-provider-form", provider: %{capabilities: [""]})
-      |> render_submit()
-
-    assert html =~ "Proveedor actualizado."
-
-    reloaded = Providers.get_provider!(provider.id)
-    assert reloaded.capabilities == []
-    # Empty set = chat only, by the effective_capabilities fallback.
-    assert Providers.declares?(reloaded, "llm")
-    refute Providers.declares?(reloaded, "stt")
-  end
-
-  test "admin edits a provider from the drawer", %{conn: conn} do
-    provider = create_provider()
-    %{user: admin, password: password} = register_admin()
-
-    conn = login(conn, admin, password)
-    {:ok, view, _html} = live_providers(conn)
-
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-    assert has_element?(view, "#drawer-provider-form")
-
-    html =
-      view
-      |> form("#drawer-provider-form",
-        provider: %{
-          name: "nombre-cambiado",
-          base_url: provider.base_url
-        }
-      )
-      |> render_submit()
-
-    assert html =~ "Proveedor actualizado."
-    # El drawer sigue abierto con lo guardado (header + form).
-    assert has_element?(view, "#provider-drawer")
-    assert has_element?(view, "#drawer-provider-name", "nombre-cambiado")
-    assert has_element?(view, "#provider-open-#{provider.id}", "nombre-cambiado")
-  end
-
   test "admin deletes an unreferenced provider", %{conn: conn} do
     provider = create_provider()
     %{user: admin, password: password} = register_admin()
@@ -684,11 +549,10 @@ defmodule TokengateWeb.ProvidersLiveTest do
     assert has_element?(view, "#provider-open-#{provider.id}")
   end
 
-  ## API keys (own page) ---------------------------------------------------
+  ## API keys (detail page) ------------------------------------------------
 
-  # La tabla solo cuenta keys; la gestión vive en el tab API Keys del drawer,
-  # que hasta F2 enlaza a la página actual.
-  test "la tabla cuenta las keys y el drawer enlaza a su página", %{conn: conn} do
+  # La tabla solo cuenta keys; la gestión vive en la página de detalle.
+  test "la tabla cuenta las keys de cada proveedor", %{conn: conn} do
     provider = create_provider()
     empty_provider = create_provider()
     %{user: admin, password: password} = register_admin()
@@ -699,7 +563,7 @@ defmodule TokengateWeb.ProvidersLiveTest do
     assert has_element?(view, "span#provider-keys-#{provider.id}", "0")
 
     # La tabla cuenta las keys del proveedor, incluidas las que están en error.
-    {:ok, cred} =
+    {:ok, _cred} =
       Providers.create_api_key(%{
         provider_id: provider.id,
         name: "Producción",
@@ -712,30 +576,21 @@ defmodule TokengateWeb.ProvidersLiveTest do
     assert has_element?(view, "span#provider-keys-#{provider.id}", "1")
     assert has_element?(view, "#providers-#{provider.id}", "1 en error")
     assert has_element?(view, "span#provider-keys-#{empty_provider.id}", "0")
-
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-    view |> render_patch("/catalog/providers?provider=#{provider.id}&tab=keys")
-
-    assert has_element?(view, "#drawer-tab-panel-keys")
-    assert has_element?(view, "#drawer-keys-errored", "1 en error")
-    # El tab monta la sección compartida: la key del proveedor está listada.
-    assert has_element?(view, "#credential-#{cred.id}", "Producción")
-    assert has_element?(view, "#drawer-new-credential-#{provider.id}")
   end
 
-  # Los modelos del proveedor también viven en el drawer (F3): la tabla cuenta y
-  # el tab Models ofrece el CRUD completo, sin salir de /catalog/providers. El
-  # contador sale de provider_models, no de los lanes retirados.
-  test "la tabla cuenta los modelos y el tab Models del drawer los lista", %{conn: conn} do
+  # Los modelos del proveedor se cuentan en la fila; su CRUD vive en el tab
+  # Models del detalle. El contador sale de provider_models, no de los lanes
+  # retirados.
+  test "la tabla cuenta los modelos de cada proveedor", %{conn: conn} do
     provider = create_provider()
 
     {:ok, key} =
       Providers.create_api_key(%{
         provider_id: provider.id,
-        api_key_encrypted: "sk-models-link"
+        api_key_encrypted: "«redacted:sk-…»"
       })
 
-    {:ok, pm} =
+    {:ok, _pm} =
       Providers.create_provider_model(
         %{
           provider_id: provider.id,
@@ -752,14 +607,6 @@ defmodule TokengateWeb.ProvidersLiveTest do
     {:ok, view, _html} = live_providers(conn)
 
     assert has_element?(view, "span#provider-models-#{provider.id}", "1")
-
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-    view |> render_patch("/catalog/providers?provider=#{provider.id}&tab=models")
-
-    assert has_element?(view, "#drawer-tab-panel-models")
-    assert has_element?(view, "#provider-models-section-#{provider.id}")
-    assert has_element?(view, "#provider-model-#{pm.id}", "gpt-4o-mini")
-    assert has_element?(view, "#drawer-new-model-#{provider.id}")
   end
 
   ## Builtin (catalog) providers ------------------------------------------------
@@ -810,22 +657,16 @@ defmodule TokengateWeb.ProvidersLiveTest do
     refute render(view) =~ "sin declarar"
 
     # Activating a provider IS attaching its first key, and keys live in the
-    # drawer: the click patches to its API Keys tab with the alta modal open,
-    # without leaving the list (no navigate).
+    # detail page: the click navigates to its API Keys tab with the alta modal
+    # already open.
     view |> render_change("search_catalog", %{"query" => "fireworks"})
 
     provider = Tokengate.Repo.get_by!(Providers.Provider, key: "fireworks-ai")
 
-    view |> element("#activate-catalog-fireworks-ai") |> render_click()
+    assert {:error, {:live_redirect, %{to: to}}} =
+             view |> element("#activate-catalog-fireworks-ai") |> render_click()
 
-    assert_patch(view, "/catalog/providers?new=1&provider=#{provider.id}&tab=keys")
-    assert has_element?(view, "#provider-drawer")
-    assert has_element?(view, "#credential-form")
-
-    assert has_element?(
-             view,
-             "#credential-form input[name='credential[provider_id]'][value='#{provider.id}']"
-           )
+    assert to == "/catalog/providers/#{provider.id}/keys?new=1"
   end
 
   test "catálogo: los recomendados encabezan el listado", %{conn: conn} do
@@ -903,141 +744,11 @@ defmodule TokengateWeb.ProvidersLiveTest do
     assert render(view) =~ "activo"
   end
 
-  test "builtin providers are editable for their limits only", %{conn: conn} do
-    # Builtins are seeded like CatalogSync does (raw change, bypassing the
-    # operator changeset that locks identity fields).
-    {:ok, builtin} =
-      %Providers.Provider{}
-      |> Ecto.Changeset.change(
-        key: "catalog-prov-#{unique()}",
-        name: "Catalog Prov #{unique()}",
-        base_url: "https://catalog-#{unique()}.example.com/v1",
-        source: "builtin",
-        dialect: "openai",
-        capabilities: ["llm"],
-        status: "active"
-      )
-      |> Tokengate.Repo.insert()
-
-    # Builtins only surface in the list once a credential exists
-    {:ok, _cred} =
-      Providers.create_api_key(%{
-        provider_id: builtin.id,
-        name: "Producción",
-        api_key_encrypted: "sk-builtin-test",
-        status: "active"
-      })
-
-    custom = create_provider()
-    %{user: admin, password: password} = register_admin()
-
-    conn = login(conn, admin, password)
-    # Una sola lista: el builtin y el custom salen juntos en el mismo render.
-    {:ok, view, _html} = live(conn, ~p"/catalog/providers")
-
-    # Builtin: the limits are the operator's, so the drawer form is editable —
-    # but the catalog identity inside it stays read-only.
-    assert has_element?(view, "#provider-open-#{builtin.id}")
-    assert has_element?(view, "#providers-#{custom.id}")
-
-    view |> element("#provider-open-#{builtin.id}") |> render_click()
-    assert has_element?(view, "#drawer-provider-form")
-    assert has_element?(view, "#drawer-provider-form input[name='provider[name]'][disabled]")
-    assert has_element?(view, "#drawer-provider-form input[name='provider[base_url]'][disabled]")
-    refute has_element?(view, "#drawer-provider-form input[name='provider[max_rpm]'][disabled]")
-    # Capabilities are catalog-owned for builtins: the group never renders.
-    refute has_element?(view, "#drawer-provider-capabilities")
-
-    html =
-      view
-      |> form("#drawer-provider-form", provider: %{max_rpm: "120", receive_timeout_ms: "90000"})
-      |> render_submit()
-
-    assert html =~ "Proveedor actualizado."
-
-    reloaded = Providers.get_provider!(builtin.id)
-    assert reloaded.max_rpm == 120
-    assert reloaded.receive_timeout_ms == 90_000
-    # Identity untouched.
-    assert reloaded.name == builtin.name
-    assert reloaded.base_url == builtin.base_url
-    # The group never renders for builtins (nothing to submit through the
-    # form); the changeset lock against forged submits is covered in
-    # ProviderTest's "identity stays locked".
-    assert reloaded.capabilities == ["llm"]
-
-    # The drawer shows the stored limits (the table no longer carries them).
-    assert has_element?(
-             view,
-             "#drawer-provider-form input[name='provider[max_rpm]'][value='120']"
-           )
-
-    assert has_element?(
-             view,
-             "#drawer-provider-form input[name='provider[receive_timeout_ms]'][value='90000']"
-           )
-
-    view |> element("#drawer-close") |> render_click()
-
-    assert has_element?(view, "#provider-open-#{custom.id}")
-    # Both keep the status toggle
-    assert has_element?(view, "#toggle-provider-#{builtin.id}") ||
-             has_element?(view, "#toggle-provider-#{custom.id}")
-  end
-
-  # Sin límites el drawer deja los cuatro campos vacíos (vacío = sin límite) y
-  # el hint del timeout dice cuál es el default global que se aplica.
-  test "un provider sin límites los muestra vacíos y el timeout como global", %{conn: conn} do
-    provider = create_provider()
-    %{user: admin, password: password} = register_admin()
-
-    conn = login(conn, admin, password)
-    {:ok, view, _html} = live_providers(conn)
-
-    # La tabla ya no lleva la columna Limits: eso vive en el drawer.
-    refute has_element?(view, "#provider-limits-#{provider.id}")
-    refute render(view) =~ "RPM ∞"
-
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-
-    # `nil` omite el atributo value: el campo no trae ningún límite guardado.
-    for field <- ~w(max_rpm max_concurrent max_concurrent_per_user receive_timeout_ms) do
-      field_html =
-        view
-        |> element("#drawer-provider-form input[name='provider[#{field}]']")
-        |> render()
-
-      refute field_html =~ "value="
-    end
-
-    default_ms = Tokengate.Providers.ProviderLimits.default_receive_timeout_ms()
-
-    assert has_element?(
-             view,
-             "#drawer-limits",
-             "Vacío = default global (#{default_ms} ms)"
-           )
-  end
-
-  test "el drawer de un custom mantiene la identidad editable", %{conn: conn} do
-    provider = create_provider()
-    %{user: admin, password: password} = register_admin()
-
-    conn = login(conn, admin, password)
-    {:ok, view, _html} = live_providers(conn)
-
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-
-    assert has_element?(view, "#drawer-provider-form")
-    refute has_element?(view, "#drawer-provider-form input[name='provider[name]'][disabled]")
-    refute has_element?(view, "#drawer-provider-form input[name='provider[base_url]'][disabled]")
-  end
-
   ## Capacidades (per-service paths) ---------------------------------------
 
   # La tabla quedó como índice: identidad, estado, contadores, salud y las dos
-  # acciones operativas. Paths, edición, límites, base_url y docs se mudaron al
-  # drawer y no asoman en la fila.
+  # acciones operativas. Paths, edición, límites, base_url y docs se mudaron a
+  # la página de detalle y no asoman en la fila.
   test "la tabla ya no lleva paths, edit, límites, base_url ni docs", %{conn: conn} do
     provider = create_provider()
     %{user: admin, password: password} = register_admin()
@@ -1058,151 +769,7 @@ defmodule TokengateWeb.ProvidersLiveTest do
     assert has_element?(view, "#delete-#{provider.id}")
   end
 
-  test "capacidades: el drawer lista el vocabulario y guarda solo lo escrito", %{conn: conn} do
-    provider = create_provider()
-    %{user: admin, password: password} = register_admin()
-
-    conn = login(conn, admin, password)
-    {:ok, view, _html} = live_providers(conn)
-
-    refute has_element?(view, "#drawer-paths-form")
-
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-    assert has_element?(view, "#drawer-paths-form")
-
-    # El drawer cierra con ✕, Escape y click-away, y no tiene pasos.
-    assert has_element?(view, "#drawer-close")
-    assert has_element?(view, "#provider-drawer[phx-window-keydown='close_drawer']")
-    refute has_element?(view, "#provider-drawer-steps")
-
-    # One input per capability, empty by default: an empty input inherits, and
-    # the placeholder shows exactly what it would inherit — the generic path of
-    # the service (a custom has no catalog entry).
-    for service <- ProviderPaths.services() do
-      assert has_element?(
-               view,
-               "#drawer-paths-form input[name='paths[#{service.key}]'][value='']"
-             )
-
-      assert has_element?(
-               view,
-               "#drawer-paths-form input[name='paths[#{service.key}]'][placeholder='#{service.default}']"
-             )
-    end
-
-    html =
-      view
-      |> form("#drawer-paths-form", paths: %{chat: "/v1/chat", image: "/v1/images"})
-      |> render_submit()
-
-    assert html =~ "Paths actualizados (2 overrides)."
-
-    reloaded = Providers.get_provider!(provider.id)
-    assert reloaded.path_overrides == %{"chat" => "/v1/chat", "image" => "/v1/images"}
-
-    # El drawer sigue abierto mostrando lo guardado.
-    assert has_element?(view, "#provider-drawer")
-
-    assert has_element?(
-             view,
-             "#drawer-paths-form input[name='paths[chat]'][value='/v1/chat']"
-           )
-
-    assert has_element?(
-             view,
-             "#drawer-paths-form input[name='paths[image]'][value='/v1/images']"
-           )
-  end
-
-  test "capacidades: un path inválido no se guarda y el drawer sigue abierto", %{conn: conn} do
-    provider = create_provider()
-    %{user: admin, password: password} = register_admin()
-
-    conn = login(conn, admin, password)
-    {:ok, view, _html} = live_providers(conn)
-
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-
-    html =
-      view
-      |> form("#drawer-paths-form", paths: %{chat: "chat/completions"})
-      |> render_submit()
-
-    assert html =~ "debe empezar con /"
-    assert has_element?(view, "#provider-drawer")
-
-    # Lo tecleado no se pierde: el input conserva el valor rechazado.
-    assert has_element?(
-             view,
-             "#drawer-paths-form input[name='paths[chat]'][value='chat/completions']"
-           )
-
-    assert Providers.get_provider!(provider.id).path_overrides == %{}
-  end
-
-  test "capacidades: quitar el override devuelve la capacidad a su default", %{conn: conn} do
-    provider = create_provider(%{path_overrides: %{"chat" => "/v1/chat"}})
-    %{user: admin, password: password} = register_admin()
-
-    conn = login(conn, admin, password)
-    {:ok, view, _html} = live_providers(conn)
-
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-
-    assert has_element?(
-             view,
-             "#drawer-paths-form input[name='paths[chat]'][value='/v1/chat']"
-           )
-
-    html = view |> form("#drawer-paths-form", paths: %{chat: ""}) |> render_submit()
-
-    assert html =~ "Paths restablecidos"
-    assert Providers.get_provider!(provider.id).path_overrides == %{}
-  end
-
-  test "capacidades: un builtin también puede sobrescribir sus paths", %{conn: conn} do
-    {:ok, builtin} =
-      %Providers.Provider{}
-      |> Ecto.Changeset.change(
-        key: "catalog-paths-#{unique()}",
-        name: "Catalog Paths #{unique()}",
-        base_url: "https://catalog-#{unique()}.example.com/v1",
-        source: "builtin",
-        dialect: "openai",
-        capabilities: ["llm"],
-        status: "active"
-      )
-      |> Tokengate.Repo.insert()
-
-    {:ok, _cred} =
-      Providers.create_api_key(%{
-        provider_id: builtin.id,
-        name: "Producción",
-        api_key_encrypted: "«redacted:sk-…»",
-        status: "active"
-      })
-
-    %{user: admin, password: password} = register_admin()
-    conn = login(conn, admin, password)
-    {:ok, view, _html} = live(conn, ~p"/catalog/providers")
-
-    view |> element("#provider-open-#{builtin.id}") |> render_click()
-
-    html =
-      view
-      |> form("#drawer-paths-form", paths: %{image: "/v1/images"})
-      |> render_submit()
-
-    assert html =~ "Paths actualizados (1 override)."
-
-    reloaded = Providers.get_provider!(builtin.id)
-    assert reloaded.path_overrides == %{"image" => "/v1/images"}
-    # Identity stays catalog-owned.
-    assert reloaded.name == builtin.name
-    assert reloaded.base_url == builtin.base_url
-  end
-
-  ## Client ids and stale rows (F6/F8) -------------------------------------
+  ## Client ids and legacy URLs --------------------------------------------
 
   # Every id that arrives in an event payload is untrusted: a non-UUID used to
   # raise Ecto.Query.CastError and an unknown UUID Ecto.NoResultsError inside
@@ -1214,14 +781,12 @@ defmodule TokengateWeb.ProvidersLiveTest do
     conn = login(conn, admin, password)
     {:ok, view, _html} = live_providers(conn)
 
-    for event <- ~w(open_drawer toggle_provider) do
+    for event <- ~w(open_provider toggle_provider) do
       html = render_click(view, event, %{"id" => "no-es-un-uuid"})
       assert html =~ "El proveedor ya no existe."
-      refute has_element?(view, "#provider-drawer")
 
       html = render_click(view, event, %{"id" => Ecto.UUID.generate()})
       assert html =~ "El proveedor ya no existe."
-      refute has_element?(view, "#provider-drawer")
     end
 
     # No clause matched this event either: the catch-all keeps the page alive
@@ -1230,55 +795,39 @@ defmodule TokengateWeb.ProvidersLiveTest do
     assert html =~ "Proveedores"
 
     # The page still works after all of that.
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-    assert has_element?(view, "#drawer-provider-form")
+    assert has_element?(view, "#provider-open-#{provider.id}")
   end
 
-  test "guardar el form de un proveedor que ya no existe no revienta", %{conn: conn} do
-    provider = create_provider(%{name: "stale-#{unique()}"})
+  # Las URLs viejas del drawer (`?provider=<id>&tab=<...>`) aterrizan en el tab
+  # real del detalle; `new=1` solo viaja al tab de keys, que es su flujo.
+  test "una URL vieja ?provider=&tab= aterriza en el detalle", %{conn: conn} do
+    provider = create_provider()
     %{user: admin, password: password} = register_admin()
 
     conn = login(conn, admin, password)
-    {:ok, view, _html} = live_providers(conn)
 
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-    assert has_element?(view, "#drawer-provider-form")
+    redirects = [
+      {"tab=general", "/catalog/providers/#{provider.id}"},
+      {"tab=keys&new=1", "/catalog/providers/#{provider.id}/keys?new=1"},
+      {"tab=models", "/catalog/providers/#{provider.id}/models"},
+      {"tab=salud", "/catalog/providers/#{provider.id}/salud"},
+      {"tab=no-existe", "/catalog/providers/#{provider.id}"}
+    ]
 
-    # Another admin deletes it while this drawer is open.
-    {:ok, _} = Providers.delete_provider(provider)
+    # Cada redirección se lleva el proceso detrás, así que cada caso arranca
+    # su propia vista de la lista.
+    for {query, to} <- redirects do
+      {:ok, view, _html} = live(conn, ~p"/catalog/providers")
 
-    html =
-      view
-      |> form("#drawer-provider-form", provider: %{name: "renombrado"})
-      |> render_submit()
+      assert {:error, {:live_redirect, %{to: ^to}}} =
+               view |> render_patch("/catalog/providers?provider=#{provider.id}&#{query}")
+    end
 
-    assert html =~ "El proveedor ya no existe."
-    refute has_element?(view, "#drawer-provider-form")
-    refute has_element?(view, "#provider-open-#{provider.id}")
-  end
+    # Un id que ni siquiera es UUID vuelve a la lista, sin panel muerto.
+    {:ok, view, _html} = live(conn, ~p"/catalog/providers")
 
-  # A submit already in flight lands right after the drawer closed: the handler
-  # must be a no-op, never a `get_provider!(nil)` that takes the LiveView down.
-  test "save_drawer_paths después de cerrar el drawer es un no-op", %{conn: conn} do
-    provider = create_provider(%{path_overrides: %{"chat" => "/v1/chat"}})
-    %{user: admin, password: password} = register_admin()
-
-    conn = login(conn, admin, password)
-    {:ok, view, _html} = live_providers(conn)
-
-    view |> element("#provider-open-#{provider.id}") |> render_click()
-    assert has_element?(view, "#drawer-paths-form")
-
-    # ✕ cierra (el mismo cierre que Escape y el click-away).
-    view |> element("#drawer-close") |> render_click()
-    refute has_element?(view, "#provider-drawer")
-
-    html = render_click(view, "save_drawer_paths", %{"paths" => %{"image" => "/v1/images"}})
-
-    assert html =~ "Proveedores"
-    refute has_element?(view, "#provider-drawer")
-    # Nothing was written by the stale submit.
-    assert Providers.get_provider!(provider.id).path_overrides == %{"chat" => "/v1/chat"}
+    assert {:error, {:live_redirect, %{to: "/catalog/providers"}}} =
+             view |> render_patch("/catalog/providers?provider=no-es-un-uuid&tab=keys")
   end
 
   # An offer without a route is configuration, not traffic: deleting the

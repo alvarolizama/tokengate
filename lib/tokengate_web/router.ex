@@ -203,8 +203,10 @@ defmodule TokengateWeb.Router do
       # a /admin/* responde 404.
       # Catálogo — qué se sirve y a qué costo.
       live "/catalog/providers", ProvidersLive
-      live "/catalog/providers/:id/keys", ProviderKeysLive
-      live "/catalog/providers/:id/models", ProviderModelsLive
+      live "/catalog/providers/:id", ProviderDetailLive, :general
+      live "/catalog/providers/:id/keys", ProviderDetailLive, :keys
+      live "/catalog/providers/:id/models", ProviderDetailLive, :models
+      live "/catalog/providers/:id/salud", ProviderDetailLive, :salud
       live "/catalog/router", RouterLive
       live "/catalog/models", ModelsLive
       live "/catalog/models/:id", ModelProvidersLive

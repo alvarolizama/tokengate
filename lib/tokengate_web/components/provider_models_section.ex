@@ -1,13 +1,13 @@
 defmodule TokengateWeb.ProviderModelsSection do
   @moduledoc """
   The offers (upstream models) of ONE provider — list, create/edit modal, key
-  pool, pricing and every lifecycle action, rendered inside the provider drawer.
+  pool, pricing and every lifecycle action, rendered inside the provider detail
+  page.
 
-  The host is the Models tab of the provider drawer
-  (`TokengateWeb.ProvidersLive`, `?provider=<id>&tab=models`). The LiveView keeps
-  owning the socket; this module owns the offers state, the event handlers and
-  the markup. The old full-page view (`/catalog/providers/:id/models`) is now a
-  redirect to this tab.
+  The host is the Models tab of the provider detail page
+  (`TokengateWeb.ProviderDetailLive`, `/catalog/providers/:id/models`). The
+  LiveView keeps owning the socket; this module owns the offers state, the
+  event handlers and the markup.
 
   A `provider_model` is the OFFER (`upstream_model` + type + pricing + payload
   overrides), not the routing: an alias (`models`) mounts one or more offers
@@ -54,9 +54,8 @@ defmodule TokengateWeb.ProviderModelsSection do
 
   `handle_event/3` answers `{:ok, socket, changed?}` when the event is ours and
   `:ignore` otherwise, so the host can refresh what it shows next to the offers
-  (the provider's model counter in the table, the drawer header) only after a
-  write actually landed. `handle_async/3` does the same for the market price
-  lookup.
+  (the provider's model counter and the nav counts) only after a write actually
+  landed. `handle_async/3` does the same for the market price lookup.
   """
 
   use Phoenix.Component
@@ -88,10 +87,10 @@ defmodule TokengateWeb.ProviderModelsSection do
   @doc """
   Loads the offers of `provider` and the provider's keys into the section.
 
-  One call per load point: the page's `handle_params/3` and the drawer's
-  `open_drawer/3`. The data still comes from the `Providers` context — the
-  section only shapes it for the view. The modal state survives the reload
-  (`assign_new`), so a write never wipes a half-typed form.
+  One call per load point: the detail page's `handle_params/3`. The data still
+  comes from the `Providers` context — the section only shapes it for the view.
+  The modal state survives the reload (`assign_new`), so a write never wipes a
+  half-typed form.
   """
   @spec load(Phoenix.LiveView.Socket.t(), struct()) :: Phoenix.LiveView.Socket.t()
   def load(socket, provider) do
@@ -119,7 +118,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     |> assign(:pm_market_loading, false)
   end
 
-  @doc "Drops the modal state AND the delete confirmation (closing the drawer)."
+  @doc "Drops the modal state AND the delete confirmation (leaving the tab)."
   def reset(socket) do
     socket
     |> close_form()
@@ -813,10 +812,10 @@ defmodule TokengateWeb.ProviderModelsSection do
   The offers of one provider: the create/edit modal, the delete confirmation
   and the list.
 
-  It renders inside the drawer's narrow panel: the same data under the alias,
-  with the type, status, key pool, pricing and limits on one compact row. The
-  ids and the events are the drawer contract (`ProvidersLive` dispatches them
-  here).
+  It renders inside the Models tab of the detail page: the same data under the
+  alias, with the type, status, key pool, pricing and limits on one row. The
+  ids and the events are the section contract (`ProviderDetailLive` dispatches
+  them here).
   """
   attr :provider, :any, required: true
   attr :list, :list, required: true
@@ -832,8 +831,8 @@ defmodule TokengateWeb.ProviderModelsSection do
   def models_section(assigns) do
     ~H"""
     <div class="space-y-4" id={"provider-models-section-#{@provider.id}"}>
-      <%!-- Create / edit offer. In the drawer it floats above the panel: the
-           form is far too tall to fit the narrow body. --%>
+      <%!-- Create / edit offer. It floats in a modal above the tab: the form
+           is far too tall to sit inline. --%>
       <.modal
         :if={@form}
         id="provider-model-modal"

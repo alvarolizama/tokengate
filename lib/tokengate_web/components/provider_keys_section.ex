@@ -1,18 +1,17 @@
 defmodule TokengateWeb.ProviderKeysSection do
   @moduledoc """
   API keys (upstream credentials) of ONE provider — list, create/edit modal and
-  every lifecycle action, rendered inside the provider drawer.
+  every lifecycle action, rendered inside the provider detail page.
 
-  The host is the API Keys tab of the provider drawer
-  (`TokengateWeb.ProvidersLive`, `?provider=<id>&tab=keys`). The LiveView keeps
-  owning the socket; this module owns the keys state, the event handlers and the
-  markup. The old full-page view (`/catalog/providers/:id/keys`) is now a
-  redirect to this tab.
+  The host is the API Keys tab of the provider detail page
+  (`TokengateWeb.ProviderDetailLive`, `/catalog/providers/:id/keys`). The
+  LiveView keeps owning the socket; this module owns the keys state, the event
+  handlers and the markup.
 
   A key is deliberately thin — an alias plus a secret. The operational limits
   (RPM, concurrency, per-user concurrency, receive timeout) belong to the
-  provider and every one of its keys inherits them; the drawer's General tab
-  owns them.
+  provider and every one of its keys inherits them; the General tab of the
+  detail page owns them.
 
   ## State
 
@@ -36,8 +35,8 @@ defmodule TokengateWeb.ProviderKeysSection do
 
   `handle_event/3` answers `{:ok, socket, changed?}` when the event is ours and
   `:ignore` otherwise, so the host can refresh whatever it shows next to the
-  keys (the provider counters in the table, the drawer header) only after a
-  write actually landed.
+  keys (the provider counters and the section counts) only after a write
+  actually landed.
 
   ## Default key vs the ordered pool
 
@@ -66,9 +65,8 @@ defmodule TokengateWeb.ProviderKeysSection do
   @doc """
   Loads the keys of `provider` into the section's assigns.
 
-  One call per load point: the page's `handle_params/3` and the drawer's
-  `open_drawer/3`. The data still comes from the `Providers` context — the
-  section only shapes it for the view.
+  One call per load point: the detail page's `handle_params/3`. The data still
+  comes from the `Providers` context — the section only shapes it for the view.
   """
   @spec load(Phoenix.LiveView.Socket.t(), struct()) :: Phoenix.LiveView.Socket.t()
   def load(socket, provider) do
@@ -95,8 +93,8 @@ defmodule TokengateWeb.ProviderKeysSection do
   Opens the alta modal when the URL asks for it (`?new=1`).
 
   Activating a catalog provider lands the operator one keystroke away from
-  typing the secret instead of having to find the button; the drawer honours
-  the same query param as the old page.
+  typing the secret instead of having to find the button; the detail page
+  honours the query param.
   """
   def open_new_form(socket, true) do
     changeset =
@@ -542,9 +540,10 @@ defmodule TokengateWeb.ProviderKeysSection do
   @doc """
   The keys of one provider: the create/edit modal and the compact list.
 
-  It renders inside the drawer's narrow panel: the models each key serves and
-  its in-flight count sit under the alias, the actions stay inline. The ids and
-  the events are the drawer contract (`ProvidersLive` dispatches them here).
+  It renders inside the API Keys tab of the detail page: the models each key
+  serves and its in-flight count sit under the alias, the actions stay inline.
+  The ids and the events are the section contract (`ProviderDetailLive`
+  dispatches them here).
   """
   attr :provider, :any, required: true
   attr :api_keys, :list, required: true

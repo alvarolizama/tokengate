@@ -5,24 +5,16 @@ defmodule TokengateWeb.ProvidersLive do
   The table is an index, not a control panel: one row per provider with its
   identity (logo, name, catalog key), status, key counters, model count and the
   live health of its keys (in-flight + open breakers). Everything that
-  configures the provider lives in the lateral drawer that opens when the name
-  is clicked, addressed by the URL (`?provider=<id>&tab=<general|keys|models>`)
-  so a link can land on it and Back closes it.
+  configures the provider lives in its detail page (`/catalog/providers/:id`),
+  which the name opens: General (identity, limits and per-service paths), API
+  Keys, Models and Health are tabs there, served by
+  `TokengateWeb.ProviderDetailLive`.
 
-  The drawer's General tab edits the provider's identity (name, base URL,
-  capabilities — catalog-owned and read-only for builtins), the operational
-  limits every key inherits (`max_rpm`, `max_concurrent`,
-  `max_concurrent_per_user`, `receive_timeout_ms`) and the per-service paths.
-  The API Keys tab mounts the shared `TokengateWeb.ProviderKeysSection` and the
-  Models tab the shared `TokengateWeb.ProviderModelsSection`, so the whole key
-  and offer lifecycle — create, rotate, enable/disable, reactivate, reset
-  breaker, default, delete, discover, pricing and the ordered key pool — happens
-  here. Activating a catalog provider opens the drawer on the keys tab with the
-  alta modal already open (`?new=1`).
-
-  The old `/catalog/providers/:id/keys` and `/catalog/providers/:id/models`
-  pages survive only as redirects to these tabs (`ProviderKeysLive` and
-  `ProviderModelsLive`), so a bookmark lands in the drawer.
+  The list carries no configuration state of its own. A legacy link to
+  `?provider=<id>&tab=<general|keys|models>` is redirected to the matching
+  detail tab, so old bookmarks land on real tabs instead of a dead panel.
+  Activating a catalog provider navigates to its keys tab with the alta modal
+  already open (`?new=1`).
 
   Deleting a provider that still serves routes is blocked with a friendly
   Spanish flash message; the "is it in use" check runs in the context, inside
@@ -35,20 +27,8 @@ defmodule TokengateWeb.ProvidersLive do
 
   import Ecto.Query, only: [from: 2]
   import TokengateWeb.AdminComponents
-  import TokengateWeb.ProviderDrawer, only: [provider_drawer: 1]
   alias Tokengate.Providers
-  alias TokengateWeb.ProviderDrawer
-  alias TokengateWeb.ProviderKeysSection
-  alias TokengateWeb.ProviderModelsSection
-
-  alias Tokengate.Providers.{
-    Catalog,
-    Provider,
-    ProviderApiKey,
-    ProviderModel,
-    ProviderLimits,
-    ProviderPaths
-  }
+  alias Tokengate.Providers.{Catalog, Provider, ProviderApiKey, ProviderLimits, ProviderModel}
 
   alias Tokengate.Repo
 
@@ -84,36 +64,6 @@ defmodule TokengateWeb.ProvidersLive do
       |> assign(:provider_steps, provider_steps(:new))
       |> assign(:provider_step_error, nil)
       |> assign(:editing_provider_builtin?, false)
-      # Drawer state, all of it driven by the URL in `handle_params/3`: the
-      # provider under configuration, the active tab, its two forms and the
-      # query params of the list (kept so open/close never drops them).
-      |> assign(:query_params, %{})
-      |> assign(:drawer_provider, nil)
-      |> assign(:drawer_tab, "general")
-      |> assign(:drawer_builtin?, false)
-      |> assign(:drawer_form, nil)
-      |> assign(:drawer_paths_form, nil)
-      |> assign(:path_service_rows, [])
-      # API Keys tab of the drawer: the shared section's state. It is loaded
-      # when that tab opens and survives tab switches of the same provider.
-      |> assign(:keys_provider, nil)
-      |> assign(:keys_list, [])
-      |> assign(:keys_usage, %{})
-      |> assign(:keys_breakers, %{})
-      |> assign(:keys_inflight, %{})
-      |> assign(:keys_form, nil)
-      |> assign(:keys_editing_id, nil)
-      # Models tab of the drawer: the shared models section's state.
-      |> assign(:pm_provider, nil)
-      |> assign(:pm_list, [])
-      |> assign(:pm_api_keys, [])
-      |> assign(:pm_form, nil)
-      |> assign(:pm_editing_id, nil)
-      |> assign(:pm_key_ids, [])
-      |> assign(:pm_discovered, nil)
-      |> assign(:pm_discovery_status, nil)
-      |> assign(:pm_market_loading, false)
-      |> assign(:pm_delete_target, nil)
       |> assign(:is_admin, user && user.global_role == "admin")
       |> assign(:credential_inflight, %{})
       |> assign(:search_query, "")
@@ -142,51 +92,33 @@ defmodule TokengateWeb.ProvidersLive do
     end)
   end
 
-  ## Drawer (URL-driven state) ----------------------------------------------
+  ## Legacy URLs ------------------------------------------------------------
 
-  # The drawer is a view of the URL, not of a socket flag: `?provider=<id>` and
-  # `?tab=<general|keys|models>` decide whether it is open and on which tab, so
-  # a link lands on it, Back closes it and every interaction is a `push_patch`.
-  # The rest of the query params (search/filter/sort, whatever they grow into)
-  # ride along untouched.
-  # Every patch re-reads the provider, so switching tabs shows the stored row
-  # (anything typed in the General form but not saved is discarded on purpose:
-  # the URL is the state).
+  # The drawer used to be a view of the URL (`?provider=<id>&tab=<...>`). Those
+  # links survive in bookmarks and in old alerts, so they land on the matching
+  # detail tab instead of silently showing the list. `new=1` is the catalog
+  # activation flow and belongs to the keys tab. An id that is not even a UUID
+  # simply goes back to the list.
   @impl true
-  def handle_params(params, _uri, socket) do
-    # `new` opens the alta modal of the keys tab and is consumed here: it never
-    # rides along in the list's query params (a tab switch or a save drops it).
-    socket = assign(socket, :query_params, Map.drop(params, ["provider", "tab", "new"]))
+  def handle_params(%{"provider" => provider_id} = params, _uri, socket) do
+    case Ecto.UUID.cast(provider_id) do
+      {:ok, uuid} ->
+        tab = legacy_tab(params["tab"])
+        query = if tab == "/keys" and params["new"] == "1", do: "?new=1", else: ""
 
-    case params["provider"] do
-      nil ->
-        {:noreply, close_drawer(socket)}
+        {:noreply, push_navigate(socket, to: "/catalog/providers/#{uuid}#{tab}#{query}")}
 
-      provider_id ->
-        case fetch_provider(provider_id) do
-          {:ok, provider} ->
-            {:noreply,
-             open_drawer(
-               socket,
-               provider,
-               ProviderDrawer.normalize_tab(params["tab"]),
-               params["new"] == "1"
-             )}
-
-          :error ->
-            # A shared link to a provider that no longer exists: say so and
-            # drop the drawer (and its query) instead of a dead panel.
-            socket = put_flash(socket, :error, gettext("The provider no longer exists."))
-
-            if connected?(socket) do
-              {:noreply,
-               push_patch(socket, to: drawer_path(socket.assigns.query_params), replace: true)}
-            else
-              {:noreply, close_drawer(socket)}
-            end
-        end
+      :error ->
+        {:noreply, push_navigate(socket, to: "/catalog/providers")}
     end
   end
+
+  def handle_params(_params, _uri, socket), do: {:noreply, socket}
+
+  defp legacy_tab("keys"), do: "/keys"
+  defp legacy_tab("models"), do: "/models"
+  defp legacy_tab("salud"), do: "/salud"
+  defp legacy_tab(_tab), do: ""
 
   ## Data loading ---------------------------------------------------------
 
@@ -443,22 +375,10 @@ defmodule TokengateWeb.ProvidersLive do
      socket
      |> assign(:inflight_scheduled, false)
      |> assign_inflight()
-     |> stream_providers()
-     |> refresh_drawer_keys_inflight()}
+     |> stream_providers()}
   end
 
   def handle_info(_msg, socket), do: {:noreply, socket}
-
-  # The drawer's keys list shows the same live counts as the page. The
-  # subscription and the coalescing are already this LiveView's, so the section
-  # only gets the recomputed map — never a second subscriber.
-  defp refresh_drawer_keys_inflight(
-         %{assigns: %{drawer_tab: "keys", keys_provider: provider}} = socket
-       )
-       when not is_nil(provider),
-       do: ProviderKeysSection.assign_inflight(socket)
-
-  defp refresh_drawer_keys_inflight(socket), do: socket
 
   ## Events — provider CRUD ------------------------------------------------
 
@@ -504,9 +424,10 @@ defmodule TokengateWeb.ProvidersLive do
   end
 
   # Attaching an API key IS what activates a catalog provider, and keys live in
-  # the drawer's API Keys tab: patch to it with the alta modal already open. A
-  # patch (not a navigate) keeps the table and the modal behind the panel.
-  # Builtin rows are materialized at boot, so the row exists before its first key.
+  # the detail page's API Keys tab: navigate there with the alta modal already
+  # open. A navigate (not a patch) because the configuration is a page of its
+  # own now. Builtin rows are materialized at boot, so the row exists before its
+  # first key.
   def handle_event("activate_catalog_provider", %{"key" => key}, socket) do
     entry = Enum.find(socket.assigns.catalog_entries, &(&1.key == key))
 
@@ -525,15 +446,7 @@ defmodule TokengateWeb.ProvidersLive do
              )}
 
           provider ->
-            {:noreply,
-             push_patch(socket,
-               to:
-                 drawer_path(
-                   Map.put(socket.assigns.query_params, "new", "1"),
-                   provider.id,
-                   "keys"
-                 )
-             )}
+            {:noreply, push_navigate(socket, to: "/catalog/providers/#{provider.id}/keys?new=1")}
         end
     end
   end
@@ -542,99 +455,19 @@ defmodule TokengateWeb.ProvidersLive do
     {:noreply, close_provider_wizard(socket)}
   end
 
-  ## Events — provider drawer ------------------------------------------------
+  ## Events — provider row ---------------------------------------------------
 
-  # The name of a provider in the table (and anything else that wants the
-  # drawer) patches the URL; `handle_params/3` does the loading. A patch, never
-  # a navigate: the table, its scroll and its filters stay put.
-  def handle_event("open_drawer", %{"id" => provider_id}, socket) do
-    {:noreply,
-     push_patch(socket,
-       to: drawer_path(socket.assigns.query_params, provider_id, "general")
-     )}
-  end
+  # The name of a provider in the table opens its detail page.
+  def handle_event("open_provider", %{"id" => provider_id}, socket) do
+    case fetch_provider(provider_id) do
+      {:ok, provider} ->
+        {:noreply, push_navigate(socket, to: ~p"/catalog/providers/#{provider.id}")}
 
-  # Escape, the ✕ and the overlay all land here. Closing is just the list URL.
-  def handle_event("close_drawer", _params, socket) do
-    {:noreply, push_patch(socket, to: drawer_path(socket.assigns.query_params))}
-  end
-
-  # General tab, one submit for identity + limits (same changeset the wizard
-  # uses). A submit already in flight lands after the drawer closed: no-op, and
-  # a provider deleted meanwhile is a flash, never a StaleEntryError.
-  def handle_event("save_drawer_provider", %{"provider" => provider_params}, socket) do
-    with %Provider{} = current <- socket.assigns.drawer_provider,
-         {:ok, provider} <- fetch_provider(current.id) do
-      case Providers.update_provider(provider, normalize_capabilities(provider_params)) do
-        {:ok, updated} ->
-          audit(socket, "provider.update", "provider", updated.id, %{
-            "name" => updated.name,
-            "changes" =>
-              Map.take(provider_params, [
-                "name",
-                "base_url",
-                "dialect",
-                "capabilities",
-                "max_rpm",
-                "max_concurrent",
-                "max_concurrent_per_user",
-                "receive_timeout_ms"
-              ])
-          })
-
-          {:noreply,
-           socket
-           |> put_flash(:info, gettext("Provider updated."))
-           |> load_providers()
-           |> reopen_drawer(updated)}
-
-        {:error, changeset} ->
-          {:noreply,
-           assign(socket, :drawer_form, to_form(%{changeset | action: :validate}, as: :provider))}
-      end
-    else
-      _ -> {:noreply, drawer_target_gone(socket)}
-    end
-  end
-
-  # An empty path is dropped by `normalize/1`, so "leave it blank" and "clear an
-  # override" are the same gesture. The provider id comes from the drawer
-  # assign, never from the payload.
-  def handle_event("save_drawer_paths", %{"paths" => params}, socket) do
-    submitted = Map.delete(params, "provider_id")
-
-    with %Provider{} = current <- socket.assigns.drawer_provider,
-         {:ok, provider} <- fetch_provider(current.id) do
-      case ProviderPaths.normalize(submitted) do
-        {:ok, overrides} ->
-          case Providers.update_provider(provider, %{path_overrides: overrides}) do
-            {:ok, updated} ->
-              audit(socket, "provider.paths_update", "provider", updated.id, %{
-                "name" => updated.name,
-                "path_overrides" => overrides
-              })
-
-              {:noreply,
-               socket
-               |> put_flash(:info, paths_flash(overrides))
-               |> load_providers()
-               |> reopen_drawer(updated)}
-
-            {:error, changeset} ->
-              {:noreply,
-               reject_drawer_paths(
-                 socket,
-                 provider,
-                 submitted,
-                 changeset_error_message(changeset)
-               )}
-          end
-
-        {:error, message} ->
-          {:noreply, reject_drawer_paths(socket, provider, submitted, message)}
-      end
-    else
-      _ -> {:noreply, drawer_target_gone(socket)}
+      :error ->
+        {:noreply,
+         socket
+         |> put_flash(:error, gettext("The provider no longer exists."))
+         |> load_providers()}
     end
   end
 
@@ -818,8 +651,7 @@ defmodule TokengateWeb.ProvidersLive do
                  else: gettext("Provider deactivated.")
                )
              )
-             |> load_providers()
-             |> sync_drawer_provider()}
+             |> load_providers()}
 
           {:error, _} ->
             {:noreply, put_flash(socket, :error, gettext("Could not update the provider."))}
@@ -827,72 +659,9 @@ defmodule TokengateWeb.ProvidersLive do
     end
   end
 
-  # API Keys and Models tabs of the drawer: every event of either shared section
-  # is namespaced (`keys_` / `pm_`) so it never meets this LiveView's own
-  # events. A write that landed refreshes the table counters (and the drawer
-  # header) — the section's own list is already reloaded by the section.
-  def handle_event(event, params, socket) do
-    case ProviderKeysSection.handle_event(socket, event, params) do
-      {:ok, socket, changed?} -> {:noreply, keys_after_change(socket, changed?)}
-      :ignore -> dispatch_models_event(event, params, socket)
-    end
-  end
-
-  defp dispatch_models_event(event, params, socket) do
-    case ProviderModelsSection.handle_event(socket, event, params) do
-      {:ok, socket, changed?} -> {:noreply, models_after_change(socket, changed?)}
-      :ignore -> {:noreply, socket}
-    end
-  end
-
-  defp keys_after_change(socket, false), do: socket
-
-  defp keys_after_change(socket, true) do
-    socket
-    |> load_providers()
-    |> sync_drawer_provider()
-    |> sync_keys_provider()
-  end
-
-  # The models counter of the table (and the tab's count line) is what the
-  # drawer's Models tab writes to: one reload and both agree with the database.
-  defp models_after_change(socket, false), do: socket
-
-  defp models_after_change(socket, true) do
-    socket
-    |> load_providers()
-    |> sync_drawer_provider()
-    |> sync_models_provider()
-  end
-
-  # The market price lookup is the section's async task: its key is namespaced
-  # too, so this LiveView can grow tasks of its own later.
-  @impl true
-  def handle_async(key, result, socket) do
-    case ProviderModelsSection.handle_async(socket, key, result) do
-      {:ok, socket} -> {:noreply, socket}
-      :ignore -> {:noreply, socket}
-    end
-  end
-
-  # The section's provider struct is the drawer's row: after a write that moved
-  # it (a new default key, a delete that cleared the pointer) both must agree.
-  defp sync_keys_provider(
-         %{assigns: %{drawer_provider: provider, keys_provider: loaded}} = socket
-       )
-       when not is_nil(provider) and not is_nil(loaded),
-       do: assign(socket, :keys_provider, provider)
-
-  defp sync_keys_provider(socket), do: socket
-
-  # Same for the models section: its provider struct is the drawer's row.
-  defp sync_models_provider(
-         %{assigns: %{drawer_provider: provider, pm_provider: loaded}} = socket
-       )
-       when not is_nil(provider) and not is_nil(loaded),
-       do: assign(socket, :pm_provider, provider)
-
-  defp sync_models_provider(socket), do: socket
+  # Any other event is not ours: the page stays alive instead of raising
+  # FunctionClauseError on a forged or stale push.
+  def handle_event(_event, _params, socket), do: {:noreply, socket}
 
   ## Private helpers — provider save --------------------------------------
 
@@ -954,7 +723,6 @@ defmodule TokengateWeb.ProvidersLive do
 
           {:noreply,
            socket
-           |> close_drawer_if_deleted(provider)
            |> put_flash(:info, gettext("Provider deleted."))
            |> load_providers()}
 
@@ -969,7 +737,6 @@ defmodule TokengateWeb.ProvidersLive do
         {:error, :not_found} ->
           {:noreply,
            socket
-           |> close_drawer_if_deleted(provider)
            |> put_flash(:error, gettext("The provider no longer exists."))
            |> load_providers()}
 
@@ -1018,8 +785,8 @@ defmodule TokengateWeb.ProvidersLive do
   end
 
   defp save_provider(socket, provider_id, _provider_params) when is_binary(provider_id) do
-    # Editing goes through the drawer now ("save_drawer_provider"); this branch
-    # only survives for a stale socket that still carries an edit id and is a
+    # Editing lives in the detail page ("save_general"); this branch only
+    # survives for a stale socket that still carries an edit id and is a
     # no-op — never a crash.
     {:noreply, socket}
   end
@@ -1046,7 +813,7 @@ defmodule TokengateWeb.ProvidersLive do
   ## Private helpers — provider wizard -------------------------------------
 
   # Steps of the provider modal. The wizard is the alta only: editing happens in
-  # the drawer, so there is no identity/limits edit entry here anymore.
+  # the detail page, so there is no identity/limits edit entry here anymore.
   defp provider_steps(:new) do
     [
       {"pick", gettext("Provider")},
@@ -1191,180 +958,6 @@ defmodule TokengateWeb.ProvidersLive do
 
   defp valid_base_url?(_url), do: false
 
-  ## Private helpers — provider drawer --------------------------------------
-
-  # Opening loads the provider's forms once, so tab switches are pure assigns.
-  # The API Keys tab additionally loads its own section (keys, usage, breakers,
-  # inflight) and honours `new=1` by opening the alta modal; the Models tab
-  # loads the offers and the provider's keys (the ordered pool picker).
-  defp open_drawer(socket, provider, tab, new?) do
-    socket
-    |> assign(:drawer_provider, provider)
-    |> assign(:drawer_tab, tab)
-    |> assign(:drawer_builtin?, provider.source == "builtin")
-    |> assign(:drawer_form, to_form(Providers.change_provider(provider), as: :provider))
-    |> assign_drawer_paths(provider, ProviderPaths.overrides(provider))
-    |> load_drawer_keys(provider, tab, new?)
-    |> load_drawer_models(provider, tab)
-  end
-
-  defp load_drawer_keys(socket, provider, "keys", new?) do
-    socket
-    |> ProviderKeysSection.load(provider)
-    |> ProviderKeysSection.open_new_form(new?)
-  end
-
-  # Leaving the tab drops a half-typed credential: coming back finds the list,
-  # not a modal the operator had forgotten about.
-  defp load_drawer_keys(socket, _provider, _tab, _new?),
-    do: ProviderKeysSection.close_form(socket)
-
-  defp load_drawer_models(socket, provider, "models"),
-    do: ProviderModelsSection.load(socket, provider)
-
-  # Same contract as the keys: leaving the tab drops an unsaved offer (and a
-  # pending delete) instead of leaving a modal waiting behind the panel.
-  defp load_drawer_models(socket, _provider, _tab), do: ProviderModelsSection.reset(socket)
-
-  defp close_drawer(socket) do
-    socket
-    |> assign(:drawer_provider, nil)
-    |> assign(:drawer_tab, "general")
-    |> assign(:drawer_builtin?, false)
-    |> assign(:drawer_form, nil)
-    |> assign(:drawer_paths_form, nil)
-    |> assign(:path_service_rows, [])
-    |> ProviderKeysSection.close_form()
-    |> ProviderModelsSection.reset()
-  end
-
-  # After a write: refresh the header with the stored row but keep the drawer
-  # where it is. The forms are rebuilt from the saved provider, so the inputs
-  # show exactly what was stored.
-  defp reopen_drawer(%{assigns: %{drawer_provider: nil}} = socket, _provider), do: socket
-
-  defp reopen_drawer(socket, provider) do
-    socket
-    |> assign(:drawer_provider, provider)
-    |> assign(:drawer_builtin?, provider.source == "builtin")
-    |> assign(:drawer_form, to_form(Providers.change_provider(provider), as: :provider))
-    |> assign_drawer_paths(provider, ProviderPaths.overrides(provider))
-  end
-
-  # The row disappeared (another admin deleted it while this drawer was open):
-  # close the drawer and say why, instead of raising StaleEntryError.
-  defp drawer_target_gone(%{assigns: %{drawer_provider: nil}} = socket), do: socket
-
-  defp drawer_target_gone(socket) do
-    socket
-    |> put_flash(:error, gettext("The provider no longer exists."))
-    |> load_providers()
-    |> push_patch(to: drawer_path(socket.assigns.query_params))
-  end
-
-  # Keeps the drawer open with what was typed and says why nothing was saved.
-  defp reject_drawer_paths(socket, provider, submitted, message) do
-    socket
-    |> put_flash(:error, message)
-    |> assign_drawer_paths(provider, submitted)
-  end
-
-  # One path input per service, pre-filled with the provider's own overrides —
-  # an empty input means "inherit", which is the normal state.
-  defp assign_drawer_paths(socket, provider, values) do
-    params =
-      Enum.reduce(ProviderPaths.services(), %{"provider_id" => provider.id}, fn service, acc ->
-        Map.put(acc, service.key, path_value(values, service.key))
-      end)
-
-    socket
-    |> assign(:drawer_paths_form, to_form(params, as: :paths))
-    |> assign(:path_service_rows, path_service_rows(provider))
-  end
-
-  defp drawer_path(params, provider_id \\ nil, tab \\ nil),
-    do: ProviderDrawer.drawer_path(params, provider_id, tab)
-
-  # The header badge (status) has to follow a toggle without discarding what the
-  # operator typed in the drawer's forms.
-  defp sync_drawer_provider(socket) do
-    case socket.assigns[:drawer_provider] do
-      %Provider{id: id} ->
-        case fetch_provider(id) do
-          {:ok, provider} -> assign(socket, :drawer_provider, provider)
-          :error -> socket
-        end
-
-      _ ->
-        socket
-    end
-  end
-
-  # Deleting the provider the drawer is showing leaves a panel for a row that
-  # no longer exists: close the drawer (and its query) with the delete.
-  defp close_drawer_if_deleted(
-         %{assigns: %{drawer_provider: %Provider{id: id}}} = socket,
-         %Provider{id: id}
-       ) do
-    push_patch(socket, to: drawer_path(socket.assigns.query_params))
-  end
-
-  defp close_drawer_if_deleted(socket, _provider), do: socket
-
-  defp path_value(values, key) do
-    case Map.get(values, key) do
-      value when is_binary(value) -> value
-      _ -> ""
-    end
-  end
-
-  defp path_service_rows(provider) do
-    Enum.map(ProviderPaths.describe_all(provider), fn description ->
-      %{
-        key: description.key,
-        label: description.label,
-        placeholder: description.catalog || description.default,
-        hint: path_hint(description)
-      }
-    end)
-  end
-
-  # Says where the path in effect comes from, so an override that is not the
-  # one being edited is still visible from inside the modal.
-  defp path_hint(%{source: :provider, catalog: catalog, default: default}),
-    do: gettext("Own override · default: %{default}", default: catalog || default)
-
-  defp path_hint(%{source: :catalog, default: default}),
-    do: gettext("Catalog path · default: %{default}", default: default)
-
-  defp path_hint(_description), do: gettext("Adapter default")
-
-  defp paths_flash(overrides) do
-    case map_size(overrides) do
-      0 ->
-        gettext("Paths reset: every capability falls back to its default.")
-
-      n ->
-        ngettext(
-          "Paths updated (%{count} override).",
-          "Paths updated (%{count} overrides).",
-          n,
-          count: n
-        )
-    end
-  end
-
-  defp changeset_error_message(changeset) do
-    details =
-      changeset
-      |> Ecto.Changeset.traverse_errors(fn {message, _opts} -> message end)
-      |> Enum.map_join(" · ", fn {field, messages} ->
-        "#{field}: #{Enum.join(messages, ", ")}"
-      end)
-
-    gettext("Could not save the paths — %{details}", details: details)
-  end
-
   ## Helpers ---------------------------------------------------------------
 
   @doc "Key counters of one provider (from the batched stats map)."
@@ -1383,9 +976,6 @@ defmodule TokengateWeb.ProvidersLive do
       inflight: Enum.reduce(ids, 0, fn id, acc -> Map.get(inflight, id, 0) + acc end)
     }
   end
-
-  @doc "How many capabilities this provider overrides — the badge on its button."
-  def path_override_count(provider), do: map_size(ProviderPaths.overrides(provider))
 
   # UI labels for the capabilities a custom can declare — the same picker
   # labels the model wizard uses (ModelsLive.model_type_choices/0):
@@ -1806,44 +1396,9 @@ defmodule TokengateWeb.ProvidersLive do
           </:footer>
         </.modal>
 
-        <%!-- Drawer: la configuración de UN provider (identidad, límites, paths,
-             keys, modelos) en un panel lateral. Se abre con el nombre en la
-             tabla y vive en la URL (`?provider=` + `?tab=`), así que un link
-             entra directo y Back lo cierra. --%>
-        <.provider_drawer
-          :if={@drawer_provider}
-          provider={@drawer_provider}
-          tab={@drawer_tab}
-          base_params={@query_params}
-          form={@drawer_form}
-          builtin?={@drawer_builtin?}
-          paths_form={@drawer_paths_form}
-          path_service_rows={@path_service_rows}
-          capability_choices={capability_choices()}
-          stats={key_stats(@drawer_provider.id, @key_stats)}
-          model_count={model_count(@drawer_provider.id, @provider_model_counts)}
-          path_override_count={path_override_count(@drawer_provider)}
-          default_timeout_ms={ProviderLimits.default_receive_timeout_ms()}
-          keys={@keys_list}
-          keys_usage={@keys_usage}
-          keys_breakers={@keys_breakers}
-          keys_inflight={@keys_inflight}
-          keys_form={@keys_form}
-          keys_editing_id={@keys_editing_id}
-          models={@pm_list}
-          models_api_keys={@pm_api_keys}
-          models_form={@pm_form}
-          models_editing_id={@pm_editing_id}
-          models_key_ids={@pm_key_ids}
-          models_discovered={@pm_discovered}
-          models_discovery_status={@pm_discovery_status}
-          models_market_loading={@pm_market_loading}
-          models_delete_target={@pm_delete_target}
-        />
-
         <%!-- Una sola lista en TABLA, sin tabs: builtin primero y custom al
              final (lo fija el `order_by` de `load_providers/1`). Las API keys
-             y los modelos viven en el drawer de cada fila. --%>
+             y los modelos viven en la página de detalle de cada fila. --%>
         <div class="card bg-base-100 border border-base-300 shadow-sm overflow-x-auto">
           <.table
             id="providers"
@@ -1878,11 +1433,10 @@ defmodule TokengateWeb.ProvidersLive do
                   />
                 </span>
                 <div class="flex min-w-0 items-center gap-2">
-                  <%!-- El nombre ES la entrada al drawer: un patch conserva la
-                       lista y deja la URL compartible. --%>
+                  <%!-- El nombre abre la página de detalle del provider. --%>
                   <button
                     type="button"
-                    phx-click="open_drawer"
+                    phx-click="open_provider"
                     phx-value-id={provider.id}
                     id={"provider-open-#{provider.id}"}
                     class="link link-hover min-w-0 truncate text-left font-medium"
@@ -1990,8 +1544,9 @@ defmodule TokengateWeb.ProvidersLive do
                   class="w-3.5 h-3.5"
                 />
               </button>
-              <%!-- Paths and identity live in the drawer (the name opens it):
-                   the row keeps only the two operational actions. --%>
+              <%!-- Paths and identity live in the provider detail page (the
+                   name opens it): the row keeps only the two operational
+                   actions. --%>
               <button
                 phx-click="confirm_delete"
                 phx-value-id={provider.id}
