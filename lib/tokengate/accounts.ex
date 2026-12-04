@@ -232,17 +232,6 @@ defmodule Tokengate.Accounts do
   # Users
   # ---------------------------------------------------------------------------
 
-  @doc """
-  Lists users ordered by most recently created, capped at `limit`
-  (default 500) so the admin list can't grow unbounded in memory.
-
-  Used by the surfaces that need the whole list at once (global cap, top-ups).
-  The admin users table pages in the database — see `list_users_page/1`.
-  """
-  def list_users(limit \\ 500) do
-    Repo.all(from u in User, order_by: [desc: u.inserted_at], limit: ^limit)
-  end
-
   # Columns the admin users table reads. Never `password_hash`: the list view
   # has no use for it and a select* over 30 rows drags it into the socket.
   @user_page_fields ~w(id email name google_id global_role status timezone locale
@@ -561,10 +550,6 @@ defmodule Tokengate.Accounts do
     user
     |> Repo.delete()
     |> invalidate_user_auth_cache(user.id)
-  end
-
-  def change_user(%User{} = user, attrs \\ %{}) do
-    User.changeset(user, attrs)
   end
 
   @doc """
@@ -1011,24 +996,6 @@ defmodule Tokengate.Accounts do
   end
 
   @doc """
-  Batch variant: returns a `%{user_id => [Group]}` map for a list of user ids
-  in a single query (with groups preloaded), instead of one query per user.
-  Users without memberships map to an empty list.
-  """
-  def list_groups_by_user_ids(user_ids) when is_list(user_ids) do
-    members =
-      Repo.all(
-        from tm in GroupMember,
-          where: tm.user_id in ^user_ids,
-          preload: [:group]
-      )
-
-    grouped = Enum.group_by(members, & &1.user_id, & &1.group)
-
-    Map.new(user_ids, fn id -> {id, Map.get(grouped, id, [])} end)
-  end
-
-  @doc """
   Resolves the group-member ids whose consumption a user is allowed to see.
 
     * admin — `nil` (org-wide, no filter)
@@ -1106,10 +1073,6 @@ defmodule Tokengate.Accounts do
       {:ok, member} -> member
       {:error, changeset} -> Repo.rollback(changeset)
     end
-  end
-
-  def change_group_member(%GroupMember{} = group_member, attrs \\ %{}) do
-    GroupMember.changeset(group_member, attrs)
   end
 
   @doc """
@@ -2026,8 +1989,6 @@ defmodule Tokengate.Accounts do
   # ---------------------------------------------------------------------------
   # Service API keys (tabla unificada api_keys, subject_type "service")
   # ---------------------------------------------------------------------------
-
-  def get_service_api_key!(id), do: Repo.get!(ApiKey, id)
 
   def get_service_api_key(id), do: Repo.get(ApiKey, id)
 

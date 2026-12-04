@@ -251,19 +251,12 @@ defmodule Tokengate.Providers.MarketPrices do
   @doc """
   `{provider_key, upstream_model}` pairs of a model, for the market lookup.
 
-  Reads the routing graph (`routes -> provider_model -> provider`). A model
-  that still carries legacy `model_providers` preloaded is accepted too, so
-  callers mid-migration do not lose the lanes.
+  Reads the routing graph (`routes -> provider_model -> provider`).
   """
   @spec model_lanes_for_lookup(%Model{} | map()) :: [{String.t(), String.t()}]
-  def model_lanes_for_lookup(%Model{routes: routes} = model) when is_list(routes) do
-    case routes_lanes(routes) do
-      [] -> legacy_lanes(model)
-      lanes -> lanes
-    end
-  end
+  def model_lanes_for_lookup(%Model{routes: routes}) when is_list(routes),
+    do: routes_lanes(routes)
 
-  def model_lanes_for_lookup(model) when is_map(model), do: legacy_lanes(model)
   def model_lanes_for_lookup(_), do: []
 
   defp routes_lanes(routes) do
@@ -277,29 +270,6 @@ defmodule Tokengate.Providers.MarketPrices do
           []
       end
     end)
-  end
-
-  defp legacy_lanes(model) do
-    case Map.get(model, :model_providers) do
-      lanes when is_list(lanes) ->
-        Enum.flat_map(lanes, fn lane ->
-          provider_key =
-            cond do
-              lane.credential && lane.credential.provider -> lane.credential.provider.key
-              lane.pool && lane.pool.provider -> lane.pool.provider.key
-              true -> nil
-            end
-
-          if is_binary(provider_key) and is_binary(lane.provider_model) do
-            [{provider_key, lane.provider_model}]
-          else
-            []
-          end
-        end)
-
-      _ ->
-        []
-    end
   end
 
   defp changed_market_prices?(model, attrs) do

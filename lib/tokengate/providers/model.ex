@@ -1,7 +1,8 @@
 defmodule Tokengate.Providers.Model do
   @moduledoc """
   A model model is a logical model name that maps to one or more
-  provider-backed models (model_providers).
+  provider-backed offers (`provider_models`) through ordered routes
+  (`model_routes`).
   """
 
   use Ecto.Schema
@@ -74,7 +75,7 @@ defmodule Tokengate.Providers.Model do
     # Informational market reference prices (USD per 1M tokens).
     # Display-only: CostCalculator, billing, and consumption rollups NEVER read
     # these fields — actual costs always come from upstream usage reports or
-    # per-lane model_providers fallback pricing.
+    # per-offer `provider_models` fallback pricing.
     field :market_input_price_per_1m, :decimal
     field :market_output_price_per_1m, :decimal
     field :market_cache_price_per_1m, :decimal

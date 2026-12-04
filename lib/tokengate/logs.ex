@@ -286,8 +286,8 @@ defmodule Tokengate.Logs do
 
     cond do
       not is_nil(explicit_from) -> filters
-      # An explicit cursor-only read is the `list_logs_after/2` shape; it
-      # already carries its own bound (`after`), so leave it alone.
+      # A cursor-only read already carries its own bound (`after`), so leave
+      # it alone.
       not is_nil(Map.get(filters, :after) || Map.get(filters, "after")) -> filters
       true -> Map.put(filters, :from, feed_window_start())
     end
@@ -350,41 +350,6 @@ defmodule Tokengate.Logs do
       ttft_ms: rl.ttft_ms,
       provider_cost_usd: rl.provider_cost_usd
     })
-  end
-
-  @doc """
-  Lists request logs with `inserted_at` strictly after `since` (DateTime),
-  ordered newest-first. Used by the MonitoringLive real-time subscription to
-  fetch new logs appended after page load.
-
-  Same filter support as `list_logs/1` (scope, status, agent, etc.), but
-  the `before` cursor is ignored. A defensive `limit` caps how many new
-  logs are returned in a single real-time refresh (default 500 — or 100
-  when no `since` cursor is supplied).
-  """
-  def list_logs_after(since, filters \\ %{})
-
-  def list_logs_after(nil, filters) do
-    list_logs(Map.put(filters, :limit, Map.get(filters, :limit, 100)))
-  end
-
-  def list_logs_after(%DateTime{} = since, filters) do
-    filters =
-      filters
-      |> Map.delete(:before)
-      |> Map.delete("before")
-      |> Map.put(:after, since)
-
-    limit = clamp_limit(Map.get(filters, :limit) || Map.get(filters, "limit") || 500)
-
-    RequestLog
-    |> apply_log_filters(filters)
-    |> order_by([rl], desc: rl.inserted_at)
-    |> limit(^limit)
-    |> preload(group_member: [:user, :group])
-    |> preload(service: [:api_key])
-    |> preload(:provider)
-    |> Repo.all()
   end
 
   @doc """
@@ -807,60 +772,6 @@ defmodule Tokengate.Logs do
   # ---------------------------------------------------------------------------
   # Aggregates
   # ---------------------------------------------------------------------------
-
-  @doc """
-  Computes a cost summary over request logs for a specific group, joining
-  through `group_members`.
-
-  Returns the same shape as `cost_summary/1`:
-    * `:total_cost_usd`
-    * `:total_prompt_tokens`
-    * `:total_completion_tokens`
-    * `:total_cache_read_tokens`
-    * `:total_cache_creation_tokens`
-    * `:request_count`
-
-  ## Options
-
-    * `:from` — `inserted_at >= from` (DateTime)
-    * `:to`   — `inserted_at <= to` (DateTime)
-  """
-  def cost_summary_for_group(group_id, opts \\ %{}) do
-    from = Map.get(opts, :from)
-    to = Map.get(opts, :to)
-
-    query =
-      RequestLog
-      |> join(:inner, [rl], tm in GroupMember, on: rl.group_member_id == tm.id)
-      |> where([rl, tm], tm.group_id == ^group_id)
-      |> maybe_group_from(from)
-      |> maybe_group_to(to)
-      |> select([rl], %{
-        total_cost_usd: fragment("COALESCE(SUM(provider_cost_usd), 0)"),
-        total_prompt_tokens: coalesce(sum(rl.prompt_tokens), 0),
-        total_completion_tokens: coalesce(sum(rl.completion_tokens), 0),
-        total_cache_read_tokens: coalesce(sum(rl.cache_read_tokens), 0),
-        total_cache_creation_tokens: coalesce(sum(rl.cache_creation_tokens), 0),
-        request_count: count(rl.id)
-      })
-
-    result = Repo.one(query, timeout: stats_timeout())
-
-    %{
-      total_cost_usd: Decimal.new(to_string(result.total_cost_usd)),
-      total_prompt_tokens: result.total_prompt_tokens,
-      total_completion_tokens: result.total_completion_tokens,
-      total_cache_read_tokens: result.total_cache_read_tokens,
-      total_cache_creation_tokens: result.total_cache_creation_tokens,
-      request_count: result.request_count
-    }
-  end
-
-  defp maybe_group_from(query, nil), do: query
-  defp maybe_group_from(query, from), do: where(query, [rl], rl.inserted_at >= ^from)
-
-  defp maybe_group_to(query, nil), do: query
-  defp maybe_group_to(query, to), do: where(query, [rl], rl.inserted_at <= ^to)
 
   @doc """
   Computes a cost summary over request logs for a specific set of group

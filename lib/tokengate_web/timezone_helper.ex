@@ -75,11 +75,6 @@ defmodule TokengateWeb.TimezoneHelper do
   # por el macro `gettext/1` (que exige un literal para poder extraerlo). Las
   # entradas correspondientes del `.po` se mantienen a mano.
 
-  @doc "Returns the effective timezone from socket assigns, or UTC default."
-  def timezone_from_assigns(assigns) do
-    assigns[:timezone] || @default_timezone
-  end
-
   @doc """
   Shifts a UTC datetime to the target timezone, then formats with strftime.
   Falls back to UTC if the timezone is invalid.

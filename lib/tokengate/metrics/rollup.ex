@@ -344,53 +344,6 @@ defmodule Tokengate.Metrics.Rollup do
   # -----------------------------------------------------------------------
 
   @doc """
-  Breakdown de modelos usados por un miembro específico (por group_member_id).
-  Útil para la vista de detalle de miembro: qué modelos usa, cuánto gasta, etc.
-  """
-  @spec breakdown_by_model_for_member(String.t(), keyword()) :: [map()]
-  def breakdown_by_model_for_member(member_id, opts \\ [])
-
-  def breakdown_by_model_for_member(nil, _opts), do: []
-
-  def breakdown_by_model_for_member(member_id, opts) do
-    from = Keyword.get(opts, :from)
-    to = Keyword.get(opts, :to)
-
-    query =
-      RequestLog
-      |> where([rl], rl.group_member_id == ^member_id)
-      |> maybe_from(from)
-      |> maybe_to(to)
-      |> join(:left, [rl], ma in Model, on: rl.model_id == ma.id, as: :model)
-      |> group_by([model: ma], ma.id)
-      |> order_by([rl], desc: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd))
-      |> select([rl, model: ma], %{
-        model_id: ma.id,
-        model_name: ma.name,
-        request_count: count(rl.id),
-        cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
-        prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
-        completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
-        cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
-        total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms)
-      })
-
-    Repo.all(query, timeout: stats_timeout())
-    |> Enum.map(fn row ->
-      %{
-        model_id: row.model_id,
-        model_name: row.model_name || "—",
-        request_count: row.request_count,
-        cost_usd: Decimal.new(to_string(row.cost_usd)),
-        prompt_tokens: row.prompt_tokens,
-        completion_tokens: row.completion_tokens,
-        cache_read_tokens: row.cache_read_tokens,
-        avg_tps: compute_tps(row.completion_tokens, row.total_latency_ms)
-      }
-    end)
-  end
-
-  @doc """
   Returns per-group-member aggregate metrics ranked by total cost (descending).
 
   Each row is:
@@ -2630,29 +2583,6 @@ defmodule Tokengate.Metrics.Rollup do
     }
   end
 
-  @doc """
-  Top HTTP error codes from the rollup — sums `error_count` grouped by
-  nothing (the rollup has no `status_code` dimension), so this returns a
-  single aggregate row instead of per-code rows.
-
-  Kept deliberately: the dashboard only renders the total error count
-  alongside the summary. Per-code error listings stay on
-  `top_errors/2` (request_logs).
-  """
-  @spec total_errors_from_rollup(keyword()) :: non_neg_integer()
-  def total_errors_from_rollup(opts \\ []) do
-    from = Keyword.fetch!(opts, :from)
-    to = Keyword.get(opts, :to)
-    member_ids = Keyword.get(opts, :member_ids)
-
-    RequestMetricsHourly
-    |> maybe_rollup_from(from)
-    |> maybe_rollup_to(to)
-    |> maybe_rollup_member_ids(member_ids)
-    |> select([m], fragment("COALESCE(SUM(?), 0)::bigint", m.error_count))
-    |> Repo.one(timeout: stats_timeout())
-  end
-
   # -----------------------------------------------------------------------
   # Rollup breakdowns (used by StatsQueries hybrid reads)
   # -----------------------------------------------------------------------
@@ -3116,61 +3046,6 @@ defmodule Tokengate.Metrics.Rollup do
         label: row.label || "—",
         request_count: row.request_count,
         total_cost_usd: Decimal.new(to_string(row.total_cost))
-      }
-    end)
-  end
-
-  # -----------------------------------------------------------------------
-  # daily_series_by_model_for_service/2
-  # -----------------------------------------------------------------------
-  # Daily request count per model for a specific service (group_member_id).
-  # Used by the services drill-down sparkline chart.
-
-  def daily_series_by_model_for_service(service_id, opts \\ [])
-
-  def daily_series_by_model_for_service(nil, _opts), do: []
-
-  def daily_series_by_model_for_service(service_id, opts)
-      when is_binary(service_id) do
-    from = Keyword.get(opts, :from)
-    to = Keyword.get(opts, :to)
-    timezone = Keyword.get(opts, :timezone, "Etc/UTC")
-
-    bucketed =
-      RequestLog
-      |> where([rl], rl.service_id == ^service_id)
-      |> maybe_from(from)
-      |> maybe_to(to)
-      |> select([rl], %{
-        bucket:
-          fragment(
-            "date_trunc('day', ? AT TIME ZONE ?) AT TIME ZONE ?",
-            rl.inserted_at,
-            ^timezone,
-            ^timezone
-          ),
-        label: rl.model_requested,
-        id: rl.id
-      })
-      |> subquery()
-
-    query =
-      from(b in bucketed,
-        group_by: [b.bucket, b.label],
-        order_by: [b.bucket, b.label],
-        select: %{
-          date: b.bucket,
-          label: b.label,
-          request_count: count(b.id)
-        }
-      )
-
-    Repo.all(query, timeout: stats_timeout())
-    |> Enum.map(fn row ->
-      %{
-        date: to_utc_datetime(row.date),
-        label: row.label || "—",
-        request_count: row.request_count
       }
     end)
   end

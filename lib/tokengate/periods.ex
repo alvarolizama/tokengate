@@ -67,23 +67,6 @@ defmodule Tokengate.Periods do
     local_midnight_utc(Date.new!(now.year, now.month, 1), tz)
   end
 
-  @doc "UTC instant of 00:00:00 local time on the Monday of the current local week."
-  def start_of_week_utc(tz \\ @default_timezone) do
-    {:ok, now} = DateTime.now(tz)
-    # Date.day_of_week/1 returns 1=Monday … 7=Sunday
-    days_since_monday = Date.day_of_week(DateTime.to_date(now)) - 1
-    monday = Date.add(DateTime.to_date(now), -days_since_monday)
-    local_midnight_utc(monday, tz)
-  end
-
-  @doc "UTC instant of 00:00:00 local time on the 1st of the previous local month."
-  def start_of_previous_month_utc(tz \\ @default_timezone) do
-    {:ok, now} = DateTime.now(tz)
-    first_of_this_month = Date.new!(now.year, now.month, 1)
-    last_of_prev = Date.add(first_of_this_month, -1)
-    local_midnight_utc(Date.new!(last_of_prev.year, last_of_prev.month, 1), tz)
-  end
-
   @doc "UTC instant of 00:00:00 local time `days` days ago (today = 0)."
   def start_of_n_days_ago_utc(days, tz \\ @default_timezone) do
     {:ok, now} = DateTime.now(tz)

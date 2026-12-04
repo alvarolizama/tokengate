@@ -94,21 +94,4 @@ defmodule TokengateWeb.TopupHelpers do
     |> Decimal.to_string(:normal)
     |> then(&"$#{&1}")
   end
-
-  @doc "Porcentaje consumido del monto otorgado (0-100)."
-  def consumed_pct(topup) do
-    amount = topup.amount_usd
-    consumed = Topups.consumed_usd(topup)
-
-    if Decimal.compare(amount, 0) != :gt do
-      0.0
-    else
-      consumed
-      |> Decimal.div(amount)
-      |> Decimal.mult(100)
-      |> Decimal.round(1)
-      |> Decimal.to_float()
-      |> min(100.0)
-    end
-  end
 end

@@ -1002,18 +1002,6 @@ defmodule TokengateWeb.ProvidersLive do
   @doc "Model count for a provider (from the counts map)."
   def model_count(provider_id, counts), do: Map.get(counts, provider_id, 0)
 
-  @doc "Format a decimal for display."
-  def fmt_dec(nil), do: "—"
-  def fmt_dec(%Decimal{} = d), do: Decimal.to_string(d)
-  def fmt_dec(n), do: to_string(n)
-
-  @doc "Format a datetime for display."
-  def fmt_dt(nil, _timezone), do: "—"
-
-  def fmt_dt(%DateTime{} = dt, timezone) do
-    TokengateWeb.TimezoneHelper.format_datetime_iso(dt, timezone)
-  end
-
   ## Render ----------------------------------------------------------------
 
   @impl true

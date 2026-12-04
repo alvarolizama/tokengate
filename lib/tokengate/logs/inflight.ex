@@ -157,49 +157,6 @@ defmodule Tokengate.Logs.Inflight do
   end
 
   @doc """
-  In-flight count per user — groups current entries by `user_email`.
-  Returns a list of maps sorted by count descending, capped at `limit`
-  entries. Each map has:
-
-    * `:user` — the user email (falls back to "desconocido" when nil)
-    * `:count` — number of in-flight requests
-    * `:credential_name` — credential model (if available)
-    * `:provider_key_suffix` — last 4 chars of the provider API key
-  """
-  @spec count_by_user(non_neg_integer()) :: [
-          %{
-            user: String.t(),
-            count: non_neg_integer(),
-            credential_name: String.t() | nil,
-            provider_key_suffix: String.t() | nil
-          }
-        ]
-  def count_by_user(limit \\ 5) do
-    ensure_table()
-
-    # Same projection trick: 3-tuples instead of full entries. nil user_email
-    # groups under "desconocido" (the UI label for service/system requests).
-    @table
-    |> :ets.select([
-      {{:"$1", %{user_email: :"$2", credential_name: :"$3", provider_key_suffix: :"$4"}, :"$5"},
-       [], [{{:"$2", :"$3", :"$4"}}]}
-    ])
-    |> Enum.group_by(fn {user_email, _cred, _suffix} -> user_email || "desconocido" end)
-    |> Enum.map(fn {user, group} ->
-      {_email, credential_name, provider_key_suffix} = List.first(group)
-
-      %{
-        user: user,
-        count: length(group),
-        credential_name: credential_name,
-        provider_key_suffix: provider_key_suffix
-      }
-    end)
-    |> Enum.sort_by(& &1.count, :desc)
-    |> Enum.take(limit)
-  end
-
-  @doc """
   In-flight count per credential — groups current entries by `credential_id`.
   Returns a list of maps sorted by count descending. Each map has:
 

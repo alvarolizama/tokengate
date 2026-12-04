@@ -101,16 +101,16 @@ defmodule Tokengate.Providers do
   end
 
   @doc """
-  Purga del catálogo **sin uso**: borra modelos sin despliegues
-  (`model_providers`) y proveedores sin credenciales ni despliegues — es
-  decir, registros que no sirven tráfico y de los que no queda nada que
-  conservar. Para el reset de Mantenimiento ("dejar todo en cero manteniendo
-  lo activo"): tras truncar los logs, estos registros son puro ruido de
-  catálogo.
+  Purga del catálogo **sin uso**: borra modelos sin rutas (`model_routes`)
+  y proveedores sin claves (`provider_api_keys`) ni ofertas
+  (`provider_models`) — es decir, registros que no sirven tráfico y de los
+  que no queda nada que conservar. Para el reset de Mantenimiento ("dejar
+  todo en cero manteniendo lo activo"): tras truncar los logs, estos
+  registros son puro ruido de catálogo.
 
-  Conserva siempre: proveedores con credencial (aunque esté inactiva —
-  la clave existe y es configuración), modelos con despliegue, y cualquier
-  fila `source: \"custom\"` (creación manual deliberada).
+  Conserva siempre: proveedores con claves (aunque estén inactivas — la
+  clave existe y es configuración), modelos con rutas, y cualquier fila
+  `source: "custom"` (creación manual deliberada).
 
   Devuelve `%{models: n, providers: m}` con las filas borradas.
   """
@@ -164,7 +164,7 @@ defmodule Tokengate.Providers do
   end
 
   # Limits live on the provider and the proxy reads them from the cached
-  # (model_providers, credential, provider) snapshot, so a limits change must
+  # (model_routes → provider_models → provider) snapshot, so a limits change must
   # drop that cache or the new throttle would only apply after its 60s TTL.
   def update_provider(%Provider{} = provider, attrs) do
     provider
@@ -183,20 +183,19 @@ defmodule Tokengate.Providers do
   @doc """
   Deletes a provider and every row that depends on it.
 
-  The cascade is manual because two of the FKs are RESTRICT and one of them is
-  composite. Order:
+  The cascade is manual because `model_routes` RESTRICTs `provider_models`.
+  Order:
 
-    1. lanes served by the provider's own credentials **or** mounted on any of
-       its credential pools (`pool_id`) — pool lanes have a NULL `credential_id`
-       and would otherwise survive as orphans;
-    2. pool memberships, then the pools themselves (`credential_pools` →
-       `providers` is RESTRICT, and the membership → credential FK is RESTRICT
-       too, so a leftover member would block step 3);
-    3. the credentials;
+    1. routes mounted on any of the provider's offers
+       (`model_routes.provider_model_id` → `provider_models`);
+    2. the offer/key links (`provider_model_api_keys`), then the offers
+       themselves (`provider_models`);
+    3. `providers.default_api_key_id` is cleared, then the provider's keys
+       (`provider_api_keys`);
     4. the provider row.
 
-  Sticky entries that pointed at the deleted lanes are cleared after the
-  delete, so a recreated lane never inherits an old pin.
+  Sticky entries that pointed at the deleted routes are cleared after the
+  delete, so a recreated route never inherits an old pin.
 
   The provider row is locked `FOR UPDATE` before anything is collected, so two
   deletes of the same provider serialize: the loser finds no row and returns
@@ -211,17 +210,16 @@ defmodule Tokengate.Providers do
   end
 
   @doc """
-  Deletes a provider only when no lane mounts it.
+  Deletes a provider only when no route mounts one of its offers.
 
   Same cascade and the same row lock as `delete_provider/1`, but the "is it in
   use" check runs INSIDE the transaction and under that lock, so the answer
   cannot go stale between the check and the delete. The admin UI uses this:
-  deleting a provider that serves traffic must not silently take its lanes
+  deleting a provider that serves traffic must not silently take its routes
   with it.
 
-  A lane counts as mounting the provider through one of its credentials OR
-  through one of its credential pools (`credential_id` NULL): a credential-only
-  check misses every pool lane.
+  A provider counts as in use when any `model_route` points at one of its
+  `provider_models`.
   """
   @spec delete_provider_if_unused(Provider.t()) ::
           {:ok, Provider.t()}
@@ -576,8 +574,6 @@ defmodule Tokengate.Providers do
   # Group Member Extra Aliases
   # ---------------------------------------------------------------------------
 
-  def get_group_member_extra_model!(id), do: Repo.get!(GroupMemberExtraModel, id)
-
   @doc """
   Returns model ids granted as extra models to a specific group member.
   """
@@ -587,15 +583,6 @@ defmodule Tokengate.Providers do
       select: tmea.model_id
     )
     |> Repo.all()
-  end
-
-  @doc """
-  Grants an extra model model to an individual group member (access only, no
-  per-model budget). Idempotent: returns `{:error, :already_granted}` if the
-  grant already exists.
-  """
-  def set_extra_model(group_member_id, model_id) do
-    grant_extra_model(group_member_id, model_id)
   end
 
   @doc """
@@ -641,9 +628,6 @@ defmodule Tokengate.Providers do
         end
     end
   end
-
-  def change_group_member_extra_model(%GroupMemberExtraModel{} = tmea, attrs \\ %{}),
-    do: GroupMemberExtraModel.changeset(tmea, attrs)
 
   # ---------------------------------------------------------------------------
   # Group Member Denied Models
@@ -730,9 +714,6 @@ defmodule Tokengate.Providers do
         end
     end
   end
-
-  def change_group_member_denied_model(%GroupMemberDeniedModel{} = tmda, attrs \\ %{}),
-    do: GroupMemberDeniedModel.changeset(tmda, attrs)
 
   # ---------------------------------------------------------------------------
   # Group Model Aliases
@@ -1736,29 +1717,6 @@ defmodule Tokengate.Providers do
     |> ModelRoute.changeset(attrs)
     |> Repo.insert()
     |> invalidate_catalog()
-  end
-
-  @doc """
-  Creates several routes in one transaction (the multiple targets of an
-  exclusive scope). Any conflict rolls the whole batch back.
-  """
-  def create_routes_transactional(params_list) when is_list(params_list) do
-    result =
-      Repo.transaction(fn ->
-        Enum.reduce_while(params_list, 0, fn params, acc ->
-          attrs = attach_route_refs(%ModelRoute{}, params)
-
-          case %ModelRoute{} |> ModelRoute.changeset(attrs) |> Repo.insert() do
-            {:ok, _route} -> {:cont, acc + 1}
-            {:error, changeset} -> Repo.rollback(changeset)
-          end
-        end)
-      end)
-
-    case result do
-      {:ok, count} -> invalidate_catalog({:ok, count})
-      {:error, changeset} -> {:error, changeset}
-    end
   end
 
   def update_route(%ModelRoute{} = route, attrs) do

@@ -1060,9 +1060,6 @@ defmodule TokengateWeb.DashboardLive do
   def format_tps(n) when is_float(n), do: Float.round(n, 1) |> Float.to_string()
   def format_tps(n) when is_integer(n), do: to_string(n)
 
-  def format_latency(nil), do: "—"
-  def format_latency(n) when is_number(n), do: "#{Float.round(n * 1.0, 1)} ms"
-
   def chart_max_value(points) do
     points
     |> Enum.map(& &1.value)
@@ -1136,9 +1133,6 @@ defmodule TokengateWeb.DashboardLive do
   def tier_badge_class("D"), do: "badge-error"
   def tier_badge_class(_), do: "badge-ghost"
 
-  def model_type_badge_class("embedding"), do: "badge-info"
-  def model_type_badge_class(_), do: "badge-ghost"
-
   ## Key helpers -----------------------------------------------------------
 
   def masked_key(%{api_key: %{key_prefix: prefix}}) when is_binary(prefix) do
@@ -1172,14 +1166,6 @@ defmodule TokengateWeb.DashboardLive do
   end
 
   def next_topup_expiry(_), do: nil
-
-  @doc "Formatea un monto en micro-USD como USD."
-  def format_micro(micro) when is_integer(micro) do
-    micro
-    |> Decimal.new()
-    |> Decimal.div(Decimal.new(1_000_000))
-    |> format_decimal()
-  end
 
   ## Componentes — marca del modelo ---------------------------------------
 

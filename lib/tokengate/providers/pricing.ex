@@ -2,7 +2,7 @@ defmodule Tokengate.Providers.Pricing do
   @moduledoc """
   La UNIDAD en la que se cobra una llamada.
 
-  El coste manual de un `model_provider` nació midiendo tokens
+  El coste manual de un `provider_model` nació midiendo tokens
   (`input/output/cache_cost_per_million`), y eso describe bien la mitad de la
   superficie del gateway: chat, embeddings y decisiones se facturan por
   tokens. Los otros servicios no:
@@ -20,7 +20,7 @@ defmodule Tokengate.Providers.Pricing do
 
   ## Qué NO decide
 
-  No decide el precio: eso es `model_providers.unit_cost`, por lane. Tampoco
+  No decide el precio: eso es `provider_models.unit_cost`, por oferta. Tampoco
   decide el coste final: `Tokengate.Proxy.CostCalculator` es el único punto que
   cobra, y el coste reportado por el upstream le gana siempre a esta ruta.
   """

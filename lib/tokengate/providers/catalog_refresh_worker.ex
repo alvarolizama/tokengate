@@ -32,11 +32,12 @@ defmodule Tokengate.Providers.CatalogRefreshWorker do
 
   ## What it deliberately does NOT touch
 
-  `providers` direct writes, `provider_credentials`, `model_providers`, the
-  operator's own `models` rows, `source: "custom"` rows (providers AND labs), and
-  a lab's `icon`: materialization is `CatalogSync`'s job and it skips customs, and
-  the icon is operator-owned. Code customizations (`Catalog.@customizations`) are
-  read-time overlays, so a refresh cannot remove them by construction.
+  `providers` direct writes, `provider_api_keys`, `provider_models`,
+  `model_routes`, the operator's own `models` rows, `source: "custom"` rows
+  (providers AND labs), and a lab's `icon`: materialization is `CatalogSync`'s
+  job and it skips customs, and the icon is operator-owned. Code
+  customizations (`Catalog.@customizations`) are read-time overlays, so a
+  refresh cannot remove them by construction.
 
   ## Base URL drift
 

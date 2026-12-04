@@ -863,16 +863,4 @@ defmodule Tokengate.Providers.Catalog do
       _ -> :passthrough
     end
   end
-
-  @doc """
-  Normalizes a base URL for catalog matching: trailing slash trimmed, case
-  downcased. `https://OpenRouter.ai/api/v1/` and
-  `https://openrouter.ai/api/v1` match.
-  """
-  @spec normalize_base_url(nil | String.t()) :: nil | String.t()
-  def normalize_base_url(nil), do: nil
-
-  def normalize_base_url(url) when is_binary(url) do
-    url |> String.trim_trailing("/") |> String.downcase()
-  end
 end
