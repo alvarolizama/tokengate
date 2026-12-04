@@ -12,6 +12,20 @@ defmodule TokengateWeb.ProviderModelsLiveTest do
   alias Tokengate.{Accounts, Providers}
   alias Tokengate.Providers.ProviderLimits
 
+  # Upstream local que publica dos modelos en /models: el picker del alta se
+  # llena EN VIVO con la key default, sin tocar la red real.
+  defmodule ModelsPlug do
+    @moduledoc false
+    import Plug.Conn
+
+    def init(opts), do: opts
+
+    def call(conn, _opts) do
+      body = Jason.encode!(%{"data" => [%{"id" => "alpha-model"}, %{"id" => "beta-model"}]})
+      conn |> put_resp_content_type("application/json") |> send_resp(200, body)
+    end
+  end
+
   defp unique, do: System.unique_integer([:positive])
 
   defp register_admin do
@@ -314,6 +328,59 @@ defmodule TokengateWeb.ProviderModelsLiveTest do
     assert has_element?(view, "#provider-models-empty")
     refute Providers.get_provider_model(offer.id)
     assert has_element?(view, "#detail-nav-models", "0")
+  end
+
+  ## Tabs & picker ---------------------------------------------------------
+
+  test "las pestañas del modal navegan sin perder lo escrito", %{conn: conn} do
+    provider = create_provider()
+    conn = admin_session(conn)
+    {:ok, view, _html} = live(conn, models_path(provider))
+    view |> element("#detail-new-model") |> render_click()
+
+    # La pestaña activa es Model; las demás siguen montadas pero ocultas.
+    refute has_element?(view, "#pm-pane-model.hidden")
+    assert has_element?(view, "#pm-pane-pricing.hidden")
+
+    view
+    |> form("#provider-model-form", provider_model: %{upstream_model: "escrito-a-mano"})
+    |> render_change()
+
+    view |> element("#wizard-crumb-pricing") |> render_click()
+    refute has_element?(view, "#pm-pane-pricing.hidden")
+    assert has_element?(view, "#pm-pane-model.hidden")
+
+    view |> element("#wizard-crumb-model") |> render_click()
+    assert has_element?(view, "#provider_model_upstream_model[value='escrito-a-mano']")
+  end
+
+  test "sin key el picker avisa y no llama al upstream", %{conn: conn} do
+    provider = create_provider()
+    conn = admin_session(conn)
+    {:ok, view, _html} = live(conn, models_path(provider))
+    html = view |> element("#detail-new-model") |> render_click()
+
+    assert html =~ "Este proveedor todavía no tiene API keys."
+    refute has_element?(view, "#pm-model-picker")
+  end
+
+  test "el picker se llena solo con la key default y elegir escribe el id", %{conn: conn} do
+    port = Tokengate.TestPort.free_port()
+    start_supervised!({Bandit, plug: ModelsPlug, scheme: :http, ip: :loopback, port: port})
+    provider = create_provider(%{base_url: "http://127.0.0.1:#{port}/v1"})
+    key = create_key(provider, %{name: "Default"})
+    {:ok, _provider} = Providers.set_default_api_key(provider, key)
+
+    conn = admin_session(conn)
+    {:ok, view, _html} = live(conn, models_path(provider))
+    view |> element("#detail-new-model") |> render_click()
+    _html = render_async(view)
+
+    assert has_element?(view, "#pm-model-picker option[value='alpha-model']")
+    assert has_element?(view, "#pm-model-picker option[value='beta-model']")
+
+    view |> element("#pm-model-picker") |> render_change(%{"model" => "beta-model"})
+    assert has_element?(view, "#provider_model_upstream_model[value='beta-model']")
   end
 
   ## Guards ----------------------------------------------------------------

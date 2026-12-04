@@ -708,6 +708,7 @@ defmodule TokengateWeb.ProviderDetailLive do
                     discovery_status={@pm_discovery_status}
                     market_loading={@pm_market_loading}
                     delete_target={@pm_delete_target}
+                    pm_tab={@pm_tab}
                   />
                 </div>
               <% :salud -> %>

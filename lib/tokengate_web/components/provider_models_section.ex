@@ -103,6 +103,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     |> assign_new(:pm_key_ids, fn -> [] end)
     |> assign_new(:pm_discovered, fn -> nil end)
     |> assign_new(:pm_discovery_status, fn -> nil end)
+    |> assign_new(:pm_tab, fn -> "model" end)
     |> assign_new(:pm_market_loading, fn -> false end)
     |> assign_new(:pm_delete_target, fn -> nil end)
   end
@@ -154,6 +155,16 @@ defmodule TokengateWeb.ProviderModelsSection do
     {:ok, close_form(socket), false}
   end
 
+  # Tab navigation inside the offer modal. The panes stay mounted (CSS-hidden),
+  # so switching tabs never drops a field value from the form.
+  def handle_event(socket, "pm_tab", %{"step" => tab}) do
+    if tab in ~w(model keys pricing limits payload) do
+      {:ok, assign(socket, :pm_tab, tab), false}
+    else
+      {:ok, socket, false}
+    end
+  end
+
   # Every keystroke is tracked in the changeset: the key-pool buttons and the
   # model-type select re-render from assigns, and a re-render that only knew the
   # persisted row would silently wipe what the operator typed.
@@ -163,13 +174,26 @@ defmodule TokengateWeb.ProviderModelsSection do
         {:ok, socket, false}
 
       form ->
+        old_type = Ecto.Changeset.get_field(form.source, :model_type)
+
         changeset =
           form.source.data
           |> Providers.change_provider_model(form_attrs(params))
           |> normalize_pricing_unit()
           |> keep_action(form.source.action)
 
-        {:ok, assign(socket, :pm_form, to_form(changeset, as: :provider_model)), false}
+        socket = assign(socket, :pm_form, to_form(changeset, as: :provider_model))
+
+        # A different type publishes a different catalogue: refetch the picker
+        # (start_async cancels the previous task of the same name).
+        socket =
+          if Ecto.Changeset.get_field(changeset, :model_type) != old_type do
+            socket |> assign(:pm_discovered, nil) |> auto_discover()
+          else
+            socket
+          end
+
+        {:ok, socket, false}
     end
   end
 
@@ -366,6 +390,23 @@ defmodule TokengateWeb.ProviderModelsSection do
      |> put_flash(:error, gettext("Could not load the market price."))}
   end
 
+  # Auto-discovery (form open / type change): silent on failure — the status row
+  # reports it and Refresh retries; only the explicit button flashes.
+  def handle_async(socket, :pm_discover_models, {:ok, {:ok, models}}) do
+    {:ok,
+     socket
+     |> assign(:pm_discovered, models)
+     |> assign(:pm_discovery_status, {:ok, length(models)})}
+  end
+
+  def handle_async(socket, :pm_discover_models, {:ok, {:error, _reason}}) do
+    {:ok, socket |> assign(:pm_discovered, []) |> assign(:pm_discovery_status, :error)}
+  end
+
+  def handle_async(socket, :pm_discover_models, {:exit, _reason}) do
+    {:ok, socket |> assign(:pm_discovered, []) |> assign(:pm_discovery_status, :error)}
+  end
+
   def handle_async(_socket, _key, _result), do: :ignore
 
   ## Form -------------------------------------------------------------------
@@ -389,6 +430,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     )
     |> assign(:pm_editing_id, :new)
     |> reset_transient()
+    |> auto_discover()
   end
 
   defp open_edit_form(socket, provider_model) do
@@ -402,16 +444,50 @@ defmodule TokengateWeb.ProviderModelsSection do
     |> assign(:pm_editing_id, provider_model.id)
     |> reset_transient()
     |> assign(:pm_key_ids, key_ids)
+    |> auto_discover()
   end
 
-  # Discovery chips, the market lookup spinner and the pending delete belong to
-  # ONE open of the form: reopening it starts clean.
+  # Discovery list, the market lookup spinner and the pending delete belong to
+  # ONE open of the form: reopening it starts clean, on the first tab.
   defp reset_transient(socket) do
     socket
     |> assign(:pm_discovered, nil)
     |> assign(:pm_discovery_status, nil)
     |> assign(:pm_market_loading, false)
     |> assign(:pm_key_ids, [])
+    |> assign(:pm_tab, "model")
+  end
+
+  # The picker fills itself on open: the provider's DEFAULT key (or its first
+  # active one — `discovery_key/1`) authorizes the live listing, so the operator
+  # chooses from a dropdown instead of typing ids from memory. No key: nothing
+  # to call; the status row explains and the Refresh button retries on demand.
+  defp auto_discover(socket) do
+    provider = provider(socket)
+    type = Ecto.Changeset.get_field(socket.assigns.pm_form.source, :model_type) || "llm"
+
+    case discovery_key(provider) do
+      nil ->
+        assign(socket, :pm_discovery_status, :no_key)
+
+      key ->
+        socket
+        |> assign(:pm_discovery_status, :loading)
+        |> start_async(:pm_discover_models, fn ->
+          ModelPicker.list_provider_models(provider, key, type)
+        end)
+    end
+  end
+
+  # Tab labels of the offer form (the modal renders them as clickable crumbs).
+  defp pm_tabs do
+    [
+      {"model", gettext("Model")},
+      {"keys", gettext("API keys")},
+      {"pricing", gettext("Pricing")},
+      {"limits", gettext("Limits")},
+      {"payload", gettext("Payload")}
+    ]
   end
 
   # The stored overrides are edited through their form mirrors, so the form is
@@ -824,6 +900,7 @@ defmodule TokengateWeb.ProviderModelsSection do
   attr :discovery_status, :any, default: nil
   attr :market_loading, :boolean, default: false
   attr :delete_target, :any, default: nil
+  attr :pm_tab, :string, default: "model"
 
   def models_section(assigns) do
     ~H"""
@@ -836,6 +913,9 @@ defmodule TokengateWeb.ProviderModelsSection do
         title={if @editing_id == :new, do: gettext("New model"), else: gettext("Edit model")}
         on_close="pm_cancel"
         max_w="max-w-3xl"
+        steps={pm_tabs()}
+        current_step={@pm_tab}
+        step_click="pm_tab"
       >
         <.form
           for={@form}
@@ -843,156 +923,159 @@ defmodule TokengateWeb.ProviderModelsSection do
           phx-change="pm_changed"
           phx-submit="pm_save"
         >
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-5">
-            <div>
-              <.input
-                field={@form[:model_type]}
-                type="select"
-                label={gettext("Type")}
-                options={model_type_options(@provider)}
-                id="pm-model-type"
-              />
-              <.input
-                field={@form[:upstream_model]}
-                type="text"
-                label={gettext("Upstream model")}
-                placeholder="openai/gpt-5-mini"
-                hint={gettext("The exact id this provider expects in the request body.")}
-              />
-              <div class="flex flex-wrap items-center gap-2 -mt-2 mb-2">
-                <button
-                  type="button"
-                  phx-click="pm_discover"
-                  class="btn btn-ghost btn-xs"
-                  id="discover-provider-models-btn"
-                >
-                  <.icon name="hero-magnifying-glass" class="w-3.5 h-3.5" />
-                  {gettext("Discover models")}
-                </button>
-                <span :if={@discovery_status == :error} class="text-[11px] text-error">
-                  {gettext("Discovery failed.")}
-                </span>
-                <span
-                  :if={match?({:ok, _}, @discovery_status)}
-                  class="text-[11px] text-base-content/50"
-                >
-                  {elem(@discovery_status, 1)} {gettext("found")}
-                </span>
-              </div>
-              <div :if={@discovered not in [nil, []]} class="flex flex-wrap gap-1 mb-3">
-                <button
-                  :for={model <- @discovered}
-                  type="button"
-                  phx-click="pm_pick_discovered"
-                  phx-value-model={model}
-                  class={[
-                    "badge badge-sm cursor-pointer",
-                    if(@form[:upstream_model].value == model,
-                      do: "badge-primary",
-                      else: "badge-ghost hover:badge-primary"
-                    )
-                  ]}
-                  id={"pick-model-#{ModelPicker.dom_key(model)}"}
-                >
-                  {model}
-                </button>
-              </div>
-              <.input
-                field={@form[:display_name]}
-                type="text"
-                label={gettext("Display name (optional)")}
-                placeholder={gettext("How the dashboard shows it")}
-              />
-            </div>
-
-            <div>
-              <.input
-                field={@form[:use_default_api_key]}
-                type="checkbox"
-                label={gettext("Use the provider's default API key")}
-                id="pm-use-default-key"
-                hint={gettext("Unchecked: mount an ordered pool of this provider's keys.")}
-              />
-              <span :if={@form[:use_default_api_key].value} class="text-[11px] text-base-content/50">
-                {gettext("Default")}: {default_key_name(@provider)}
-              </span>
-
-              <div :if={!@form[:use_default_api_key].value} class="mt-2">
-                <span class="label">{gettext("Key pool (rotation order)")}</span>
-                <div
-                  :if={@key_ids == []}
-                  id="pm-zero-keys-alert"
-                  class="alert alert-warning py-2 text-xs mb-2"
-                >
-                  <.icon name="hero-exclamation-triangle" class="w-4 h-4" />
-                  <span>{gettext("0 keys: this model will be saved disabled.")}</span>
-                </div>
-                <ol id="pm-key-pool" class="space-y-1 mb-2">
-                  <li
-                    :for={{key_id, index} <- Enum.with_index(@key_ids)}
-                    id={"pm-key-row-#{key_id}"}
-                    class="flex items-center gap-2 text-sm"
-                  >
-                    <span class="badge badge-ghost badge-sm w-6 justify-center">{index + 1}</span>
-                    <span class="flex-1 truncate">{key_name(@api_keys, key_id)}</span>
-                    <button
-                      type="button"
-                      phx-click="pm_move_key"
-                      phx-value-id={key_id}
-                      phx-value-direction="up"
-                      class="btn btn-xs btn-ghost"
-                      id={"pm-key-up-#{key_id}"}
-                      title={gettext("Move up")}
-                    >
-                      <.icon name="hero-arrow-up" class="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      phx-click="pm_move_key"
-                      phx-value-id={key_id}
-                      phx-value-direction="down"
-                      class="btn btn-xs btn-ghost"
-                      id={"pm-key-down-#{key_id}"}
-                      title={gettext("Move down")}
-                    >
-                      <.icon name="hero-arrow-down" class="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      phx-click="pm_remove_key"
-                      phx-value-id={key_id}
-                      class="btn btn-xs btn-ghost text-error"
-                      id={"pm-key-remove-#{key_id}"}
-                      title={gettext("Remove")}
-                    >
-                      <.icon name="hero-x-mark" class="w-3 h-3" />
-                    </button>
-                  </li>
-                </ol>
-                <div class="flex flex-wrap gap-1" id="pm-key-choices">
+          <%!-- Tab panes stay MOUNTED (hidden with CSS, never :if): the form's
+               phx-change serializes every field on each keystroke, and a pane
+               that unmounted would drop its values from the next changeset. --%>
+          <div id="pm-pane-model" class={["space-y-4", @pm_tab != "model" && "hidden"]}>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-5">
+              <div>
+                <.input
+                  field={@form[:model_type]}
+                  type="select"
+                  label={gettext("Type")}
+                  options={model_type_options(@provider)}
+                  id="pm-model-type"
+                />
+                <.input
+                  :if={@discovered not in [nil, []]}
+                  name="model"
+                  value={@form[:upstream_model].value}
+                  type="select"
+                  label={gettext("Provider models")}
+                  options={@discovered}
+                  prompt={gettext("— Select a model —")}
+                  id="pm-model-picker"
+                  hint={gettext("Listed live with the default API key.")}
+                  phx-change="pm_pick_discovered"
+                />
+                <div class="flex flex-wrap items-center gap-2 -mt-1 mb-2">
                   <button
-                    :for={key <- addable_keys(@api_keys, @key_ids)}
                     type="button"
-                    phx-click="pm_add_key"
-                    phx-value-id={key.id}
+                    phx-click="pm_discover"
                     class="btn btn-ghost btn-xs"
-                    id={"pm-add-key-#{key.id}"}
+                    id="discover-provider-models-btn"
                   >
-                    <.icon name="hero-plus" class="w-3 h-3" /> {gettext("Add key")} {key.name ||
-                      "—"}
+                    <.icon name="hero-arrow-path" class="w-3.5 h-3.5" />
+                    {gettext("Refresh")}
                   </button>
+                  <span :if={@discovery_status == :loading} class="text-[11px] text-base-content/50">
+                    {gettext("Listing…")}
+                  </span>
+                  <span :if={@discovery_status == :error} class="text-[11px] text-error">
+                    {gettext("Discovery failed.")}
+                  </span>
+                  <span
+                    :if={match?({:ok, _}, @discovery_status)}
+                    class="text-[11px] text-base-content/50"
+                  >
+                    {elem(@discovery_status, 1)} {gettext("found")}
+                  </span>
+                  <span :if={@discovery_status == :no_key} class="text-[11px] text-base-content/50">
+                    {gettext("This provider has no API keys yet.")}
+                  </span>
                 </div>
-                <p :if={@api_keys == []} class="text-[11px] text-base-content/50 mt-1">
-                  {gettext("This provider has no API keys yet.")}
-                </p>
+                <.input
+                  field={@form[:upstream_model]}
+                  type="text"
+                  label={gettext("Upstream model")}
+                  placeholder="openai/gpt-5-mini"
+                  hint={gettext("The exact id this provider expects in the request body.")}
+                />
+                <.input
+                  field={@form[:display_name]}
+                  type="text"
+                  label={gettext("Display name (optional)")}
+                  placeholder={gettext("How the dashboard shows it")}
+                />
+                <.input field={@form[:enabled]} type="checkbox" label={gettext("Enabled")} />
               </div>
-
-              <.input field={@form[:enabled]} type="checkbox" label={gettext("Enabled")} />
             </div>
           </div>
 
-          <div class="pt-4 mt-4 border-t border-base-200">
-            <h3 class="text-sm font-semibold mb-1">{gettext("Pricing")}</h3>
+          <div id="pm-pane-keys" class={["space-y-4", @pm_tab != "keys" && "hidden"]}>
+            <.input
+              field={@form[:use_default_api_key]}
+              type="checkbox"
+              label={gettext("Use the provider's default API key")}
+              id="pm-use-default-key"
+              hint={gettext("Unchecked: mount an ordered pool of this provider's keys.")}
+            />
+            <span :if={@form[:use_default_api_key].value} class="text-[11px] text-base-content/50">
+              {gettext("Default")}: {default_key_name(@provider)}
+            </span>
+
+            <div :if={!@form[:use_default_api_key].value} class="mt-2">
+              <span class="label">{gettext("Key pool (rotation order)")}</span>
+              <div
+                :if={@key_ids == []}
+                id="pm-zero-keys-alert"
+                class="alert alert-warning py-2 text-xs mb-2"
+              >
+                <.icon name="hero-exclamation-triangle" class="w-4 h-4" />
+                <span>{gettext("0 keys: this model will be saved disabled.")}</span>
+              </div>
+              <ol id="pm-key-pool" class="space-y-1 mb-2">
+                <li
+                  :for={{key_id, index} <- Enum.with_index(@key_ids)}
+                  id={"pm-key-row-#{key_id}"}
+                  class="flex items-center gap-2 text-sm"
+                >
+                  <span class="badge badge-ghost badge-sm w-6 justify-center">{index + 1}</span>
+                  <span class="flex-1 truncate">{key_name(@api_keys, key_id)}</span>
+                  <button
+                    type="button"
+                    phx-click="pm_move_key"
+                    phx-value-id={key_id}
+                    phx-value-direction="up"
+                    class="btn btn-xs btn-ghost"
+                    id={"pm-key-up-#{key_id}"}
+                    title={gettext("Move up")}
+                  >
+                    <.icon name="hero-arrow-up" class="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    phx-click="pm_move_key"
+                    phx-value-id={key_id}
+                    phx-value-direction="down"
+                    class="btn btn-xs btn-ghost"
+                    id={"pm-key-down-#{key_id}"}
+                    title={gettext("Move down")}
+                  >
+                    <.icon name="hero-arrow-down" class="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    phx-click="pm_remove_key"
+                    phx-value-id={key_id}
+                    class="btn btn-xs btn-ghost text-error"
+                    id={"pm-key-remove-#{key_id}"}
+                    title={gettext("Remove")}
+                  >
+                    <.icon name="hero-x-mark" class="w-3 h-3" />
+                  </button>
+                </li>
+              </ol>
+              <div class="flex flex-wrap gap-1" id="pm-key-choices">
+                <button
+                  :for={key <- addable_keys(@api_keys, @key_ids)}
+                  type="button"
+                  phx-click="pm_add_key"
+                  phx-value-id={key.id}
+                  class="btn btn-ghost btn-xs"
+                  id={"pm-add-key-#{key.id}"}
+                >
+                  <.icon name="hero-plus" class="w-3 h-3" /> {gettext("Add key")} {key.name ||
+                    "—"}
+                </button>
+              </div>
+              <p :if={@api_keys == []} class="text-[11px] text-base-content/50 mt-1">
+                {gettext("This provider has no API keys yet.")}
+              </p>
+            </div>
+          </div>
+
+          <div id="pm-pane-pricing" class={[@pm_tab != "pricing" && "hidden"]}>
             <p class="text-xs text-base-content/50 mb-3">
               {gettext("Empty = the cost the upstream reports, if any.")}
             </p>
@@ -1058,8 +1141,7 @@ defmodule TokengateWeb.ProviderModelsSection do
             </button>
           </div>
 
-          <div class="pt-4 mt-4 border-t border-base-200">
-            <h3 class="text-sm font-semibold mb-1">{gettext("Limits override")}</h3>
+          <div id="pm-pane-limits" class={[@pm_tab != "limits" && "hidden"]}>
             <p class="text-xs text-base-content/50 mb-3">
               {gettext("Empty inherits the provider's value (shown as the placeholder).")}
             </p>
@@ -1095,8 +1177,7 @@ defmodule TokengateWeb.ProviderModelsSection do
             </div>
           </div>
 
-          <div class="pt-4 mt-4 border-t border-base-200">
-            <h3 class="text-sm font-semibold mb-1">{gettext("Payload overrides")}</h3>
+          <div id="pm-pane-payload" class={[@pm_tab != "payload" && "hidden"]}>
             <p class="text-xs text-base-content/50 mb-3">
               {gettext("Sent on every request to this upstream. Empty = none.")}
             </p>
