@@ -167,8 +167,8 @@ msgstr "Mantenimiento"
 #: lib/tokengate_web/live/model_providers_live.ex:733
 #: lib/tokengate_web/live/models_live.ex:93
 #: lib/tokengate_web/live/models_live.ex:1127
-#: lib/tokengate_web/live/provider_detail_live.ex:684
-#: lib/tokengate_web/live/provider_detail_live.ex:737
+#: lib/tokengate_web/live/provider_detail_live.ex:643
+#: lib/tokengate_web/live/provider_detail_live.ex:696
 #: lib/tokengate_web/live/providers_live.ex:1483
 #: lib/tokengate_web/live/services_live.ex:1650
 #: lib/tokengate_web/live/stats/finops_charts.ex:789
@@ -203,7 +203,7 @@ msgstr "Operaciones"
 #: lib/tokengate_web/components/layouts.ex:380
 #: lib/tokengate_web/live/models_live.ex:1300
 #: lib/tokengate_web/live/provider_detail_live.ex:46
-#: lib/tokengate_web/live/provider_detail_live.ex:555
+#: lib/tokengate_web/live/provider_detail_live.ex:514
 #: lib/tokengate_web/live/providers_live.ex:58
 #: lib/tokengate_web/live/providers_live.ex:1030
 #: lib/tokengate_web/live/stats/finops_charts.ex:790
@@ -332,7 +332,7 @@ msgstr "%{name} todavía no está materializado. Reintenta."
 msgid "%{shown} of %{total}"
 msgstr "%{shown} de %{total}"
 
-#: lib/tokengate_web/components/provider_general_form.ex:176
+#: lib/tokengate_web/components/provider_general_form.ex:167
 #, elixir-autogen, elixir-format
 msgid "+ path; empty = adapter default."
 msgstr "+ path; vacío = default del adapter."
@@ -342,8 +342,8 @@ msgstr "+ path; vacío = default del adapter."
 #: lib/tokengate_web/live/dashboard_live.html.heex:168
 #: lib/tokengate_web/live/dashboard_live.html.heex:515
 #: lib/tokengate_web/live/monitoring_live.ex:1672
-#: lib/tokengate_web/live/provider_detail_live.ex:719
-#: lib/tokengate_web/live/provider_detail_live.ex:839
+#: lib/tokengate_web/live/provider_detail_live.ex:678
+#: lib/tokengate_web/live/provider_detail_live.ex:798
 #, elixir-autogen, elixir-format
 msgid "API key"
 msgstr "API key"
@@ -355,8 +355,8 @@ msgstr "API key"
 #: lib/tokengate_web/live/dashboard_live.html.heex:534
 #: lib/tokengate_web/live/model_providers_live.ex:544
 #: lib/tokengate_web/live/observability_live.ex:561
-#: lib/tokengate_web/live/provider_detail_live.ex:594
-#: lib/tokengate_web/live/provider_detail_live.ex:784
+#: lib/tokengate_web/live/provider_detail_live.ex:553
+#: lib/tokengate_web/live/provider_detail_live.ex:743
 #: lib/tokengate_web/live/providers_live.ex:1052
 #: lib/tokengate_web/live/providers_live.ex:1459
 #: lib/tokengate_web/live/topups_live.html.heex:127
@@ -368,7 +368,7 @@ msgstr "API key"
 msgid "Active"
 msgstr "Activo"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:479
+#: lib/tokengate_web/live/provider_detail_live.ex:460
 #, elixir-autogen, elixir-format
 msgid "Adapter default"
 msgstr "Default del adapter"
@@ -417,8 +417,8 @@ msgid "Cannot delete: the provider is in use by one or more models."
 msgstr "No se puede eliminar: el proveedor está en uso por uno o más modelos."
 
 #: lib/tokengate_web/components/provider_general_form.ex:75
-#: lib/tokengate_web/components/provider_general_form.ex:164
-#: lib/tokengate_web/components/provider_general_form.ex:169
+#: lib/tokengate_web/components/provider_general_form.ex:155
+#: lib/tokengate_web/components/provider_general_form.ex:160
 #: lib/tokengate_web/live/providers_live.ex:1288
 #, elixir-autogen, elixir-format
 msgid "Capabilities"
@@ -430,7 +430,7 @@ msgstr "Capacidades"
 msgid "Catalog identity — not editable. Only the limits are edited here."
 msgstr "Identidad del catálogo — no editable. Aquí solo se editan los límites."
 
-#: lib/tokengate_web/live/provider_detail_live.ex:477
+#: lib/tokengate_web/live/provider_detail_live.ex:458
 #, elixir-autogen, elixir-format
 msgid "Catalog path · default: %{default}"
 msgstr "Path del catálogo · default: %{default}"
@@ -488,28 +488,28 @@ msgstr "No se pudo eliminar la credencial."
 msgid "Could not delete the provider."
 msgstr "No se pudo eliminar el proveedor."
 
+#: lib/tokengate_web/components/provider_keys_section.ex:379
+#, elixir-autogen, elixir-format
+msgid "Could not move the credential."
+msgstr "No se pudo mover la credencial."
+
 #: lib/tokengate_web/components/provider_keys_section.ex:392
 #, elixir-autogen, elixir-format
 msgid "Could not reactivate the credential."
 msgstr "No se pudo reactivar la credencial."
-
-#: lib/tokengate_web/live/provider_detail_live.ex:504
-#, elixir-autogen, elixir-format
-msgid "Could not save the paths — %{details}"
-msgstr "No se pudieron guardar los paths — %{details}"
 
 #: lib/tokengate_web/components/provider_keys_section.ex:372
 #, elixir-autogen, elixir-format
 msgid "Could not update the credential."
 msgstr "No se pudo actualizar la credencial."
 
-#: lib/tokengate_web/live/provider_detail_live.ex:227
+#: lib/tokengate_web/live/provider_detail_live.ex:208
 #: lib/tokengate_web/live/providers_live.ex:657
 #, elixir-autogen, elixir-format
 msgid "Could not update the provider."
 msgstr "No se pudo actualizar el proveedor."
 
-#: lib/tokengate_web/live/provider_detail_live.ex:619
+#: lib/tokengate_web/live/provider_detail_live.ex:578
 #: lib/tokengate_web/live/providers_live.ex:1125
 #, elixir-autogen, elixir-format
 msgid "Custom provider"
@@ -546,8 +546,8 @@ msgstr "¿Eliminar esta credencial?"
 #: lib/tokengate_web/components/provider_models_section.ex:1220
 #: lib/tokengate_web/live/model_providers_live.ex:904
 #: lib/tokengate_web/live/model_providers_live.ex:905
-#: lib/tokengate_web/live/provider_detail_live.ex:631
-#: lib/tokengate_web/live/provider_detail_live.ex:640
+#: lib/tokengate_web/live/provider_detail_live.ex:590
+#: lib/tokengate_web/live/provider_detail_live.ex:599
 #: lib/tokengate_web/live/providers_live.ex:1533
 #: lib/tokengate_web/live/providers_live.ex:1538
 #: lib/tokengate_web/live/router_live.html.heex:453
@@ -559,7 +559,7 @@ msgstr "Desactivar"
 
 #: lib/tokengate_web/components/provider_keys_section.ex:520
 #: lib/tokengate_web/components/provider_models_section.ex:714
-#: lib/tokengate_web/live/provider_detail_live.ex:595
+#: lib/tokengate_web/live/provider_detail_live.ex:554
 #: lib/tokengate_web/live/providers_live.ex:1053
 #: lib/tokengate_web/live/providers_live.ex:1460
 #: lib/tokengate_web/live/router_live.html.heex:24
@@ -604,8 +604,8 @@ msgstr "Editar credencial"
 #: lib/tokengate_web/components/provider_models_section.ex:1220
 #: lib/tokengate_web/live/model_providers_live.ex:904
 #: lib/tokengate_web/live/model_providers_live.ex:905
-#: lib/tokengate_web/live/provider_detail_live.ex:632
-#: lib/tokengate_web/live/provider_detail_live.ex:641
+#: lib/tokengate_web/live/provider_detail_live.ex:591
+#: lib/tokengate_web/live/provider_detail_live.ex:600
 #: lib/tokengate_web/live/providers_live.ex:1534
 #: lib/tokengate_web/live/providers_live.ex:1539
 #: lib/tokengate_web/live/router_live.html.heex:453
@@ -617,8 +617,8 @@ msgstr "Activar"
 
 #: lib/tokengate_web/components/provider_keys_section.ex:689
 #: lib/tokengate_web/live/monitoring_live.ex:1738
-#: lib/tokengate_web/live/provider_detail_live.ex:817
-#: lib/tokengate_web/live/provider_detail_live.ex:841
+#: lib/tokengate_web/live/provider_detail_live.ex:776
+#: lib/tokengate_web/live/provider_detail_live.ex:800
 #: lib/tokengate_web/live/router_live.html.heex:1865
 #: lib/tokengate_web/live/stats/live.ex:170
 #, elixir-autogen, elixir-format
@@ -722,22 +722,17 @@ msgstr "Solo si quieres cambiarla."
 msgid "Open"
 msgstr "Abierto"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:474
+#: lib/tokengate_web/live/provider_detail_live.ex:455
 #, elixir-autogen, elixir-format
 msgid "Own override · default: %{default}"
 msgstr "Override propio · default: %{default}"
-
-#: lib/tokengate_web/live/provider_detail_live.ex:484
-#, elixir-autogen, elixir-format
-msgid "Paths reset: every capability falls back to its default."
-msgstr "Paths restablecidos: cada capacidad usa su default."
 
 #: lib/tokengate_web/components/provider_keys_section.ex:578
 #, elixir-autogen, elixir-format
 msgid "Production"
 msgstr "Producción"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:220
+#: lib/tokengate_web/live/provider_detail_live.ex:201
 #: lib/tokengate_web/live/providers_live.ex:650
 #, elixir-autogen, elixir-format
 msgid "Provider activated."
@@ -748,7 +743,7 @@ msgstr "Proveedor activado."
 msgid "Provider created."
 msgstr "Proveedor creado."
 
-#: lib/tokengate_web/live/provider_detail_live.ex:221
+#: lib/tokengate_web/live/provider_detail_live.ex:202
 #: lib/tokengate_web/live/providers_live.ex:651
 #, elixir-autogen, elixir-format
 msgid "Provider deactivated."
@@ -765,7 +760,7 @@ msgstr "Proveedor eliminado."
 msgid "Provider limits"
 msgstr "Límites del proveedor"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:147
+#: lib/tokengate_web/live/provider_detail_live.ex:158
 #, elixir-autogen, elixir-format
 msgid "Provider updated."
 msgstr "Proveedor actualizado."
@@ -789,8 +784,7 @@ msgid "Requests per minute across the provider. Empty = no limit."
 msgstr "Requests por minuto en todo el proveedor. Vacío = sin límite."
 
 #: lib/tokengate_web/components/keys_panel.ex:182
-#: lib/tokengate_web/components/provider_general_form.ex:151
-#: lib/tokengate_web/components/provider_general_form.ex:197
+#: lib/tokengate_web/components/provider_general_form.ex:190
 #: lib/tokengate_web/components/provider_keys_section.ex:602
 #: lib/tokengate_web/components/provider_models_section.ex:1141
 #: lib/tokengate_web/live/groups_live.ex:774
@@ -1090,7 +1084,7 @@ msgstr "Clave no encontrada."
 msgid "Key revoked."
 msgstr "Clave revocada."
 
-#: lib/tokengate_web/live/provider_detail_live.ex:776
+#: lib/tokengate_web/live/provider_detail_live.ex:735
 #: lib/tokengate_web/live/providers_live.ex:1465
 #: lib/tokengate_web/live/services_live.ex:1618
 #: lib/tokengate_web/live/supervised_services_live.ex:357
@@ -1195,7 +1189,7 @@ msgid "Previous page"
 msgstr "Página anterior"
 
 #: lib/tokengate_web/components/provider_keys_section.ex:672
-#: lib/tokengate_web/live/provider_detail_live.ex:904
+#: lib/tokengate_web/live/provider_detail_live.ex:863
 #: lib/tokengate_web/live/users_live.ex:1566
 #, elixir-autogen, elixir-format
 msgid "Reset"
@@ -1235,7 +1229,7 @@ msgstr "Buscar por nombre o correo…"
 #: lib/tokengate_web/live/monitoring_live.ex:1734
 #: lib/tokengate_web/live/notifications_live.ex:883
 #: lib/tokengate_web/live/observability_live.ex:544
-#: lib/tokengate_web/live/provider_detail_live.ex:840
+#: lib/tokengate_web/live/provider_detail_live.ex:799
 #: lib/tokengate_web/live/providers_live.ex:1453
 #: lib/tokengate_web/live/router_live.html.heex:2134
 #: lib/tokengate_web/live/router_live.html.heex:2188
@@ -1894,7 +1888,7 @@ msgstr "Miembro eliminado."
 #: lib/tokengate_web/live/monitoring_live.ex:1244
 #: lib/tokengate_web/live/monitoring_live.ex:1473
 #: lib/tokengate_web/live/monitoring_live.ex:1602
-#: lib/tokengate_web/live/provider_detail_live.ex:748
+#: lib/tokengate_web/live/provider_detail_live.ex:707
 #: lib/tokengate_web/live/router_live.html.heex:495
 #: lib/tokengate_web/live/router_live.html.heex:716
 #: lib/tokengate_web/live/router_live.html.heex:1498
@@ -3423,7 +3417,7 @@ msgstr "Chats y canales que reciben las notificaciones. El id del chat es el nú
 #: lib/tokengate_web/components/provider_keys_section.ex:521
 #: lib/tokengate_web/live/monitoring_live.ex:1264
 #: lib/tokengate_web/live/monitoring_live.ex:1699
-#: lib/tokengate_web/live/provider_detail_live.ex:792
+#: lib/tokengate_web/live/provider_detail_live.ex:751
 #, elixir-autogen, elixir-format
 msgid "Error"
 msgstr "Error"
@@ -5099,13 +5093,13 @@ msgstr "— Sin override —"
 msgid "Last month"
 msgstr "Mes pasado"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:611
+#: lib/tokengate_web/live/provider_detail_live.ex:570
 #, elixir-autogen, elixir-format
 msgid "Documentation"
 msgstr "Documentación"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:696
-#: lib/tokengate_web/live/provider_detail_live.ex:768
+#: lib/tokengate_web/live/provider_detail_live.ex:655
+#: lib/tokengate_web/live/provider_detail_live.ex:727
 #: lib/tokengate_web/live/providers_live.ex:1494
 #, elixir-autogen, elixir-format
 msgid "Health"
@@ -5124,7 +5118,7 @@ msgstr "Peticiones en vuelo de todas las claves de este proveedor"
 
 #: lib/tokengate_web/components/provider_keys_section.ex:621
 #: lib/tokengate_web/components/provider_models_section.ex:989
-#: lib/tokengate_web/live/provider_detail_live.ex:833
+#: lib/tokengate_web/live/provider_detail_live.ex:792
 #, elixir-autogen, elixir-format
 msgid "This provider has no API keys yet."
 msgstr "Este proveedor todavía no tiene API keys."
@@ -5535,13 +5529,6 @@ msgstr "Salida"
 msgid "Output price"
 msgstr "Salida"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:487
-#, elixir-autogen, elixir-format
-msgid "Paths updated (%{count} override)."
-msgid_plural "Paths updated (%{count} overrides)."
-msgstr[0] "Paths actualizados (%{count} override)."
-msgstr[1] "Paths actualizados (%{count} overrides)."
-
 #: lib/tokengate_web/live/calculator_live.html.heex:109
 #, elixir-autogen, elixir-format
 msgid "Per %{unit} of tokens — only affects the \"Estimated (custom)\" line"
@@ -5629,7 +5616,7 @@ msgid "The models granted to the service"
 msgstr "Los modelos otorgados al servicio"
 
 #: lib/tokengate_web/live/provider_detail_live.ex:101
-#: lib/tokengate_web/live/provider_detail_live.ex:535
+#: lib/tokengate_web/live/provider_detail_live.ex:494
 #: lib/tokengate_web/live/providers_live.ex:469
 #: lib/tokengate_web/live/providers_live.ex:706
 #: lib/tokengate_web/live/providers_live.ex:740
@@ -6444,7 +6431,7 @@ msgstr "¿Quitar a este supervisor? Perderá de inmediato el acceso de solo lect
 
 #: lib/tokengate_web/components/provider_keys_section.ex:669
 #: lib/tokengate_web/components/provider_keys_section.ex:670
-#: lib/tokengate_web/live/provider_detail_live.ex:901
+#: lib/tokengate_web/live/provider_detail_live.ex:860
 #, elixir-autogen, elixir-format
 msgid "Reset circuit breaker"
 msgstr "Reiniciar circuit breaker"
@@ -10749,13 +10736,13 @@ msgstr "— Elige un destino —"
 msgid "— Pick an offer —"
 msgstr "— Elige una oferta —"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:672
-#: lib/tokengate_web/live/provider_detail_live.ex:708
+#: lib/tokengate_web/live/provider_detail_live.ex:631
+#: lib/tokengate_web/live/provider_detail_live.ex:667
 #, elixir-autogen, elixir-format
 msgid "API Keys"
 msgstr "API Keys"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:669
+#: lib/tokengate_web/live/provider_detail_live.ex:628
 #: lib/tokengate_web/live/providers_live.ex:1468
 #, elixir-autogen, elixir-format
 msgid "API keys of this provider"
@@ -10776,47 +10763,52 @@ msgstr "Identidad del catálogo — no editable."
 msgid "Configure this provider"
 msgstr "Configurar este proveedor"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:614
+#: lib/tokengate_web/live/provider_detail_live.ex:573
 #, elixir-autogen, elixir-format
 msgid "Docs"
 msgstr "Docs"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:660
+#: lib/tokengate_web/live/provider_detail_live.ex:619
 #, elixir-autogen, elixir-format
 msgid "General"
 msgstr "General"
 
-#: lib/tokengate_web/components/provider_general_form.ex:175
+#: lib/tokengate_web/components/provider_general_form.ex:166
 #, elixir-autogen, elixir-format
 msgid "Path of each service. It resolves as"
 msgstr "Path de cada servicio. Se resuelve como"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:649
+#: lib/tokengate_web/live/provider_detail_live.ex:608
 #, elixir-autogen, elixir-format
 msgid "Provider sections"
 msgstr "Secciones del proveedor"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:710
+#: lib/tokengate_web/live/provider_detail_live.ex:669
 #, elixir-autogen, elixir-format
 msgid "This provider has %{count} API keys."
 msgstr "Este proveedor tiene %{count} API keys."
 
-#: lib/tokengate_web/live/provider_detail_live.ex:739
+#: lib/tokengate_web/live/provider_detail_live.ex:698
 #, elixir-autogen, elixir-format
 msgid "This provider offers %{count} models."
 msgstr "Este proveedor ofrece %{count} modelos."
 
-#: lib/tokengate_web/live/provider_detail_live.ex:806
+#: lib/tokengate_web/live/provider_detail_live.ex:765
 #, elixir-autogen, elixir-format
 msgid "Breakers"
 msgstr "Cortacircuitos"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:842
+#: lib/tokengate_web/live/provider_detail_live.ex:801
 #, elixir-autogen, elixir-format
 msgid "Circuit breaker"
 msgstr "Cortacircuitos"
 
-#: lib/tokengate_web/live/provider_detail_live.ex:770
+#: lib/tokengate_web/live/provider_detail_live.ex:729
 #, elixir-autogen, elixir-format
 msgid "Live key health: breakers and in-flight requests."
 msgstr "Salud de las API keys en vivo: cortacircuitos y peticiones en vuelo."
+
+#: lib/tokengate_web/live/provider_detail_live.ex:470
+#, elixir-autogen, elixir-format
+msgid "Could not save the provider — %{details}"
+msgstr "No se pudo guardar el provider — %{details}"

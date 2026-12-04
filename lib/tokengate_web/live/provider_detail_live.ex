@@ -47,7 +47,7 @@ defmodule TokengateWeb.ProviderDetailLive do
       |> assign(:provider, nil)
       |> assign(:builtin?, false)
       |> assign(:form, nil)
-      |> assign(:paths_form, nil)
+      |> assign(:path_values, %{})
       |> assign(:path_service_rows, [])
       |> assign(:path_override_count, 0)
       |> assign(:key_count, 0)
@@ -118,78 +118,59 @@ defmodule TokengateWeb.ProviderDetailLive do
 
   ## Events ---------------------------------------------------------------
 
-  # General tab, one submit for identity + limits (the same changeset the
-  # wizard uses). The save stays on the tab with a flash; a provider deleted
-  # meanwhile is a flash, never a StaleEntryError.
+  # One submit for the whole General tab: identity + limits + capabilities +
+  # paths travel together and the provider changeset validates them as one
+  # unit, so a single Save persists everything atomically. A bad path or limit
+  # rejects the whole submit (nothing is saved) and keeps what was typed.
   @impl true
-  def handle_event("save_general", %{"provider" => provider_params}, socket) do
+  def handle_event("save_general", %{"provider" => provider_params} = params, socket) do
     with %Provider{} = current <- socket.assigns.provider,
          {:ok, provider} <- fetch_provider(current.id) do
-      case Providers.update_provider(provider, normalize_capabilities(provider_params)) do
-        {:ok, updated} ->
-          audit(socket, "provider.update", "provider", updated.id, %{
-            "name" => updated.name,
-            "changes" =>
-              Map.take(provider_params, [
-                "name",
-                "base_url",
-                "dialect",
-                "capabilities",
-                "max_rpm",
-                "max_concurrent",
-                "max_concurrent_per_user",
-                "receive_timeout_ms"
-              ])
-          })
+      path_params = Map.get(params, "paths", %{}) |> Map.delete("provider_id")
 
-          {:noreply,
-           socket
-           |> put_flash(:info, gettext("Provider updated."))
-           |> load_provider(updated)}
-
-        {:error, changeset} ->
-          {:noreply,
-           assign(socket, :form, to_form(%{changeset | action: :validate}, as: :provider))}
-      end
-    else
-      _ -> {:noreply, provider_gone(socket)}
-    end
-  end
-
-  # An empty path is dropped by `normalize/1`, so "leave it blank" and "clear an
-  # override" are the same gesture. The provider id comes from the socket
-  # assign, never from the payload.
-  def handle_event("save_paths", %{"paths" => params}, socket) do
-    submitted = Map.delete(params, "provider_id")
-
-    with %Provider{} = current <- socket.assigns.provider,
-         {:ok, provider} <- fetch_provider(current.id) do
-      case ProviderPaths.normalize(submitted) do
+      case ProviderPaths.normalize(path_params) do
         {:ok, overrides} ->
-          case Providers.update_provider(provider, %{path_overrides: overrides}) do
+          attrs =
+            provider_params
+            |> normalize_capabilities()
+            |> Map.put("path_overrides", overrides)
+
+          case Providers.update_provider(provider, attrs) do
             {:ok, updated} ->
-              audit(socket, "provider.paths_update", "provider", updated.id, %{
+              audit(socket, "provider.update", "provider", updated.id, %{
                 "name" => updated.name,
+                "changes" =>
+                  Map.take(provider_params, [
+                    "name",
+                    "base_url",
+                    "dialect",
+                    "capabilities",
+                    "max_rpm",
+                    "max_concurrent",
+                    "max_concurrent_per_user",
+                    "receive_timeout_ms"
+                  ]),
                 "path_overrides" => overrides
               })
 
               {:noreply,
                socket
-               |> put_flash(:info, paths_flash(overrides))
+               |> put_flash(:info, gettext("Provider updated."))
                |> load_provider(updated)}
 
             {:error, changeset} ->
               {:noreply,
-               reject_paths(
-                 socket,
-                 provider,
-                 submitted,
-                 changeset_error_message(changeset)
-               )}
+               socket
+               |> put_flash(:error, changeset_error_message(changeset))
+               |> assign(:form, to_form(%{changeset | action: :validate}, as: :provider))
+               |> assign_paths(provider, path_params)}
           end
 
         {:error, message} ->
-          {:noreply, reject_paths(socket, provider, submitted, message)}
+          {:noreply,
+           socket
+           |> put_flash(:error, message)
+           |> assign_paths(provider, path_params)}
       end
     else
       _ -> {:noreply, provider_gone(socket)}
@@ -439,13 +420,13 @@ defmodule TokengateWeb.ProviderDetailLive do
   # One path input per service, pre-filled with the provider's own overrides —
   # an empty input means "inherit", which is the normal state.
   defp assign_paths(socket, provider, values) do
-    params =
-      Enum.reduce(ProviderPaths.services(), %{"provider_id" => provider.id}, fn service, acc ->
+    path_values =
+      Enum.reduce(ProviderPaths.services(), %{}, fn service, acc ->
         Map.put(acc, service.key, path_value(values, service.key))
       end)
 
     socket
-    |> assign(:paths_form, to_form(params, as: :paths))
+    |> assign(:path_values, path_values)
     |> assign(:path_service_rows, path_service_rows(provider))
     |> assign(:path_override_count, map_size(ProviderPaths.overrides(provider)))
   end
@@ -478,21 +459,6 @@ defmodule TokengateWeb.ProviderDetailLive do
 
   defp path_hint(_description), do: gettext("Adapter default")
 
-  defp paths_flash(overrides) do
-    case map_size(overrides) do
-      0 ->
-        gettext("Paths reset: every capability falls back to its default.")
-
-      n ->
-        ngettext(
-          "Paths updated (%{count} override).",
-          "Paths updated (%{count} overrides).",
-          n,
-          count: n
-        )
-    end
-  end
-
   defp changeset_error_message(changeset) do
     details =
       changeset
@@ -501,7 +467,7 @@ defmodule TokengateWeb.ProviderDetailLive do
         "#{field}: #{Enum.join(messages, ", ")}"
       end)
 
-    gettext("Could not save the paths — %{details}", details: details)
+    gettext("Could not save the provider — %{details}", details: details)
   end
 
   # The capabilities group submits a hidden empty sentinel so "uncheck
@@ -520,13 +486,6 @@ defmodule TokengateWeb.ProviderDetailLive do
   end
 
   defp normalize_capabilities(params), do: params
-
-  # Keeps the form open with what was typed and says why nothing was saved.
-  defp reject_paths(socket, provider, submitted, message) do
-    socket
-    |> put_flash(:error, message)
-    |> assign_paths(provider, submitted)
-  end
 
   # The row disappeared (another admin deleted it while this page was open):
   # go back to the index and say why, instead of raising StaleEntryError.
@@ -914,13 +873,13 @@ defmodule TokengateWeb.ProviderDetailLive do
                   id_prefix="detail"
                   form={@form}
                   builtin?={@builtin?}
-                  paths_form={@paths_form}
+                  provider_id={@provider.id}
+                  path_values={@path_values}
                   path_service_rows={@path_service_rows}
                   capability_choices={capability_choices()}
                   default_timeout_ms={ProviderLimits.default_receive_timeout_ms()}
                   path_override_count={@path_override_count}
                   provider_event="save_general"
-                  paths_event="save_paths"
                 />
             <% end %>
           </section>

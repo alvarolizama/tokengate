@@ -158,7 +158,10 @@ defmodule TokengateWeb.ProviderDetailTest do
     # El tab General monta el form compartido con la identidad del custom.
     assert has_element?(view, "#detail-tab-panel-general")
     assert has_element?(view, "#detail-provider-form")
-    assert has_element?(view, "#detail-paths-form")
+    assert has_element?(view, "#detail-paths")
+    # Un solo botón de Save para todo el tab General.
+    assert has_element?(view, "#detail-save-provider")
+    refute has_element?(view, "#detail-save-paths")
 
     assert has_element?(
              view,
@@ -289,6 +292,35 @@ defmodule TokengateWeb.ProviderDetailTest do
     refute has_element?(view, "#detail-provider-form")
   end
 
+  # El tab API Keys es la cadena de fallback del provider: mover una key sube o
+  # baja su posición y la default del detalle sigue al nuevo head.
+  test "mover la cadena de keys desde el detalle reordena y mueve la default", %{conn: conn} do
+    provider = create_provider()
+    first = create_key(provider, %{name: "Primera"})
+    second = create_key(provider, %{name: "Segunda"})
+
+    assert Providers.get_provider!(provider.id).default_api_key_id == first.id
+
+    %{user: admin, password: password} = register_admin()
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, detail_path(provider) <> "/keys")
+
+    assert has_element?(view, "#keys-move-up-#{first.id}[disabled]")
+
+    view |> element("#keys-move-up-#{second.id}") |> render_click()
+
+    assert Enum.map(Providers.list_api_keys_for_provider(provider.id), & &1.id) ==
+             [second.id, first.id]
+
+    assert Providers.get_provider!(provider.id).default_api_key_id == second.id
+    assert has_element?(view, "#default-badge-#{second.id}")
+
+    html = render(view)
+    {second_at, _} = :binary.match(html, "credential-#{second.id}")
+    {first_at, _} = :binary.match(html, "credential-#{first.id}")
+    assert second_at < first_at
+  end
+
   test "los contadores de la nav reflejan keys y modelos", %{conn: conn} do
     provider = create_provider()
 
@@ -359,30 +391,83 @@ defmodule TokengateWeb.ProviderDetailTest do
     for service <- ProviderPaths.services() do
       assert has_element?(
                view,
-               "#detail-paths-form input[name='paths[#{service.key}]'][value='']"
+               "#detail-provider-form input[name='paths[#{service.key}]'][value='']"
              )
 
       # Vacío = hereda: el placeholder dice exactamente qué heredaría.
       assert has_element?(
                view,
-               "#detail-paths-form input[name='paths[#{service.key}]'][placeholder='#{service.default}']"
+               "#detail-provider-form input[name='paths[#{service.key}]'][placeholder='#{service.default}']"
              )
     end
 
     html =
       view
-      |> form("#detail-paths-form", paths: %{chat: "/v1/chat", image: "/v1/images"})
+      |> form("#detail-provider-form", paths: %{chat: "/v1/chat", image: "/v1/images"})
       |> render_submit()
 
-    assert html =~ "Paths actualizados (2 overrides)."
+    assert html =~ "Proveedor actualizado."
 
     assert Providers.get_provider!(provider.id).path_overrides == %{
              "chat" => "/v1/chat",
              "image" => "/v1/images"
            }
 
-    assert has_element?(view, "#detail-paths-form input[name='paths[chat]'][value='/v1/chat']")
+    assert has_element?(view, "#detail-provider-form input[name='paths[chat]'][value='/v1/chat']")
     assert has_element?(view, "#detail-path-overrides", "2")
+  end
+
+  # El punto del form unificado: un solo Save persiste identidad, límites y
+  # paths en una sola pasada atómica — no hay un botón por sección.
+  test "un solo Save guarda límites y paths juntos", %{conn: conn} do
+    provider = create_provider()
+    %{user: admin, password: password} = register_admin()
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, detail_path(provider))
+
+    html =
+      view
+      |> form("#detail-provider-form",
+        provider: %{max_rpm: "90"},
+        paths: %{chat: "/v1/chat", image: "/v1/images"}
+      )
+      |> render_submit()
+
+    assert html =~ "Proveedor actualizado."
+
+    reloaded = Providers.get_provider!(provider.id)
+    assert reloaded.max_rpm == 90
+    assert reloaded.path_overrides == %{"chat" => "/v1/chat", "image" => "/v1/images"}
+  end
+
+  # Un límite inválido rechaza TODO el submit: ni el límite ni los paths se
+  # guardan, y el form conserva lo tecleado en ambas secciones.
+  test "un límite inválido rechaza el submit completo y conserva lo tecleado", %{conn: conn} do
+    provider = create_provider()
+    %{user: admin, password: password} = register_admin()
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, detail_path(provider))
+
+    html =
+      view
+      |> form("#detail-provider-form",
+        provider: %{max_rpm: "0"},
+        paths: %{chat: "/v1/chat"}
+      )
+      |> render_submit()
+
+    assert html =~ "No se pudo guardar el provider"
+
+    reloaded = Providers.get_provider!(provider.id)
+    assert reloaded.max_rpm == nil
+    assert reloaded.path_overrides == %{}
+
+    assert has_element?(
+             view,
+             "#detail-provider-form input[name='paths[chat]'][value='/v1/chat']"
+           )
   end
 
   test "un path inválido no se guarda y el form conserva lo tecleado", %{conn: conn} do
@@ -394,7 +479,7 @@ defmodule TokengateWeb.ProviderDetailTest do
 
     html =
       view
-      |> form("#detail-paths-form", paths: %{chat: "chat/completions"})
+      |> form("#detail-provider-form", paths: %{chat: "chat/completions"})
       |> render_submit()
 
     assert html =~ "debe empezar con /"
@@ -402,7 +487,7 @@ defmodule TokengateWeb.ProviderDetailTest do
 
     assert has_element?(
              view,
-             "#detail-paths-form input[name='paths[chat]'][value='chat/completions']"
+             "#detail-provider-form input[name='paths[chat]'][value='chat/completions']"
            )
 
     assert Providers.get_provider!(provider.id).path_overrides == %{}
@@ -417,12 +502,12 @@ defmodule TokengateWeb.ProviderDetailTest do
 
     assert has_element?(
              view,
-             "#detail-paths-form input[name='paths[chat]'][value='/v1/chat']"
+             "#detail-provider-form input[name='paths[chat]'][value='/v1/chat']"
            )
 
-    html = view |> form("#detail-paths-form", paths: %{chat: ""}) |> render_submit()
+    html = view |> form("#detail-provider-form", paths: %{chat: ""}) |> render_submit()
 
-    assert html =~ "Paths restablecidos"
+    assert html =~ "Proveedor actualizado."
     assert Providers.get_provider!(provider.id).path_overrides == %{}
   end
 
@@ -577,10 +662,10 @@ defmodule TokengateWeb.ProviderDetailTest do
     # Sus paths también son del operador y se sobrescriben desde el mismo tab.
     html =
       view
-      |> form("#detail-paths-form", paths: %{image: "/v1/images"})
+      |> form("#detail-provider-form", paths: %{image: "/v1/images"})
       |> render_submit()
 
-    assert html =~ "Paths actualizados (1 override)."
+    assert html =~ "Proveedor actualizado."
     assert Providers.get_provider!(builtin.id).path_overrides == %{"image" => "/v1/images"}
   end
 

@@ -1121,12 +1121,17 @@ defmodule Tokengate.Providers do
     Repo.aggregate(from(k in ProviderApiKey, where: k.status == "error"), :count)
   end
 
-  @doc "Keys of a provider, oldest first."
+  @doc """
+  Keys of a provider in fallback order (`position ASC`, ties by insertion).
+
+  The order IS the fallback chain: an offer that inherits the provider's keys is
+  served by this list, and `providers.default_api_key_id` mirrors its head.
+  """
   def list_api_keys_for_provider(provider_id) when is_binary(provider_id) do
     Repo.all(
       from(k in ProviderApiKey,
         where: k.provider_id == ^provider_id,
-        order_by: [asc: k.inserted_at, asc: k.id]
+        order_by: [asc: k.position, asc: k.inserted_at, asc: k.id]
       )
     )
   end
@@ -1135,23 +1140,49 @@ defmodule Tokengate.Providers do
   def get_api_key(id), do: Repo.get(ProviderApiKey, id)
 
   @doc """
-  First active key of a provider (status "active", oldest first), or nil.
+  First active key of a provider in fallback order, or nil.
   """
   def active_api_key(provider_id) when is_binary(provider_id) do
     Repo.one(
       from(k in ProviderApiKey,
         where: k.provider_id == ^provider_id and k.status == "active",
-        order_by: [asc: k.inserted_at, asc: k.id],
+        order_by: [asc: k.position, asc: k.inserted_at, asc: k.id],
         limit: 1
       )
     )
   end
 
+  @doc """
+  Creates a key at the END of the provider's fallback chain.
+
+  Runs in one transaction with the provider row locked `FOR UPDATE`, so two
+  concurrent creates cannot read the same tail position. When the provider had
+  no default key yet, the new key becomes it: the default always mirrors
+  position 1. The routing cache is dropped only after the transaction commits.
+  """
   def create_api_key(attrs) do
-    %ProviderApiKey{}
-    |> ProviderApiKey.changeset(attrs)
-    |> Repo.insert()
-    |> invalidate_keys_on_ok()
+    result =
+      Repo.transaction(fn ->
+        provider_id = lock_api_key_provider(attrs)
+
+        key =
+          %ProviderApiKey{}
+          |> ProviderApiKey.changeset(attrs)
+          |> Ecto.Changeset.put_change(:position, next_api_key_position(provider_id))
+          |> Repo.insert()
+          |> case do
+            {:ok, key} -> key
+            {:error, changeset} -> Repo.rollback(changeset)
+          end
+
+        sync_default_api_key(provider_id)
+        key
+      end)
+
+    case result do
+      {:ok, key} -> invalidate_keys_on_ok({:ok, key})
+      {:error, _reason} = error -> error
+    end
   end
 
   def update_api_key(%ProviderApiKey{} = api_key, attrs) do
@@ -1185,14 +1216,19 @@ defmodule Tokengate.Providers do
   @doc """
   Deletes a key and every link that mounted it.
 
-  In one transaction: clears `providers.default_api_key_id` when it pointed at
-  this key, deletes its `provider_model_api_keys`, deletes the key, and finally
-  runs `sync_provider_models_activation_for_provider/1` so every offer left
-  without effective keys is disabled instead of failing at request time.
+  In one transaction, under the provider's row lock: deletes its
+  `provider_model_api_keys` rows, deletes the key, closes the gap it left in the
+  fallback chain (positions renumbered 1..N), repoints
+  `providers.default_api_key_id` at the new head (or clears it when no key is
+  left), and finally runs `sync_provider_models_activation_for_provider/1` so
+  every offer left without effective keys is disabled instead of failing at
+  request time. The routing cache is dropped only after the transaction
+  commits.
   """
   def delete_api_key(%ProviderApiKey{} = api_key) do
     result =
       Repo.transaction(fn ->
+        _provider_id = lock_provider(api_key.provider_id)
         now = now()
 
         from(p in Provider, where: p.default_api_key_id == ^api_key.id)
@@ -1203,6 +1239,8 @@ defmodule Tokengate.Providers do
 
         case Repo.delete(api_key) do
           {:ok, deleted} ->
+            renumber_api_keys(api_key.provider_id)
+            sync_default_api_key(api_key.provider_id)
             sync_provider_models_activation_for_provider(api_key.provider_id)
             deleted
 
@@ -1217,31 +1255,80 @@ defmodule Tokengate.Providers do
     end
   end
 
+  @doc """
+  Moves a key one slot up or down its provider's fallback chain.
+
+  Swaps it with the neighbouring key inside one transaction that holds the
+  provider row `FOR UPDATE`, so concurrent moves serialize and no two keys can
+  read the same neighbour; the chain is then renumbered 1..N. `{:error,
+  :noop}` when the key is already at that edge, `{:error, :not_found}` when it
+  is not a key of `provider`. A move that changes position 1 repoints
+  `providers.default_api_key_id` at the new head. Returns the chain in its new
+  order; the routing cache is dropped only after commit.
+  """
+  @spec move_api_key(Provider.t(), Ecto.UUID.t(), :up | :down) ::
+          {:ok, [ProviderApiKey.t()]} | {:error, :not_found | :noop}
+  def move_api_key(%Provider{id: provider_id}, key_id, direction)
+      when direction in [:up, :down] and is_binary(key_id) do
+    result =
+      Repo.transaction(fn ->
+        case lock_provider(provider_id) do
+          nil -> Repo.rollback(:not_found)
+          _provider_id -> swap_api_key_position(provider_id, key_id, direction)
+        end
+      end)
+
+    case result do
+      {:ok, keys} ->
+        Tokengate.Routing.Cache.invalidate_all()
+        {:ok, keys}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
   def change_api_key(%ProviderApiKey{} = api_key, attrs \\ %{}),
     do: ProviderApiKey.changeset(api_key, attrs)
 
   @doc """
-  Points `providers.default_api_key_id` at `api_key`.
+  Makes `api_key` the provider's default by moving it to the HEAD of the chain.
 
-  Refuses a key that belongs to another provider (`{:error, :provider_mismatch}`:
-  a default key is part of the provider's configuration, not a free pointer).
+  The default is not a free pointer: it is position 1 of the fallback chain, so
+  this runs in one transaction under the provider row lock, rewrites positions
+  1..N with the key first and repoints `providers.default_api_key_id` at it.
+  Refuses a key that belongs to another provider (`{:error,
+  :provider_mismatch}`: a default key is part of the provider's configuration,
+  not a free pointer).
   """
   @spec set_default_api_key(Provider.t(), ProviderApiKey.t()) ::
-          {:ok, Provider.t()} | {:error, :provider_mismatch | Ecto.Changeset.t()}
+          {:ok, Provider.t()} | {:error, :provider_mismatch}
   def set_default_api_key(%Provider{} = provider, %ProviderApiKey{} = api_key) do
     if api_key.provider_id == provider.id do
       result =
-        provider
-        |> Ecto.Changeset.change(default_api_key_id: api_key.id)
-        |> Repo.update()
+        Repo.transaction(fn ->
+          _provider_id = lock_provider(provider.id)
+
+          ordered_ids =
+            provider.id
+            |> ordered_api_key_ids()
+            |> then(&[api_key.id | List.delete(&1, api_key.id)])
+
+          put_api_key_positions(provider.id, ordered_ids)
+
+          from(p in Provider, where: p.id == ^provider.id)
+          |> Repo.update_all(set: [default_api_key_id: api_key.id])
+
+          Repo.get!(Provider, provider.id)
+        end)
 
       case result do
         {:ok, updated} ->
           sync_provider_models_activation_for_provider(provider.id)
           invalidate_catalog({:ok, updated})
 
-        {:error, changeset} ->
-          {:error, changeset}
+        {:error, reason} ->
+          {:error, reason}
       end
     else
       {:error, :provider_mismatch}
@@ -1294,6 +1381,124 @@ defmodule Tokengate.Providers do
   end
 
   def sync_provider_models_activation_for_provider(_provider_id), do: 0
+
+  # --- fallback-chain ordering (provider_api_keys.position) -----------------
+  #
+  # Every helper below runs INSIDE a transaction that already holds the
+  # provider row `FOR UPDATE`; they only touch keys of that provider.
+
+  # Casts the provider id before locking: a malformed id must fall through to
+  # the changeset's own validation instead of raising from the row lock.
+  defp lock_api_key_provider(attrs) do
+    with id when is_binary(id) <- attrs_param(attrs, :provider_id),
+         {:ok, uuid} <- Ecto.UUID.cast(id) do
+      _provider_id = lock_provider(uuid)
+      uuid
+    else
+      _ -> nil
+    end
+  end
+
+  # The new key always lands at the tail: after the current last position.
+  defp next_api_key_position(provider_id) when is_binary(provider_id) do
+    last =
+      Repo.one(
+        from(k in ProviderApiKey,
+          where: k.provider_id == ^provider_id,
+          select: max(k.position)
+        )
+      )
+
+    (last || 0) + 1
+  end
+
+  defp next_api_key_position(_provider_id), do: 1
+
+  # Swaps `key_id` with its neighbour and renumbers 1..N. Rewriting the whole
+  # chain (instead of swapping two values) also heals any tie a legacy row
+  # could carry.
+  defp swap_api_key_position(provider_id, key_id, direction) do
+    keys = list_api_keys_for_provider(provider_id)
+    index = Enum.find_index(keys, &(&1.id == key_id))
+
+    neighbour =
+      case {index, direction} do
+        {nil, _} -> nil
+        {0, :up} -> nil
+        {i, :down} when i == length(keys) - 1 -> nil
+        {i, :up} -> i - 1
+        {i, :down} -> i + 1
+      end
+
+    cond do
+      is_nil(index) ->
+        Repo.rollback(:not_found)
+
+      is_nil(neighbour) ->
+        Repo.rollback(:noop)
+
+      true ->
+        ordered_ids =
+          keys
+          |> Enum.map(& &1.id)
+          |> List.replace_at(index, Enum.at(keys, neighbour).id)
+          |> List.replace_at(neighbour, key_id)
+
+        put_api_key_positions(provider_id, ordered_ids)
+        sync_default_api_key(provider_id)
+        list_api_keys_for_provider(provider_id)
+    end
+  end
+
+  # Closes the gap a delete left behind: positions 1..N in current order.
+  defp renumber_api_keys(provider_id) when is_binary(provider_id) do
+    provider_id
+    |> ordered_api_key_ids()
+    |> then(&put_api_key_positions(provider_id, &1))
+  end
+
+  defp ordered_api_key_ids(provider_id) when is_binary(provider_id) do
+    Repo.all(
+      from(k in ProviderApiKey,
+        where: k.provider_id == ^provider_id,
+        order_by: [asc: k.position, asc: k.inserted_at, asc: k.id],
+        select: k.id
+      )
+    )
+  end
+
+  defp put_api_key_positions(_provider_id, []), do: :ok
+
+  defp put_api_key_positions(provider_id, ordered_ids) when is_binary(provider_id) do
+    ordered_ids
+    |> Enum.with_index(1)
+    |> Enum.each(fn {key_id, position} ->
+      from(k in ProviderApiKey, where: k.id == ^key_id and k.provider_id == ^provider_id)
+      |> Repo.update_all(set: [position: position])
+    end)
+
+    :ok
+  end
+
+  # The default key IS the head of the chain: any mutation that can change
+  # position 1 repoints the provider at whatever now sits there, and clears it
+  # when the provider has no keys left.
+  defp sync_default_api_key(provider_id) when is_binary(provider_id) do
+    first_id =
+      Repo.one(
+        from(k in ProviderApiKey,
+          where: k.provider_id == ^provider_id,
+          order_by: [asc: k.position, asc: k.inserted_at, asc: k.id],
+          limit: 1,
+          select: k.id
+        )
+      )
+
+    from(p in Provider, where: p.id == ^provider_id)
+    |> Repo.update_all(set: [default_api_key_id: first_id])
+  end
+
+  defp sync_default_api_key(_provider_id), do: {0, nil}
 
   # ---------------------------------------------------------------------------
   # Provider models (provider_models)

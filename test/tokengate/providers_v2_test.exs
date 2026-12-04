@@ -12,6 +12,7 @@ defmodule Tokengate.ProvidersV2Test do
   use Tokengate.DataCase, async: true
 
   alias Tokengate.Repo
+  alias Tokengate.Routing.Cache
   alias Tokengate.Accounts
   alias Tokengate.Logs.RequestLog
 
@@ -130,6 +131,18 @@ defmodule Tokengate.ProvidersV2Test do
       assert column_exists?("request_logs", "provider_model_id")
     end
 
+    test "agrega provider_api_keys.position con su índice (provider_id, position)" do
+      assert column_exists?("provider_api_keys", "position")
+
+      %{rows: rows} =
+        Repo.query!(
+          "SELECT indexname FROM pg_indexes " <>
+            "WHERE schemaname = 'public' AND tablename = 'provider_api_keys'"
+        )
+
+      assert Enum.any?(rows, fn [name] -> name =~ "provider_id_position" end)
+    end
+
     test "request_logs acepta provider_model_id" do
       id = Ecto.UUID.generate()
 
@@ -204,6 +217,121 @@ defmodule Tokengate.ProvidersV2Test do
       reloaded = reload_provider_model(provider_model.id)
       assert Enum.map(reloaded.api_key_links, & &1.api_key_id) == [other.id]
       assert Providers.effective_api_keys(reloaded) |> Enum.map(& &1.id) == [other.id]
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Orden de las keys: una sola cadena de fallback por proveedor
+  # ---------------------------------------------------------------------------
+  describe "orden de keys (cadena de fallback)" do
+    test "create_api_key/1 añade al final y la primera posición es la default" do
+      provider = provider_fixture()
+
+      a = api_key_fixture(provider)
+      b = api_key_fixture(provider)
+      c = api_key_fixture(provider)
+
+      keys = Providers.list_api_keys_for_provider(provider.id)
+
+      assert Enum.map(keys, & &1.id) == [a.id, b.id, c.id]
+      assert Enum.map(keys, & &1.position) == [1, 2, 3]
+      assert Providers.get_provider!(provider.id).default_api_key_id == a.id
+    end
+
+    test "move_api_key/3 intercambia con la vecina y la default sigue a la primera" do
+      provider = provider_fixture()
+      a = api_key_fixture(provider)
+      b = api_key_fixture(provider)
+
+      assert {:ok, moved} = Providers.move_api_key(provider, b.id, :up)
+      assert Enum.map(moved, & &1.id) == [b.id, a.id]
+      assert Enum.map(moved, & &1.position) == [1, 2]
+      assert Providers.get_provider!(provider.id).default_api_key_id == b.id
+
+      assert {:ok, back} = Providers.move_api_key(provider, b.id, :down)
+      assert Enum.map(back, & &1.id) == [a.id, b.id]
+      assert Providers.get_provider!(provider.id).default_api_key_id == a.id
+    end
+
+    test "move_api_key/3 no mueve en los extremos y rechaza una key ajena" do
+      provider = provider_fixture()
+      other = provider_fixture()
+      a = api_key_fixture(provider)
+      b = api_key_fixture(provider)
+      foreign = api_key_fixture(other)
+
+      assert {:error, :noop} = Providers.move_api_key(provider, a.id, :up)
+      assert {:error, :noop} = Providers.move_api_key(provider, b.id, :down)
+      assert {:error, :not_found} = Providers.move_api_key(provider, foreign.id, :up)
+
+      keys = Providers.list_api_keys_for_provider(provider.id)
+      assert Enum.map(keys, & &1.id) == [a.id, b.id]
+      assert Enum.map(keys, & &1.position) == [1, 2]
+    end
+
+    test "delete_api_key/1 renumera la cadena y hereda la default al nuevo frente" do
+      provider = provider_fixture()
+      a = api_key_fixture(provider)
+      b = api_key_fixture(provider)
+      c = api_key_fixture(provider)
+
+      assert {:ok, _deleted} = Providers.delete_api_key(a)
+
+      keys = Providers.list_api_keys_for_provider(provider.id)
+      assert Enum.map(keys, & &1.id) == [b.id, c.id]
+      assert Enum.map(keys, & &1.position) == [1, 2]
+      assert Providers.get_provider!(provider.id).default_api_key_id == b.id
+    end
+
+    test "borrar la última key deja la cadena vacía y limpia la default" do
+      provider = provider_fixture()
+      key = api_key_fixture(provider)
+
+      assert {:ok, _deleted} = Providers.delete_api_key(key)
+
+      assert Providers.list_api_keys_for_provider(provider.id) == []
+      assert is_nil(Providers.get_provider!(provider.id).default_api_key_id)
+    end
+
+    test "set_default_api_key/2 mueve la key al frente y sincroniza el puntero" do
+      provider = provider_fixture()
+      a = api_key_fixture(provider)
+      b = api_key_fixture(provider)
+      c = api_key_fixture(provider)
+
+      assert {:ok, updated} = Providers.set_default_api_key(provider, c)
+      assert updated.default_api_key_id == c.id
+
+      keys = Providers.list_api_keys_for_provider(provider.id)
+      assert Enum.map(keys, & &1.id) == [c.id, a.id, b.id]
+      assert Enum.map(keys, & &1.position) == [1, 2, 3]
+      assert Providers.get_provider!(provider.id).default_api_key_id == c.id
+    end
+
+    test "mover keys invalida el snapshot de ruteo tras el commit" do
+      provider = provider_fixture()
+      _a = api_key_fixture(provider)
+      b = api_key_fixture(provider)
+
+      # Entrada de ruteo propia de este test (id único): vive 60s.
+      model_id = Ecto.UUID.generate()
+      cache_key = {:model_routes, model_id, :global}
+      Cache.fetch_routes(model_id, :global, fn -> [:snapshot] end)
+
+      assert [{_key, [:snapshot], expires_before}] = :ets.lookup(Cache.table(), cache_key)
+      assert expires_before > System.monotonic_time(:millisecond) + 1_000
+
+      assert {:ok, _keys} = Providers.move_api_key(provider, b.id, :up)
+
+      # `invalidate_all/0` acorta la caducidad a la ventana de stagger (≤1s) o
+      # la borra: nunca deja el snapshot a 60s.
+      case :ets.lookup(Cache.table(), cache_key) do
+        [] ->
+          :ok
+
+        [{_key, [:snapshot], expires_after}] ->
+          assert expires_after <= System.monotonic_time(:millisecond) + 1_000
+      end
     end
   end
 

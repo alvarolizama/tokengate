@@ -83,6 +83,16 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
     credential
   end
 
+  # The ordered ids of the provider's chain: the list the router walks.
+  defp key_ids(provider) do
+    provider.id |> Providers.list_api_keys_for_provider() |> Enum.map(& &1.id)
+  end
+
+  defp position_of(html, needle) do
+    {index, _length} = :binary.match(html, needle)
+    index
+  end
+
   # The breaker registry is global: the id of the key is unique per test, so
   # opening it here cannot leak into another one.
   defp open_breaker(key) do
@@ -267,6 +277,78 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
     assert Providers.get_provider!(provider.id).default_api_key_id == second.id
   end
 
+  ## Orden (cadena de fallback) --------------------------------------------
+
+  # El listado ES la cadena de fallback: la primera posición es la default del
+  # provider, así que mover una key reescribe el orden en el contexto y la
+  # default sigue al nuevo head.
+  test "mover una key sube y baja el orden y la default sigue a la primera", %{conn: conn} do
+    provider = create_provider()
+    first = create_key(provider, %{name: "Primera"})
+    second = create_key(provider, %{name: "Segunda"})
+    third = create_key(provider, %{name: "Tercera"})
+
+    assert Providers.get_provider!(provider.id).default_api_key_id == first.id
+
+    conn = admin_session(conn)
+    {:ok, view, _html} = live(conn, keys_path(provider))
+
+    assert has_element?(view, "#default-badge-#{first.id}")
+
+    view |> element("#keys-move-up-#{second.id}") |> render_click()
+
+    assert key_ids(provider) == [second.id, first.id, third.id]
+    assert Providers.get_provider!(provider.id).default_api_key_id == second.id
+    assert has_element?(view, "#default-badge-#{second.id}")
+    refute has_element?(view, "#default-badge-#{first.id}")
+
+    view |> element("#keys-move-down-#{second.id}") |> render_click()
+
+    assert key_ids(provider) == [first.id, second.id, third.id]
+    assert Providers.get_provider!(provider.id).default_api_key_id == first.id
+    assert has_element?(view, "#default-badge-#{first.id}")
+  end
+
+  test "las filas se pintan en el orden de la cadena", %{conn: conn} do
+    provider = create_provider()
+    first = create_key(provider, %{name: "Primera"})
+    second = create_key(provider, %{name: "Segunda"})
+
+    conn = admin_session(conn)
+    {:ok, view, _html} = live(conn, keys_path(provider))
+
+    view |> element("#keys-move-up-#{second.id}") |> render_click()
+
+    html = render(view)
+
+    assert position_of(html, "credential-#{second.id}") <
+             position_of(html, "credential-#{first.id}")
+  end
+
+  # Los extremos no tienen vecino: el botón queda deshabilitado y un evento
+  # forjado en el borde no escribe nada.
+  test "los extremos no se mueven: primera no sube, última no baja", %{conn: conn} do
+    provider = create_provider()
+    first = create_key(provider)
+    middle = create_key(provider)
+    last = create_key(provider)
+
+    conn = admin_session(conn)
+    {:ok, view, _html} = live(conn, keys_path(provider))
+
+    assert has_element?(view, "#keys-move-up-#{first.id}[disabled]")
+    refute has_element?(view, "#keys-move-down-#{first.id}[disabled]")
+    refute has_element?(view, "#keys-move-up-#{middle.id}[disabled]")
+    refute has_element?(view, "#keys-move-down-#{middle.id}[disabled]")
+    assert has_element?(view, "#keys-move-down-#{last.id}[disabled]")
+    refute has_element?(view, "#keys-move-up-#{last.id}[disabled]")
+
+    html = render_click(view, "keys_move", %{"id" => first.id, "direction" => "up"})
+
+    assert key_ids(provider) == [first.id, middle.id, last.id]
+    refute html =~ "No se pudo mover"
+  end
+
   test "disabling and enabling a key from the tab", %{conn: conn} do
     provider = create_provider()
     key = create_key(provider, %{status: "active"})
@@ -380,6 +462,10 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
       assert html =~ "Esta API key no pertenece a este proveedor."
     end
 
+    # Mover una key ajena tampoco la toca (ni reordena la cadena del provider).
+    html = render_click(view, "keys_move", %{"id" => foreign.id, "direction" => "up"})
+    assert html =~ "Esta API key no pertenece a este proveedor."
+
     assert has_element?(view, "#keys-empty")
     refute has_element?(view, "#credential-form")
 
@@ -399,6 +485,9 @@ defmodule TokengateWeb.ProviderKeysLiveTest do
         html = render_click(view, event, %{"id" => bad_id})
         assert html =~ "Esta API key no pertenece a este proveedor."
       end
+
+      html = render_click(view, "keys_move", %{"id" => bad_id, "direction" => "down"})
+      assert html =~ "Esta API key no pertenece a este proveedor."
     end
 
     assert has_element?(view, "#credential-#{key.id}", "Producción")

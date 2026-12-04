@@ -221,6 +221,32 @@ defmodule Tokengate.Routing.RouterTest do
     %{route: route, provider_model: provider_model, api_key: hd(keys)}
   end
 
+  # One OFFER of `provider` that INHERITS the provider's key chain
+  # (`use_default_api_key: true`), mounted on `model` through a route. The chain
+  # itself is the provider's ordered `provider_api_keys`.
+  defp inherit_route_fixture(model, provider, attrs) do
+    unique = System.unique_integer([:positive])
+
+    {:ok, provider_model} =
+      Providers.create_provider_model(%{
+        provider_id: provider.id,
+        upstream_model: Map.get(attrs, :upstream_model, "inherited-#{unique}"),
+        model_type: model.model_type,
+        use_default_api_key: true,
+        enabled: true
+      })
+
+    {:ok, route} =
+      Providers.create_route(%{
+        model_id: model.id,
+        provider_model_id: provider_model.id,
+        priority: Map.get(attrs, :priority, 1),
+        enabled: true
+      })
+
+    %{route: route, provider_model: provider_model}
+  end
+
   # Builds a full routing fixture: group, member, model (granted to group),
   # provider + active key, an offer for `upstream_model` and a global route.
   defp full_setup(opts \\ []) do
@@ -525,6 +551,50 @@ defmodule Tokengate.Routing.RouterTest do
 
       assert second.api_key.id == key2.id
       assert second.model_route.id == mounted.route.id
+    end
+
+    test "an inherited offer burns the provider's whole chain before the next offer" do
+      group = group_fixture()
+      member = group_member_fixture(group)
+      model = model_fixture(%{name: "inherited-chain"})
+      {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
+
+      provider_a = provider_fixture()
+      key1 = api_key_fixture(provider_a)
+      key2 = api_key_fixture(provider_a)
+
+      inherited =
+        inherit_route_fixture(model, provider_a, %{priority: 1, upstream_model: "inherit-a"})
+
+      provider_b = provider_fixture()
+      key_b = api_key_fixture(provider_b)
+      fallback = route_fixture(model, provider_b, [key_b], %{priority: 5})
+
+      member = Repo.preload(member, [:group])
+
+      # 1) The head of the provider's chain serves the inherited offer.
+      assert {:ok, first} = Router.route(model.name, member)
+      assert first.model_route.id == inherited.route.id
+      assert first.api_key.id == key1.id
+      assert first.model_responded == "inherit-a"
+
+      # 2) The first key failed upstream: the SAME offer answers with the
+      #    provider's SECOND key (the inherited chain, not just the default).
+      assert {:ok, second} =
+               Router.route(model.name, member, %{exclude_api_key_ids: [key1.id]})
+
+      assert second.model_route.id == inherited.route.id
+      assert second.api_key.id == key2.id
+      assert second.model_responded == "inherit-a"
+
+      # 3) Chain exhausted: only now does the cascade jump to the next offer.
+      assert {:ok, third} =
+               Router.route(model.name, member, %{
+                 exclude_api_key_ids: [key1.id, key2.id]
+               })
+
+      assert third.model_route.id == fallback.route.id
+      assert third.api_key.id == key_b.id
     end
 
     test "excluding both keys falls through to the next offer" do

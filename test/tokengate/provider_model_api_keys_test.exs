@@ -198,4 +198,61 @@ defmodule Tokengate.ProviderModelApiKeysTest do
     assert {:ok, %ProviderModel{enabled: false}} =
              Providers.sync_provider_model_activation(provider_model)
   end
+
+  # ---------------------------------------------------------------------------
+  # Herencia: la oferta sirve la cadena COMPLETA del proveedor, no una key
+  # ---------------------------------------------------------------------------
+  describe "herencia de la cadena del proveedor" do
+    test "effective_api_keys/1 devuelve todas las keys del proveedor en orden de posición" do
+      provider = provider_fixture()
+      first = api_key_fixture(provider)
+      second = api_key_fixture(provider)
+      third = api_key_fixture(provider)
+
+      # El orden de la cadena manda, no el orden de alta: subir la tercera la
+      # deja entre la primera y la segunda.
+      assert {:ok, _chain} = Providers.move_api_key(provider, third.id, :up)
+
+      {:ok, provider_model} =
+        Providers.create_provider_model(%{
+          provider_id: provider.id,
+          upstream_model: "inherit-#{unique()}",
+          model_type: "llm",
+          use_default_api_key: true,
+          enabled: true
+        })
+
+      reloaded =
+        Repo.preload(Providers.get_provider_model!(provider_model.id),
+          provider: [:default_api_key, :api_keys]
+        )
+
+      assert Enum.map(Providers.effective_api_keys(reloaded), & &1.id) ==
+               [first.id, third.id, second.id]
+
+      assert reloaded.provider.default_api_key_id == first.id
+    end
+
+    test "sin provider.api_keys preloadado cae a la default (callers viejos)" do
+      provider = provider_fixture()
+      first = api_key_fixture(provider)
+      _second = api_key_fixture(provider)
+
+      {:ok, provider_model} =
+        Providers.create_provider_model(%{
+          provider_id: provider.id,
+          upstream_model: "inherit-legacy-#{unique()}",
+          model_type: "llm",
+          use_default_api_key: true,
+          enabled: true
+        })
+
+      legacy =
+        Repo.preload(Providers.get_provider_model!(provider_model.id),
+          provider: :default_api_key
+        )
+
+      assert Enum.map(Providers.effective_api_keys(legacy), & &1.id) == [first.id]
+    end
+  end
 end

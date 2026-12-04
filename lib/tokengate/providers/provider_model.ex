@@ -147,15 +147,20 @@ defmodule Tokengate.Providers.ProviderModel do
   @doc """
   Keys efectivas de un `provider_model`.
 
-  Con `use_default_api_key: true` devuelve la key por defecto del proveedor (o
-  `[]` si no tiene). Con `false` devuelve las keys del pool ordenadas por
-  `position ASC`. Requiere `api_key_links: :api_key` y
-  `provider: :default_api_key` preloadeados; si no lo están, el resultado se
-  limita a lo que esté disponible en memoria.
+  Con `use_default_api_key: true` devuelve TODAS las keys del proveedor en
+  orden de cadena (`position ASC`): la herencia sirve el fallback completo del
+  proveedor y la default es sólo su primera posición. Con `false` devuelve las
+  keys del pool ordenadas por `position ASC`. Requiere `api_key_links:
+  :api_key` y `provider: :default_api_key` preloadeados — y `:api_keys` en el
+  proveedor para la rama de herencia; si la asociación no está prelada, el
+  resultado se limita a la default.
   """
   @spec effective_api_keys(%__MODULE__{}) :: [Tokengate.Providers.ProviderApiKey.t()]
   def effective_api_keys(%__MODULE__{use_default_api_key: true} = provider_model) do
     case provider_model.provider do
+      %Tokengate.Providers.Provider{api_keys: keys} when is_list(keys) and keys != [] ->
+        Enum.sort_by(keys, & &1.position)
+
       %Tokengate.Providers.Provider{default_api_key: %Tokengate.Providers.ProviderApiKey{} = key} ->
         [key]
 

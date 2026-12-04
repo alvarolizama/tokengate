@@ -473,11 +473,17 @@ defmodule Tokengate.Routing.Router do
     Tokengate.Repo.preload(routes, route_preloads())
   end
 
-  # The keys of an offer live behind `provider.default_api_key` (inherit) or
-  # `api_key_links` (its own ordered pool), so the routing cache entry is
-  # complete: no per-request query for keys, pricing or limits.
+  # The keys of an offer live behind the provider's ordered chain
+  # (`provider.api_keys`, `position ASC` — inherited) or its own `api_key_links`
+  # pool, so the routing cache entry is complete: no per-request query for keys,
+  # pricing or limits.
   defp route_preloads do
-    [provider_model: [provider: :default_api_key, api_key_links: :api_key]]
+    [
+      provider_model: [
+        provider: [:default_api_key, :api_keys],
+        api_key_links: :api_key
+      ]
+    ]
   end
 
   # The model row behind `route_by_model_id/4`, cached for a minute. The router

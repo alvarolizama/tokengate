@@ -13,13 +13,21 @@ defmodule Tokengate.Providers.ProviderApiKey do
 
     * `@operator_fields` — `name` and `api_key_encrypted`. These are the two
       fields the admin form renders, and the only ones a submit can change.
-    * programmatic fields — `provider_id`, `status`, `error_reason`,
+    * programmatic fields — `provider_id`, `position`, `status`, `error_reason`,
       `error_message`, `error_at`. They are assigned explicitly from server
       code (`put_change/3`), never cast from params: a forged
       `provider_api_key[status]=active` (or a `provider_id` pointing at another
       provider) in an edit submit is not a change. The gateway disables a key
       by calling `Tokengate.Providers.update_api_key/2` with atom-keyed attrs;
       a form submit is always string-keyed, so it cannot reach them.
+
+  ## Position
+
+  `position` is the key's slot in the provider's fallback chain: the routing
+  walks the provider's keys in `position ASC` order before moving to the next
+  offer, and `providers.default_api_key_id` always mirrors position 1. It is
+  state, not an operator field — `Tokengate.Providers` assigns it while holding
+  the provider row lock, so a submit can never reorder the chain.
 
   ## Status
 
@@ -49,6 +57,9 @@ defmodule Tokengate.Providers.ProviderApiKey do
     field :name, :string
     field :api_key_encrypted, :string
     field :status, :string, default: "active"
+    # Slot in the provider's fallback chain (1..N). Programmatic: assigned by
+    # the context under the provider row lock, never cast from params.
+    field :position, :integer
     field :error_reason, :string
     field :error_message, :string
     field :error_at, :utc_datetime

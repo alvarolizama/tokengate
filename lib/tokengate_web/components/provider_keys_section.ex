@@ -29,7 +29,7 @@ defmodule TokengateWeb.ProviderKeysSection do
   ## Events
 
   Namespaced with the `keys_` prefix (`keys_new`, `keys_save`, `keys_toggle`,
-  `keys_set_default`, `keys_reactivate`, `keys_reset_breaker`,
+  `keys_set_default`, `keys_move`, `keys_reactivate`, `keys_reset_breaker`,
   `keys_delete`, `keys_cancel`, `keys_edit`): `ProvidersLive` already fires its
   own `confirm_delete`, `toggle_provider`, … and the two must not meet.
 
@@ -39,6 +39,10 @@ defmodule TokengateWeb.ProviderKeysSection do
   actually landed.
 
   ## Default key vs the ordered pool
+
+  The list is the provider's fallback chain: the router walks it in order and
+  the head (position 1) is the default, so `keys_move` rewrites the chain in
+  the context and the default follows the new head.
 
   `providers.default_api_key_id` is the key a model inherits when its
   `use_default_api_key` is true. A model can instead mount an ORDERED pool of
@@ -235,6 +239,17 @@ defmodule TokengateWeb.ProviderKeysSection do
     with_api_key(socket, key_id, &set_default_key/2)
   end
 
+  # The list is the provider's fallback chain: position 1 is the default and
+  # the router walks the rest in order, so moving a key is a context write
+  # (serialized under the provider lock, and repointing the default when the
+  # head changes). Only the two directions the UI renders are accepted.
+  def handle_event(socket, "keys_move", %{"id" => key_id, "direction" => direction})
+      when direction in ["up", "down"] do
+    with_api_key(socket, key_id, fn socket, key ->
+      move_credential(socket, key, if(direction == "up", do: :up, else: :down))
+    end)
+  end
+
   def handle_event(socket, "keys_toggle", %{"id" => key_id}) do
     with_api_key(socket, key_id, &toggle_credential/2)
   end
@@ -338,6 +353,30 @@ defmodule TokengateWeb.ProviderKeysSection do
 
       {:error, _reason} ->
         {:ok, put_flash(socket, :error, gettext("Could not set the default API key.")), false}
+    end
+  end
+
+  # Moves a key one slot along the chain. The context rewrites positions 1..N
+  # and repoints the default at the new head, so the section reloads from it —
+  # provider struct included: `default_api_key_id` mirrors position 1.
+  defp move_credential(socket, key, direction) do
+    case Providers.move_api_key(provider(socket), key.id, direction) do
+      {:ok, _keys} ->
+        audit(socket, "credential.move", "credential", key.id, %{
+          "provider_id" => key.provider_id,
+          "name" => key.name,
+          "direction" => Atom.to_string(direction)
+        })
+
+        {:ok, reload_provider(socket), true}
+
+      # Already at that edge: the UI disables those buttons, and a forged
+      # event changes nothing.
+      {:error, :noop} ->
+        {:ok, socket, false}
+
+      {:error, _reason} ->
+        {:ok, put_flash(socket, :error, gettext("Could not move the credential.")), false}
     end
   end
 
@@ -465,6 +504,16 @@ defmodule TokengateWeb.ProviderKeysSection do
   # A write landed: the list (and the provider's default pointer) may have
   # moved, so the section reloads from the context.
   defp reload(socket), do: load(socket, provider(socket))
+
+  # A move can repoint the default key (`providers.default_api_key_id` mirrors
+  # position 1), so both the chain and the provider struct come back fresh;
+  # a provider deleted meanwhile falls back to the plain reload.
+  defp reload_provider(socket) do
+    case Providers.get_provider(provider(socket).id) do
+      nil -> reload(socket)
+      provider -> load(socket, provider)
+    end
+  end
 
   # Resolves a key id against THIS section's provider. The cast happens first
   # because `Repo.get/2` raises `Ecto.Query.CastError` on a non-UUID id;
@@ -623,7 +672,7 @@ defmodule TokengateWeb.ProviderKeysSection do
         </div>
         <ul :if={@api_keys != []} id="keys-table" class="divide-y divide-base-200">
           <li
-            :for={key <- @api_keys}
+            :for={{key, index} <- Enum.with_index(@api_keys)}
             id={"credential-#{key.id}"}
             class="flex flex-wrap items-start gap-2 px-3 py-2.5"
           >
@@ -695,12 +744,55 @@ defmodule TokengateWeb.ProviderKeysSection do
             </div>
 
             <div class="flex shrink-0 items-center gap-1">
+              <.move_key_buttons
+                key={key}
+                first?={index == 0}
+                last?={index == length(@api_keys) - 1}
+              />
               <.key_actions provider={@provider} key={key} />
             </div>
           </li>
         </ul>
       </div>
     </div>
+    """
+  end
+
+  attr :key, :any, required: true
+  attr :first?, :boolean, required: true
+  attr :last?, :boolean, required: true
+
+  # The list is the provider's fallback chain, so a row can move one slot up or
+  # down. The edges are disabled: the head already is the first attempt and the
+  # tail the last one, so there is nowhere to move.
+  defp move_key_buttons(assigns) do
+    ~H"""
+    <button
+      type="button"
+      phx-click="keys_move"
+      phx-value-id={@key.id}
+      phx-value-direction="up"
+      disabled={@first?}
+      class="btn btn-xs btn-ghost disabled:opacity-25"
+      id={"keys-move-up-#{@key.id}"}
+      title={gettext("Move up")}
+      aria-label={gettext("Move up")}
+    >
+      <.icon name="hero-chevron-up" class="w-3.5 h-3.5" />
+    </button>
+    <button
+      type="button"
+      phx-click="keys_move"
+      phx-value-id={@key.id}
+      phx-value-direction="down"
+      disabled={@last?}
+      class="btn btn-xs btn-ghost disabled:opacity-25"
+      id={"keys-move-down-#{@key.id}"}
+      title={gettext("Move down")}
+      aria-label={gettext("Move down")}
+    >
+      <.icon name="hero-chevron-down" class="w-3.5 h-3.5" />
+    </button>
     """
   end
 

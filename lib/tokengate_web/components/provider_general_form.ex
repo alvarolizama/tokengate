@@ -17,13 +17,13 @@ defmodule TokengateWeb.ProviderGeneralForm do
   attr :id_prefix, :string, required: true
   attr :form, :any, default: nil
   attr :builtin?, :boolean, default: false
-  attr :paths_form, :any, default: nil
+  attr :provider_id, :string, required: true
+  attr :path_values, :map, default: %{}
   attr :path_service_rows, :list, default: []
   attr :capability_choices, :list, default: []
   attr :default_timeout_ms, :integer, required: true
   attr :path_override_count, :integer, default: 0
   attr :provider_event, :string, required: true
-  attr :paths_event, :string, required: true
 
   def provider_general_form(assigns) do
     ~H"""
@@ -142,6 +142,45 @@ defmodule TokengateWeb.ProviderGeneralForm do
           </div>
         </section>
 
+        <%!-- Paths por servicio: base_url + path. Vacío = hereda (el path del
+             catálogo si el builtin declara uno, si no el default del adapter).
+             Viven dentro del mismo form: un solo Save guarda identidad,
+             límites, capabilities y paths como una unidad atómica. --%>
+        <section
+          :if={@path_service_rows != []}
+          id={"#{@id_prefix}-paths"}
+          class="mt-6 space-y-3 border-t border-base-200 pt-4"
+        >
+          <h3 class="flex items-center gap-2 text-sm font-semibold">
+            {gettext("Capabilities")}
+            <span
+              :if={@path_override_count > 0}
+              id={"#{@id_prefix}-path-overrides"}
+              class="badge badge-xs badge-primary"
+              title={gettext("Capabilities")}
+            >
+              {@path_override_count}
+            </span>
+          </h3>
+          <p class="text-xs text-base-content/60">
+            {gettext("Path of each service. It resolves as")} <code>base_url</code>
+            {gettext("+ path; empty = adapter default.")}
+          </p>
+
+          <input type="hidden" name="paths[provider_id]" value={@provider_id} />
+          <div class="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
+            <.input
+              :for={service <- @path_service_rows}
+              name={"paths[#{service.key}]"}
+              value={Map.get(@path_values, service.key, "")}
+              type="text"
+              label={service.label}
+              placeholder={service.placeholder}
+              hint={service.hint}
+            />
+          </div>
+        </section>
+
         <div class="mt-5 flex justify-end border-t border-base-200 pt-4">
           <button
             type="submit"
@@ -152,53 +191,6 @@ defmodule TokengateWeb.ProviderGeneralForm do
           </button>
         </div>
       </.form>
-
-      <%!-- Paths por servicio: base_url + path. Vacío = hereda (el path del
-           catálogo si el builtin declara uno, si no el default del adapter). --%>
-      <section
-        :if={@paths_form}
-        id={"#{@id_prefix}-paths"}
-        class="space-y-3 border-t border-base-200 pt-4"
-      >
-        <h3 class="flex items-center gap-2 text-sm font-semibold">
-          {gettext("Capabilities")}
-          <span
-            :if={@path_override_count > 0}
-            id={"#{@id_prefix}-path-overrides"}
-            class="badge badge-xs badge-primary"
-            title={gettext("Capabilities")}
-          >
-            {@path_override_count}
-          </span>
-        </h3>
-        <p class="text-xs text-base-content/60">
-          {gettext("Path of each service. It resolves as")} <code>base_url</code>
-          {gettext("+ path; empty = adapter default.")}
-        </p>
-
-        <.form
-          for={@paths_form}
-          id={"#{@id_prefix}-paths-form"}
-          phx-submit={@paths_event}
-        >
-          <.input field={@paths_form[:provider_id]} type="hidden" />
-          <div class="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
-            <.input
-              :for={service <- @path_service_rows}
-              field={@paths_form[service.key]}
-              type="text"
-              label={service.label}
-              placeholder={service.placeholder}
-              hint={service.hint}
-            />
-          </div>
-          <div class="mt-5 flex justify-end border-t border-base-200 pt-4">
-            <button type="submit" id={"#{@id_prefix}-save-paths"} class="btn btn-primary btn-sm">
-              {gettext("Save")}
-            </button>
-          </div>
-        </.form>
-      </section>
     </div>
     """
   end

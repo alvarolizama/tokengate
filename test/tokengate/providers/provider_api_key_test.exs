@@ -230,4 +230,41 @@ defmodule Tokengate.Providers.ProviderApiKeyTest do
       assert Ecto.Changeset.get_field(changeset, :api_key_encrypted) == "sk-test-abcd"
     end
   end
+
+  # The fallback chain is server state: `name`/`api_key_encrypted` are the only
+  # castable fields, so a submit can never reorder a provider's keys.
+  describe "position (programmatic)" do
+    test "create_changeset/2 never casts a submitted position" do
+      changeset =
+        ProviderApiKey.create_changeset(%ProviderApiKey{}, %{
+          "provider_id" => new_id(),
+          "api_key_encrypted" => "sk-test-abcd",
+          "position" => 5
+        })
+
+      assert changeset.valid?
+      refute Map.has_key?(changeset.changes, :position)
+      assert Ecto.Changeset.get_field(changeset, :position) == nil
+    end
+
+    test "update_changeset/2 ignores a position set through params or attrs" do
+      api_key = persisted()
+
+      changeset =
+        ProviderApiKey.update_changeset(api_key, %{
+          "name" => "Staging",
+          "position" => 3
+        })
+
+      assert changeset.valid?
+      refute Map.has_key?(changeset.changes, :position)
+      assert changeset.changes == %{name: "Staging"}
+
+      # Atom-keyed attrs (gateway code) do not reach it either: `position` is
+      # not part of the programmatic state vocabulary.
+      programmatic = ProviderApiKey.update_changeset(api_key, %{position: 3})
+      assert programmatic.valid?
+      refute Map.has_key?(programmatic.changes, :position)
+    end
+  end
 end
