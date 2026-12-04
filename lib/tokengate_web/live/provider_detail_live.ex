@@ -519,86 +519,75 @@ defmodule TokengateWeb.ProviderDetailLive do
 
         <header
           id="provider-detail-header"
-          class="flex flex-col gap-4 rounded-xl border border-base-300 bg-base-100 p-5 shadow-sm sm:flex-row sm:items-start"
+          class="card bg-base-100 border border-base-300 shadow-sm"
         >
-          <%!-- Chip claro fijo: los logos del catálogo usan fill="currentColor" y
-               dentro de un <img> eso resuelve a negro. --%>
-          <span class="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white">
-            <img
-              :if={@provider.logo_url}
-              src={@provider.logo_url}
-              alt=""
-              data-logo
-              class="h-7 w-7 object-contain"
-            />
-            <.icon
-              name="hero-server-stack"
-              class={["h-6 w-6 text-neutral-600", @provider.logo_url && "hidden"]}
-            />
-          </span>
+          <div class="card-body flex flex-col gap-4 p-5 sm:flex-row sm:items-start">
+            <%!-- Chip de identidad compartido (CoreComponents.logo_chip). --%>
+            <.logo_chip logo_url={@provider.logo_url} size="xl" />
 
-          <div class="min-w-0 flex-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <h1 id="detail-provider-name" class="truncate text-xl font-semibold">
-                {@provider.name}
-              </h1>
-              <span
-                id="detail-provider-status"
-                class={[
-                  "badge badge-sm",
-                  if(@provider.status == "active", do: "badge-success", else: "badge-ghost")
-                ]}
-              >
-                {if @provider.status == "active",
-                  do: gettext("Active"),
-                  else: gettext("Disabled")}
-              </span>
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <h1 id="detail-provider-name" class="truncate text-xl font-semibold">
+                  {@provider.name}
+                </h1>
+                <span
+                  id="detail-provider-status"
+                  class={[
+                    "badge badge-sm",
+                    if(@provider.status == "active", do: "badge-success", else: "badge-ghost")
+                  ]}
+                >
+                  {if @provider.status == "active",
+                    do: gettext("Active"),
+                    else: gettext("Disabled")}
+                </span>
+              </div>
+
+              <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-base-content/50">
+                <code :if={@provider.key} id="detail-provider-key" class="truncate">
+                  {@provider.key}
+                </code>
+                <span id="detail-provider-base-url" class="truncate">{@provider.base_url}</span>
+                <a
+                  :if={@provider.doc_url}
+                  href={@provider.doc_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="link link-hover inline-flex shrink-0 items-center gap-1"
+                  id="detail-docs"
+                  title={gettext("Documentation")}
+                >
+                  <.icon name="hero-arrow-top-right-on-square" class="h-3 w-3" />
+                  {gettext("Docs")}
+                </a>
+              </div>
+
+              <p :if={is_nil(@provider.key)} class="mt-1 text-xs text-base-content/40">
+                {gettext("Custom provider")}
+              </p>
             </div>
 
-            <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-base-content/50">
-              <code :if={@provider.key} id="detail-provider-key" class="truncate">
-                {@provider.key}
-              </code>
-              <span id="detail-provider-base-url" class="truncate">{@provider.base_url}</span>
-              <a
-                :if={@provider.doc_url}
-                href={@provider.doc_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="link link-hover inline-flex shrink-0 items-center gap-1"
-                id="detail-docs"
-                title={gettext("Documentation")}
-              >
-                <.icon name="hero-arrow-top-right-on-square" class="h-3 w-3" />
-                {gettext("Docs")}
-              </a>
-            </div>
-
-            <p :if={is_nil(@provider.key)} class="mt-1 text-xs text-base-content/40">
-              {gettext("Custom provider")}
-            </p>
-          </div>
-
-          <button
-            type="button"
-            phx-click="toggle_provider"
-            phx-value-id={@provider.id}
-            id="detail-toggle-provider"
-            class="btn btn-sm shrink-0"
-            title={
-              if @provider.status == "active",
+            <button
+              type="button"
+              phx-click="toggle_provider"
+              phx-value-id={@provider.id}
+              id="detail-toggle-provider"
+              class="btn btn-sm shrink-0"
+              title={
+                if @provider.status == "active",
+                  do: gettext("Disable"),
+                  else: gettext("Enable")
+              }
+            >
+              <.icon
+                name={if @provider.status == "active", do: "hero-pause", else: "hero-play"}
+                class="h-4 w-4"
+              />
+              {if @provider.status == "active",
                 do: gettext("Disable"),
-                else: gettext("Enable")
-            }
-          >
-            <.icon
-              name={if @provider.status == "active", do: "hero-pause", else: "hero-play"}
-              class="h-4 w-4"
-            />
-            {if @provider.status == "active",
-              do: gettext("Disable"),
-              else: gettext("Enable")}
-          </button>
+                else: gettext("Enable")}
+            </button>
+          </div>
         </header>
 
         <div class="flex flex-col gap-6 lg:flex-row lg:items-start">
@@ -723,74 +712,74 @@ defmodule TokengateWeb.ProviderDetailLive do
                 </div>
               <% :salud -> %>
                 <div id="detail-tab-salud" class="space-y-4">
-                  <div class="rounded-xl border border-base-300 bg-base-100 p-6 shadow-sm">
-                    <h2 class="text-sm font-semibold">{gettext("Health")}</h2>
-                    <p class="mt-1 text-sm text-base-content/60">
-                      {gettext("Live key health: breakers and in-flight requests.")}
-                    </p>
+                  <div class="card bg-base-100 border border-base-300 shadow-sm">
+                    <div class="card-body p-6">
+                      <h2 class="text-sm font-semibold">{gettext("Health")}</h2>
+                      <p class="mt-1 text-sm text-base-content/60">
+                        {gettext("Live key health: breakers and in-flight requests.")}
+                      </p>
 
-                    <dl class="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-5">
-                      <div class="rounded-lg bg-base-200/60 px-3 py-2">
-                        <dt class="text-[11px] uppercase tracking-wide text-base-content/50">
-                          {gettext("Keys")}
-                        </dt>
-                        <dd id="health-summary-keys" class="text-lg font-semibold">
-                          {@health.keys}
-                        </dd>
-                      </div>
-                      <div class="rounded-lg bg-base-200/60 px-3 py-2">
-                        <dt class="text-[11px] uppercase tracking-wide text-base-content/50">
-                          {gettext("Active")}
-                        </dt>
-                        <dd id="health-summary-active" class="text-lg font-semibold">
-                          {@health.active}
-                        </dd>
-                      </div>
-                      <div class="rounded-lg bg-base-200/60 px-3 py-2">
-                        <dt class="text-[11px] uppercase tracking-wide text-base-content/50">
-                          {gettext("Error")}
-                        </dt>
-                        <dd
-                          id="health-summary-errored"
-                          class={[
-                            "text-lg font-semibold",
-                            @health.errored > 0 && "text-error"
-                          ]}
-                        >
-                          {@health.errored}
-                        </dd>
-                      </div>
-                      <div class="rounded-lg bg-base-200/60 px-3 py-2">
-                        <dt class="text-[11px] uppercase tracking-wide text-base-content/50">
-                          {gettext("Breakers")}
-                        </dt>
-                        <dd
-                          id="health-summary-open"
-                          class={["text-lg font-semibold", @health.open > 0 && "text-error"]}
-                        >
-                          {@health.open}
-                        </dd>
-                      </div>
-                      <div class="rounded-lg bg-base-200/60 px-3 py-2">
-                        <dt class="text-[11px] uppercase tracking-wide text-base-content/50">
-                          {gettext("In flight")}
-                        </dt>
-                        <dd id="health-summary-inflight" class="text-lg font-semibold">
-                          {@health.inflight}
-                        </dd>
-                      </div>
-                    </dl>
+                      <dl class="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                        <div class="rounded-lg bg-base-200/60 px-3 py-2">
+                          <dt class="text-[11px] uppercase tracking-wide text-base-content/50">
+                            {gettext("Keys")}
+                          </dt>
+                          <dd id="health-summary-keys" class="text-lg font-semibold">
+                            {@health.keys}
+                          </dd>
+                        </div>
+                        <div class="rounded-lg bg-base-200/60 px-3 py-2">
+                          <dt class="text-[11px] uppercase tracking-wide text-base-content/50">
+                            {gettext("Active")}
+                          </dt>
+                          <dd id="health-summary-active" class="text-lg font-semibold">
+                            {@health.active}
+                          </dd>
+                        </div>
+                        <div class="rounded-lg bg-base-200/60 px-3 py-2">
+                          <dt class="text-[11px] uppercase tracking-wide text-base-content/50">
+                            {gettext("Error")}
+                          </dt>
+                          <dd
+                            id="health-summary-errored"
+                            class={[
+                              "text-lg font-semibold",
+                              @health.errored > 0 && "text-error"
+                            ]}
+                          >
+                            {@health.errored}
+                          </dd>
+                        </div>
+                        <div class="rounded-lg bg-base-200/60 px-3 py-2">
+                          <dt class="text-[11px] uppercase tracking-wide text-base-content/50">
+                            {gettext("Breakers")}
+                          </dt>
+                          <dd
+                            id="health-summary-open"
+                            class={["text-lg font-semibold", @health.open > 0 && "text-error"]}
+                          >
+                            {@health.open}
+                          </dd>
+                        </div>
+                        <div class="rounded-lg bg-base-200/60 px-3 py-2">
+                          <dt class="text-[11px] uppercase tracking-wide text-base-content/50">
+                            {gettext("In flight")}
+                          </dt>
+                          <dd id="health-summary-inflight" class="text-lg font-semibold">
+                            {@health.inflight}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
                   </div>
 
-                  <div class="overflow-x-auto rounded-xl border border-base-300 bg-base-100 shadow-sm">
-                    <div
+                  <div class="overflow-x-auto card bg-base-100 border border-base-300 shadow-sm">
+                    <.empty_state
                       :if={@keys_list == []}
                       id="health-empty"
-                      class="py-10 text-center text-sm text-base-content/40"
-                    >
-                      <.icon name="hero-heart" class="mx-auto mb-2 h-10 w-10 opacity-40" />
-                      {gettext("This provider has no API keys yet.")}
-                    </div>
+                      icon="hero-heart"
+                      title={gettext("This provider has no API keys yet.")}
+                    />
 
                     <table :if={@keys_list != []} id="health-table" class="table table-sm">
                       <thead>

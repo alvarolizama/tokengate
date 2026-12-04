@@ -53,8 +53,7 @@ defmodule TokengateWeb.StatsLive.Agent do
           @agent_detail.daily_series |> Enum.map(& &1.label) |> Enum.uniq() |> Enum.sort() %>
 
         <div class="flex items-center gap-3 flex-wrap" id="agent-detail-header">
-          <img :if={ident.logo} src={ident.logo} alt="" class="w-6 h-6 object-contain shrink-0" />
-          <.icon :if={!ident.logo} name={ident.icon} class="w-6 h-6 text-base-content/70 shrink-0" />
+          <.agent_logo logo={ident.logo} icon={ident.icon} size="lg" />
           <h2 class="text-lg font-semibold">{ident.label}</h2>
           <span class="badge badge-sm badge-ghost uppercase">{ident.family}</span>
         </div>

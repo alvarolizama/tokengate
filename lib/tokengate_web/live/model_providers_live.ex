@@ -62,6 +62,7 @@ defmodule TokengateWeb.ModelProvidersLive do
           |> assign(:page_title, model.name <> " · Tokengate")
           |> assign(:is_admin, is_admin)
           |> assign(:model, model)
+          |> assign(:labs_by_key, Map.new(Providers.list_labs(), &{&1.key, &1}))
           |> assign(:routes, [])
           |> assign(:route_form, nil)
           |> assign(:editing_route_id, nil)
@@ -619,11 +620,11 @@ defmodule TokengateWeb.ModelProvidersLive do
   def scope_target(_route, _assigns), do: nil
 
   @doc "Rótulo del scope (`Global`, `Profile exclusive`, …)."
-  def scope_label(:global), do: "Global"
+  def scope_label(:global), do: gettext("Global")
   def scope_label(:group), do: gettext("Profile exclusive")
   def scope_label(:member), do: gettext("User exclusive")
   def scope_label(:service), do: gettext("Service exclusive")
-  def scope_label(_), do: "Global"
+  def scope_label(_), do: gettext("Global")
 
   def scope_badge(:global), do: "badge-ghost"
   def scope_badge(:group), do: "badge-info"
@@ -713,65 +714,102 @@ defmodule TokengateWeb.ModelProvidersLive do
       impersonator={@impersonator}
       current_path={@current_path}
     >
-      <div class="space-y-6">
-        <.header>
-          {@model.name}
-          <:subtitle>
-            <span class="badge badge-sm badge-outline badge-info">{@model.model_type}</span>
-            <span :if={Model.uses_context_window?(@model)} id="model-ctx" class="text-xs">
-              {format_compact(@model.context_window)} ctx
-            </span>
-            <span
-              :if={endpoint = type_endpoint(@model.model_type)}
-              class="font-mono text-xs text-base-content/40"
-            >
-              {endpoint}
-            </span>
-          </:subtitle>
-          <:actions>
-            <.link navigate={~p"/catalog/models"} class="btn btn-ghost btn-sm" id="back-to-models">
-              <.icon name="hero-arrow-left" class="w-4 h-4" /> {gettext("Models")}
-            </.link>
+      <div class="space-y-5" id="model-detail">
+        <%!-- Mismo arquetipo que el detalle de proveedor: breadcrumb + cabecera
+             de entidad (marca, nombre, tipo, contexto/endpoint) + contenido. --%>
+        <nav class="text-sm text-base-content/60">
+          <.link navigate={~p"/catalog/models"} id="back-to-models" class="link link-hover">
+            ← {gettext("Models")}
+          </.link>
+          <span class="mx-1">/</span>
+          <span class="text-base-content">{@model.name}</span>
+        </nav>
+
+        <header id="model-detail-header" class="card bg-base-100 border border-base-300 shadow-sm">
+          <div class="card-body flex flex-col gap-4 p-5 sm:flex-row sm:items-start">
+            <% mark = Model.mark(@model, @labs_by_key) %>
+            <.logo_chip
+              id="model-detail-mark"
+              logo_url={if(elem(mark, 0) == :logo, do: elem(mark, 1))}
+              icon={if(elem(mark, 0) == :icon, do: elem(mark, 1), else: "hero-server-stack")}
+              size="xl"
+            />
+
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <h1 id="detail-model-name" class="truncate text-xl font-semibold">{@model.name}</h1>
+                <span
+                  id="detail-model-type"
+                  class="badge badge-sm badge-outline badge-info"
+                  title={@model.model_type}
+                >
+                  {model_type_label(@model.model_type)}
+                </span>
+                <span :if={@model.pinned} class="text-warning shrink-0" title={gettext("Pinned")}>
+                  <.icon name="hero-star-solid" class="w-3 h-3" />
+                </span>
+              </div>
+
+              <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-base-content/50">
+                <span :if={Model.uses_context_window?(@model)} id="model-ctx">
+                  {format_compact(@model.context_window)} ctx
+                </span>
+                <span
+                  :if={endpoint = type_endpoint(@model.model_type)}
+                  class="font-mono"
+                >
+                  {endpoint}
+                </span>
+                <span :if={lab = Map.get(@labs_by_key, @model.lab_key)} id="detail-model-lab">
+                  {lab.name}
+                </span>
+              </div>
+            </div>
+
             <.link
               :if={@is_admin}
               navigate={~p"/catalog/models?edit=#{@model.id}"}
-              class="btn btn-soft btn-primary btn-sm"
+              class="btn btn-soft btn-primary btn-sm shrink-0"
               id="configure-model"
             >
               <.icon name="hero-adjustments-horizontal" class="w-4 h-4" />
               {gettext("Configure model")}
             </.link>
-            <.button :if={@is_admin} phx-click="new_route" id="new-route-btn">
-              <.icon name="hero-plus" class="w-4 h-4" /> {gettext("New route")}
-            </.button>
-          </:actions>
-        </.header>
+          </div>
+        </header>
 
         <div
           :if={@model.guard_rails}
           id="model-guard-rails"
-          class="card bg-base-100 border border-base-300 p-4"
+          class="card bg-base-100 border border-base-300 shadow-sm"
         >
-          <h4 class="text-xs font-semibold uppercase tracking-wide text-base-content/50 mb-1">
-            {gettext("Guard Rails")}
-          </h4>
-          <p class="text-sm whitespace-pre-line">{@model.guard_rails}</p>
+          <div class="card-body p-4">
+            <h4 class="text-xs font-semibold uppercase tracking-wide text-base-content/50 mb-1">
+              {gettext("Guard Rails")}
+            </h4>
+            <p class="text-sm whitespace-pre-line">{@model.guard_rails}</p>
+          </div>
         </div>
 
         <div class="card bg-base-100 border border-base-300 shadow-sm">
           <div class="card-body p-4">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <h4 class="text-xs font-semibold uppercase tracking-wide text-base-content/50">
-                {gettext("Routes (offers that serve this model)")}
-              </h4>
-              <.link
-                navigate={~p"/catalog/providers"}
-                class="link link-hover text-xs text-base-content/60"
-                id="routes-providers-link"
-              >
-                <.icon name="hero-server-stack" class="w-3.5 h-3.5" />
-                {gettext("Manage offers in Providers")}
-              </.link>
+              <div class="min-w-0">
+                <h4 class="text-xs font-semibold uppercase tracking-wide text-base-content/50">
+                  {gettext("Routes (offers that serve this model)")}
+                </h4>
+                <.link
+                  navigate={~p"/catalog/providers"}
+                  class="link link-hover text-xs text-base-content/60"
+                  id="routes-providers-link"
+                >
+                  <.icon name="hero-server-stack" class="w-3.5 h-3.5" />
+                  {gettext("Manage offers in Providers")}
+                </.link>
+              </div>
+              <.button :if={@is_admin} phx-click="new_route" id="new-route-btn">
+                <.icon name="hero-plus" class="w-4 h-4" /> {gettext("New route")}
+              </.button>
             </div>
 
             <div class="overflow-x-auto">
@@ -818,23 +856,13 @@ defmodule TokengateWeb.ModelProvidersLive do
 
                 <:col :let={route} label={gettext("Provider")}>
                   <div class="flex items-center gap-2">
-                    <span class="flex items-center justify-center w-7 h-7 shrink-0 rounded-lg bg-white overflow-hidden border border-base-300">
-                      <img
-                        :if={route.provider_model && route.provider_model.provider.logo_url}
-                        src={route.provider_model.provider.logo_url}
-                        alt=""
-                        class="w-4 h-4 object-contain"
-                        loading="lazy"
-                      />
-                      <.icon
-                        :if={
-                          is_nil(route.provider_model) ||
-                            is_nil(route.provider_model.provider.logo_url)
-                        }
-                        name="hero-server-stack"
-                        class="w-4 h-4 text-neutral-600"
-                      />
-                    </span>
+                    <.logo_chip
+                      logo_url={
+                        route.provider_model && route.provider_model.provider &&
+                          route.provider_model.provider.logo_url
+                      }
+                      size="md"
+                    />
                     <span class="text-sm" id={"route-provider-#{route.id}"}>
                       {provider_name(route)}
                     </span>
@@ -997,43 +1025,26 @@ defmodule TokengateWeb.ModelProvidersLive do
             <.input field={@route_form[:enabled]} type="checkbox" label={gettext("Route enabled")} />
 
             <div class="grid sm:grid-cols-2 gap-x-6 gap-y-1 mt-2">
-              <div class="fieldset mb-2">
-                <label class="label" for="route-scope">
-                  <span class="label-text">{gettext("Scope")}</span>
-                </label>
-                <select id="route-scope" name="route[scope]" class="select w-full">
-                  <option
-                    :for={{label, value} <- scope_options()}
-                    value={value}
-                    selected={@route_scope == value}
-                  >
-                    {label}
-                  </option>
-                </select>
-                <p class="label">
-                  {gettext("Global routes serve everyone with access to the model.")}
-                </p>
-              </div>
+              <.input
+                name="route[scope]"
+                value={@route_scope}
+                type="select"
+                label={gettext("Scope")}
+                options={scope_options()}
+                id="route-scope"
+                hint={gettext("Global routes serve everyone with access to the model.")}
+              />
 
-              <div :if={@route_scope != "global"} class="fieldset mb-2">
-                <label class="label" for="route-scope-target">
-                  <span class="label-text">{gettext("Exclusive to")}</span>
-                </label>
-                <select
-                  id="route-scope-target"
-                  name={scope_target_field(@route_scope)}
-                  class="select w-full"
-                >
-                  <option value="">{gettext("— Pick a target —")}</option>
-                  <option
-                    :for={{label, value} <- scope_target_options(@route_scope, assigns)}
-                    value={value}
-                    selected={scope_target_value(@route_scope, @route_form) == value}
-                  >
-                    {label}
-                  </option>
-                </select>
-              </div>
+              <.input
+                :if={@route_scope != "global"}
+                name={scope_target_field(@route_scope)}
+                value={scope_target_value(@route_scope, @route_form)}
+                type="select"
+                label={gettext("Exclusive to")}
+                options={scope_target_options(@route_scope, assigns)}
+                prompt={gettext("— Pick a target —")}
+                id="route-scope-target"
+              />
             </div>
 
             <div class="flex gap-2 mt-4 justify-end">

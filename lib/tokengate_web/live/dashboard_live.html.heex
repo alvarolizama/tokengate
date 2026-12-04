@@ -126,13 +126,12 @@
          métricas): se consulta, no se vigila. --%>
     <section id="groups-section">
       <%= if @groups == [] and not @has_access do %>
-        <div class="text-center py-12 text-base-content/50" id="no-group-state">
-          <.icon name="hero-user-group" class="w-10 h-10 mx-auto mb-3 opacity-40" />
-          <p class="font-medium">{gettext("You have no limit profile assigned.")}</p>
-          <p class="text-sm mt-1 text-base-content/40">
-            {gettext("Ask an administrator to assign you a limit profile.")}
-          </p>
-        </div>
+        <.empty_state
+          id="no-group-state"
+          icon="hero-user-group"
+          title={gettext("You have no limit profile assigned.")}
+          caption={gettext("Ask an administrator to assign you a limit profile.")}
+        />
       <% else %>
         <% card_count = length(@groups) + if(@supervised_services_count > 0, do: 1, else: 0) %>
         <div class={[
@@ -753,8 +752,11 @@
                 </div>
               </:col>
               <:col :let={item} label={gettext("Type")}>
-                <span class="badge badge-sm badge-outline badge-info whitespace-nowrap">
-                  {item.model.model_type}
+                <span
+                  class="badge badge-sm badge-outline badge-info whitespace-nowrap"
+                  title={item.model.model_type}
+                >
+                  {ModelPicker.model_type_label(item.model.model_type)}
                 </span>
               </:col>
               <:col :let={item} label={gettext("API URL")}>

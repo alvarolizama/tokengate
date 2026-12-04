@@ -125,7 +125,7 @@ defmodule TokengateWeb.ModelsLiveTest do
       {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models")
 
       assert has_element?(view, "#model-link-#{model.id}", model.name)
-      assert has_element?(view, "#model-badge-#{model.id}", "embedding")
+      assert has_element?(view, "#model-badge-#{model.id}", "Embedding")
       assert has_element?(view, "#model-endpoint-#{model.id}", "POST /v1/embeddings")
     end
 

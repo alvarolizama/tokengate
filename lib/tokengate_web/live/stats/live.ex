@@ -351,17 +351,7 @@ defmodule TokengateWeb.StatsLive.LiveSection do
                   class="py-1.5 flex items-center justify-between gap-2 text-xs"
                 >
                   <div class="min-w-0 flex-1 flex items-center gap-2">
-                    <img
-                      :if={row.logo}
-                      src={row.logo}
-                      alt=""
-                      class="w-4 h-4 object-contain shrink-0"
-                    />
-                    <.icon
-                      :if={!row.logo}
-                      name={row.icon}
-                      class="w-4 h-4 text-base-content/60 shrink-0"
-                    />
+                    <.agent_logo logo={row.logo} icon={row.icon} />
                     <div class="min-w-0">
                       <.link
                         patch={~p"/stats/agents/#{row.key}?period=today"}

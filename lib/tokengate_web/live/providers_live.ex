@@ -1147,22 +1147,10 @@ defmodule TokengateWeb.ProvidersLive do
                         )
                       ]}
                     >
-                      <%!-- Mismo chip claro que las cards: el logo del catálogo
-                           es fill="currentColor" (negro dentro de un <img>). --%>
-                      <span class="flex items-center justify-center w-8 h-8 shrink-0 rounded-lg bg-white overflow-hidden">
-                        <img
-                          :if={entry.logo_url}
-                          src={entry.logo_url}
-                          alt=""
-                          data-logo
-                          class="w-5 h-5 object-contain"
-                          loading="lazy"
-                        />
-                        <.icon
-                          name="hero-server-stack"
-                          class={["w-4 h-4 text-neutral-600", entry.logo_url && "hidden"]}
-                        />
-                      </span>
+                      <%!-- Chip de identidad compartido (CoreComponents.logo_chip):
+                           el logo del catálogo es fill="currentColor" (negro
+                           dentro de un <img>), por eso el chip blanco fijo. --%>
+                      <.logo_chip logo_url={entry.logo_url} size="md" />
 
                       <span class="flex-1 min-w-0">
                         <span class="flex items-center gap-2">
@@ -1400,26 +1388,11 @@ defmodule TokengateWeb.ProvidersLive do
           >
             <:col :let={provider} label={gettext("Provider")} field={:name}>
               <div class="flex items-center gap-2">
-                <%!-- Chip claro fijo: los logos del catálogo usan
-                     fill="currentColor" y dentro de un <img> eso resuelve a
-                     negro — sobre el tema oscuro (dim) quedaban
-                     invisibles. El icono genérico (proveedor sin logo del
-                     catálogo, o sea los customs) se pinta oscuro para el
-                     mismo chip. --%>
-                <span class="flex items-center justify-center w-7 h-7 shrink-0 rounded-lg bg-white overflow-hidden">
-                  <img
-                    :if={provider.logo_url}
-                    src={provider.logo_url}
-                    alt=""
-                    data-logo
-                    class="w-4 h-4 object-contain"
-                    loading="lazy"
-                  />
-                  <.icon
-                    name="hero-server-stack"
-                    class={["w-4 h-4 text-neutral-600", provider.logo_url && "hidden"]}
-                  />
-                </span>
+                <%!-- Chip de identidad compartido (CoreComponents.logo_chip):
+                     blanco fijo porque los logos del catálogo usan
+                     fill="currentColor" y dentro de un <img> resuelven a negro.
+                     El icono genérico (customs sin logo) va oscuro al mismo chip. --%>
+                <.logo_chip logo_url={provider.logo_url} size="md" />
                 <div class="flex min-w-0 items-center gap-2">
                   <%!-- El nombre abre la página de detalle del provider. --%>
                   <button

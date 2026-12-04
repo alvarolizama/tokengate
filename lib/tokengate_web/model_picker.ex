@@ -15,18 +15,13 @@ defmodule TokengateWeb.ModelPicker do
 
   import Ecto.Query, only: [from: 2]
   import Phoenix.Component, only: [assign: 3]
+  use Gettext, backend: TokengateWeb.Gettext
 
   alias Tokengate.Accounts
   alias Tokengate.Providers
   alias Tokengate.Proxy.ProviderAdapter
   alias Tokengate.Providers.{Pricing, ServiceModels}
   alias Tokengate.Repo
-
-  @doc """
-  La referencia con la que la UI identifica a un proveedor: su key del catálogo
-  (`fireworks-ai`) o, para un custom que no tiene, su id.
-  """
-  def provider_ref(provider), do: provider.key || provider.id
 
   def model_type_for(model_id) when is_binary(model_id) do
     case Providers.get_model(model_id) do
@@ -110,19 +105,6 @@ defmodule TokengateWeb.ModelPicker do
         adapter.list_service_models(provider, api_key, endpoint)
     end
   end
-
-  def resolve_scope_search(%{"value" => search}), do: %{search: search}
-
-  def resolve_scope_search(%{"model_provider" => %{"value" => search}}),
-    do: %{search: search}
-
-  def resolve_scope_search(%{"model_provider" => %{"scope_member_id_display" => search}}),
-    do: %{search: search || ""}
-
-  def resolve_scope_search(%{"model_provider" => %{"scope_group_id_display" => search}}),
-    do: %{search: search || ""}
-
-  def resolve_scope_search(_params), do: %{search: ""}
 
   def query_param(params) when is_map(params) do
     params
@@ -238,6 +220,19 @@ defmodule TokengateWeb.ModelPicker do
   @spec type_endpoint_path(String.t() | nil) :: String.t() | nil
   def type_endpoint_path(type) when is_binary(type), do: Map.get(@type_endpoint_paths, type)
   def type_endpoint_path(_), do: nil
+
+  @doc """
+  Human label of a model type (the vocabulary is `Model.model_types/0`).
+  Shared by the models index, the model detail and the provider offers so the
+  same type never reads as a raw slug in one place and a label in another.
+  """
+  def model_type_label("llm"), do: gettext("LLM")
+  def model_type_label("embedding"), do: gettext("Embedding")
+  def model_type_label("decision"), do: gettext("Decisions")
+  def model_type_label("stt"), do: gettext("Transcription")
+  def model_type_label("tts"), do: gettext("Speech")
+  def model_type_label("image"), do: gettext("Images")
+  def model_type_label(other), do: other || "—"
 
   @doc "The full type → endpoint map, as pairs (testable surface)."
   @spec type_endpoint_pairs() :: [{String.t(), String.t()}]

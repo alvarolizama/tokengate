@@ -82,17 +82,7 @@ defmodule TokengateWeb.StatsLive.Agents do
               </:col>
               <:col :let={row} label={gettext("Agent")} field={:label}>
                 <div class="flex items-center gap-2 min-w-0">
-                  <img
-                    :if={row.logo}
-                    src={row.logo}
-                    alt=""
-                    class="w-5 h-5 object-contain shrink-0"
-                  />
-                  <.icon
-                    :if={!row.logo}
-                    name={row.icon}
-                    class="w-5 h-5 opacity-70 shrink-0"
-                  />
+                  <.agent_logo logo={row.logo} icon={row.icon} size="md" />
                   <div class="min-w-0">
                     <.link
                       patch={~p"/stats/agents/#{row.key}?period=#{@period}"}

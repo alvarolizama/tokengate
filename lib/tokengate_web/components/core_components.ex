@@ -653,6 +653,112 @@ defmodule TokengateWeb.CoreComponents do
     """
   end
 
+  @doc """
+  Chip de identidad: el logo del catálogo (models.dev) o un icono de fallback.
+  Primitiva compartida por catálogo, stats, dashboard y labs — antes cada página
+  copiaba el markup a mano (con bordes y tamaños distintos).
+
+  El chip es blanco FIJO: los logos del catálogo usan `fill="currentColor"` y
+  dentro de un `<img>` eso resuelve a negro — sobre el tema oscuro desaparecían.
+  El icono de fallback va oscuro para el mismo chip. El icono se renderiza
+  SIEMPRE (oculto cuando hay logo): una URL que responde 404 no dispara ningún
+  fallback del servidor, y el listener global de `error` en app.js lo revela.
+
+  `size`: "sm" 24px (leyendas/listados densos) · "md" 32px (filas y pickers) ·
+  "lg" 40px (preview) · "xl" 48px (cabecera de detalle). Sin borde: el contraste
+  del chip blanco sobre el card oscuro ya lo define.
+  """
+  attr :id, :string, default: nil
+  attr :logo_url, :any, default: nil
+  attr :icon, :string, default: "hero-server-stack", doc: "icono de fallback (hero-…)"
+  attr :size, :string, default: "sm", values: ~w(sm md lg xl)
+  attr :rest, :global
+
+  def logo_chip(assigns) do
+    ~H"""
+    <span
+      id={@id}
+      class={[
+        "flex items-center justify-center shrink-0 rounded-lg bg-white overflow-hidden",
+        logo_chip_chip_size(@size)
+      ]}
+      {@rest}
+    >
+      <.icon
+        name={@icon}
+        class={["text-neutral-600", @logo_url && "hidden", logo_chip_icon_size(@size)]}
+      />
+      <img
+        :if={@logo_url}
+        src={@logo_url}
+        alt=""
+        data-logo
+        class={["object-contain", logo_chip_img_size(@size)]}
+        loading="lazy"
+      />
+    </span>
+    """
+  end
+
+  defp logo_chip_chip_size("sm"), do: "w-6 h-6"
+  defp logo_chip_chip_size("md"), do: "w-8 h-8"
+  defp logo_chip_chip_size("lg"), do: "w-10 h-10"
+  defp logo_chip_chip_size("xl"), do: "w-12 h-12"
+
+  defp logo_chip_icon_size("sm"), do: "w-3.5 h-3.5"
+  defp logo_chip_icon_size("md"), do: "w-4 h-4"
+  defp logo_chip_icon_size(_), do: "w-6 h-6"
+
+  defp logo_chip_img_size("sm"), do: "w-4 h-4"
+  defp logo_chip_img_size("md"), do: "w-5 h-5"
+  defp logo_chip_img_size(_), do: "w-7 h-7"
+
+  @doc """
+  Marca de un agente de código: el logo de marca local
+  (`priv/static/images/agents`) o el hero icon de la familia.
+
+  A diferencia de `logo_chip/1` va SIN chip blanco: estos assets ya vienen
+  coloreados para el tema oscuro (`fill="#E5E7EB"` y colores de marca), no son
+  los SVG `fill="currentColor"` del catálogo models.dev.
+
+  El icono se renderiza SIEMPRE (oculto cuando hay logo) y el img lleva
+  `data-logo`: el listener global de `error` en app.js revela el fallback si el
+  asset falta. `size`: "sm" 16px (filas densas) · "md" 20px (tabla de agentes)
+  · "lg" 24px (cabecera de detalle).
+  """
+  attr :id, :string, default: nil
+  attr :logo, :any, default: nil
+  attr :icon, :string, default: "hero-cpu-chip", doc: "icono de fallback (hero-…)"
+  attr :size, :string, default: "sm", values: ~w(sm md lg)
+  attr :rest, :global
+
+  def agent_logo(assigns) do
+    ~H"""
+    <span
+      id={@id}
+      class={["inline-flex items-center justify-center shrink-0", agent_logo_size(@size)]}
+      {@rest}
+    >
+      <.icon
+        name={@icon}
+        class={["text-base-content/60", @logo && "hidden", agent_logo_size(@size)]}
+      />
+      <img
+        :if={@logo}
+        src={@logo}
+        alt=""
+        data-logo
+        class={["object-contain", agent_logo_size(@size)]}
+        loading="lazy"
+      />
+    </span>
+    """
+  end
+
+  defp agent_logo_size("sm"), do: "w-4 h-4"
+  defp agent_logo_size("md"), do: "w-5 h-5"
+  defp agent_logo_size("lg"), do: "w-6 h-6"
+
   ## ── Navegación y superficies compartidas ─────────────────────────────────
   #
   # Primitivas que comparten el shell (sidebar, rail y menú de usuario) con las

@@ -152,12 +152,12 @@ defmodule TokengateWeb.ProviderGeneralForm do
           class="mt-6 space-y-3 border-t border-base-200 pt-4"
         >
           <h3 class="flex items-center gap-2 text-sm font-semibold">
-            {gettext("Capabilities")}
+            {gettext("Service paths")}
             <span
               :if={@path_override_count > 0}
               id={"#{@id_prefix}-path-overrides"}
-              class="badge badge-xs badge-primary"
-              title={gettext("Capabilities")}
+              class="badge badge-sm badge-primary"
+              title={gettext("Service paths")}
             >
               {@path_override_count}
             </span>

@@ -1541,7 +1541,7 @@ defmodule TokengateWeb.MonitoringLive do
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 <.link
-                  href="/stats/export?type=logs&period=30d"
+                  href={~p"/stats/export?type=logs&period=30d"}
                   class="btn btn-xs btn-ghost"
                   id="csv-logs-30d"
                 >
@@ -1549,7 +1549,7 @@ defmodule TokengateWeb.MonitoringLive do
                   {gettext("CSV Logs (30d)")}
                 </.link>
                 <.link
-                  href="/stats/export?type=logs&period=yesterday"
+                  href={~p"/stats/export?type=logs&period=yesterday"}
                   class="btn btn-xs btn-ghost"
                   id="csv-logs-yesterday"
                 >
@@ -1658,13 +1658,7 @@ defmodule TokengateWeb.MonitoringLive do
                 title={Map.get(log, :client_agent) || Map.get(log, :agent_type)}
               >
                 <%= if mark = agent_mark(log) do %>
-                  <img
-                    :if={mark.logo}
-                    src={mark.logo}
-                    alt=""
-                    class="w-4 h-4 object-contain shrink-0"
-                  />
-                  <.icon :if={!mark.logo} name={mark.icon} class="w-4 h-4 opacity-70 shrink-0" />
+                  <.agent_logo logo={mark.logo} icon={mark.icon} />
                 <% end %>
                 {agent_display(log)}
               </span>

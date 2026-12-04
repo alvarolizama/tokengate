@@ -33,8 +33,8 @@ defmodule Tokengate.CacheInvalidation do
   broadcast entirely (tests that assert local behavior only).
 
   Cross-node delivery requires the nodes to be connected (Erlang
-  distribution + `PG2`) — the same requirement `Presence` and the LiveView
-  feeds already have.
+  distribution + `PG2`) — the same requirement the LiveView feeds already
+  have.
   """
 
   use GenServer

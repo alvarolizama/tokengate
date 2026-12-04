@@ -14,9 +14,10 @@ defmodule TokengateWeb.ServiceStatsBody do
   breadcrumbs, badges y paneles de configuración siguen siendo de cada
   LiveView.
 
-  `load_stats/1` es la única lectura del periodo: bounds SIEMPRE de
-  `Tokengate.Periods.period_bounds/2` y todo pasa por `DashboardCache`, de modo
-  que dos vistas de stats comparten la misma ventana y el mismo cómputo.
+  `stats_params/1` + `compute_stats_assigns/1` son la única lectura del
+  periodo: bounds SIEMPRE de `Tokengate.Periods.period_bounds/2` y todo pasa
+  por `DashboardCache`, de modo que dos vistas de stats comparten la misma
+  ventana y el mismo cómputo.
 
   Ninguno de los LiveViews conserva copia de estos helpers: cualquier cambio de
   presentación se hace aquí (§Constraints#1).
@@ -976,21 +977,6 @@ defmodule TokengateWeb.ServiceStatsBody do
 
   defp days_to_cap(_service, _avg_daily), do: nil
   ## Data loading ---------------------------------------------------------
-
-  @doc """
-  Carga del periodo: summary, filas de la tabla de keys y pivote modelo × key.
-
-  Fuente única de bounds (`Periods.period_bounds/2`) para las tres lecturas, y
-  SIEMPRE con los dos bordes: dos `from` distintos mueven el borde de la
-  ventana, y un lector que sólo toma `from` suma de más toda ventana cerrada
-  (ayer, mes pasado) — en ambos casos la tabla deja de cuadrar con el KPI.
-  Todo pasa por `DashboardCache` con llaves que incluyen service, periodo y
-  timezone (y el `key_filter` en el summary).
-  """
-  def load_stats(socket) do
-    socket
-    |> assign(compute_stats_assigns(stats_params(socket.assigns)))
-  end
 
   @doc false
   # Inputs de la carga de stats como valores planos — lo que una tarea async

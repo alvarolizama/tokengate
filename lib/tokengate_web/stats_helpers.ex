@@ -701,13 +701,9 @@ defmodule TokengateWeb.StatsHelpers do
   Chip con el logo del proveedor (identidad del catálogo models.dev) y el
   icono genérico de fallback para los customs, que no tienen logo.
 
-  El chip es blanco FIJO: los logos del catálogo usan `fill="currentColor"` y
-  dentro de un `<img>` eso resuelve a negro — sobre el card oscuro (tema dim)
-  desaparecían. El icono de fallback va oscuro para el mismo chip.
-
-  `size` controla el chip ("sm" 24px para leyendas y listados, "md" 32px para
-  cabeceras); el logo se centra dentro con `object-contain` porque los SVG del
-  catálogo no vienen todos con el mismo aspect ratio.
+  Delega en la primitiva compartida `CoreComponents.logo_chip/1` (el chip blanco
+  fijo vive ahí para que catálogo, stats y dashboard no copien el markup).
+  `size`: "sm" 24px para leyendas y listados, "md" 32px para cabeceras.
   """
   attr :logo_url, :any, default: nil
   attr :size, :string, default: "sm", values: ~w(sm md)
@@ -715,34 +711,7 @@ defmodule TokengateWeb.StatsHelpers do
 
   def provider_logo(assigns) do
     ~H"""
-    <span
-      class={[
-        "flex items-center justify-center shrink-0 rounded-lg bg-white overflow-hidden",
-        if(@size == "md", do: "w-8 h-8", else: "w-6 h-6")
-      ]}
-      {@rest}
-    >
-      <%!-- El icono va SIEMPRE en el markup (oculto cuando hay logo): una URL
-           de logo que responde 404 no dispara ningún fallback del servidor, y
-           antes dejaba el chip VACÍO. Lo revela el listener global de `error`
-           en app.js, que también se encarga de ocultar el <img> roto. --%>
-      <.icon
-        name="hero-server-stack"
-        class={[
-          "text-neutral-600",
-          @logo_url && "hidden",
-          if(@size == "md", do: "w-4 h-4", else: "w-3.5 h-3.5")
-        ]}
-      />
-      <img
-        :if={@logo_url}
-        src={@logo_url}
-        alt=""
-        data-logo
-        class={["object-contain", if(@size == "md", do: "w-5 h-5", else: "w-4 h-4")]}
-        loading="lazy"
-      />
-    </span>
+    <.logo_chip logo_url={@logo_url} size={@size} {@rest} />
     """
   end
 

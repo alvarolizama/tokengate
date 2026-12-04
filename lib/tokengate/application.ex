@@ -24,7 +24,6 @@ defmodule Tokengate.Application do
       Tokengate.Repo,
       {DNSCluster, query: Application.get_env(:tokengate, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Tokengate.PubSub},
-      TokengateWeb.Presence,
       # Finch: pools sized for upstream concurrency (defaults are 1 pool ×
       # 50 conns per origin — tight when several providers share load).
       # Pure HTTP/1.1 pools on purpose: SSE streams hold one connection for

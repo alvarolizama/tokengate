@@ -122,7 +122,11 @@ document.addEventListener(
     const img = e.target
     if (!(img instanceof HTMLImageElement) || !img.hasAttribute("data-logo")) return
     img.hidden = true
-    const icon = img.parentElement?.querySelector(".hero-server-stack")
+    // El icono de fallback es el <span class="hero-…"> hermano (logo_chip lo
+    // renderiza SIEMPRE, oculto mientras hay logo). Antes se buscaba sólo
+    // ".hero-server-stack": los chips de modelo/lab con icono propio (hero-fire,
+    // hero-beaker…) no se revelaban cuando su logo 404'd.
+    const icon = img.parentElement?.querySelector("span[class*='hero-']")
     if (icon) icon.classList.remove("hidden")
   },
   true

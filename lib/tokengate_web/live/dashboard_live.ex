@@ -1169,41 +1169,24 @@ defmodule TokengateWeb.DashboardLive do
 
   ## Componentes — marca del modelo ---------------------------------------
 
-  # La marca del modelo: logo del lab cuando lo tiene, si no un hero icon. El
-  # chip claro es fijo porque los logos del catálogo son oscuros y el tema también
-  # (mismo criterio que las cards de modelos/labs). Un modelo sin marca conocida
-  # (o fuera del catálogo) cae al icono genérico.
+  # La marca del modelo: logo del lab cuando lo tiene, si no un hero icon.
+  # Delega en el chip compartido (CoreComponents.logo_chip) — mismo criterio
+  # que catálogo, stats y labs. Un modelo sin marca conocida (o fuera del
+  # catálogo) cae al icono genérico.
   attr :mark, :any, default: nil
   attr :id, :string, required: true
 
   defp model_mark(assigns) do
     mark = assigns.mark || {:icon, Model.default_icon()}
-    logo_url = if elem(mark, 0) == :logo, do: elem(mark, 1), else: nil
-    fallback_icon = if elem(mark, 0) == :icon, do: elem(mark, 1), else: Model.default_icon()
 
     assigns =
-      assigns
-      |> assign(:logo_url, logo_url)
-      |> assign(:fallback_icon, fallback_icon)
+      assign(assigns,
+        logo_url: if(elem(mark, 0) == :logo, do: elem(mark, 1)),
+        icon: if(elem(mark, 0) == :icon, do: elem(mark, 1), else: Model.default_icon())
+      )
 
     ~H"""
-    <span
-      id={@id}
-      class="flex items-center justify-center shrink-0 w-7 h-7 rounded-lg border border-base-300 bg-white overflow-hidden"
-    >
-      <img
-        :if={@logo_url}
-        src={@logo_url}
-        alt=""
-        data-logo
-        class="w-4 h-4 object-contain"
-        loading="lazy"
-      />
-      <.icon
-        name={@fallback_icon}
-        class={["w-4 h-4 text-neutral-600", @logo_url && "hidden"]}
-      />
-    </span>
+    <.logo_chip id={@id} logo_url={@logo_url} icon={@icon} size="md" />
     """
   end
 

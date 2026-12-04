@@ -297,7 +297,7 @@ defmodule TokengateWeb.ProviderKeysSection do
 
         socket =
           socket
-          |> put_flash(:info, "Credencial creada.")
+          |> put_flash(:info, gettext("Credential created."))
           |> close_form()
           |> reload()
 
@@ -324,7 +324,7 @@ defmodule TokengateWeb.ProviderKeysSection do
 
         socket =
           socket
-          |> put_flash(:info, "Credencial actualizada.")
+          |> put_flash(:info, gettext("Credential updated."))
           |> close_form()
           |> reload()
 
@@ -346,7 +346,7 @@ defmodule TokengateWeb.ProviderKeysSection do
         socket =
           socket
           |> assign(:keys_provider, provider)
-          |> put_flash(:info, "API key marcada como default.")
+          |> put_flash(:info, gettext("API key set as default."))
           |> reload()
 
         {:ok, socket, true}
@@ -401,7 +401,10 @@ defmodule TokengateWeb.ProviderKeysSection do
           socket
           |> put_flash(
             :info,
-            "Credencial #{if(new_status == "active", do: "activada", else: "desactivada")}."
+            if(new_status == "active",
+              do: gettext("Credential activated."),
+              else: gettext("Credential deactivated.")
+            )
           )
           |> reload()
 
@@ -422,7 +425,7 @@ defmodule TokengateWeb.ProviderKeysSection do
 
         socket =
           socket
-          |> put_flash(:info, "Credencial reactivada.")
+          |> put_flash(:info, gettext("Credential reactivated."))
           |> reload()
 
         {:ok, socket, true}
@@ -447,7 +450,7 @@ defmodule TokengateWeb.ProviderKeysSection do
 
     socket =
       socket
-      |> put_flash(:info, "Circuit breaker reseteado.")
+      |> put_flash(:info, gettext("Circuit breaker reset."))
       |> reload()
 
     {:ok, socket, true}
@@ -485,12 +488,12 @@ defmodule TokengateWeb.ProviderKeysSection do
 
     case disabled do
       0 ->
-        "Credencial eliminada."
+        gettext("Credential deleted.")
 
       n ->
         ngettext(
-          "Credencial eliminada. %{count} modelo quedó sin keys y fue desactivado.",
-          "Credencial eliminada. %{count} modelos quedaron sin keys y fueron desactivados.",
+          "Credential deleted. %{count} model was left without keys and disabled.",
+          "Credential deleted. %{count} models were left without keys and disabled.",
           n,
           count: n
         )
@@ -561,7 +564,7 @@ defmodule TokengateWeb.ProviderKeysSection do
   @doc "Human-readable label for circuit breaker state."
   def breaker_label(:closed), do: gettext("Closed")
   def breaker_label(:open), do: gettext("Open")
-  def breaker_label(:half_open), do: "Half-Open"
+  def breaker_label(:half_open), do: gettext("Half-Open")
   def breaker_label(_), do: "—"
 
   @doc "Human-readable label for the lifecycle status of a key."
@@ -660,16 +663,12 @@ defmodule TokengateWeb.ProviderKeysSection do
         class="card bg-base-100 border border-base-300 shadow-sm overflow-x-auto"
         id={"keys-panel-#{@provider.id}"}
       >
-        <div
+        <.empty_state
           :if={@api_keys == []}
-          class="text-center py-10 text-base-content/40"
-          id="keys-table-empty"
-        >
-          <div id="keys-empty">
-            <.icon name="hero-key" class="w-10 h-10 mx-auto mb-2 opacity-40" />
-            <p>{gettext("This provider has no API keys yet.")}</p>
-          </div>
-        </div>
+          id="keys-empty"
+          icon="hero-key"
+          title={gettext("This provider has no API keys yet.")}
+        />
         <ul :if={@api_keys != []} id="keys-table" class="divide-y divide-base-200">
           <li
             :for={{key, index} <- Enum.with_index(@api_keys)}
@@ -682,12 +681,12 @@ defmodule TokengateWeb.ProviderKeysSection do
                 <span
                   :if={default_key?(@provider, key)}
                   id={"default-badge-#{key.id}"}
-                  class="badge badge-xs badge-primary"
+                  class="badge badge-sm badge-primary"
                   title={gettext("Models that inherit the default key use this one")}
                 >
                   {gettext("Default")}
                 </span>
-                <span class={["badge badge-xs", credential_status_class(key.status)]}>
+                <span class={["badge badge-sm", credential_status_class(key.status)]}>
                   {credential_status_label(key.status)}
                 </span>
               </div>
@@ -700,7 +699,7 @@ defmodule TokengateWeb.ProviderKeysSection do
                 <% breaker = Map.get(@breakers, key.id, :closed) %>
                 <span
                   class={[
-                    "badge badge-xs",
+                    "badge badge-sm",
                     breaker == :closed && "badge-success",
                     breaker == :open && "badge-error",
                     breaker == :half_open && "badge-warning"
@@ -734,7 +733,7 @@ defmodule TokengateWeb.ProviderKeysSection do
                 <% inflight = Map.get(@inflight, key.id, 0) %>
                 <span
                   :if={inflight > 0}
-                  class="badge badge-xs badge-primary gap-1"
+                  class="badge badge-sm badge-primary gap-1"
                   title={gettext("In flight")}
                   id={"credential-inflight-#{key.id}"}
                 >

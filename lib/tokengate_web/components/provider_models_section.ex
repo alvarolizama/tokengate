@@ -467,7 +467,7 @@ defmodule TokengateWeb.ProviderModelsSection do
 
         {:ok,
          socket
-         |> put_flash(:info, "Modelo guardado.")
+         |> put_flash(:info, gettext("Model saved."))
          |> close_form()
          |> reload(), true}
 
@@ -530,7 +530,10 @@ defmodule TokengateWeb.ProviderModelsSection do
 
         {:ok,
          socket
-         |> put_flash(:info, if(enabled, do: "Modelo activado.", else: "Modelo desactivado."))
+         |> put_flash(
+           :info,
+           if(enabled, do: gettext("Model activated."), else: gettext("Model deactivated."))
+         )
          |> reload(), true}
 
       {:error, _} ->
@@ -548,7 +551,7 @@ defmodule TokengateWeb.ProviderModelsSection do
           "upstream_model" => deleted.upstream_model
         })
 
-        {:ok, socket |> put_flash(:info, "Modelo eliminado.") |> reload(), true}
+        {:ok, socket |> put_flash(:info, gettext("Model deleted.")) |> reload(), true}
 
       {:error, :in_use} ->
         {:ok,
@@ -682,13 +685,7 @@ defmodule TokengateWeb.ProviderModelsSection do
   ## Labels ----------------------------------------------------------------
 
   @doc "Label of a model type (the vocabulary is `Model.model_types/0`)."
-  def model_type_label("llm"), do: gettext("LLM")
-  def model_type_label("embedding"), do: gettext("Embedding")
-  def model_type_label("decision"), do: gettext("Decisions")
-  def model_type_label("stt"), do: gettext("Transcription")
-  def model_type_label("tts"), do: gettext("Speech")
-  def model_type_label("image"), do: gettext("Images")
-  def model_type_label(other), do: other || "—"
+  defdelegate model_type_label(type), to: ModelPicker
 
   @doc """
   Type options limited to what the provider can serve
@@ -1160,48 +1157,51 @@ defmodule TokengateWeb.ProviderModelsSection do
       />
 
       <div
-        :if={@list == []}
-        class="text-center py-10 text-base-content/40"
-        id="provider-models-empty"
+        class="card bg-base-100 border border-base-300 shadow-sm overflow-x-auto"
+        id={"provider-models-panel-#{@provider.id}"}
       >
-        <.icon name="hero-cpu-chip" class="w-10 h-10 mx-auto mb-2 opacity-40" />
-        <p>{gettext("This provider offers no models yet.")}</p>
-      </div>
-      <ul :if={@list != []} id="provider-models" class="divide-y divide-base-200">
-        <li
-          :for={pm <- @list}
-          id={"provider-model-#{pm.id}"}
-          class="flex flex-wrap items-start gap-2 px-3 py-2.5"
-        >
-          <div class="min-w-0 flex-1 space-y-1">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <p class="truncate font-mono text-sm font-medium">{pm.upstream_model}</p>
-              <span class="badge badge-xs badge-ghost">{model_type_label(pm.model_type)}</span>
-              <span
-                class={["badge badge-xs", status_class(pm)]}
-                id={"provider-model-status-#{pm.id}"}
+        <.empty_state
+          :if={@list == []}
+          id="provider-models-empty"
+          icon="hero-cpu-chip"
+          title={gettext("This provider offers no models yet.")}
+        />
+        <ul :if={@list != []} id="provider-models" class="divide-y divide-base-200">
+          <li
+            :for={pm <- @list}
+            id={"provider-model-#{pm.id}"}
+            class="flex flex-wrap items-start gap-2 px-3 py-2.5"
+          >
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <p class="truncate font-mono text-sm font-medium">{pm.upstream_model}</p>
+                <span class="badge badge-sm badge-ghost">{model_type_label(pm.model_type)}</span>
+                <span
+                  class={["badge badge-sm", status_class(pm)]}
+                  id={"provider-model-status-#{pm.id}"}
+                >
+                  {status_label(pm)}
+                </span>
+              </div>
+              <p :if={pm.display_name} class="text-xs text-base-content/50">{pm.display_name}</p>
+              <p
+                class="text-[11px] leading-snug text-base-content/60 font-mono"
+                id={"provider-model-keys-#{pm.id}"}
               >
-                {status_label(pm)}
-              </span>
+                {key_pool_label(pm)}
+              </p>
+              <p class="text-[11px] leading-snug text-base-content/60">
+                <span id={"provider-model-pricing-#{pm.id}"}>{pricing_label(pm)}</span>
+                · <span id={"provider-model-limits-#{pm.id}"}>{limits_label(@provider, pm)}</span>
+              </p>
             </div>
-            <p :if={pm.display_name} class="text-xs text-base-content/50">{pm.display_name}</p>
-            <p
-              class="text-[11px] leading-snug text-base-content/60 font-mono"
-              id={"provider-model-keys-#{pm.id}"}
-            >
-              {key_pool_label(pm)}
-            </p>
-            <p class="text-[11px] leading-snug text-base-content/60">
-              <span id={"provider-model-pricing-#{pm.id}"}>{pricing_label(pm)}</span>
-              · <span id={"provider-model-limits-#{pm.id}"}>{limits_label(@provider, pm)}</span>
-            </p>
-          </div>
 
-          <div class="flex shrink-0 items-center gap-1">
-            <.model_actions pm={pm} />
-          </div>
-        </li>
-      </ul>
+            <div class="flex shrink-0 items-center gap-1">
+              <.model_actions pm={pm} />
+            </div>
+          </li>
+        </ul>
+      </div>
     </div>
     """
   end

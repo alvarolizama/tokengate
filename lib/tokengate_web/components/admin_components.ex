@@ -52,42 +52,6 @@ defmodule TokengateWeb.AdminComponents do
   end
 
   # ---------------------------------------------------------------------------
-  # Botón de ordenamiento de columna
-  # ---------------------------------------------------------------------------
-
-  @doc """
-  Header de columna ordenable. Emite `@event` con `%{"field" => @field}` y
-  muestra ▲/▼ según `@current`/`@direction`. Id determinista `sort-<field>`.
-  """
-  attr :event, :string, required: true
-  attr :field, :atom, required: true
-  attr :label, :string, required: true
-  attr :current, :atom, required: true
-  attr :direction, :atom, required: true
-  attr :align, :string, default: "left"
-
-  def sort_button(assigns) do
-    ~H"""
-    <button
-      phx-click={@event}
-      phx-value-field={@field}
-      class={[
-        "flex items-center gap-1 hover:text-primary",
-        @align == "right" && "justify-end w-full"
-      ]}
-      id={"sort-#{@field}"}
-    >
-      {@label}
-      <span class="inline-block w-3 text-center">
-        <%= if @current == @field do %>
-          {if @direction == :asc, do: "▲", else: "▼"}
-        <% end %>
-      </span>
-    </button>
-    """
-  end
-
-  # ---------------------------------------------------------------------------
   # Celda de identidad (avatar + título + subtítulo)
   # ---------------------------------------------------------------------------
 

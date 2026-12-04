@@ -218,7 +218,7 @@ defmodule TokengateWeb.StatsLive.Finops do
           {label}
         </span>
         <.link
-          patch={"/stats/finops?period=#{@period}"}
+          patch={~p"/stats/finops?period=#{@period}"}
           id="finops-filter-clear"
           class="text-xs link link-hover"
         >

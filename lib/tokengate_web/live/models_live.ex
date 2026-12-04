@@ -922,35 +922,27 @@ defmodule TokengateWeb.ModelsLive do
     |> Enum.uniq()
   end
 
-  # La marca: logo remoto si es el del lab, si no un hero icon. El chip claro es
-  # fijo porque los logos del catálogo son oscuros y el tema también lo es
-  # (mismo criterio que las cards de labs/proveedores).
+  # La marca: logo remoto si es el del lab, si no un hero icon. Delega en el
+  # chip compartido (CoreComponents.logo_chip) — mismo criterio que las cards
+  # de labs/proveedores. size sm→md (32px), md→lg (40px, preview).
   attr :mark, :any, required: true
   attr :id, :string, required: true
   attr :size, :string, default: "sm"
 
   defp mark_badge(assigns) do
+    assigns =
+      assign(assigns,
+        logo_url: if(elem(assigns.mark, 0) == :logo, do: elem(assigns.mark, 1)),
+        icon:
+          if(elem(assigns.mark, 0) == :icon,
+            do: elem(assigns.mark, 1),
+            else: "hero-server-stack"
+          ),
+        chip_size: if(assigns.size == "md", do: "lg", else: "md")
+      )
+
     ~H"""
-    <span
-      id={@id}
-      class={[
-        "flex items-center justify-center shrink-0 rounded-lg border border-base-300 bg-white overflow-hidden",
-        if(@size == "md", do: "w-10 h-10", else: "w-8 h-8")
-      ]}
-    >
-      <img
-        :if={elem(@mark, 0) == :logo}
-        src={elem(@mark, 1)}
-        alt=""
-        class={if(@size == "md", do: "w-7 h-7", else: "w-5 h-5")}
-        loading="lazy"
-      />
-      <.icon
-        :if={elem(@mark, 0) == :icon}
-        name={elem(@mark, 1)}
-        class={["text-neutral-600", if(@size == "md", do: "w-6 h-6", else: "w-4 h-4")]}
-      />
-    </span>
+    <.logo_chip id={@id} logo_url={@logo_url} icon={@icon} size={@chip_size} />
     """
   end
 
@@ -984,7 +976,7 @@ defmodule TokengateWeb.ModelsLive do
     choices = lab_choices || []
 
     if is_binary(key) and key != "" and not Enum.any?(choices, fn {_label, k} -> k == key end) do
-      choices ++ [{"#{key} (lab desconocido)", key}]
+      choices ++ [{"#{key} (#{gettext("unknown lab")})", key}]
     else
       choices
     end
@@ -1253,8 +1245,9 @@ defmodule TokengateWeb.ModelsLive do
                 <span
                   id={"model-badge-#{model.id}"}
                   class="badge badge-sm badge-outline badge-info w-fit"
+                  title={model.model_type}
                 >
-                  {model.model_type}
+                  {model_type_label(model.model_type)}
                 </span>
                 <span
                   :if={endpoint = type_endpoint(model.model_type)}
@@ -1719,47 +1712,44 @@ defmodule TokengateWeb.ModelsLive do
           </.form>
         </.modal>
 
-        <%!-- Guard Rails form --%>
-        <div :if={@guard_rails_form} class="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div class="absolute inset-0 bg-black/50" phx-click="cancel_guard_rails" />
-          <div class="relative card bg-base-100 border border-base-300 shadow-xl w-full max-w-2xl">
-            <div class="card-body p-6">
-              <h2 class="text-lg font-semibold mb-2">
-                Guard Rails
-              </h2>
-              <p class="text-sm text-base-content/60 mb-4">
-                {gettext("Text injected at the start of every system prompt sent to the provider.")}
-                {gettext("Use it for behaviour instructions, content limits, or formatting rules.")}
-              </p>
+        <%!-- Guard Rails: la primitiva <.modal> (✕ / Escape / click-away),
+             no un overlay a mano — mismo cierre que el resto de los modales. --%>
+        <.modal
+          :if={@guard_rails_form}
+          id="guard-rails-modal"
+          title={gettext("Guard Rails")}
+          on_close="cancel_guard_rails"
+          max_w="max-w-2xl"
+        >
+          <p class="text-sm text-base-content/60 mb-4">
+            {gettext("Text injected at the start of every system prompt sent to the provider.")}
+            {gettext("Use it for behaviour instructions, content limits, or formatting rules.")}
+          </p>
 
-              <.form for={@guard_rails_form} id="guard-rails-form" phx-submit="save_guard_rails">
-                <.input
-                  field={@guard_rails_form[:guard_rails]}
-                  type="textarea"
-                  label={gettext("System instructions (guard rails)")}
-                  rows="8"
-                  placeholder={
-                    gettext("E.g. Always answer in English. Do not use markdown. Be concise…")
-                  }
-                  hint={
-                    gettext(
-                      "This text is prepended to the user system prompt. Leave it empty to inject nothing."
-                    )
-                  }
-                />
+          <.form for={@guard_rails_form} id="guard-rails-form" phx-submit="save_guard_rails">
+            <.input
+              field={@guard_rails_form[:guard_rails]}
+              type="textarea"
+              label={gettext("System instructions (guard rails)")}
+              rows="8"
+              placeholder={gettext("E.g. Always answer in English. Do not use markdown. Be concise…")}
+              hint={
+                gettext(
+                  "This text is prepended to the user system prompt. Leave it empty to inject nothing."
+                )
+              }
+            />
 
-                <div class="flex gap-2 mt-4 justify-end">
-                  <button type="button" phx-click="cancel_guard_rails" class="btn btn-ghost btn-sm">
-                    {gettext("Cancel")}
-                  </button>
-                  <button type="submit" class="btn btn-primary btn-sm" id="save-guard-rails-btn">
-                    {gettext("Save")}
-                  </button>
-                </div>
-              </.form>
+            <div class="flex gap-2 mt-4 justify-end">
+              <button type="button" phx-click="cancel_guard_rails" class="btn btn-ghost btn-sm">
+                {gettext("Cancel")}
+              </button>
+              <button type="submit" class="btn btn-primary btn-sm" id="save-guard-rails-btn">
+                {gettext("Save")}
+              </button>
             </div>
-          </div>
-        </div>
+          </.form>
+        </.modal>
 
         <.admin_delete_modal
           :if={@delete_target}

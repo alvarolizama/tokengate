@@ -627,6 +627,7 @@ defmodule TokengateWeb.LabsLive do
 
   # La marca del lab: logo remoto si lo hay, si no el icono. `Lab.mark/1` es
   # la única definición de esa precedencia, así que la UI no la reimplementa.
+  # El chip es la primitiva compartida (CoreComponents.logo_chip).
   attr :lab, :map, required: true
   attr :size, :string, default: "sm"
   attr :id, :string, required: true
@@ -644,29 +645,15 @@ defmodule TokengateWeb.LabsLive do
         _ -> LabCatalog.default_icon()
       end
 
-    assigns = assign(assigns, logo: logo, icon: icon)
+    assigns =
+      assign(assigns,
+        logo: logo,
+        icon: icon,
+        chip_size: if(assigns.size == "md", do: "lg", else: "md")
+      )
 
     ~H"""
-    <span
-      id={@id}
-      class={[
-        "flex items-center justify-center shrink-0 rounded-lg border border-base-300 bg-white overflow-hidden",
-        if(@size == "md", do: "w-10 h-10", else: "w-8 h-8")
-      ]}
-    >
-      <img
-        :if={@logo}
-        src={@logo}
-        alt=""
-        data-logo
-        class="object-contain w-5 h-5"
-        loading="lazy"
-      />
-      <.icon
-        name={@icon}
-        class={["w-5 h-5 text-neutral-600", @logo && "hidden"]}
-      />
-    </span>
+    <.logo_chip id={@id} logo_url={@logo} icon={@icon} size={@chip_size} />
     """
   end
 

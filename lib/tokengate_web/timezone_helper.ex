@@ -116,12 +116,6 @@ defmodule TokengateWeb.TimezoneHelper do
   def format_bucket_date(%DateTime{} = dt, tz),
     do: format(dt, tz, "%d/%m")
 
-  @doc "ISO-like format with timezone offset (for technical views)."
-  def format_datetime_iso(nil, _tz), do: "—"
-
-  def format_datetime_iso(%DateTime{} = dt, tz),
-    do: format(dt, tz, "%Y-%m-%d %H:%M")
-
   @doc "DST-safe conversion of a local date + time in `timezone` to UTC DateTime (or nil)."
   def local_time_to_utc(%Date{} = date, %Time{} = time, timezone) when is_binary(timezone) do
     case DateTime.new(date, time, timezone) do

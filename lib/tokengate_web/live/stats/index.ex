@@ -437,12 +437,7 @@ defmodule TokengateWeb.StatsLive.Index do
                 id={"overview-agent-row-#{rank}"}
               >
                 <:leading>
-                  <img :if={row.logo} src={row.logo} alt="" class="w-4 h-4 object-contain shrink-0" />
-                  <.icon
-                    :if={!row.logo}
-                    name={row.icon}
-                    class="w-4 h-4 text-base-content/60 shrink-0"
-                  />
+                  <.agent_logo logo={row.logo} icon={row.icon} />
                 </:leading>
                 <:metrics>
                   <Stats.metric_cell label="Requests" value={Stats.format_number(row.request_count)} />

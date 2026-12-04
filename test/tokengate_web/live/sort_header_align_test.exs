@@ -6,9 +6,9 @@ defmodule TokengateWeb.SortHeaderAlignTest do
 
   @moduledoc """
   Regresión de alineación: los headers ordenables alineados a la derecha
-  deben llenar su celda (`w-full`), igual que `AdminComponents.sort_button`.
-  Sin `w-full` el botón flex encoge y el label queda a la izquierda mientras
-  los valores de la columna están a la derecha.
+  deben llenar su celda (`w-full`). Sin `w-full` el botón flex encoge y el
+  label queda a la izquierda mientras los valores de la columna están a la
+  derecha.
   """
 
   defp unique, do: System.unique_integer([:positive])
