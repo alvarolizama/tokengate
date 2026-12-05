@@ -34,6 +34,7 @@ defmodule Tokengate.Metrics.Activity do
   alias Tokengate.Metrics.Activity.Period
   alias Tokengate.Metrics.Activity.Providers
   alias Tokengate.Metrics.Activity.Series
+  alias Tokengate.Metrics.Activity.Subject
 
   @now_window_seconds 300
   @consumers_limit 10
@@ -172,6 +173,26 @@ defmodule Tokengate.Metrics.Activity do
       source: parts.totals.source
     }
   end
+
+  @doc """
+  The same activity package as `period/1`, for ONE subject: a user
+  (`{:user, user_id}`) or a service (`{:service, service_id}`).
+
+  Options:
+
+      * `:from` (required) and `:to` — the window (`to` defaults to now)
+      * `:previous_from` / `:previous_to` — the comparison window; by default
+        the window of the same length right before
+
+  Returns a map with the period bundle's `totals`, `previous`, `deltas`,
+  `series` and `source`, the subject's `models` (one row per model, most
+  expensive first), its `keys` (from the raw logs — the rollup has no API key
+  column), its `position` among the peers of the same kind and the peers'
+  `top` ranking with the subject's own row flagged. See
+  `Tokengate.Metrics.Activity.Subject.for_subject/2`.
+  """
+  @spec for_subject({:user | :service, String.t()}, keyword()) :: map()
+  def for_subject(subject, opts \\ []), do: Subject.for_subject(subject, opts)
 
   @doc """
   Top consumers of a window for one dimension (`:users`, `:services`,

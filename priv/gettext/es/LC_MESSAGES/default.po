@@ -17,6 +17,26 @@ msgstr ""
 "Language: es\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
+#: lib/tokengate_web/components/activity_top.ex:88
+#, elixir-autogen, elixir-format
+msgid "#"
+msgstr "#"
+
+#: lib/tokengate_web/components/activity_position.ex:150
+#, elixir-autogen, elixir-format
+msgid "#%{rank} of %{total}"
+msgstr "#%{rank} de %{total}"
+
+#: lib/tokengate_web/components/activity_position.ex:147
+#, elixir-autogen, elixir-format
+msgid "#%{rank} of %{total} services"
+msgstr "#%{rank} de %{total} servicios"
+
+#: lib/tokengate_web/components/activity_position.ex:144
+#, elixir-autogen, elixir-format
+msgid "#%{rank} of %{total} users"
+msgstr "#%{rank} de %{total} usuarios"
+
 #: lib/tokengate_web/components/core_components.ex:496
 #: lib/tokengate_web/live/router_live.html.heex:1632
 #, elixir-autogen, elixir-format
@@ -34,11 +54,31 @@ msgstr "Reintentando conectar"
 msgid "Budget"
 msgstr "Presupuesto"
 
+#: lib/tokengate_web/live/dashboard_live.html.heex:227
+#, elixir-autogen, elixir-format
+msgid "By key"
+msgstr "Por clave"
+
 #: lib/tokengate_web/live/users_live.ex:1437
 #: lib/tokengate_web/live/users_live.ex:1512
 #, elixir-autogen, elixir-format
 msgid "Monthly budget"
 msgstr "Presupuesto mensual"
+
+#: lib/tokengate_web/components/activity_position.ex:75
+#, elixir-autogen, elixir-format
+msgid "My cost"
+msgstr "Mi costo"
+
+#: lib/tokengate_web/components/activity_position.ex:76
+#, elixir-autogen, elixir-format
+msgid "My rank"
+msgstr "Mi posición"
+
+#: lib/tokengate_web/components/activity_position.ex:77
+#, elixir-autogen, elixir-format
+msgid "My share"
+msgstr "Mi cuota"
 
 #: lib/tokengate_web/components/service_stats_body.ex:2017
 #: lib/tokengate_web/live/dashboard_live.html.heex:301
@@ -64,15 +104,76 @@ msgstr "Sin presupuesto"
 msgid "No monthly budget"
 msgstr "Sin presupuesto"
 
+#: lib/tokengate_web/components/activity_keys.ex:144
+#, elixir-autogen, elixir-format
+msgid "Prefix"
+msgstr "Prefijo"
+
+#: lib/tokengate_web/live/supervised_service_stats_live.ex:676
+#, elixir-autogen, elixir-format
+msgid "Service consumption"
+msgstr "Consumo del servicio"
+
+#: lib/tokengate_web/components/activity_position.ex:121
+#, elixir-autogen, elixir-format
+msgid "Service position"
+msgstr "Posición del servicio"
+
 #: lib/tokengate_web/components/layouts.ex:791
 #, elixir-autogen, elixir-format
 msgid "Something went wrong!"
 msgstr "¡Algo salió mal!"
 
+#: lib/tokengate_web/components/activity_keys.ex:146
+#, elixir-autogen, elixir-format
+msgid "Spend in the period"
+msgstr "Gasto del período"
+
+#: lib/tokengate_web/components/activity_keys.ex:61
+#, elixir-autogen, elixir-format
+msgid "Sticky routing and the full key panel"
+msgstr "Ruteo sticky y el panel completo de claves"
+
 #: lib/tokengate_web/components/layouts.ex:776
 #, elixir-autogen, elixir-format
 msgid "We can't find the internet"
 msgstr "No encontramos conexión a internet"
+
+#: lib/tokengate_web/components/activity_top.ex:141
+#, elixir-autogen, elixir-format
+msgid "What the other services consumed"
+msgstr "Lo que consumieron los demás servicios"
+
+#: lib/tokengate_web/components/activity_top.ex:42
+#, elixir-autogen, elixir-format
+msgid "What the others consumed"
+msgstr "Lo que consumieron los demás"
+
+#: lib/tokengate_web/components/activity_top.ex:104
+#: lib/tokengate_web/components/activity_top.ex:110
+#, elixir-autogen, elixir-format
+msgid "You"
+msgstr "Tú"
+
+#: lib/tokengate_web/live/dashboard_live.html.heex:164
+#, elixir-autogen, elixir-format
+msgid "Your consumption"
+msgstr "Tu consumo"
+
+#: lib/tokengate_web/components/activity_position.ex:49
+#, elixir-autogen, elixir-format
+msgid "Your position"
+msgstr "Tu posición"
+
+#: lib/tokengate_web/components/activity_position.ex:126
+#, elixir-autogen, elixir-format
+msgid "among the services of the instance, by the selected period"
+msgstr "entre los servicios de la instancia, por el período seleccionado"
+
+#: lib/tokengate_web/components/activity_position.ex:52
+#, elixir-autogen, elixir-format
+msgid "among the users of the instance, by the selected period"
+msgstr "entre los usuarios de la instancia, por el período seleccionado"
 
 #: lib/tokengate_web/components/core_components.ex:80
 #: lib/tokengate_web/components/layouts.ex:765
@@ -1380,6 +1481,11 @@ msgstr "No puedes eliminar tu propia cuenta."
 msgid "of each profile."
 msgstr "de cada perfil."
 
+#: lib/tokengate_web/components/activity_top.ex:45
+#, elixir-autogen, elixir-format
+msgid "top 10 · %{window} · your row is highlighted"
+msgstr "top 10 · %{window} · tu fila está resaltada"
+
 #: lib/tokengate_web/live/users_live.ex:1399
 #, elixir-autogen, elixir-format
 msgid "user@company.com"
@@ -2040,11 +2146,21 @@ msgstr "Override propio del usuario sobre el default del perfil de límites"
 msgid "This limit profile has no members yet."
 msgstr "Este perfil de límites no tiene miembros todavía."
 
+#: lib/tokengate_web/components/activity_top.ex:151
+#, elixir-autogen, elixir-format
+msgid "This service"
+msgstr "Este servicio"
+
 #: lib/tokengate_web/live/supervised_service_stats_live.ex:535
 #: lib/tokengate_web/live/supervised_services_live.ex:393
 #, elixir-autogen, elixir-format
 msgid "This service has no models assigned."
 msgstr "Este servicio no tiene models asignados."
+
+#: lib/tokengate_web/live/supervised_service_stats_live.ex:726
+#, elixir-autogen, elixir-format
+msgid "This service has no requests in this period."
+msgstr "Este servicio no tiene requests en este período."
 
 #: lib/tokengate_web/live/supervised_service_stats_live.ex:470
 #, elixir-autogen, elixir-format
@@ -5514,7 +5630,7 @@ msgstr "Logo (URL, opcional)"
 #: lib/tokengate_web/live/dashboard_live.html.heex:177
 #, elixir-autogen, elixir-format
 msgid "Manage keys"
-msgstr "Gestionar llaves"
+msgstr "Gestionar claves"
 
 #: lib/tokengate_web/live/group_members_live.ex:601
 #: lib/tokengate_web/live/groups_live.ex:486
@@ -11465,3 +11581,13 @@ msgstr "veces que el breaker de un proveedor se abrió en el período"
 #, elixir-autogen, elixir-format
 msgid "top 10 · %{window} · change vs the previous period"
 msgstr "top 10 · %{window} · cambio vs el período anterior"
+
+#: lib/tokengate_web/components/activity_top.ex:146
+#, elixir-autogen, elixir-format
+msgid "top 10 · %{window} · this service's row is highlighted"
+msgstr "top 10 · %{window} · la fila de este servicio está resaltada"
+
+#: lib/tokengate_web/live/supervised_service_stats_live.ex:667
+#, elixir-autogen, elixir-format
+msgid "Supervised by"
+msgstr "Supervisado por"

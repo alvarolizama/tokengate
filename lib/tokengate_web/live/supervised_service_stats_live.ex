@@ -13,6 +13,31 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
   de markup, carga y helpers para las dos vistas. Este módulo sólo se queda con
   el header, el badge de solo lectura, el acceso por supervisión y el realtime.
 
+  ## Reading order (the same one as the personal dashboard)
+
+  The supervisor opens the page and the FIRST thing they see is the service's
+  own consumption of the period, then how it compares, then the rest of the
+  stats body:
+
+      * the header: the service, the read-only badge, who else supervises it and
+        the canonical period selector (the period travels in the URL)
+      * "Service consumption" (`activity_totals` + `activity_chart`, then "By
+        model" and "By key"): what the window cost, consumed and served, with
+        the change against the window before, the service's series, its models
+        and what each key spent
+      * "Service position" (`activity_position`): rank among services and share
+        of the instance for requests and for cost, and one row per model
+      * "What the other services consumed" (`activity_top`): the peers' ranking,
+        this service's row highlighted
+      * the shared stats body (key selector, KPI strip, per-key table, model ×
+        key pivot, log filters, request stream) and the read-only configuration
+
+  Everything above the body comes out of ONE call to
+  `Tokengate.Metrics.Activity.for_subject({:service, id}, …)` per period, cached
+  in `Tokengate.Metrics.DashboardCache` (5s TTL, keyed by service, period and
+  timezone) and computed by an async task: the first paint never waits on
+  Postgres.
+
   ## Access
 
   Nothing but a live `service_supervisors` row for **this** service opens this
@@ -33,9 +58,22 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
 
   use TokengateWeb, :live_view
 
+  # The period selector is the SAME canonical one as /stats and the personal
+  # dashboard: one source for the four windows and their labels.
+  import TokengateWeb.StatsHelpers, only: [period_selector: 1]
+
   alias Tokengate.Accounts
+  alias Tokengate.Metrics.Activity
+  alias Tokengate.Metrics.DashboardCache
+  alias Tokengate.Periods
   alias Tokengate.Providers
+  alias TokengateWeb.ActivityChart
+  alias TokengateWeb.ActivityConsumers
+  alias TokengateWeb.ActivityPosition
+  alias TokengateWeb.ActivityTop
+  alias TokengateWeb.ActivityTotals
   alias TokengateWeb.ServiceStatsBody
+  alias TokengateWeb.StatsHelpers, as: Stats
 
   # Every /stats page opens on the same window as the hub. The value is the
   # ONE default of the /stats area (TokengateWeb.StatsHelpers), shared with
@@ -49,10 +87,23 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
   @summary_refresh_interval_ms 2_000
 
   # Events that do not touch service state and stay allowed on a read-only
-  # page: pagination, the app-wide timezone selector and the view-only filters
-  # of the shared stats body (key scope + log filters). Everything else is
-  # halted by the hook.
-  @allowed_events ["load_more", "set-timezone", "set_key", "filter"]
+  # page: pagination, the app-wide timezone selector, the view-only filters of
+  # the shared stats body (key scope + log filters) and the two view-only
+  # controls of the activity cards (chart metric, ranking order). Everything
+  # else is halted by the hook.
+  @allowed_events [
+    "load_more",
+    "set-timezone",
+    "set_key",
+    "filter",
+    "chart_metric",
+    "sort_top"
+  ]
+
+  # The chart's metric selector travels as a string in the payload; the map is
+  # the allowlist, so a forged value can never become an atom.
+  @chart_metrics %{"requests" => :requests, "tokens" => :tokens, "cost" => :cost}
+  @top_sorts %{"cost" => :cost, "requests" => :requests}
 
   # Tabs del detalle (supervisado): overview, finops, logs en vivo y config
   # read-only. Lista única en `ServiceStatsBody.tabs/2` (también la usa el
@@ -121,6 +172,14 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
            |> assign(:finops_series, [])
            |> assign(:finops_prev_overview, nil)
            |> assign(:tabs, @tabs)
+           # El bundle de actividad del sujeto (el mismo que lee el dashboard
+           # personal). Arranca en nil: el primer paint pinta el esqueleto y
+           # `handle_params/3` lo carga async después del mount conectado.
+           |> assign(:activity, nil)
+           |> assign(:activity_loading, true)
+           |> assign(:activity_metric, :cost)
+           |> assign(:top_sort, :cost)
+           |> assign(:displayed_activity_period, nil)
            # El cuerpo compartido lee `@streams.logs`: la carga async llega
            # después del primer render (estático y conectado), así que el
            # stream se registra vacío aquí y `apply_bundle/2` lo rellena.
@@ -173,14 +232,26 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
       {:noreply, socket}
     else
       key_filter = parse_key_filter(params["key_id"], socket.assigns.service_api_keys)
+      period = parse_period(params["period"])
 
-      {:noreply,
-       socket
-       |> assign(:period, parse_period(params["period"]))
-       |> assign(:tab, parse_tab(params["tab"]))
-       |> assign(:key_filter, key_filter)
-       |> assign(:key_filter_form, to_form(%{"key_id" => key_filter}, as: :key_filter))
-       |> load_bundle()}
+      socket =
+        socket
+        |> assign(:period, period)
+        |> assign(:tab, parse_tab(params["tab"]))
+        |> assign(:key_filter, key_filter)
+        |> assign(:key_filter_form, to_form(%{"key_id" => key_filter}, as: :key_filter))
+
+      # A patch that lands on the period already on screen (a tab switch, the
+      # same period re-clicked) must not re-read the subject bundle: the cards
+      # already show it.
+      socket =
+        if socket.assigns.displayed_activity_period == period do
+          socket
+        else
+          load_activity_async(socket)
+        end
+
+      {:noreply, load_bundle(socket)}
     end
   end
 
@@ -307,6 +378,28 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
     end
   end
 
+  # The chart's metric selector: the bundle is already loaded, so switching the
+  # metric is an assign, never a query.
+  def handle_event("chart_metric", %{"metric" => metric}, socket) when is_binary(metric) do
+    case Map.fetch(@chart_metrics, metric) do
+      {:ok, metric} -> {:noreply, assign(socket, :activity_metric, metric)}
+      :error -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("chart_metric", _params, socket), do: {:noreply, socket}
+
+  # The services' ranking re-sorts in memory: one bundle per period, and the
+  # toggle only decides the order the already-loaded rows render in.
+  def handle_event("sort_top", %{"sort" => sort}, socket) when is_binary(sort) do
+    case Map.fetch(@top_sorts, sort) do
+      {:ok, sort} -> {:noreply, assign(socket, :top_sort, sort)}
+      :error -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("sort_top", _params, socket), do: {:noreply, socket}
+
   ## Data loading ---------------------------------------------------------
 
   ## Carga inicial del período en una tarea (`start_async`), igual que el
@@ -336,6 +429,61 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
     start_async(socket, :service_stats, fn ->
       ServiceStatsBody.compute_stats_assigns(stats_params)
     end)
+  end
+
+  ## El bundle de actividad del sujeto: camino rápido = hit del caché (cero
+  ## queries, se aplica en el acto); camino lento = `start_async/3`, así el
+  ## render (primer paint incluido) nunca espera a Postgres. La tarea captura
+  ## sólo valores planos (service_id, period, timezone), nunca el socket.
+  defp load_activity_async(socket) do
+    service = socket.assigns.service
+    period = socket.assigns[:period] || @default_period
+    timezone = socket.assigns[:timezone] || "Etc/UTC"
+    cache_key = activity_cache_key(service.id, period, timezone)
+
+    case DashboardCache.fetch(cache_key) do
+      {:ok, bundle} ->
+        apply_activity_bundle(socket, bundle)
+
+      :miss ->
+        if connected?(socket) do
+          socket
+          |> assign(:activity_loading, true)
+          |> start_async(:service_activity, fn ->
+            bundle =
+              DashboardCache.fetch_or_compute(cache_key, fn ->
+                compute_activity_bundle(service.id, period, timezone)
+              end)
+
+            {period, bundle}
+          end)
+        else
+          socket
+        end
+    end
+  end
+
+  # La llave lleva el SUJETO, la ventana y la zona — nunca el socket: dos
+  # supervisores del mismo servicio comparten un cómputo por TTL, y el id en la
+  # llave impide que el bundle de un servicio se sirva a otro.
+  defp activity_cache_key(service_id, period, timezone) do
+    DashboardCache.build_key({:supervised_service_activity, service_id}, period, timezone)
+  end
+
+  # El camino caro: sólo en un miss del caché, dentro de la tarea async.
+  defp compute_activity_bundle(service_id, period, timezone) do
+    %{from: from, to: to} = Periods.period_bounds(period, timezone)
+
+    Activity.for_subject({:service, service_id}, from: from, to: to)
+  end
+
+  # Camino barato: sólo assigns, ninguna query. Registra qué período está en
+  # pantalla para que un patch al mismo período no vuelva a leer.
+  defp apply_activity_bundle(socket, bundle) do
+    socket
+    |> assign(:activity, bundle)
+    |> assign(:displayed_activity_period, socket.assigns[:period])
+    |> assign(:activity_loading, false)
   end
 
   ## El bundle llegó: stats + primera página del stream en un solo diff.
@@ -371,6 +519,26 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
     {:noreply, socket}
   end
 
+  # Stale-result guard: the supervisor may have switched periods again while
+  # the task was in flight. The newest request owns the socket; a late arrival
+  # is dropped so an older period never overwrites a newer one.
+  def handle_async(:service_activity, {:ok, {period, bundle}}, socket) do
+    if socket.assigns[:period] == period do
+      {:noreply, apply_activity_bundle(socket, bundle)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  # The bundle died: the stats body still loads on its own, so the cards stay
+  # in their skeleton/previous state and the reason is logged; nothing here
+  # pretends a period loaded.
+  def handle_async(:service_activity, {:exit, reason}, socket) do
+    require Logger
+    Logger.warning("supervised service activity load failed: #{inspect(reason)}")
+    {:noreply, assign(socket, :activity_loading, false)}
+  end
+
   ## Template helpers -----------------------------------------------------
 
   defp limit_label(%{unlimited_spend: true}), do: gettext("Unlimited credit")
@@ -385,6 +553,66 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
 
   defp supervisor_label(%{user: %{email: email}}), do: email
   defp supervisor_label(_), do: "—"
+
+  # Who else watches this service, in one line of the header: the roster keeps
+  # living in the Config tab; this is the at-a-glance answer the brief asks for.
+  defp supervisors_summary([]), do: "—"
+
+  defp supervisors_summary(supervisors),
+    do: supervisors |> Enum.map(&supervisor_label/1) |> Enum.join(" · ")
+
+  # The header selector keeps the active tab/key scope when the supervisor
+  # switches period, so a deep link into the logs tab is not lost.
+  defp period_extra_query("overview", "all"), do: ""
+
+  defp period_extra_query(tab, key_filter) do
+    tab_query = if tab != "overview", do: "&tab=#{tab}", else: ""
+    key_query = if key_filter != "all", do: "&key_id=#{key_filter}", else: ""
+    tab_query <> key_query
+  end
+
+  @doc """
+  The window of the bundle as `from → to`, in the user's timezone. The band and
+  the chart both label themselves with it, so two blocks of the same period can
+  never disagree about which days they cover.
+  """
+  def window_label(%{window: %{from: from, to: to}}, timezone)
+      when not is_nil(from) and not is_nil(to) do
+    "#{format_window_day(from, timezone)} → #{format_window_day(to, timezone)}"
+  end
+
+  def window_label(_bundle, _timezone), do: nil
+
+  @doc """
+  The step the subject's series was cut in (`:hour` up to a week, `:day`
+  beyond it), read off the bundle itself: the page never guesses.
+  """
+  def series_interval(%{series: [%{interval: interval} | _rest]}), do: interval
+  def series_interval(_bundle), do: :hour
+
+  # The chart's own edge labels, read off the bundle's window (never guessed).
+  defp range_label(%{window: %{from: from}}) when not is_nil(from),
+    do: Calendar.strftime(from, "%b %d, %H:%M")
+
+  defp range_label(_bundle), do: nil
+
+  defp end_label(%{window: %{to: to}}, :hour) when not is_nil(to),
+    do: Calendar.strftime(to, "%b %d, %H:%M")
+
+  defp end_label(%{window: %{to: to}}, _interval) when not is_nil(to),
+    do: Calendar.strftime(to, "%b %d")
+
+  defp end_label(_bundle, _interval), do: nil
+
+  defp format_window_day(%DateTime{} = dt, timezone) do
+    case DateTime.shift_zone(dt, timezone) do
+      {:ok, local} -> Calendar.strftime(local, "%b %d, %H:%M")
+      _other -> Calendar.strftime(dt, "%b %d, %H:%M")
+    end
+  end
+
+  defp format_window_day(%NaiveDateTime{} = dt, _timezone),
+    do: Calendar.strftime(dt, "%b %d, %H:%M")
 
   ## Render ---------------------------------------------------------------
 
@@ -427,8 +655,211 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
             <p class="text-sm text-base-content/70">
               {gettext("Budget:")} {limit_label(@service)}
             </p>
+            <p
+              id="service-supervisors-summary"
+              class="text-xs text-base-content/50 mt-1 flex items-center gap-1.5"
+            >
+              <.icon name="hero-user" class="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {gettext("Supervised by")}
+                <span class="text-base-content/70">{supervisors_summary(@supervisors)}</span>
+              </span>
+            </p>
+          </div>
+
+          <%!-- The period lives in the URL (`?period=week`), exactly as on the
+               personal dashboard. The shared selector is the only one on the
+               page: the stats body hides its own (it would be a second copy
+               of the same control). --%>
+          <div class="flex items-center gap-3">
+            <span
+              :if={@activity_loading and @activity != nil}
+              class="loading loading-spinner loading-sm text-primary"
+              id="service-activity-loading"
+              title={gettext("Refreshing metrics…")}
+            ></span>
+            <.period_selector
+              target={~p"/services/supervised/#{@service.id}"}
+              period={@period}
+              id="activity-period-selector"
+              extra_query={period_extra_query(@tab, @key_filter)}
+            />
           </div>
         </header>
+
+        <%!-- ================= B. Consumo del servicio ================= --%>
+        <section id="service-consumption" class="space-y-4">
+          <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 class="text-lg font-semibold text-base-content">
+              {gettext("Service consumption")}
+            </h2>
+            <span class="text-xs text-base-content/50" id="service-consumption-window">
+              {window_label(@activity, @timezone)}
+            </span>
+          </div>
+
+          <div
+            :if={@activity == nil}
+            id="service-activity-skeleton"
+            class="space-y-4"
+            aria-busy="true"
+            aria-live="polite"
+          >
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div
+                :for={i <- 1..3}
+                class="card bg-base-100 border border-base-300 shadow-sm animate-pulse"
+                data-skeleton={i}
+              >
+                <div class="card-body p-5 space-y-3">
+                  <div class="h-3 w-24 rounded bg-base-300"></div>
+                  <div class="h-7 w-32 rounded bg-base-300"></div>
+                  <div class="h-2 w-20 rounded bg-base-200"></div>
+                </div>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div
+                :for={i <- 1..2}
+                class="card bg-base-100 border border-base-300 shadow-sm animate-pulse"
+                data-skeleton-chart={i}
+              >
+                <div class="card-body p-5 space-y-3">
+                  <div class="h-3 w-20 rounded bg-base-300"></div>
+                  <div class="h-40 rounded bg-base-200"></div>
+                </div>
+              </div>
+            </div>
+            <span class="sr-only">{gettext("Loading metrics…")}</span>
+          </div>
+
+          <%= if @activity do %>
+            <% bundle = @activity %>
+            <%= if bundle.totals.requests == 0 do %>
+              <div
+                id="service-empty-state"
+                class="flex flex-col items-center justify-center py-10 text-center card bg-base-100 border border-base-300 shadow-sm"
+              >
+                <div class="w-20 h-20 rounded-full bg-base-300 flex items-center justify-center mb-4">
+                  <.icon name="hero-chart-bar" class="w-10 h-10 text-base-content/40" />
+                </div>
+                <h3 class="text-lg font-semibold text-base-content">
+                  {gettext("No requests yet")}
+                </h3>
+                <p class="mt-2 text-sm text-base-content/60 max-w-md px-4">
+                  {gettext("This service has no requests in this period.")}
+                </p>
+              </div>
+            <% end %>
+
+            <ActivityTotals.activity_totals
+              id="service-totals"
+              mode={:period}
+              window_label={window_label(bundle, @timezone)}
+              totals={bundle.totals}
+              previous={bundle.previous}
+              deltas={bundle.deltas}
+              providers={[]}
+              show_split={false}
+              show_breaker_opens={false}
+            />
+
+            <ActivityChart.activity_chart
+              id="service-chart"
+              interval={series_interval(bundle)}
+              series={bundle.series}
+              metric={@activity_metric}
+              range_label={range_label(bundle)}
+              end_label={end_label(bundle, series_interval(bundle))}
+              legend_subjects={[:service]}
+            />
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+              <ActivityConsumers.activity_consumers
+                id="service-models"
+                mode={:period}
+                show_tabs={false}
+                tab={:models}
+                title={gettext("By model")}
+                window_label={window_label(bundle, @timezone)}
+                users={[]}
+                services={[]}
+                models={bundle.models}
+                providers={[]}
+              />
+
+              <%!-- Por llave: el consumo del período por clave del servicio. El
+                   rollup no tiene columna de key, así que esta parte sale
+                   siempre de los logs retenidos. --%>
+              <div id="service-by-key" class="card bg-base-100 border border-base-300 shadow-sm">
+                <div class="card-body p-4 gap-3">
+                  <h2 class="card-title text-base">
+                    <.icon name="hero-key" class="w-5 h-5 text-base-content/60" />
+                    {gettext("By key")}
+                  </h2>
+                  <p
+                    :if={bundle.keys == []}
+                    id="service-by-key-empty"
+                    class="text-xs text-base-content/40 py-4 text-center"
+                  >
+                    {gettext("No consumption in this period")}
+                  </p>
+                  <table :if={bundle.keys != []} class="table table-sm">
+                    <thead>
+                      <tr>
+                        <th>{gettext("Key")}</th>
+                        <th class="text-right">{gettext("Requests")}</th>
+                        <th class="text-right">{gettext("Errors")}</th>
+                        <th class="text-right">{gettext("Tokens")}</th>
+                        <th class="text-right">{gettext("Cost")}</th>
+                      </tr>
+                    </thead>
+                    <tbody id="service-by-key-rows">
+                      <tr
+                        :for={row <- bundle.keys}
+                        id={"service-by-key-row-#{row.id || "unattributed"}"}
+                      >
+                        <td class="font-medium truncate">{row.name}</td>
+                        <td class="text-right font-mono tabular-nums">
+                          {Stats.format_number(row.requests)}
+                        </td>
+                        <td class="text-right font-mono tabular-nums">
+                          {Stats.format_number(row.errors)}
+                        </td>
+                        <td class="text-right font-mono tabular-nums">
+                          {Stats.format_compact(row.total_tokens)}
+                        </td>
+                        <td class="text-right font-mono tabular-nums">
+                          {Stats.money(row.cost_usd)}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          <% end %>
+        </section>
+
+        <%!-- ================= C. Posición del servicio ================= --%>
+        <ActivityPosition.activity_position
+          :if={@activity}
+          id="service-position"
+          kind={:service}
+          position={@activity.position}
+          models={@activity.models}
+        />
+
+        <%!-- ============ D. Lo que consumieron los demás servicios ============ --%>
+        <ActivityTop.activity_top
+          :if={@activity}
+          id="service-top"
+          kind={:service}
+          subject_name={@service.name}
+          rows={@activity.top}
+          sort={@top_sort}
+          window_label={window_label(@activity, @timezone)}
+        />
 
         <%!-- Load failure banner: a failed async load must be visible, not just
         a log line — the panel would otherwise keep showing the previous
@@ -473,6 +904,7 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
           compact_numbers={true}
           stats_loading={@stats_loading}
           tabs={@tabs}
+          show_period_selector={false}
           spend_total_usd={@spend_total_usd}
           finops_summary={@finops_summary}
           finops_series={@finops_series}

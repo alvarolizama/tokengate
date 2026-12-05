@@ -86,6 +86,12 @@ defmodule TokengateWeb.ServiceStatsBody do
   attr :finops_series, :list, default: []
   attr :finops_prev_overview, :any, default: nil
   attr :tabs, :list, required: true
+
+  attr :show_period_selector, :boolean,
+    default: true,
+    doc:
+      "false when the page carries the period in its own header (the supervised service page) — one selector per page, never two"
+
   slot :config, doc: "contenidos extra del tab `Config` (config read-only del supervisado)"
   slot :finops, doc: "contenidos extra al final del tab `FinOps` (opcional)"
 
@@ -134,12 +140,14 @@ defmodule TokengateWeb.ServiceStatsBody do
                 />
               </.form>
             </div>
-            <.period_selector
-              target={@period_target}
-              period={@period}
-              id="period-selector"
-              extra_query={tab_extra_query(@tab, @key_filter)}
-            />
+            <%= if @show_period_selector do %>
+              <.period_selector
+                target={@period_target}
+                period={@period}
+                id="period-selector"
+                extra_query={tab_extra_query(@tab, @key_filter)}
+              />
+            <% end %>
           </div>
           <div class="mt-2 -mb-1.5 tabs tabs-bordered" id="service-stats-tabs" role="tablist">
             <.link
