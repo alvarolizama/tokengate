@@ -626,7 +626,7 @@ defmodule Tokengate.Metrics.ActivityTest do
       assert bundle.window.seconds == 300
     end
 
-    test "a provider with no active credential is down" do
+    test "only providers with an enabled API key are listed" do
       {:ok, provider} =
         Providers.create_provider(%{
           name: "Activity Empty Prov",
@@ -641,13 +641,20 @@ defmodule Tokengate.Metrics.ActivityTest do
           status: "disabled"
         })
 
-      bundle = Activity.now()
-      [row] = Enum.filter(bundle.providers, &(&1.id == provider.id))
+      # A disabled key cannot serve traffic: the provider stays out of the list.
+      refute Enum.any?(Activity.now().providers, &(&1.id == provider.id))
 
-      assert row.state == :down
-      assert row.credentials == []
-      assert row.requests == 0
-      assert row.outages == nil
+      {:ok, enabled_key} =
+        Providers.create_api_key(%{
+          provider_id: provider.id,
+          name: "New",
+          api_key_encrypted: "***"
+        })
+
+      [row] = Enum.filter(Activity.now().providers, &(&1.id == provider.id))
+
+      assert [%{id: credential_id}] = row.credentials
+      assert credential_id == enabled_key.id
     end
   end
 

@@ -1344,6 +1344,15 @@ defmodule TokengateWeb.StatsLiveTest do
   test "En vivo: la tabla de proveedores trae breaker, en vuelo y tasa de error", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     fixture = group_with_log(%{cost: "0.0100", status_code: 502})
+
+    # Solo los proveedores con una llave habilitada entran a la tabla en vivo.
+    {:ok, _key} =
+      Providers.create_api_key(%{
+        provider_id: fixture.provider.id,
+        name: "Live key",
+        api_key_encrypted: "***"
+      })
+
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")

@@ -28,8 +28,10 @@ defmodule Tokengate.Metrics.Activity.Providers do
   @no_outages %{opens: 0, minutes_open: 0.0}
 
   @doc """
-  Every active provider with the state of its credentials and its served
-  traffic of the last `window_seconds` (default 5 minutes).
+  Every active provider with at least one enabled API key, with the state of
+  its credentials and its served traffic of the last `window_seconds`
+  (default 5 minutes). Providers without an enabled key cannot serve traffic
+  and are left out, the same way Overview leaves out what never ranked.
   """
   @spec now(keyword()) :: [ActivityProvider.t()]
   def now(opts \\ []) do
@@ -40,7 +42,9 @@ defmodule Tokengate.Metrics.Activity.Providers do
     traffic = Now.provider_totals(from, now) |> Map.new(&{&1.provider_id, &1})
     {breakers, inflight} = live_state()
 
-    Enum.map(catalog(), fn provider ->
+    catalog()
+    |> Enum.filter(&(&1.credentials != []))
+    |> Enum.map(fn provider ->
       build(provider, Map.get(traffic, provider.id, %{}), breakers, inflight)
     end)
   end
