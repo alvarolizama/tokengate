@@ -14,6 +14,8 @@ defmodule TokengateWeb.StatsHelpers do
 
   use TokengateWeb, :html
 
+  alias Tokengate.Proxy.UsageNormalizer
+
   ## Template helpers -----------------------------------------------------
   def format_decimal(%Decimal{} = d) do
     d
@@ -279,7 +281,8 @@ defmodule TokengateWeb.StatsHelpers do
       prompt_tokens: Enum.reduce(rows, 0, &(&1.prompt_tokens + &2)),
       completion_tokens: Enum.reduce(rows, 0, &(&1.completion_tokens + &2)),
       cache_read_tokens: Enum.reduce(rows, 0, &(Map.get(&1, :cache_read_tokens, 0) + &2)),
-      cache_creation_tokens: Enum.reduce(rows, 0, &(Map.get(&1, :cache_creation_tokens, 0) + &2))
+      cache_creation_tokens: Enum.reduce(rows, 0, &(Map.get(&1, :cache_creation_tokens, 0) + &2)),
+      total_tokens: Enum.reduce(rows, 0, &(total_tokens(&1) + &2))
     }
   end
 
@@ -582,6 +585,29 @@ defmodule TokengateWeb.StatsHelpers do
   end
 
   def cache_hit_pct(_prompt_tokens, _cache_read_tokens), do: "—"
+
+  @doc """
+  Tokens a list row consumed in the period: input + output + cache writes.
+
+  Cache reads already sit inside the input, so they are never added again.
+  The formula lives in `UsageNormalizer.total_tokens/1`, next to the
+  documentation of each counter.
+  """
+  def total_tokens(row), do: UsageNormalizer.total_tokens(row)
+
+  @doc """
+  Adds `total_tokens` to every row of a list so tables, sorting and CSV
+  exports all read the same key.
+  """
+  def with_total_tokens(rows) when is_list(rows),
+    do: Enum.map(rows, &Map.put(&1, :total_tokens, total_tokens(&1)))
+
+  @doc "The user-facing definition of the total, shown on the column headers."
+  def total_tokens_hint,
+    do:
+      gettext(
+        "Input + output + cache writes of the period. Cache reads are already included in the input."
+      )
 
   # ── Drill-down sparkline helpers ─────────────────────────────────────────
 

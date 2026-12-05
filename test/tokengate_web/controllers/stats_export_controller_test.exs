@@ -143,8 +143,9 @@ defmodule TokengateWeb.StatsExportControllerTest do
 
     # La fila trae el mismo desglose que la tabla: con 1 request no hay tier ni
     # score (< 10 requests), los fallos van como porcentaje y las latencias en ms.
+    # Los tokens van al final: entrada, salida, lecturas de caché y el total.
     row = body |> String.split("\n") |> Enum.find(&String.contains?(&1, provider.name))
-    assert row == "#{provider.name},—,,1,0.0,42,42,"
+    assert row == "#{provider.name},—,,1,0.0,42,42,,100,50,0,150"
 
     [disposition] = get_resp_header(conn, "content-disposition")
     assert disposition =~ "estadisticas_proveedores_"
@@ -230,7 +231,7 @@ defmodule TokengateWeb.StatsExportControllerTest do
     assert body =~ "servicio,requests,costo,tokens_in,tokens_out,tps,latencia_ms"
 
     row = body |> String.split("\n") |> Enum.find(&String.contains?(&1, service.name))
-    [_, requests, cost, tin, tout, tps, latency] = String.split(row, ",")
+    [_, requests, cost, tin, tout, tps, latency, total] = String.split(row, ",")
 
     assert requests == "1"
     assert cost == "0.005000"
@@ -239,6 +240,7 @@ defmodule TokengateWeb.StatsExportControllerTest do
     # 50 tokens / 42 ms
     assert tps == "1190.5"
     assert latency == "42"
+    assert total == "150"
 
     [disposition] = get_resp_header(conn, "content-disposition")
     assert disposition =~ "estadisticas_servicios_"
@@ -288,7 +290,12 @@ defmodule TokengateWeb.StatsExportControllerTest do
       response(conn, 200) |> String.split("\n") |> Enum.find(&String.contains?(&1, service.name))
 
     refute row == nil
-    assert String.ends_with?(row, ",")
+
+    # La latencia sigue vacía en su columna; el total de tokens cierra la fila.
+    [_, _, _, _, _, _, latency, total] = String.split(row, ",")
+
+    assert latency == ""
+    assert total == "15"
   end
 
   test "users export: una fila por usuario, y sólo para admins", %{conn: conn} do

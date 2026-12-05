@@ -88,6 +88,10 @@ defmodule TokengateWeb.StatsLive.Groups do
           <span class="ml-1">{Stats.format_number(group_total.completion_tokens)}</span>
         </span>
         <span>
+          <span class="text-base-content/40">{gettext("Tokens total")}</span>
+          <span class="ml-1">{Stats.format_number(Stats.total_tokens(group_total))}</span>
+        </span>
+        <span>
           <span class="text-base-content/40">{gettext("Cache %")}</span>
           <span class="ml-1">
             {Stats.cache_hit_pct(group_total.prompt_tokens, group_total.cache_read_tokens)}
@@ -157,6 +161,15 @@ defmodule TokengateWeb.StatsLive.Groups do
             <span class="font-mono tabular-nums">
               {Stats.cache_hit_pct(row.prompt_tokens, Map.get(row, :cache_read_tokens, 0))}
             </span>
+          </:col>
+          <:col
+            :let={row}
+            label={gettext("Tokens total")}
+            field={:total_tokens}
+            align="right"
+            tooltip={Stats.total_tokens_hint()}
+          >
+            <span class="font-mono tabular-nums">{Stats.format_number(Stats.total_tokens(row))}</span>
           </:col>
           <:col :let={row} label={gettext("Errors")} field={:error_count} align="right">
             <% errs = Map.get(row, :error_count, 0) %>

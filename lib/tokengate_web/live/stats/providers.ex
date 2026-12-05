@@ -57,6 +57,9 @@ defmodule TokengateWeb.StatsLive.Providers do
       end) %>
     <% total_requests = Enum.reduce(rows, 0, &(&1.request_count + &2)) %>
     <% total_errors = Enum.reduce(rows, 0, &(&1.error_count + &2)) %>
+    <% total_prompt = Enum.reduce(rows, 0, &(Map.get(&1, :prompt_tokens, 0) + &2)) %>
+    <% total_completion = Enum.reduce(rows, 0, &(Map.get(&1, :completion_tokens, 0) + &2)) %>
+    <% total_tokens = Enum.reduce(rows, 0, &(Stats.total_tokens(&1) + &2)) %>
     <% list_rows = Stats.shown_rows(rows, "provider-list", @shown_counts, @per_page) %>
     <Stats.ranked_list_card
       id_key="provider"
@@ -90,6 +93,18 @@ defmodule TokengateWeb.StatsLive.Providers do
         <span>
           <span class="text-base-content/40">{gettext("Cost")}</span>
           <span class="ml-1">{Stats.money(total_cost)}</span>
+        </span>
+        <span>
+          <span class="text-base-content/40">{gettext("Tokens in")}</span>
+          <span class="ml-1">{Stats.format_number(total_prompt)}</span>
+        </span>
+        <span>
+          <span class="text-base-content/40">{gettext("Tokens out")}</span>
+          <span class="ml-1">{Stats.format_number(total_completion)}</span>
+        </span>
+        <span>
+          <span class="text-base-content/40">{gettext("Tokens total")}</span>
+          <span class="ml-1">{Stats.format_number(total_tokens)}</span>
         </span>
         <span>
           <span class="text-base-content/40">{gettext("Failures")}</span>
@@ -172,6 +187,38 @@ defmodule TokengateWeb.StatsLive.Providers do
           </:col>
           <:col :let={row} label={gettext("TTFT")} field={:avg_ttft_ms} align="right">
             <span class="font-mono tabular-nums">{Stats.format_ms(row.avg_ttft_ms)}</span>
+          </:col>
+          <:col :let={row} label={gettext("Tokens in")} field={:prompt_tokens} align="right">
+            <span class="font-mono tabular-nums">
+              {Stats.format_number(Map.get(row, :prompt_tokens, 0))}
+            </span>
+          </:col>
+          <:col :let={row} label={gettext("Tokens out")} field={:completion_tokens} align="right">
+            <span class="font-mono tabular-nums">
+              {Stats.format_number(Map.get(row, :completion_tokens, 0))}
+            </span>
+          </:col>
+          <:col
+            :let={row}
+            label={gettext("Cache %")}
+            align="right"
+            tooltip={gettext("Percentage of prompt tokens with cache hit")}
+          >
+            <span class="font-mono tabular-nums">
+              {Stats.cache_hit_pct(
+                Map.get(row, :prompt_tokens, 0),
+                Map.get(row, :cache_read_tokens, 0)
+              )}
+            </span>
+          </:col>
+          <:col
+            :let={row}
+            label={gettext("Tokens total")}
+            field={:total_tokens}
+            align="right"
+            tooltip={Stats.total_tokens_hint()}
+          >
+            <span class="font-mono tabular-nums">{Stats.format_number(Stats.total_tokens(row))}</span>
           </:col>
           <:empty>
             <Stats.ranked_list_table_empty id="provider-list-empty" />

@@ -169,6 +169,15 @@ defmodule TokengateWeb.StatsLive.Agents do
           </:col>
           <:col
             :let={row}
+            label={gettext("Tokens total")}
+            field={:total_tokens}
+            align="right"
+            tooltip={Stats.total_tokens_hint()}
+          >
+            <span class="font-mono tabular-nums">{Stats.format_number(Stats.total_tokens(row))}</span>
+          </:col>
+          <:col
+            :let={row}
             label={gettext("Latency")}
             field={:avg_latency_ms}
             align="right"

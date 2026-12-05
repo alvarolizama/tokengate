@@ -96,6 +96,7 @@ defmodule TokengateWeb.StatsLive do
     "error_rate" => :error_rate,
     "error_count" => :error_count,
     "cache_read_tokens" => :cache_read_tokens,
+    "total_tokens" => :total_tokens,
     "share" => :share,
     "label" => :label,
     "model_name" => :model_name,
@@ -1676,11 +1677,30 @@ defmodule TokengateWeb.StatsLive do
   # is computed once and every list lands already in the order its header
   # shows.
   defp apply_sorting(data, sorts) when is_map(sorts) do
-    Enum.reduce(@sortable_tables, data, fn {table_id, {key, default_field}}, acc ->
+    Enum.reduce(
+      @sortable_tables,
+      annotate_total_tokens(data),
+      fn {table_id, {key, default_field}}, acc ->
+        case acc do
+          %{^key => rows} ->
+            {field, direction} = Map.get(sorts, table_id, {default_field, :desc})
+            Map.put(acc, key, sort_rows(rows, field, direction))
+
+          _ ->
+            acc
+        end
+      end
+    )
+  end
+
+  # Total tokens come from counters every ranking row already carries, so
+  # each sortable list gets the key once, before sorting: templates, the sort
+  # itself and the CSV exports then read the same value.
+  defp annotate_total_tokens(data) do
+    Enum.reduce(@sortable_tables, data, fn {_table_id, {key, _default_field}}, acc ->
       case acc do
-        %{^key => rows} ->
-          {field, direction} = Map.get(sorts, table_id, {default_field, :desc})
-          Map.put(acc, key, sort_rows(rows, field, direction))
+        %{^key => rows} when is_list(rows) ->
+          Map.put(acc, key, Stats.with_total_tokens(rows))
 
         _ ->
           acc

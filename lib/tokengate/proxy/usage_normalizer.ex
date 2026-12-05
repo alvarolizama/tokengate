@@ -34,6 +34,21 @@ defmodule Tokengate.Proxy.UsageNormalizer do
           cache_creation_tokens: non_neg_integer()
         }
 
+  @doc """
+  Tokens a usage record consumed: `prompt_tokens` + `completion_tokens` +
+  `cache_creation_tokens`.
+
+  Cache reads are NOT added again: `prompt_tokens` already includes them
+  (see the semantics above). Cache writes are a separate counter, so they
+  count. Accepts any map carrying the counters (one request, or the sums of
+  a period); a missing counter counts as zero.
+  """
+  @spec total_tokens(map()) :: non_neg_integer()
+  def total_tokens(usage) when is_map(usage) do
+    get_int(usage, :prompt_tokens) + get_int(usage, :completion_tokens) +
+      get_int(usage, :cache_creation_tokens)
+  end
+
   # Fireworks Serverless response header carrying the cached portion of the
   # input tokens. Caching is on by default for every Serverless model, so the
   # discount applies on every cache hit; without reading this header the

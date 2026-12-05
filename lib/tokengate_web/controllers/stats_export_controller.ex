@@ -90,6 +90,8 @@ defmodule TokengateWeb.StatsExportController do
     "prompt_tokens" => :prompt_tokens,
     "tokens_out" => :completion_tokens,
     "completion_tokens" => :completion_tokens,
+    "tokens_total" => :total_tokens,
+    "total_tokens" => :total_tokens,
     "tps" => :avg_tps,
     "avg_tps" => :avg_tps,
     "errors" => :error_count,
@@ -536,9 +538,13 @@ defmodule TokengateWeb.StatsExportController do
   # pinta la tabla (`Rollup.provider_ranking/2`), así el CSV y la pantalla no
   # pueden decir cosas distintas — igual que el detalle de un proveedor.
   defp build_providers_csv(opts, timezone, period, params) do
-    rows = Rollup.provider_ranking(nil, opts) |> maybe_sort(params)
+    rows =
+      Rollup.provider_ranking(nil, opts)
+      |> StatsHelpers.with_total_tokens()
+      |> maybe_sort(params)
 
-    header = ~w(proveedor tier score requests fallos latencia_ms p95_ms ttft_ms)
+    header =
+      ~w(proveedor tier score requests fallos latencia_ms p95_ms ttft_ms tokens_in tokens_out tokens_cache_read tokens_total)
 
     {export_filename("estadisticas_proveedores", period, timezone), header,
      {:mem, rows, &row_to_csv_provider/2}}
@@ -553,7 +559,11 @@ defmodule TokengateWeb.StatsExportController do
       csv_percent(Map.get(row, :error_rate)),
       csv_ms(Map.get(row, :avg_latency_ms)),
       csv_ms(Map.get(row, :p95_latency_ms)),
-      csv_ms(Map.get(row, :avg_ttft_ms))
+      csv_ms(Map.get(row, :avg_ttft_ms)),
+      Map.get(row, :prompt_tokens, 0),
+      Map.get(row, :completion_tokens, 0),
+      Map.get(row, :cache_read_tokens, 0),
+      Map.get(row, :total_tokens, 0)
     ]
   end
 
@@ -574,9 +584,12 @@ defmodule TokengateWeb.StatsExportController do
   # (`Rollup.breakdown_by_service/1`): el CSV y la pantalla no pueden decir
   # cosas distintas — igual que proveedores.
   defp build_services_csv(opts, timezone, period, params) do
-    rows = Rollup.breakdown_by_service(opts) |> maybe_sort(params)
+    rows =
+      Rollup.breakdown_by_service(opts)
+      |> StatsHelpers.with_total_tokens()
+      |> maybe_sort(params)
 
-    header = ~w(servicio requests costo tokens_in tokens_out tps latencia_ms)
+    header = ~w(servicio requests costo tokens_in tokens_out tps latencia_ms tokens_total)
 
     {export_filename("estadisticas_servicios", period, timezone), header,
      {:mem, rows, &row_to_csv_service/2}}
@@ -590,7 +603,8 @@ defmodule TokengateWeb.StatsExportController do
       Map.get(row, :prompt_tokens, 0),
       Map.get(row, :completion_tokens, 0),
       tps_to_csv(Map.get(row, :avg_tps)),
-      latency_to_csv(Map.get(row, :avg_latency_ms))
+      latency_to_csv(Map.get(row, :avg_latency_ms)),
+      Map.get(row, :total_tokens, 0)
     ]
   end
 
@@ -607,9 +621,12 @@ defmodule TokengateWeb.StatsExportController do
   ## Users CSV ------------------------------------------------------------
 
   defp build_users_csv(opts, timezone, period, params) do
-    rows = StatsQueries.breakdown_by_user(opts) |> maybe_sort(params)
+    rows =
+      StatsQueries.breakdown_by_user(opts)
+      |> StatsHelpers.with_total_tokens()
+      |> maybe_sort(params)
 
-    header = ~w(usuario nombre perfiles requests costo tokens_in tokens_out tps)
+    header = ~w(usuario nombre perfiles requests costo tokens_in tokens_out tps tokens_total)
 
     {export_filename("estadisticas_usuarios", period, timezone), header,
      {:mem, rows, &row_to_csv_user/2}}
@@ -629,7 +646,8 @@ defmodule TokengateWeb.StatsExportController do
       decimal_to_csv(Map.get(row, :cost_usd)),
       Map.get(row, :prompt_tokens, 0),
       Map.get(row, :completion_tokens, 0),
-      tps_to_csv(Map.get(row, :avg_tps))
+      tps_to_csv(Map.get(row, :avg_tps)),
+      Map.get(row, :total_tokens, 0)
     ]
   end
 
@@ -637,10 +655,12 @@ defmodule TokengateWeb.StatsExportController do
 
   defp build_agents_csv(user, opts, timezone, period, params) do
     opts = Keyword.put(opts, :member_ids, Accounts.scope_member_ids(user))
-    rows = AgentsStats.build_ranking(opts) |> maybe_sort(params)
+
+    rows =
+      AgentsStats.build_ranking(opts) |> StatsHelpers.with_total_tokens() |> maybe_sort(params)
 
     header =
-      ~w(agente familia requests costo share_pct tokens_in tokens_out latencia_ms errores error_pct)
+      ~w(agente familia requests costo share_pct tokens_in tokens_out latencia_ms errores error_pct tokens_total)
 
     {export_filename("estadisticas_agentes", period, timezone), header,
      {:mem, rows, &row_to_csv_agent/2}}
@@ -657,7 +677,8 @@ defmodule TokengateWeb.StatsExportController do
       Map.get(row, :completion_tokens, 0),
       csv_ms(Map.get(row, :avg_latency_ms)),
       Map.get(row, :error_count, 0),
-      csv_percent(Map.get(row, :error_rate))
+      csv_percent(Map.get(row, :error_rate)),
+      Map.get(row, :total_tokens, 0)
     ]
   end
 
@@ -677,13 +698,13 @@ defmodule TokengateWeb.StatsExportController do
         Rollup.breakdown_by_model(nil, opts)
       end
 
-    rows = maybe_sort(rows, params)
+    rows = rows |> StatsHelpers.with_total_tokens() |> maybe_sort(params)
 
     header =
       if model_id do
-        ~w(proveedor_modelo requests costo tokens_in tokens_out tps)
+        ~w(proveedor_modelo requests costo tokens_in tokens_out tps tokens_total)
       else
-        ~w(modelo requests costo tokens_in tokens_out tps)
+        ~w(modelo requests costo tokens_in tokens_out tps tokens_total)
       end
 
     suffix = if model_id, do: "_modelo", else: ""
@@ -704,13 +725,13 @@ defmodule TokengateWeb.StatsExportController do
         load_group_breakdown(user, opts)
       end
 
-    rows = maybe_sort(rows, params)
+    rows = rows |> StatsHelpers.with_total_tokens() |> maybe_sort(params)
 
     header =
       if group_id do
-        ~w(usuario perfil requests costo tokens_in tokens_out tps)
+        ~w(usuario perfil requests costo tokens_in tokens_out tps tokens_total)
       else
-        ~w(perfil requests costo tokens_in tokens_out tps)
+        ~w(perfil requests costo tokens_in tokens_out tps tokens_total)
       end
 
     suffix = if group_id, do: "_perfil_limites", else: ""
@@ -1050,7 +1071,8 @@ defmodule TokengateWeb.StatsExportController do
       decimal_to_csv(Map.get(row, :cost_usd)),
       Map.get(row, :prompt_tokens, 0),
       Map.get(row, :completion_tokens, 0),
-      tps_to_csv(Map.get(row, :avg_tps))
+      tps_to_csv(Map.get(row, :avg_tps)),
+      Map.get(row, :total_tokens, 0)
     ]
   end
 
@@ -1076,7 +1098,8 @@ defmodule TokengateWeb.StatsExportController do
         decimal_to_csv(Map.get(row, :cost_usd)),
         Map.get(row, :prompt_tokens, 0),
         Map.get(row, :completion_tokens, 0),
-        tps_to_csv(Map.get(row, :avg_tps))
+        tps_to_csv(Map.get(row, :avg_tps)),
+        Map.get(row, :total_tokens, 0)
       ]
     else
       [
@@ -1085,7 +1108,8 @@ defmodule TokengateWeb.StatsExportController do
         decimal_to_csv(Map.get(row, :cost_usd)),
         Map.get(row, :prompt_tokens, 0),
         Map.get(row, :completion_tokens, 0),
-        tps_to_csv(Map.get(row, :avg_tps))
+        tps_to_csv(Map.get(row, :avg_tps)),
+        Map.get(row, :total_tokens, 0)
       ]
     end
   end
