@@ -65,12 +65,21 @@ defmodule TokengateWeb.DashboardLiveTest do
             base_url: "http://localhost:1"
           })
 
+        # The bundle's window is half-open — `[from, to)` with `to` taken when
+        # the page loads — so a log written in the same second as the load
+        # would fall outside it. The fixture stamps it a few seconds back, as a
+        # real request would be by the time anyone opens the dashboard.
         inserted_at =
-          Map.get(opts, :inserted_at) || DateTime.utc_now() |> DateTime.truncate(:second)
+          Map.get(opts, :inserted_at) ||
+            DateTime.add(DateTime.utc_now() |> DateTime.truncate(:second), -5, :second)
 
         {:ok, _log} =
           Logs.log_request(%{
             group_member_id: member.id,
+            # The personal dashboard scopes by `request_logs.user_id` — the same
+            # durable identity the credit engine debits — so the fixture carries
+            # it, exactly like the proxy does on a real request.
+            user_id: owner.id,
             provider_id: provider.id,
             model_id: nil,
             model_requested: "gpt-4o",
@@ -210,8 +219,12 @@ defmodule TokengateWeb.DashboardLiveTest do
     {:ok, view, _html} = live(conn, ~p"/dashboard?period=30d")
 
     assert has_element?(view, "#period-30d.btn-primary")
-    html = render_async(view)
-    assert html =~ "Costo por día (30d)"
+    render_async(view)
+
+    # The period reaches the bundle: a 30-day window is cut in days, a week in
+    # hours (the chart says which step each bar covers).
+    assert has_element?(view, "#personal-chart-hint", "1 barra = 1 día")
+    assert has_element?(view, "#personal-consumption-window")
   end
 
   test "admin sees metric cards when there is traffic", %{conn: conn} do
@@ -227,10 +240,10 @@ defmodule TokengateWeb.DashboardLiveTest do
     html = render_async(view)
 
     refute has_element?(view, "#empty-state")
-    assert has_element?(view, "#kpi-requests")
-    assert has_element?(view, "#kpi-cost")
-    assert has_element?(view, "#kpi-tokens")
-    assert has_element?(view, "#kpi-tps")
+    assert has_element?(view, "#personal-totals")
+    assert has_element?(view, "#personal-totals-requests")
+    assert has_element?(view, "#personal-totals-cost")
+    assert has_element?(view, "#personal-totals-tokens")
     _ = html
   end
 
@@ -238,12 +251,13 @@ defmodule TokengateWeb.DashboardLiveTest do
     %{user: admin, password: password} = register("admin")
     Collector.reset()
 
-    # The delta compares the ACTIVE window with the one right before it. Anchor
-    # the fixtures on the canonical bounds instead of "now minus N hours": a
-    # fixed 8-day offset falls OUTSIDE the previous week when the test runs on
-    # a Monday, and the delta would silently have nothing to compare against.
+    # The delta compares the ACTIVE window with the one right before it. The
+    # bundle's comparison window is the SAME LENGTH immediately before `from`
+    # (`Period.previous_window/3`), not the previous calendar week, so the
+    # baseline log is anchored an hour before the window opens: inside that
+    # span whether the suite runs on a Monday or any other day.
     current = Periods.period_bounds("week", "Etc/UTC")
-    previous = Periods.previous_period_bounds("week", "Etc/UTC")
+    previous_from = DateTime.add(current.from, -3600, :second)
 
     fixture =
       group_with_log(%{
@@ -255,6 +269,7 @@ defmodule TokengateWeb.DashboardLiveTest do
     {:ok, _log} =
       Logs.log_request(%{
         group_member_id: fixture.member.id,
+        user_id: admin.id,
         provider_id: fixture.provider.id,
         model_id: nil,
         model_requested: "gpt-4o",
@@ -266,7 +281,7 @@ defmodule TokengateWeb.DashboardLiveTest do
         provider_cost_usd: Decimal.new("0.004"),
         latency_ms: 42,
         streaming: false,
-        inserted_at: DateTime.add(previous.from, 3600, :second)
+        inserted_at: previous_from
       })
 
     conn = login(conn, admin, password)
@@ -274,9 +289,11 @@ defmodule TokengateWeb.DashboardLiveTest do
 
     html = render_async(view)
 
-    assert has_element?(view, "#kpi-cost")
-    # Both windows have traffic → a delta arrow + % is rendered.
-    assert html =~ "↑" or html =~ "↓"
+    assert has_element?(view, "#personal-totals-cost")
+    # Both windows have traffic → the band renders the change against the
+    # previous one instead of "—".
+    assert has_element?(view, "#personal-totals-cost-delta")
+    assert has_element?(view, "#personal-totals-cost-delta", "%")
     assert html =~ "%"
   end
 
@@ -317,7 +334,7 @@ defmodule TokengateWeb.DashboardLiveTest do
     assert html =~ "Personal"
   end
 
-  test "admin sees breakdown tabs", %{conn: conn} do
+  test "the page shows both breakdowns: by model and by key", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     Collector.reset()
 
@@ -328,14 +345,18 @@ defmodule TokengateWeb.DashboardLiveTest do
 
     render_async(view)
 
-    assert has_element?(view, "#breakdown-tabs")
-    assert has_element?(view, "#tab-model")
-    assert has_element?(view, "#tab-member")
-    # Group breakdown is not shown on the personal dashboard
+    # The model breakdown is the shared consumers card on its models tab (no
+    # tabs to switch: the personal page shows one dimension), and the per-key
+    # consumption is a compact table next to it.
+    assert has_element?(view, "#personal-models")
+    assert has_element?(view, "#personal-models-panel[data-tab='models']")
+    refute has_element?(view, "#personal-models-tabs")
+    assert has_element?(view, "#personal-by-key-rows")
+    # Nothing group-scoped is broken down on the personal page.
     refute has_element?(view, "#tab-group")
   end
 
-  test "the metrics bundle is cached per window and shared by its viewers", %{conn: conn} do
+  test "the metrics bundle is cached per subject and shared by its viewers", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     Collector.reset()
 
@@ -346,23 +367,28 @@ defmodule TokengateWeb.DashboardLiveTest do
 
     render_async(view)
 
-    # The entry is keyed by WINDOW + SCOPE, not by the socket: it is readable
-    # before a second viewer exists and never by a different scope.
+    # The entry is keyed by SUBJECT + WINDOW + TIMEZONE, not by the socket: it
+    # is readable before a second viewer exists and never by another subject.
     assert {:ok, bundle} =
              Tokengate.Metrics.DashboardCache.fetch(
-               {:dashboard_bundle, "week", "Etc/UTC", [admin.id]}
+               Tokengate.Metrics.DashboardCache.build_key(
+                 {:personal_activity, admin.id},
+                 "week",
+                 "Etc/UTC"
+               )
              )
 
-    assert bundle.metrics.requests_total == 1
+    assert bundle.totals.requests == 1
+    assert bundle.subject == {:user, admin.id}
 
-    # A second dashboard of the same scope renders from that entry WITHOUT
+    # A second dashboard of the same subject renders from that entry WITHOUT
     # waiting on an async task (the assertion is in the mount reply).
     {:ok, second, _html} = live(login(build_conn(), admin, password), ~p"/dashboard")
 
-    assert has_element?(second, "#kpi-requests")
+    assert has_element?(second, "#personal-totals-requests")
   end
 
-  test "switching breakdown tab shows the right table", %{conn: conn} do
+  test "the two breakdowns list the period's models and keys", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     Collector.reset()
 
@@ -373,18 +399,11 @@ defmodule TokengateWeb.DashboardLiveTest do
 
     render_async(view)
 
-    # Default is model. El cuerpo de la tabla (.table) es el ancla del contrato
-    # y cada fila conserva su id estable de siempre.
-    assert has_element?(view, "#bd-model-rows")
-    assert has_element?(view, "#bd-model-rows #bd-model-unknown")
-
-    # Switch to API key breakdown (unattributed when logs have no api_key_id)
-    view |> element("#tab-member") |> render_click()
-    assert has_element?(view, "#bd-member-rows")
-    assert has_element?(view, "#bd-member-rows #bd-member-unattributed")
-
-    # Group tab is not rendered on the personal dashboard
-    refute has_element?(view, "#tab-group")
+    # A log without `api_key_id` groups under the unattributed bucket of the
+    # per-key table; the model dimension only ranks real catalog models, so a
+    # log without `model_id` leaves it empty instead of inventing a row.
+    assert has_element?(view, "#personal-models-empty")
+    assert has_element?(view, "#personal-by-key-rows #by-key-row-unattributed")
   end
 
   test "by API key breakdown shows truthful per-key stats for the active period", %{conn: conn} do
@@ -424,7 +443,7 @@ defmodule TokengateWeb.DashboardLiveTest do
         "status" => "revoked"
       })
 
-    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    now = DateTime.add(DateTime.utc_now() |> DateTime.truncate(:second), -5, :second)
     old = DateTime.add(now, -40 * 86_400, :second)
 
     {:ok, _} =
@@ -480,18 +499,22 @@ defmodule TokengateWeb.DashboardLiveTest do
     {:ok, view, _html} = live(conn, ~p"/dashboard")
     render_async(view)
 
-    view |> element("#tab-member") |> render_click()
+    # The per-key table of the period, straight out of the bundle's `keys`:
+    # each row is the key's own traffic, and a log outside the window never
+    # inflates it.
+    assert has_element?(view, "#personal-by-key-rows #by-key-row-#{key_a.id}", "laptop")
+    assert has_element?(view, "#personal-by-key-rows #by-key-row-#{key_a.id}", "$0.02")
 
-    assert has_element?(view, "#bd-member-rows #bd-member-#{key_a.id}", "laptop")
-    assert has_element?(view, "#bd-member-rows #bd-member-#{key_a.id}", "#{prefix_a}••••")
-    assert has_element?(view, "#bd-member-rows #bd-member-#{key_a.id}", "Activo")
-    assert has_element?(view, "#bd-member-rows #bd-member-#{key_a.id}", "$0.02")
+    assert has_element?(view, "#personal-by-key-rows #by-key-row-#{key_b.id}", "ci-runner")
+    assert has_element?(view, "#personal-by-key-rows #by-key-row-#{key_b.id}", "$0.005")
+    refute has_element?(view, "#personal-by-key-rows #by-key-row-#{key_b.id}", "$9.99")
 
-    assert has_element?(view, "#bd-member-rows #bd-member-#{key_b.id}", "ci-runner")
-    assert has_element?(view, "#bd-member-rows #bd-member-#{key_b.id}", "#{prefix_b}••••")
-    assert has_element?(view, "#bd-member-rows #bd-member-#{key_b.id}", "Revocada")
-    assert has_element?(view, "#bd-member-rows #bd-member-#{key_b.id}", "$0.005")
-    refute has_element?(view, "#bd-member-rows #bd-member-#{key_b.id}", "$9.99")
+    # The always-visible keys card carries the mask and the same period spend
+    # for the keys that are still active (a revoked key only survives in the
+    # period breakdown, which is traffic attribution, not key management).
+    assert has_element?(view, "#keys-card-row-#{key_a.id}", "#{prefix_a}••••")
+    assert has_element?(view, "#keys-card-key-spend-#{key_a.id}", "$0.02")
+    refute has_element?(view, "#keys-card-row-#{key_b.id}")
   end
 
   test "switching period reloads metrics", %{conn: conn} do
@@ -503,9 +526,9 @@ defmodule TokengateWeb.DashboardLiveTest do
     conn = login(conn, admin, password)
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    # Default period is the canonical default (week) — chart title reflects it.
+    # Default period is the canonical default (week) — the chart is cut in hours.
     html = render_async(view)
-    assert html =~ "Costo por hora (semana)"
+    assert html =~ "1 barra = 1 hora"
 
     # Switch to 30d: the patch replies instantly with the previous bundle
     # (dimmed) plus the header spinner; the new bundle lands async.
@@ -521,7 +544,7 @@ defmodule TokengateWeb.DashboardLiveTest do
     # `render_async` waits for the bundle itself, so the loaded state below is
     # deterministic (no clock, no sleep).
     html = render_async(view)
-    assert html =~ "Costo por día (30d)"
+    assert html =~ "1 barra = 1 día"
     refute has_element?(view, "#dashboard-loading")
     refute html =~ "opacity-60"
   end
@@ -536,17 +559,17 @@ defmodule TokengateWeb.DashboardLiveTest do
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
     html = render_async(view)
-    assert html =~ "Costo por hora (semana)"
+    assert html =~ "1 barra = 1 hora"
 
     # Mid-flight switch: the previous bundle stays on screen (dimmed), and the
     # titles still describe the displayed (week) period.
     html = view |> element("#period-30d") |> render_click()
     assert html =~ "opacity-60"
-    assert html =~ "Costo por hora (semana)"
+    assert html =~ "1 barra = 1 hora"
 
-    # Once the async bundle lands, titles switch and the dim goes away.
+    # Once the async bundle lands, the chart step switches and the dim goes away.
     html = render_async(view)
-    assert html =~ "Costo por día (30d)"
+    assert html =~ "1 barra = 1 día"
     refute html =~ "opacity-60"
   end
 
@@ -589,9 +612,9 @@ defmodule TokengateWeb.DashboardLiveTest do
     # El dashboard es la vista del usuario: el costo va uniforme con el resto
     # de la fila (gasto del período), sin la etiqueta UTC ni el contador del
     # tope global — esa ventana vive en /stats y Mantenimiento.
-    assert has_element?(view, "#kpi-cost", "Costo")
-    refute has_element?(view, "#kpi-cost", "UTC")
-    refute has_element?(view, "#kpi-cost", "Reinicia en")
+    assert has_element?(view, "#personal-totals-cost", "Costo")
+    refute has_element?(view, "#personal-totals-cost", "UTC")
+    refute has_element?(view, "#personal-totals-cost", "Reinicia en")
   end
 
   test "today period includes logs from the current UTC day", %{conn: conn} do
@@ -624,10 +647,10 @@ defmodule TokengateWeb.DashboardLiveTest do
     render_async(view)
 
     refute has_element?(view, "#empty-state")
-    assert has_element?(view, "#kpi-requests")
+    assert has_element?(view, "#personal-totals-requests")
   end
 
-  test "admin sees analytics charts with traffic", %{conn: conn} do
+  test "admin sees the activity chart with traffic", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     Collector.reset()
 
@@ -637,19 +660,20 @@ defmodule TokengateWeb.DashboardLiveTest do
     conn = login(conn, admin, password)
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    html = render_async(view)
+    render_async(view)
 
-    assert has_element?(view, "#charts-grid")
-    assert has_element?(view, "#cost-chart")
-    assert has_element?(view, "#requests-chart")
+    # The page's single chart is the shared activity chart, with its metric
+    # selector and one bar per bucket of the subject's series.
+    assert has_element?(view, "#personal-chart")
+    assert has_element?(view, "#personal-chart-metric-cost")
+    assert has_element?(view, "#personal-chart-metric-requests")
+    assert has_element?(view, "#personal-chart-metric-tokens")
+    assert has_element?(view, "#personal-chart-bars")
 
-    # Series carry the rollup data (cost + requests) for the ACTIVE window
-    assert html =~ "Costo por hora"
-    assert html =~ "Requests por hora"
-
-    # SVG bars rendered for the non-zero series
-    assert has_element?(view, "#cost-chart svg rect")
-    assert has_element?(view, "#requests-chart svg rect")
+    # The metric selector switches the chart in place (no query, no reload).
+    view |> element("#personal-chart-metric-requests") |> render_click()
+    assert has_element?(view, "#personal-chart-metric-requests[aria-pressed='true']")
+    refute has_element?(view, "#personal-chart-bars #personal-chart-empty")
   end
 
   test "user scope: sees only their own consumption", %{conn: conn} do
@@ -665,10 +689,10 @@ defmodule TokengateWeb.DashboardLiveTest do
     render_async(view)
 
     refute has_element?(view, "#empty-state")
-    assert has_element?(view, "#kpi-requests")
+    assert has_element?(view, "#personal-totals-requests")
     # The user's cost card should show 0.005 (their own), not 99.99
-    html = render(view)
-    assert html =~ "0.005"
+    assert has_element?(view, "#personal-totals-cost", "0.005")
+    refute has_element?(view, "#personal-totals-cost", "99.99")
     _ = member
   end
 
@@ -697,19 +721,19 @@ defmodule TokengateWeb.DashboardLiveTest do
     conn = login(conn, owner, password)
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    # The card offers the lifecycle ONCE: revoke and delete, no "regenerate".
-    assert has_element?(view, "#revoke-#{member.id}")
-    assert has_element?(view, "#hide-#{member.id}")
-    refute has_element?(view, "#replace-#{member.id}")
+    # The card offers the lifecycle ONCE per key: revoke and delete, no
+    # "regenerate".
+    assert has_element?(view, "#keys-card-revoke-key-#{old_key_id}")
+    assert has_element?(view, "#keys-card-hide-key-#{old_key_id}")
 
-    html = view |> element("#revoke-#{member.id}") |> render_click()
+    html = view |> element("#keys-card-revoke-key-#{old_key_id}") |> render_click()
 
     assert html =~ "Clave revocada. Se emitió una nueva"
-    assert html =~ "Nueva clave generada"
-    assert has_element?(view, "#new-token-alert")
-    # Aviso de éxito (clave creada), no de advertencia.
-    assert has_element?(view, "#new-token-alert.alert-success")
-    assert has_element?(view, "#new-token-value")
+
+    # The token of the replacement is shown once, in the card's own slot.
+    assert has_element?(view, "#keys-card-new-token")
+    assert has_element?(view, "#keys-card-new-token.alert-success")
+    assert has_element?(view, "#keys-card-token-value")
 
     # The old row is REVOKED (kept for attribution), the old token is dead and
     # a brand-new active row exists for the same user.
@@ -728,12 +752,17 @@ defmodule TokengateWeb.DashboardLiveTest do
                entity_id: old_key_id
              })
 
-    assert audit.changes["replacement_id"] == replacement.id
+    assert audit.changes["user_id"] == owner.id
 
     # The card shows the NEW key and keeps both lifecycle actions.
-    assert has_element?(view, "#revoke-#{member.id}")
-    assert has_element?(view, "#hide-#{member.id}")
-    assert has_element?(view, "#api-key-text-#{member.id}", replacement.key_prefix <> "••••")
+    assert has_element?(view, "#keys-card-revoke-key-#{replacement.id}")
+    assert has_element?(view, "#keys-card-hide-key-#{replacement.id}")
+
+    assert has_element?(
+             view,
+             "#keys-card-key-text-#{replacement.id}",
+             replacement.key_prefix <> "••••"
+           )
   end
 
   test "deleting a key soft-hides it from the card and every listing", %{conn: conn} do
@@ -744,11 +773,11 @@ defmodule TokengateWeb.DashboardLiveTest do
     key_id = loaded.api_key.id
 
     conn = login(conn, owner, password)
-    {:ok, view, html} = live(conn, ~p"/dashboard")
+    {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    assert html =~ "Activo"
+    assert has_element?(view, "#keys-card-row-#{key_id}")
 
-    html = view |> element("#hide-#{member.id}") |> render_click()
+    html = view |> element("#keys-card-hide-key-#{key_id}") |> render_click()
 
     assert html =~ "Clave borrada."
 
@@ -760,50 +789,58 @@ defmodule TokengateWeb.DashboardLiveTest do
     assert Accounts.list_api_keys_for_user(owner.id) == []
     assert {:error, :not_found} = Accounts.get_group_member_by_api_key(token)
 
-    # The card falls back to the "no key" state and offers to issue one.
-    refute has_element?(view, "#revoke-#{member.id}")
-    refute has_element?(view, "#hide-#{member.id}")
-    assert has_element?(view, "#generate-#{member.id}")
+    # The card falls back to the "no key" state, with the creation row in place.
+    refute has_element?(view, "#keys-card-row-#{key_id}")
+    assert has_element?(view, "#keys-card-empty")
+    assert has_element?(view, "#keys-card-new-form")
   end
 
   test "dashboard explains the difference between revoking and deleting a key", %{conn: conn} do
     %{owner: owner, member: member, owner_password: password} = group_with_member()
 
+    loaded = Accounts.get_group_member!(member.id, :with_assoc)
+    key_id = loaded.api_key.id
+
     conn = login(conn, owner, password)
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    help = view |> element("#key-actions-help-#{member.id}") |> render()
+    help = view |> element("#keys-card-help") |> render()
     assert help =~ "Revocar"
     assert help =~ "Borrar"
 
-    # Revoking keeps the card populated (with the replacement key): the help
-    # and both actions stay, there is no dead end.
-    view |> element("#revoke-#{member.id}") |> render_click()
-    assert has_element?(view, "#key-actions-help-#{member.id}")
-    assert has_element?(view, "#revoke-#{member.id}")
+    # Revoking keeps the card populated (with the replacement key): there is no
+    # dead end.
+    view |> element("#keys-card-revoke-key-#{key_id}") |> render_click()
+    assert has_element?(view, "#keys-card-rows")
+    refute has_element?(view, "#keys-card-revoke-key-#{key_id}")
+    assert has_element?(view, "#keys-card-new-token")
 
-    # Deleting removes the key: the help disappears and only "generate" stays.
-    view |> element("#hide-#{member.id}") |> render_click()
-    refute has_element?(view, "#key-actions-help-#{member.id}")
-    assert has_element?(view, "#generate-#{member.id}")
+    # Deleting removes the (replacement) key: only the creation row stays.
+    replacement = owner.id |> Accounts.list_api_keys_for_user() |> List.first()
+    view |> element("#keys-card-hide-key-#{replacement.id}") |> render_click()
+    refute has_element?(view, "#keys-card-rows")
+    assert has_element?(view, "#keys-card-new-form")
   end
 
-  test "the one-time token can be copied from the alert without losing the icon", %{conn: conn} do
+  test "the one-time token can be copied from the card without losing the icon", %{conn: conn} do
     %{owner: owner, member: member, owner_password: password} = group_with_member()
+
+    loaded = Accounts.get_group_member!(member.id, :with_assoc)
+    key_id = loaded.api_key.id
 
     conn = login(conn, owner, password)
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    refute has_element?(view, "#new-token-alert")
+    refute has_element?(view, "#keys-card-new-token")
 
-    view |> element("#revoke-#{member.id}") |> render_click()
+    view |> element("#keys-card-revoke-key-#{key_id}") |> render_click()
 
     # The copy button targets the VISIBLE token (never a mask) and carries its
     # own icon + label, so the copy feedback cannot destroy the icon.
-    assert has_element?(view, "#copy-token-btn[data-source='new-token-value']")
-    assert has_element?(view, "#copy-token-btn span.hero-clipboard-document")
-    assert has_element?(view, "#copy-token-btn [data-copy-label]")
-    assert has_element?(view, "#new-token-value")
+    assert has_element?(view, "#keys-card-copy-token[data-source='keys-card-token-value']")
+    assert has_element?(view, "#keys-card-copy-token span.hero-clipboard-document")
+    assert has_element?(view, "#keys-card-copy-token [data-copy-label]")
+    assert has_element?(view, "#keys-card-token-value")
   end
 
   test "user cannot revoke another member's key from dashboard", %{conn: conn} do
@@ -891,25 +928,23 @@ defmodule TokengateWeb.DashboardLiveTest do
   # The card only knows the PREFIX (the token is not stored in clear text), so
   # a copy button there could only copy a mask that does not authenticate —
   # F20's "Copy API key" lie. The copy affordance lives where the token does:
-  # the one-time alert (`#copy-token-btn`), covered by its own test.
+  # the one-time slot of the keys card (`#keys-card-copy-token`), covered by
+  # its own test.
   test "the API key row shows the masked prefix and offers no mask copy", %{conn: conn} do
     %{group: group, owner: owner, member: member, owner_password: password} =
       group_with_member()
 
+    prefix = Accounts.get_group_member!(member.id, :with_assoc).api_key.key_prefix
+    key_id = Accounts.list_api_keys_for_user(owner.id) |> List.first() |> Map.fetch!(:id)
+
     conn = login(conn, owner, password)
     {:ok, view, html} = live(conn, ~p"/dashboard")
 
-    text_id = "api-key-text-#{member.id}"
-    row_id = "api-key-row-#{member.id}"
-
-    assert has_element?(view, "##{row_id} code##{text_id}")
-    # La fila está separada de la etiqueta, no la contiene.
-    refute has_element?(view, "##{row_id} p")
+    assert has_element?(view, "#keys-card-row-#{key_id} code#keys-card-key-text-#{key_id}")
     # No hay botón que "copie" la máscara.
-    refute has_element?(view, "#copy-key-#{member.id}")
+    refute has_element?(view, "#copy-key-#{key_id}")
+    refute has_element?(view, "#keys-card-row-#{key_id} [phx-hook='.CopyToken']")
 
-    member = Accounts.get_group_member!(member.id, :with_assoc)
-    prefix = member.api_key.key_prefix
     assert html =~ "#{prefix}••••"
     _ = group
   end
@@ -1123,28 +1158,28 @@ defmodule TokengateWeb.DashboardLiveTest do
     assert {:ok, _} = Accounts.authenticate_user(user.email, password)
   end
 
-  ## Gestión de llaves propias (botón «Gestionar llaves») -------------------
+  ## Gestión de llaves propias (tarjeta compacta + panel completo) ---------
 
   test "el dashboard abre el panel de llaves del usuario logueado", %{conn: conn} do
-    %{group: group, owner: owner, member: member, owner_password: password} =
-      group_with_member()
+    %{owner: owner, member: member, owner_password: password} = group_with_member()
 
     conn = login(conn, owner, password)
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    # El botón vive en la tarjeta; el modal no está en el DOM hasta abrirlo.
-    assert has_element?(view, "#manage-keys-#{group.id}")
+    # La tarjeta lista las claves sin abrir nada; el panel completo es el botón.
+    member = Accounts.get_group_member!(member.id, :with_assoc)
+    key_id = member.api_key.id
+    assert has_element?(view, "#keys-card-row-#{key_id}")
+    assert has_element?(view, "#keys-card-manage")
     refute has_element?(view, "#user-keys-modal")
 
-    view |> element("#manage-keys-#{group.id}") |> render_click()
+    view |> element("#keys-card-manage") |> render_click()
 
     assert has_element?(view, "#user-keys-modal")
     assert has_element?(view, "#new-key-form")
 
     # La llave ya existente del usuario se lista en el panel, con las MISMAS
     # acciones que en servicios: renombrar, revocar (=emitir otra) y borrar.
-    member = Accounts.get_group_member!(member.id, :with_assoc)
-    key_id = member.api_key.id
     assert has_element?(view, "#key-#{key_id}")
     assert has_element?(view, "#rename-key-#{key_id}")
     assert has_element?(view, "#revoke-key-#{key_id}")
@@ -1152,20 +1187,20 @@ defmodule TokengateWeb.DashboardLiveTest do
   end
 
   test "el usuario crea y revoca sus llaves desde el dashboard", %{conn: conn} do
-    %{group: group, owner: owner, owner_password: password} = group_with_member()
+    %{owner: owner, owner_password: password} = group_with_member()
 
     conn = login(conn, owner, password)
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    view |> element("#manage-keys-#{group.id}") |> render_click()
-    refute has_element?(view, "#new-key-token")
+    refute has_element?(view, "#keys-card-new-token")
 
+    # La fila de creación vive en la tarjeta, visible sin abrir ningún modal.
     view
-    |> element("#new-key-form")
+    |> element("#keys-card-new-form")
     |> render_submit(%{"key" => %{"label" => "laptop"}})
 
     # El token se muestra UNA sola vez, y la clave nueva aparece en la lista.
-    assert has_element?(view, "#new-key-token")
+    assert has_element?(view, "#keys-card-new-token")
 
     created =
       owner.id
@@ -1173,14 +1208,14 @@ defmodule TokengateWeb.DashboardLiveTest do
       |> Enum.find(&(&1.label == "laptop"))
 
     assert created
-    assert has_element?(view, "#key-#{created.id}")
+    assert has_element?(view, "#keys-card-row-#{created.id}")
 
     view |> render_click("revoke_user_key", %{"key-id" => created.id})
 
     # Revocar = emitir otra: la fila vieja sale de la lista (queda revocada) y
-    # el token de la nueva se muestra una vez en el panel.
-    refute has_element?(view, "#key-#{created.id}")
-    assert has_element?(view, "#new-key-token")
+    # el token de la nueva se muestra una vez en la tarjeta.
+    refute has_element?(view, "#keys-card-row-#{created.id}")
+    assert has_element?(view, "#keys-card-new-token")
     assert Accounts.get_api_key(created.id).status == "revoked"
 
     replacement =
@@ -1190,11 +1225,11 @@ defmodule TokengateWeb.DashboardLiveTest do
 
     assert replacement
     assert replacement.id != created.id
-    assert has_element?(view, "#key-#{replacement.id}")
+    assert has_element?(view, "#keys-card-row-#{replacement.id}")
   end
 
   test "el panel renombra y borra las llaves del usuario", %{conn: conn} do
-    %{group: group, owner: owner, owner_password: password} = group_with_member()
+    %{owner: owner, owner_password: password} = group_with_member()
 
     key =
       owner.id
@@ -1204,7 +1239,7 @@ defmodule TokengateWeb.DashboardLiveTest do
     conn = login(conn, owner, password)
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    view |> element("#manage-keys-#{group.id}") |> render_click()
+    view |> element("#keys-card-manage") |> render_click()
 
     # Rename: pencil opens the inline form, submit saves through the context
     # (which audits `api_key.rename` with the old/new label).
@@ -1253,9 +1288,9 @@ defmodule TokengateWeb.DashboardLiveTest do
     assert Accounts.get_api_key(other_key.id).status == "active"
   end
 
-  ## Marca del laboratorio en el desglose por modelo ------------------------
+  ## El desglose por modelo sale del bundle, no de una query del template ---
 
-  test "el desglose por modelo muestra el logo del laboratorio", %{conn: conn} do
+  test "el desglose por modelo lista el modelo consumido en el período", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     Collector.reset()
 
@@ -1277,11 +1312,12 @@ defmodule TokengateWeb.DashboardLiveTest do
 
     fixture = group_with_log(%{cost: "0.005", user: admin})
 
-    # Un log con `model_id` real: el desglose resuelve id + nombre del catálogo y
-    # la marca sale del lab vinculado.
+    # Un log con `model_id` real: el bundle resuelve el id contra el catálogo y
+    # la fila del modelo lleva el nombre del catálogo.
     {:ok, _log} =
       Logs.log_request(%{
         group_member_id: fixture.member.id,
+        user_id: admin.id,
         provider_id: fixture.provider.id,
         model_id: model.id,
         model_requested: model.name,
@@ -1293,7 +1329,7 @@ defmodule TokengateWeb.DashboardLiveTest do
         provider_cost_usd: Decimal.new("0.005"),
         latency_ms: 42,
         streaming: false,
-        inserted_at: DateTime.utc_now() |> DateTime.truncate(:second)
+        inserted_at: DateTime.add(DateTime.utc_now() |> DateTime.truncate(:second), -5, :second)
       })
 
     conn = login(conn, admin, password)
@@ -1301,18 +1337,19 @@ defmodule TokengateWeb.DashboardLiveTest do
 
     render_async(view)
 
-    assert has_element?(
-             view,
-             "#bd-model-mark-#{model.id} img[src='https://logos.test/#{u}.svg']"
-           )
+    assert has_element?(view, "#personal-models", model.name)
+    assert has_element?(view, "#personal-models-row-0-cost")
   end
 
-  test "el desglose cae al icono genérico cuando el modelo no tiene marca", %{conn: conn} do
+  test "el desglose por modelo omite el modelo nulo", %{
+    conn: conn
+  } do
     %{user: admin, password: password} = register("admin")
     Collector.reset()
 
-    # Sin `model_id`, el desglose agrupa bajo el id nulo: no hay marca que
-    # resolver, así que se pinta el icono genérico del modelo.
+    # Sin `model_id`, el modelo es un desconocido sin identidad: la dimensión de
+    # modelos sólo rankea modelos reales del catálogo, así que cae a su vacío en
+    # vez de inventar una fila.
     group_with_log(%{cost: "0.005", user: admin})
 
     conn = login(conn, admin, password)
@@ -1320,7 +1357,8 @@ defmodule TokengateWeb.DashboardLiveTest do
 
     render_async(view)
 
-    assert has_element?(view, "#bd-model-mark-unknown")
+    assert has_element?(view, "#personal-models-empty")
+    refute has_element?(view, "#personal-models-row-0")
   end
 
   # Las tarjetas de presupuesto se re-leen en cada cambio de período y en cada
@@ -1377,71 +1415,9 @@ defmodule TokengateWeb.DashboardLiveTest do
     assert has_element?(view, "#group-#{group.id}", "15.0000 / 100.0000")
   end
 
-  ## S4: SVG chart slot math, responsive grids, key card polish ------------
+  ## S4: responsive grids and key card polish -------------------------------
 
-  test "bar_chart and stacked_bar_chart fit 168 hourly bars within viewBox 10..390" do
-    series =
-      for i <- 1..168 do
-        %{label: "h#{i}", value: i * 1.0, tooltip: "#{i}"}
-      end
-
-    bar_html =
-      render_component(&TokengateWeb.DashboardLive.bar_chart/1,
-        id: "test-168-bar",
-        title: "Week cost",
-        series: series
-      )
-
-    bar_rects =
-      bar_html
-      |> LazyHTML.from_fragment()
-      |> LazyHTML.query("svg rect")
-
-    assert length(Enum.to_list(bar_rects)) == 168
-
-    for rect <- bar_rects do
-      [x_str] = LazyHTML.attribute(rect, "x")
-      [w_str] = LazyHTML.attribute(rect, "width")
-      {x, _} = Float.parse(x_str)
-      {w, _} = Float.parse(w_str)
-      assert x >= 10.0
-      assert w > 0.0
-      assert x + w <= 391.0
-    end
-
-    stacked_series =
-      for i <- 1..168 do
-        %{label: "h#{i}", value_in: i * 10.0, value_out: i * 5.0, tooltip: "#{i}"}
-      end
-
-    stacked_html =
-      render_component(&TokengateWeb.DashboardLive.stacked_bar_chart/1,
-        id: "test-168-stacked",
-        title: "Week tokens",
-        series: stacked_series
-      )
-
-    stacked_rects =
-      stacked_html
-      |> LazyHTML.from_fragment()
-      |> LazyHTML.query("svg rect")
-
-    assert length(Enum.to_list(stacked_rects)) == 336
-
-    for rect <- stacked_rects do
-      [x_str] = LazyHTML.attribute(rect, "x")
-      [w_str] = LazyHTML.attribute(rect, "width")
-      {x, _} = Float.parse(x_str)
-      {w, _} = Float.parse(w_str)
-      assert x >= 10.0
-      assert w > 0.0
-      assert x + w <= 391.0
-    end
-  end
-
-  test "charts grid and skeleton use responsive 2-column layout (never grid-cols-4)", %{
-    conn: conn
-  } do
+  test "the skeleton and the loaded page never use a 4-column grid", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     Collector.reset()
     group_with_log(%{cost: "0.005", user: admin})
@@ -1462,30 +1438,33 @@ defmodule TokengateWeb.DashboardLiveTest do
     {:ok, view, _html} = live(conn, ~p"/dashboard")
     render_async(view)
 
-    assert has_element?(view, "#charts-grid.grid-cols-1.lg\\:grid-cols-2")
-    refute has_element?(view, "#charts-grid.grid-cols-4")
+    # The consumption block: the shared chart, the per-model list and the
+    # per-key table, never a four-column grid.
+    assert has_element?(view, "#personal-consumption")
+    assert has_element?(view, "#personal-chart")
+    refute has_element?(view, "#personal-consumption .grid.grid-cols-4")
   end
 
-  test "revoke button uses warning ghost style and manage keys shows active count badge", %{
+  test "the card actions keep their semantic styles and the keys count badge", %{
     conn: conn
   } do
-    %{group: group, owner: owner, member: member, owner_password: password} =
-      group_with_member()
+    %{owner: owner, member: member, owner_password: password} = group_with_member()
+
+    key_id = Accounts.get_group_member!(member.id, :with_assoc).api_key.id
 
     conn = login(conn, owner, password)
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    assert has_element?(view, "#revoke-#{member.id}.btn-ghost.text-warning")
-    refute has_element?(view, "#revoke-#{member.id}.btn-primary")
-    assert has_element?(view, "#active-keys-count-#{group.id}", "1")
-
-    view |> element("#manage-keys-#{group.id}") |> render_click()
+    # Revocar es una acción de aviso, no la acción principal de la fila.
+    assert has_element?(view, "#keys-card-revoke-key-#{key_id}.btn-ghost.text-warning")
+    refute has_element?(view, "#keys-card-revoke-key-#{key_id}.btn-primary")
+    assert has_element?(view, "#keys-card-count", "1")
 
     view
-    |> element("#new-key-form")
+    |> element("#keys-card-new-form")
     |> render_submit(%{"key" => %{"label" => "second-key"}})
 
-    assert has_element?(view, "#active-keys-count-#{group.id}", "2")
+    assert has_element?(view, "#keys-card-count", "2")
   end
 
   test "cards section uses 2-column responsive grid when user also supervises services", %{
@@ -1593,10 +1572,13 @@ defmodule TokengateWeb.DashboardLiveTest do
 
     earlier = [
       ~s(id="groups-section"),
-      ~s(id="empty-state"),
-      ~s(id="metrics-skeleton"),
-      ~s(id="charts-grid"),
-      ~s(id="breakdown-tabs")
+      ~s(id="personal-consumption"),
+      ~s(id="personal-totals"),
+      ~s(id="personal-chart"),
+      ~s(id="personal-position"),
+      ~s(id="personal-top"),
+      ~s(id="keys-card"),
+      ~s(id="metrics-skeleton")
     ]
 
     for marker <- earlier, :binary.match(html, marker) != :nomatch do
@@ -1605,5 +1587,47 @@ defmodule TokengateWeb.DashboardLiveTest do
 
     # y no hay tarjeta después de él
     assert models_at > at.(~s(id="groups-section"))
+  end
+
+  test "la posición sin consumo lo dice con palabras, no con un cero", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    Collector.reset()
+
+    # Con perfil pero sin tráfico: el bundle no trae rangos (nil) y la tira no
+    # debe imprimir un "0" ni un porcentaje que se lea como medición.
+    group_with_log(%{user: admin})
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/dashboard")
+
+    render_async(view)
+
+    assert has_element?(view, "#empty-state")
+    assert has_element?(view, "#personal-position-requests-rank", "Sin consumo en este período")
+    assert has_element?(view, "#personal-position-cost-rank", "Sin consumo en este período")
+    refute has_element?(view, "#personal-position-requests-share")
+    refute has_element?(view, "#personal-position-cost-share")
+  end
+
+  test "el ranking pinta «Tú» en la fila propia aunque no haya consumo", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    Collector.reset()
+
+    # El admin tiene perfil pero ningún request; otro usuario sí tiene tráfico,
+    # así que hay ranking y la fila propia llega sin etiqueta.
+    group_with_log(%{user: admin})
+    %{owner: other} = group_with_log(%{cost: "0.005"})
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/dashboard")
+
+    render_async(view)
+
+    # La fila propia existe (label nil), se lee "Tú" y va resaltada; nunca una
+    # celda vacía.
+    assert has_element?(view, "#personal-top-row-#{admin.id}", "Tú")
+    assert has_element?(view, "#personal-top-row-#{admin.id}[data-subject='true']")
+    # Y la de los demás lleva su nombre.
+    assert has_element?(view, "#personal-top-row-#{other.id}", other.name)
   end
 end

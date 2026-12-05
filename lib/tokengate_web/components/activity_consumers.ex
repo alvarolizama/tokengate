@@ -41,6 +41,12 @@ defmodule TokengateWeb.ActivityConsumers do
 
   attr :window_label, :string, default: nil, doc: "the period, for the labels"
 
+  attr :show_tabs, :boolean,
+    default: true,
+    doc:
+      "false renders the active tab only — the personal dashboard shows a single dimension " <>
+        "and must not offer buttons it does not handle"
+
   def activity_consumers(assigns) do
     assigns =
       assigns
@@ -68,7 +74,7 @@ defmodule TokengateWeb.ActivityConsumers do
           </span>
         </div>
 
-        <div class="join" id={"#{@id}-tabs"} role="tablist">
+        <div :if={@show_tabs} class="join" id={"#{@id}-tabs"} role="tablist">
           <button
             :for={tab <- @tabs}
             type="button"
