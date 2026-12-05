@@ -1434,7 +1434,11 @@ defmodule TokengateWeb.ProxyController do
 
       {:error, :no_available_provider} ->
         log_and_render_proxy_error(conn, route, member, :all_providers_down,
-          error_reason: "all_providers_down"
+          error_reason: "all_providers_down",
+          # The row behind the client's `request_id` keeps the last upstream
+          # failure; the client is still answered with the generic 503.
+          provider_status: status,
+          error_message: error_message
         )
 
       {:error, error} ->
@@ -2774,7 +2778,11 @@ defmodule TokengateWeb.ProxyController do
 
       {:error, :no_available_provider} ->
         log_and_render_proxy_error(conn, route, member, :all_providers_down,
-          error_reason: "all_providers_down"
+          error_reason: "all_providers_down",
+          # The row behind the client's `request_id` keeps the last upstream
+          # failure; the client is still answered with the generic 503.
+          provider_status: status,
+          error_message: error_message
         )
 
       {:error, error} ->
@@ -3087,7 +3095,11 @@ defmodule TokengateWeb.ProxyController do
 
       {:error, :no_available_provider} ->
         log_and_render_proxy_error(conn, route, member, :all_providers_down,
-          error_reason: "all_providers_down"
+          error_reason: "all_providers_down",
+          # The row behind the client's `request_id` keeps the last upstream
+          # failure; the client is still answered with the generic 503.
+          provider_status: status,
+          error_message: error_message
         )
 
       {:error, error} ->
@@ -4250,26 +4262,30 @@ defmodule TokengateWeb.ProxyController do
   # client. `route` is available (the request got past routing), so we capture
   # the provider status code (if any) and the error reason for observability.
   defp log_and_render_proxy_error(conn, route, member, error, opts) do
-    {client_status, _type, code, _message} = error_details(error)
+    {_client_status, _type, code, _message} = error_details(error)
 
-    provider_status = provider_status_from_error(error)
+    provider_status =
+      Keyword.get(opts, :provider_status) || provider_status_from_error(error)
 
     # El texto del vendor (ya scrubbeado y truncado por el adapter) es la
-    # ÚNICA pista accionable de un rechazo upstream. Sin pasarlo a las dos
-    # salidas — la fila de `request_logs.error_message` y el body del
-    # cliente — el diagnóstico queda en "Provider rejected the request (400)"
-    # y no hay forma de saber QUÉ campo rechazó el upstream.
-    upstream_message = Keyword.get(opts, :error_message)
+    # ÚNICA pista accionable de un rechazo upstream y viaja a UNA sola salida:
+    # la fila de `request_logs.error_message`. Al cliente nunca le llega — ve
+    # el sobre propio de TokenGate (`client_error/1`) con el `request_id` de
+    # esa fila, que es lo que le permite ubicar el detalle con soporte.
+    error_message = Keyword.get(opts, :error_message)
+    request_id = Ecto.UUID.generate()
 
     # La respuesta al cliente sale PRIMERO; el INSERT del log durable (Oban,
-    # engine Basic) ya no está en el camino de latencia del error.
-    conn = render_proxy_error(conn, error, upstream_message)
+    # engine Basic) ya no está en el camino de latencia del error. El estatus
+    # que se registra es el que de verdad se le envió al cliente.
+    conn = render_proxy_error(conn, error, request_id)
 
     enqueue_error_log(conn, route, member,
-      client_status: client_status,
+      id: request_id,
+      client_status: conn.status,
       provider_status: provider_status,
       error_reason: Keyword.get(opts, :error_reason, code),
-      error_message: upstream_message,
+      error_message: error_message,
       latency_ms: Keyword.get(opts, :latency_ms, 0),
       streaming: conn.body_params["stream"] == true
     )
@@ -4279,7 +4295,7 @@ defmodule TokengateWeb.ProxyController do
       provider_id: route.provider.id,
       credential_name: route.api_key.name,
       agent_type: conn.assigns.agent_type,
-      status: client_status,
+      status: conn.status,
       latency_ms: Keyword.get(opts, :latency_ms, 0),
       prompt_tokens: 0,
       completion_tokens: 0,
@@ -4297,13 +4313,16 @@ defmodule TokengateWeb.ProxyController do
   # errors (concurrency exceeded, rate limited) would leave the model's
   # stats page looking empty even though traffic hit the gateway.
   defp log_and_render_gate_error(conn, member, model, error, opts) do
-    {client_status, _type, code, _message} = error_details(error)
+    {_client_status, _type, code, _message} = error_details(error)
 
-    # Igual que `log_and_render_proxy_error/5`: la respuesta primero.
-    conn = render_proxy_error(conn, error)
+    # Igual que `log_and_render_proxy_error/5`: la respuesta primero, con el
+    # `request_id` de la fila que se encola abajo.
+    request_id = Ecto.UUID.generate()
+    conn = render_proxy_error(conn, error, request_id)
 
     enqueue_gate_error_log(member, model, conn.assigns.agent_type,
-      client_status: client_status,
+      id: request_id,
+      client_status: conn.status,
       error_reason: Keyword.get(opts, :error_reason, code),
       latency_ms: Keyword.get(opts, :latency_ms, 0),
       streaming: conn.body_params["stream"] == true,
@@ -4392,6 +4411,8 @@ defmodule TokengateWeb.ProxyController do
     subject = log_subject(member)
 
     %{
+      # La fila nace con la identidad que ya viajó al cliente en `request_id`.
+      "id" => Keyword.get(opts, :id) || Ecto.UUID.generate(),
       "group_member_id" => subject.group_member_id,
       "user_id" => member.user_id,
       "service_id" => subject.service_id,
@@ -4536,20 +4557,19 @@ defmodule TokengateWeb.ProxyController do
   defp breaker_reason(:gateway_timeout), do: :gateway_timeout
   defp breaker_reason(_), do: :server_error
 
-  defp render_proxy_error(conn, error, upstream_message \\ nil) do
-    {status, type, code, message} = error_details(error)
+  # The one place an error body leaves the gateway. The client always gets
+  # TokenGate's own envelope (`client_error/1`): the vendor's message, code and
+  # status never travel in it. `request_id` is the `request_logs.id` of the row
+  # that holds the real cause; it is absent only for local rejections that are
+  # not logged (there is nothing to look up).
+  defp render_proxy_error(conn, error, request_id \\ nil) do
+    {status, type, code, message} = client_error(error)
 
-    # El detalle del upstream se ANEXA al mensaje genérico (el prefijo se
-    # conserva: un cliente que matchea "Provider rejected the request (400)"
-    # sigue funcionando) porque el texto del vendor nombra el campo culpable
-    # y sin él el 400 es indiagnosticable desde el lado del cliente.
-    message =
-      case upstream_message do
-        detail when is_binary(detail) and detail != "" -> message <> ": " <> detail
-        _ -> message
-      end
+    error_payload =
+      %{"message" => message, "type" => type, "code" => code}
+      |> put_request_id(request_id)
 
-    body = %{"error" => %{"message" => message, "type" => type, "code" => code}}
+    body = %{"error" => error_payload}
 
     conn =
       conn
@@ -4572,6 +4592,135 @@ defmodule TokengateWeb.ProxyController do
     Process.put(:tg_final_client_status, status)
     send_resp(conn, status, Jason.encode!(body))
   end
+
+  defp put_request_id(payload, nil), do: payload
+  defp put_request_id(payload, request_id), do: Map.put(payload, "request_id", request_id)
+
+  ## The client-facing contract ##############################################
+
+  # What the client is told — an ALLOWLIST, nothing more. Everything that
+  # describes the provider side (a vendor rejection, a dead credential, an
+  # exhausted upstream balance, a saturated upstream, a lane without an
+  # upstream model id) collapses into the status and code the client can act
+  # on: the alias must not reveal which provider sits behind it, and an
+  # upstream 401/402 must never reach a client as if THEIR key or balance were
+  # the problem. The real cause stays in `request_logs`, reachable through
+  # `request_id`. A term that is not listed here answers a generic 500: a new
+  # error reaches a client only once someone decides what the client sees.
+  #
+  # `error_details/1` below is the INTERNAL classification — it feeds the log
+  # rows and must never be rendered to a client.
+
+  # ── The client's own request ──
+
+  defp client_error({:invalid_request, msg}),
+    do: {400, "invalid_request_error", "invalid_request", msg}
+
+  defp client_error({:missing_audio, msg}),
+    do: {400, "invalid_request_error", "missing_audio", msg}
+
+  defp client_error({:unsupported_response_format, msg}),
+    do: {400, "invalid_request_error", "unsupported_response_format", msg}
+
+  defp client_error({:missing_voice, msg}),
+    do: {400, "invalid_request_error", "missing_voice", msg}
+
+  defp client_error({:invalid_image_parameter, msg}),
+    do: {400, "invalid_request_error", "invalid_image_parameter", msg}
+
+  defp client_error(:model_type_mismatch),
+    do:
+      {400, "invalid_request_error", "model_type_mismatch",
+       "Model exists but does not serve this endpoint's capability"}
+
+  defp client_error(:model_not_found),
+    do: {404, "invalid_request_error", "model_not_found", "Model not found or not accessible"}
+
+  # Every candidate refused the body. Which field the upstream rejected stays
+  # in the log row; the client learns that the request cannot be served as
+  # written for this model. A 404 is the exception: no upstream currently
+  # resolves the model (a marketplace without sellers, a lane pointing at an
+  # unknown upstream id) — the client's body is fine, so it reads as
+  # unavailable rather than as a rejected request.
+  defp client_error({:upstream_client_error, 404}), do: service_unavailable()
+
+  defp client_error({:upstream_client_error, _status}),
+    do:
+      {400, "invalid_request_error", "invalid_request",
+       "This model cannot serve the request as written. Check the parameters and try again."}
+
+  # ── The client's own limits and balance ──
+
+  defp client_error({:rate_limited, retry_ms}),
+    do: {429, "rate_limit_error", "rate_limited", "Rate limit exceeded, retry in #{retry_ms}ms"}
+
+  defp client_error(:concurrency_exceeded),
+    do: {429, "rate_limit_error", "concurrency_exceeded", "Too many concurrent requests"}
+
+  defp client_error({:budget_exceeded, %{layer: :subject}}),
+    do: {402, "billing_error", "budget_exceeded", "Monthly spend limit exceeded"}
+
+  defp client_error({:budget_exceeded, %{layer: :no_credit}}),
+    do:
+      {402, "billing_error", "no_credit",
+       "No spending path: no monthly limit, not marked unlimited and no active top-ups"}
+
+  defp client_error({:budget_exceeded, _}),
+    do: {402, "billing_error", "budget_exceeded", "Budget exceeded"}
+
+  defp client_error(:router_access_disabled),
+    do:
+      {403, "permission_error", "router_access_disabled",
+       "The smart router is not enabled for this account"}
+
+  # ── The gateway's availability for this model ──
+  # Whether the gateway's own gate or an upstream's limit throttled the request
+  # is not the client's business: both read as "back off".
+
+  defp client_error({:provider_rate_limited, retry_ms}),
+    do: {429, "rate_limit_error", "rate_limited", "Rate limit exceeded, retry in #{retry_ms}ms"}
+
+  defp client_error(reason)
+       when reason in [
+              :provider_concurrency_exceeded,
+              {:cascade_exhausted, :provider_concurrency_exceeded},
+              {:cascade_exhausted, :provider_rate_limited}
+            ],
+       do: {429, "rate_limit_error", "rate_limited", "Too many requests, retry later"}
+
+  defp client_error({:upstream_error, :rate_limited, _status}),
+    do: {429, "rate_limit_error", "rate_limited", "Too many requests, retry later"}
+
+  defp client_error({:upstream_error, reason, _status})
+       when reason in [:timeout, :gateway_timeout],
+       do: {504, "api_error", "timeout", "The request timed out. Retry later."}
+
+  defp client_error({:upstream_error, _reason, _status}), do: service_unavailable()
+
+  defp client_error(:router_disabled),
+    do:
+      {503, "service_unavailable", "router_disabled",
+       "The smart router is disabled on this gateway"}
+
+  defp client_error(reason)
+       when reason in [
+              :all_providers_down,
+              :no_providers_configured,
+              :no_available_provider,
+              :router_no_candidates
+            ],
+       do: service_unavailable()
+
+  defp client_error({:cascade_exhausted, _other}), do: service_unavailable()
+
+  defp client_error(_other), do: {500, "api_error", "internal_error", "Internal error"}
+
+  defp service_unavailable,
+    do:
+      {503, "service_unavailable", "service_unavailable",
+       "The model is temporarily unavailable. Retry later."}
+
+  ## The internal classification (logs only) ################################
 
   defp error_details({:invalid_request, msg}),
     do: {400, "invalid_request_error", "invalid_request", msg}

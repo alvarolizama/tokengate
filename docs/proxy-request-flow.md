@@ -289,23 +289,29 @@ stream y se factura lo recibido.
 | Situación | HTTP | `code` |
 | --- | --- | --- |
 | Sin token / token inválido | 401 | `missing_api_key`, `invalid_api_key` |
-| Membresía inactiva | 403 | `membership_inactive` |
+| Membresía inactiva | 403 | `membership_inactive`, `router_access_disabled` |
 | Body inválido, `model` ausente, tipo equivocado | 400 | `invalid_request`, `model_type_mismatch` |
 | RPM o concurrencia de miembro | 429 | `rate_limited`, `concurrency_exceeded` |
-| Credencial saturada / rate limited | 429 | `provider_concurrency_exceeded`, `provider_rate_limited` |
-| Cascada agotada por saturación | 429 | `provider_concurrency_exceeded` |
-| Cascada agotada por otra causa | 503 | `cascade_exhausted` |
-| Kill-switch global, presupuesto o crédito | 402 | `budget_exceeded` |
+| Credencial saturada / rate limited (propia del gateway o del proveedor) | 429 | `rate_limited` |
+| Kill-switch global, presupuesto o crédito | 402 | `budget_exceeded`, `no_credit` |
 | Modelo inexistente o sin grant | 404 | `model_not_found` |
-| Modelo sin credenciales / sin candidatas | 503 | `no_providers`, `no_available_provider` |
-| Todos los proveedores fallaron | 503 | `all_providers_down` |
-| 4xx del payload rechazado por el proveedor | el status real | `upstream_client_error` |
-| Error del proveedor (5xx/timeout) | status mapeado | `server_error`, `timeout`, `rate_limited` |
+| Router inteligente apagado | 503 | `router_disabled` |
+| Sin credenciales, sin candidatas, cascada agotada, todos los proveedores fallaron | 503 | `service_unavailable` |
+| 4xx del payload rechazado por el proveedor | 400 | `invalid_request` |
+| 404 del proveedor (nadie resuelve el modelo ahora) | 503 | `service_unavailable` |
+| Timeout del proveedor | 504 | `timeout` |
 
-En 429 solo se emite `Retry-After` (segundos, redondeado hacia arriba) para
-`rate_limited` y `provider_rate_limited`; los códigos de saturación
-(`concurrency_exceeded`, `provider_concurrency_exceeded`) y `cascade_exhausted` **no** lo
-llevan (`proxy_controller.ex:2066`). En éxito se emite `X-Tokengate-Cost` y, en aciertos
+El cliente **solo** recibe el vocabulario de TokenGate (`client_error/1` en
+`proxy_controller.ex`): qué proveedor sirvió la petición, qué status devolvió y
+qué texto trajo su error nunca salen del gateway. La causa real (razón interna,
+status del proveedor, texto del vendor saneado) queda en la fila de
+`request_logs`, y cuando el fallo se registra el body lleva `request_id` con el
+`id` de esa fila para ubicarlo. Un 401/402/403 del proveedor se traduce a 503:
+nunca llega al cliente como si su propia key o su saldo fueran el problema.
+
+En 429 solo se emite `Retry-After` (segundos, redondeado hacia arriba) cuando
+`rate_limited` trae un tiempo de reintento; `concurrency_exceeded` y los 429 de
+cascada agotada **no** lo llevan (`render_proxy_error/3` en `proxy_controller.ex`). En éxito se emite `X-Tokengate-Cost` y, en aciertos
 de caché local, `X-Tokengate-Cache: hit` (con `X-Tokengate-Cost: 0`). El objeto `usage` de
 la respuesta gana `cost_usd` (costo real del proveedor). En un stream el 200 ya se
 comprometió (`send_chunked`) cuando el costo se conoce, así que el costo viaja en el SSE: en

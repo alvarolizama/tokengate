@@ -85,18 +85,22 @@ models registered with its type (`stt`, `tts`, `image`).
 
 ## Errors
 
-Errors carry `{"error": {"code": ..., "message": ...}}`:
+Errors carry `{"error": {"code": ..., "message": ..., "type": ...}}`. Every
+code is TokenGate's own: the upstream that served a request, the status it
+answered with and its error text are never part of the response.
 
 | HTTP | `code` |
 | --- | --- |
 | 401 | `missing_api_key`, `invalid_api_key` |
-| 403 | `membership_inactive` |
-| 400 | `invalid_request`, `model_type_mismatch` |
-| 402 | `budget_exceeded` |
+| 403 | `membership_inactive`, `router_access_disabled` |
+| 400 | `invalid_request`, `model_type_mismatch`, `missing_audio`, `missing_voice`, `unsupported_response_format`, `invalid_image_parameter` |
+| 402 | `budget_exceeded`, `no_credit` |
 | 404 | `model_not_found` |
-| 429 | `rate_limited`, `concurrency_exceeded`, `provider_concurrency_exceeded` |
-| 503 | `no_providers`, `no_available_provider`, `cascade_exhausted`, `all_providers_down` |
+| 429 | `rate_limited`, `concurrency_exceeded` |
+| 503 | `service_unavailable`, `router_disabled` |
+| 504 | `timeout` |
+| 500 | `internal_error` |
 
-A 429 for `rate_limited` / `provider_rate_limited` includes `Retry-After`
-(seconds). A 4xx from the upstream (payload rejected) surfaces with the
-upstream's own status and `upstream_client_error`.
+When the failure was logged, the body also carries `request_id`: hand it to
+support to get the full detail of what happened. A 429 for `rate_limited`
+includes `Retry-After` (seconds) when a retry time is known.

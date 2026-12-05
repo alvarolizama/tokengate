@@ -1167,7 +1167,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> authed_conn(token)
       |> post(~p"/v1/chat/completions", chat_body(model.name))
 
-    assert %{"error" => %{"code" => "provider_rate_limited"}} = json_response(conn, 429)
+    assert %{"error" => %{"code" => "rate_limited"}} = json_response(conn, 429)
 
     Limits.release({:pm, mp.provider_model_id})
   end
@@ -1263,9 +1263,14 @@ defmodule TokengateWeb.ProxyControllerTest do
     end)
   end
 
-  test "el texto del upstream viaja al cliente y a request_logs en un 400 sin fallback", %{
-    conn: conn
-  } do
+  # El texto del upstream NO viaja al cliente: el body lleva solo el sobre
+  # propio de TokenGate más el `request_id` de la fila de `request_logs`, que
+  # es donde queda el detalle del vendor (la única pista accionable de un
+  # rechazo) para que soporte lo ubique.
+  test "a 400 without fallback answers TokenGate's envelope and keeps the vendor text in the log",
+       %{
+         conn: conn
+       } do
     %{token: token, model: model} = proxy_fixture()
     make_first_provider_reject(model)
 
@@ -1274,26 +1279,24 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> authed_conn(token)
       |> post(~p"/v1/chat/completions", chat_body(model.name))
 
-    # El mensaje genérico se conserva como PREFIJO (un cliente que matchea esa
-    # cadena sigue funcionando) y el detalle del vendor se anexa: sin él, el
-    # 400 es indiagnosticable desde el lado del cliente.
-    assert %{"error" => %{"code" => "upstream_client_error", "message" => message}} =
+    assert %{"error" => %{"code" => "invalid_request", "request_id" => request_id}} =
              json_response(conn, 400)
 
-    assert message =~ "Provider rejected the request (400)"
-    assert message =~ "Invalid parameter: unsupported field"
+    assert {:ok, _uuid} = Ecto.UUID.cast(request_id)
+    refute Jason.encode!(json_response(conn, 400)) =~ "Invalid parameter"
+    refute Jason.encode!(json_response(conn, 400)) =~ "Provider rejected"
 
     Oban.drain_queue(queue: :logs)
 
     log =
       Repo.one(
         from l in RequestLog,
-          where: l.model_id == ^model.id and l.status_code == 400,
-          order_by: [desc: l.inserted_at],
+          where: l.id == ^request_id,
           limit: 1
       )
 
     assert log, "no se escribió la fila 400"
+    assert log.status_code == 400
     assert log.error_reason == "bad_request"
     assert log.error_message == "Invalid parameter: unsupported field"
   end
@@ -1584,6 +1587,43 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert Providers.get_api_key!(first.id).status == "error"
     assert Providers.get_api_key!(second.id).status == "active"
+  end
+
+  # A dead credential is the gateway's problem, not the client's: with no
+  # fallback the client must never read the upstream's 401 as "your API key is
+  # invalid". It gets the provider-agnostic 503; the 401 stays in the log row.
+  test "a 401 with no fallback answers 503 and keeps the cause in the log", %{conn: conn} do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+    reject_api_key(401, f.credential)
+
+    conn =
+      conn
+      |> authed_conn(f.token)
+      |> post(~p"/v1/chat/completions", chat_body(f.model.name))
+
+    assert %{
+             "error" => %{
+               "code" => "service_unavailable",
+               "message" => "The model is temporarily unavailable. Retry later.",
+               "request_id" => request_id
+             }
+           } = json_response(conn, 503)
+
+    # The final error row plus the per-attempt fallback row of the only key.
+    assert %{failure: 0, success: drained} = Oban.drain_queue(queue: :logs)
+    assert drained >= 1
+
+    log =
+      Repo.one(
+        from l in RequestLog,
+          where: l.id == ^request_id,
+          limit: 1
+      )
+
+    assert log.status_code == 503
+    assert log.provider_status_code == 401
+    assert log.error_reason == "all_providers_down"
+    assert log.error_message == "key scoped failure"
   end
 
   test "a 429 on the first key excludes it at once: no same-key retry", %{conn: conn} do
@@ -2369,7 +2409,7 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     elapsed = System.monotonic_time(:millisecond) - start
 
-    assert %{"error" => %{"code" => "upstream_client_error"}} = json_response(conn, 400)
+    assert %{"error" => %{"code" => "invalid_request"}} = json_response(conn, 400)
 
     # Solo hay una credencial: la política de 400 reemite el body dos veces en
     # ESA misma key, back to back, y recién entonces el cascade se queda sin
@@ -2669,7 +2709,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     Limits.release({:pm, mp1.provider_model_id})
   end
 
-  test "429 provider_concurrency_exceeded when all credentials are saturated", %{conn: conn} do
+  test "429 rate_limited when all credentials are saturated", %{conn: conn} do
     %{token: token, model: model} = proxy_fixture(%{})
 
     # Saturate the only credential's concurrency slot
@@ -2683,7 +2723,9 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> authed_conn(token)
       |> post(~p"/v1/chat/completions", chat_body(model.name))
 
-    assert %{"error" => %{"code" => "provider_concurrency_exceeded"}} = json_response(conn, 429)
+    # Whether the gateway's gate or an upstream's limit saturated is not the
+    # client's business: the provider-side reason never leaves the gateway.
+    assert %{"error" => %{"code" => "rate_limited"}} = json_response(conn, 429)
 
     Limits.release({:pm, mp.provider_model_id})
   end
@@ -2702,18 +2744,20 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> authed_conn(token)
       |> post(~p"/v1/chat/completions", chat_body(model.name))
 
-    assert %{"error" => %{"code" => "provider_concurrency_exceeded"}} = json_response(conn, 429)
+    assert %{"error" => %{"code" => "rate_limited", "request_id" => request_id}} =
+             json_response(conn, 429)
 
     assert %{success: 1} = Oban.drain_queue(queue: :logs)
 
     log =
       Repo.one(
         from l in RequestLog,
-          where: l.error_reason == "provider_concurrency_exceeded",
-          order_by: [desc: l.inserted_at],
+          where: l.id == ^request_id,
           limit: 1
       )
 
+    assert log
+    assert log.error_reason == "provider_concurrency_exceeded"
     assert log.model_id == model.id
     assert log.model_requested == model.name
 
@@ -3119,10 +3163,11 @@ defmodule TokengateWeb.ProxyControllerTest do
 
   # A non-400 4xx (a marketplace/aggregator "no available sellers" 404) is
   # ROUTE-specific: the credential is excluded and the cascade tries the next
-  # key. With a single credential the cascade is exhausted at once, so the
-  # client sees the upstream 404 — and, like every 4xx, the credential pays
-  # nothing (no breaker count, no deactivation).
-  test "stream: an upstream 404 is surfaced and does not count against the breaker", %{
+  # key. With a single credential the cascade is exhausted at once; the client
+  # then learns that the model is unavailable (503) — never the vendor's own
+  # 404 — and, like every 4xx, the credential pays nothing (no breaker count,
+  # no deactivation).
+  test "stream: an upstream 404 answers 503 and does not count against the breaker", %{
     conn: conn
   } do
     %{token: token, model: model} = proxy_fixture()
@@ -3142,10 +3187,10 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> authed_conn(token)
       |> post(~p"/v1/chat/completions", Map.put(chat_body(model.name), "stream", true))
 
-    assert %{"error" => %{"code" => "upstream_client_error", "message" => message}} =
-             json_response(conn, 404)
+    assert %{"error" => %{"code" => "service_unavailable", "request_id" => _}} =
+             json_response(conn, 503)
 
-    assert message =~ "model not found upstream"
+    refute Jason.encode!(json_response(conn, 503)) =~ "model not found upstream"
 
     # Terminal: a single attempt — the only credential was excluded, so there
     # is no next key to try.
@@ -3189,9 +3234,10 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert CircuitBreakerManager.details(credential_id).failures == 0
   end
 
-  # Agotada la lista de keys, el 404 del upstream se entrega — nunca un 503
-  # "all providers down": el cliente puede actuar sobre un 4xx real.
-  test "chat: a 404 from every candidate is surfaced as the upstream 4xx", %{conn: conn} do
+  # Agotada la lista de keys, el 404 del upstream se traduce a 503
+  # `service_unavailable`: para el cliente el modelo no está disponible, sin
+  # exponer el 404 ni el texto del vendor.
+  test "chat: a 404 from every candidate is answered as service_unavailable", %{conn: conn} do
     %{token: token, model: model} = proxy_fixture()
 
     list_model_providers(model.id)
@@ -3206,10 +3252,10 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> authed_conn(token)
       |> post(~p"/v1/chat/completions", chat_body(model.name))
 
-    assert %{"error" => %{"code" => "upstream_client_error", "message" => message}} =
-             json_response(conn, 404)
+    assert %{"error" => %{"code" => "service_unavailable", "request_id" => _}} =
+             json_response(conn, 503)
 
-    assert message =~ "model not found upstream"
+    refute Jason.encode!(json_response(conn, 503)) =~ "model not found upstream"
     assert length(collect_provider_hits()) == 1
   end
 
@@ -3264,7 +3310,7 @@ defmodule TokengateWeb.ProxyControllerTest do
         |> Map.put("totally_unknown_field", "x")
       )
 
-    assert %{"error" => %{"code" => "upstream_client_error"}} = json_response(conn, 400)
+    assert %{"error" => %{"code" => "invalid_request"}} = json_response(conn, 400)
 
     # Cada credencial se reintenta dos veces antes de excluirla (1 + 2 de la
     # política de 400 por cada una de las dos credenciales): recién agotados los
@@ -4087,7 +4133,8 @@ defmodule TokengateWeb.ProxyControllerTest do
   # disable the whole credential, taking every other lane of that provider down
   # until a manual reactivation. Now the refusal is scoped: the lane is skipped
   # for this request, the credential stays enabled, and the client gets the
-  # upstream's own 403 with a reason it can act on.
+  # gateway's provider-agnostic 503: the model being outside THIS gateway's
+  # plan with its provider is not the client's to act on.
   test "a 403 tier_restricted for one model does not disable the credential", %{conn: conn} do
     %{token: token, model: model, member: member, credential: credential} =
       proxy_fixture(%{model_type: "stt", provider_path: "tierrestricted"})
@@ -4101,9 +4148,9 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> put_req_header("content-type", "multipart/form-data; boundary=#{@boundary}")
       |> post(~p"/v1/audio/transcriptions", stt_multipart(model.name, "json"))
 
-    # The scoped reason reaches the client (not "auth_error", which is what the
-    # credential-disabling path answers).
-    assert %{"error" => %{"code" => "model_not_available"}} = json_response(conn, 403)
+    # Neither the upstream's 403 nor "auth_error" (what the credential-disabling
+    # path answers) reaches the client.
+    assert %{"error" => %{"code" => "service_unavailable"}} = json_response(conn, 503)
 
     # The disable path is the ONLY place that broadcasts `:credential_error`, and
     # it is only reached from the `:auth_error` clause: its absence is the
@@ -4126,7 +4173,9 @@ defmodule TokengateWeb.ProxyControllerTest do
           where: l.group_member_id == ^member.id and l.error_reason == "model_not_available"
       )
 
-    assert log.status_code == 403
+    # The log keeps the upstream's 403; the client was answered 503.
+    assert log.status_code == 503
+    assert log.provider_status_code == 403
   end
 
   # The other side of F14: a 403 that says nothing about a plan or a model is

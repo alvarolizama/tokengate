@@ -484,7 +484,9 @@ defmodule TokengateWeb.SmartRouterProxyTest do
 
     conn = conn |> authed_conn(token) |> post(~p"/v1/chat/completions", chat_body("router"))
 
-    assert %{"error" => %{"code" => "router_no_candidates"}} = json_response(conn, 503)
+    # No destination is a gateway-side fact; the client only learns that the
+    # router cannot serve the request right now.
+    assert %{"error" => %{"code" => "service_unavailable"}} = json_response(conn, 503)
   end
 
   test "402 before the decision when the subject has no spending path", %{conn: conn} do
