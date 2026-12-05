@@ -134,8 +134,8 @@ defmodule Tokengate.SmartRouter.RuleEvaluator do
     do: analysis.user_id != nil and analysis.user_id in expected
 
   defp condition?("content_regex", expected, analysis) when is_binary(expected) do
-    case Regex.compile(expected, "u") do
-      {:ok, regex} when is_binary(analysis.last_user_message) ->
+    case compiled_regex(expected) do
+      %Regex{} = regex when is_binary(analysis.last_user_message) ->
         Regex.match?(regex, analysis.last_user_message)
 
       _ ->
@@ -145,6 +145,25 @@ defmodule Tokengate.SmartRouter.RuleEvaluator do
 
   # Unknown condition or a value of the wrong shape: never a match.
   defp condition?(_key, _expected, _analysis), do: false
+
+  # A rule's pattern is compiled once per node, not once per request per rule.
+  # An invalid pattern is memoized too, so it is not recompiled on every request.
+  defp compiled_regex(pattern) do
+    case :persistent_term.get({__MODULE__, pattern}, :missing) do
+      :missing ->
+        compiled =
+          case Regex.compile(pattern, "u") do
+            {:ok, regex} -> regex
+            {:error, _reason} -> :invalid
+          end
+
+        :persistent_term.put({__MODULE__, pattern}, compiled)
+        compiled
+
+      compiled ->
+        compiled
+    end
+  end
 
   # ---------------------------------------------------------------------------
   # Field access (structs from the loader, plain maps from tests)

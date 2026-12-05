@@ -105,35 +105,42 @@ defmodule Tokengate.SmartRouter.Engine do
          %{} = pin <- SessionPin.get(subject_id, session_key) do
       case compatible_pin(snapshot, pin, analysis) do
         {:ok, {use_case, candidate}} ->
-          [candidate | _] =
-            CostRanker.rank([candidate], analysis, health_fun: health_fun(opts))
+          [ranked | _] = CostRanker.rank([candidate], analysis, health_fun: health_fun(opts))
 
-          {:ok,
-           decision(
-             use_case,
-             candidate,
-             [],
-             %{
-               source: "session_pin",
-               classifier: false,
-               confidence: nil,
-               cache_hit: false,
-               latency_ms: 0,
-               classifier_ms: nil,
-               usage: nil,
-               model_id: nil,
-               rules: [],
-               fallback_reason: nil,
-               escalated: false,
-               timeout: false,
-               pinned: true,
-               dry_run: dry_run?,
-               # Which version decided: the shadow comparison and the version
-               # audit both read it back from the row.
-               config_id: field(config, :id)
-             },
-             field(candidate, :effort_tier)
-           )}
+          if ranked.healthy do
+            {:ok,
+             decision(
+               use_case,
+               candidate,
+               [],
+               %{
+                 source: "session_pin",
+                 classifier: false,
+                 confidence: nil,
+                 cache_hit: false,
+                 latency_ms: 0,
+                 classifier_ms: nil,
+                 usage: nil,
+                 model_id: nil,
+                 rules: [],
+                 fallback_reason: nil,
+                 escalated: false,
+                 timeout: false,
+                 pinned: true,
+                 dry_run: dry_run?,
+                 # Which version decided: the shadow comparison and the version
+                 # audit both read it back from the row.
+                 config_id: field(config, :id)
+               },
+               field(candidate, :effort_tier)
+             )}
+          else
+            # Every lane of the pinned destination is circuit-open. A pin is an
+            # affinity, not a death sentence: drop it and let the request decide
+            # again, so the fresh decision (and its fallback chain) can serve it.
+            unless dry_run?, do: SessionPin.clear(subject_id, session_key)
+            :none
+          end
 
         :capability_upgrade ->
           unless dry_run?, do: SessionPin.clear(subject_id, session_key)

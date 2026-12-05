@@ -160,6 +160,38 @@ defmodule Tokengate.SmartRouter.RuleEvaluatorTest do
     assert direct.force == "data_heavy_finance"
   end
 
+  test "content_regex is compiled once per pattern" do
+    pattern = "memo-#{System.unique_integer([:positive])}[a-z]+"
+    pattern_key = {RuleEvaluator, pattern}
+    [matching_id] = Regex.run(~r/\d+/, pattern)
+
+    rule =
+      rule(%{
+        name: "memo",
+        action: "force_use_case",
+        target_use_case_keys: ["writing"],
+        match_conditions: %{"content_regex" => pattern}
+      })
+
+    ask = fn content -> analysis(%{"messages" => [%{"role" => "user", "content" => content}]}) end
+
+    assert RuleEvaluator.evaluate([rule], ask.("MEMO-#{matching_id}abc")).force == nil
+    assert %Regex{} = :persistent_term.get(pattern_key, :missing)
+    assert RuleEvaluator.evaluate([rule], ask.("memo-#{matching_id}abc")).force == "writing"
+
+    # A pattern that does not compile is memoized as invalid, never a match.
+    invalid =
+      rule(%{
+        name: "memo-invalid",
+        action: "force_use_case",
+        target_use_case_keys: ["writing"],
+        match_conditions: %{"content_regex" => "([unclosed"}
+      })
+
+    refute RuleEvaluator.evaluate([invalid], ask.("anything")).force
+    refute RuleEvaluator.evaluate([invalid], ask.("anything")).force
+  end
+
   test "agent, group and service ids match only when present" do
     conditions = %{"agent_types" => ["codex"], "group_ids" => ["g1"], "service_ids" => ["s1"]}
 

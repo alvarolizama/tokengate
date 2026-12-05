@@ -627,6 +627,36 @@ defmodule Tokengate.SmartRouter.EngineTest do
       assert SessionPin.get("subject-3", session_key(payload)) == nil
     end
 
+    test "a pinned destination with every lane circuit-open breaks the pin" do
+      writing = F.with_candidates(F.use_case("writing"), [cand("writing", "prose", "low", "1")])
+      snapshot = %{F.snapshot([writing]) | decision_model: nil}
+      payload = F.session_payload("You are helpful", "hello")
+      subject = %{"subject_id" => "subject-down-#{System.unique_integer([:positive])}"}
+
+      assert {:ok, first} = run(snapshot, payload, subject)
+      refute first.decision_meta.pinned
+
+      # The breaker opens on every lane of the pinned model: the next turn must
+      # re-decide instead of being served a destination that cannot answer.
+      down = fn _lane -> false end
+
+      assert {:ok, second} = run(snapshot, payload, subject, health_fun: down)
+
+      refute second.decision_meta.source == "session_pin"
+      refute second.decision_meta.pinned
+
+      # Without the outage the very same next turn would have been served by the pin.
+      healthy = %{"subject_id" => "subject-up-#{System.unique_integer([:positive])}"}
+
+      assert {:ok, _control_first} = run(snapshot, payload, healthy)
+      assert {:ok, control_second} = run(snapshot, payload, healthy)
+      assert control_second.decision_meta.source == "session_pin"
+
+      # Once the lane recovers the conversation pins again as usual.
+      assert {:ok, third} = run(snapshot, payload, subject)
+      assert third.decision_meta.source == "session_pin"
+    end
+
     test "a nil session key is never pinned" do
       snapshot = %{two_use_cases() | decision_model: F.decision_model()}
       payload = F.payload("one-shot")
@@ -863,6 +893,51 @@ defmodule Tokengate.SmartRouter.EngineTest do
       {:ok, _updated} = Tokengate.Providers.update_model(model, %{context_window: 16_000})
 
       assert Tokengate.Cache.fetch(key, ttl, fn -> :refetched end) == :refetched
+    end
+
+    test "an offer update drops the router snapshot that embeds its prices" do
+      unique = System.unique_integer([:positive])
+
+      {:ok, provider} =
+        Tokengate.Providers.create_provider(%{
+          name: "Router Offer Prov #{unique}",
+          base_url: "https://offer-#{unique}.example.com/v1"
+        })
+
+      {:ok, key} =
+        Tokengate.Providers.create_api_key(%{
+          provider_id: provider.id,
+          name: "offer key #{unique}",
+          api_key_encrypted: "sk-offer-#{unique}",
+          status: "active"
+        })
+
+      {:ok, model} =
+        Tokengate.Providers.create_model(%{name: "router-offer-#{unique}", context_window: 8_000})
+
+      {:ok, offer} =
+        Tokengate.Providers.create_provider_model(
+          %{
+            provider_id: provider.id,
+            model_id: model.id,
+            upstream_model: "offer-#{unique}",
+            input_cost_per_million: Decimal.new("1.0")
+          },
+          [key.id]
+        )
+
+      # The snapshot is cached for a minute and carries the offer's prices.
+      snapshot_key = {:smart_router_config, :default}
+      ttl = :timer.minutes(1)
+
+      assert %{stale: true} = Tokengate.Cache.fetch(snapshot_key, ttl, fn -> %{stale: true} end)
+
+      {:ok, _updated} =
+        Tokengate.Providers.update_provider_model(offer, %{
+          input_cost_per_million: Decimal.new("3.0")
+        })
+
+      assert Tokengate.Cache.fetch(snapshot_key, ttl, fn -> :refetched end) == :refetched
     end
 
     test "resolve_decision_lane picks the first global route with a usable key" do

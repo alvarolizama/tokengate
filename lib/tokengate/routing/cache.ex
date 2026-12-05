@@ -38,7 +38,9 @@ defmodule Tokengate.Routing.Cache do
   All reads/writes are lock-free `public` ETS ops running in the caller
   process. The owning GenServer only creates the tables. Entries carry a
   monotonic `expires_at`; a read treats an expired entry as a miss (and
-  deletes it), so the effective TTL is `@ttl_ms` even without a sweep.
+  deletes it), so the effective TTL is `@ttl_ms`. The owner also sweeps
+  expired entries once per TTL: a key that is never read again (a member who
+  left, a deleted model) would otherwise hold its value forever.
 
   Misses are single-flighted per key: the first caller hits the DB and the
   rest wait for its value, so N concurrent requests for the same
@@ -206,8 +208,26 @@ defmodule Tokengate.Routing.Cache do
   @impl true
   def init(_opts) do
     ensure_table()
+    schedule_sweep()
     {:ok, %{}}
   end
+
+  # Lazy expiry keeps every read correct, but a key that is never read again (a
+  # member who left, a deleted model) would hold its value forever. The sweep
+  # drops what has already expired, once per TTL; nothing live is touched.
+  @impl true
+  def handle_info(:sweep, state) do
+    now = System.monotonic_time(:millisecond)
+
+    :ets.select_delete(@table, [
+      {{:"$1", :"$2", :"$3"}, [{:"=<", :"$3", now}], [true]}
+    ])
+
+    schedule_sweep()
+    {:noreply, state}
+  end
+
+  defp schedule_sweep, do: Process.send_after(self(), :sweep, @ttl_ms)
 
   # ---------------------------------------------------------------------------
   # Internal

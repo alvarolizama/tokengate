@@ -1997,10 +1997,14 @@ defmodule Tokengate.Providers do
 
   defp invalidate_keys_on_ok({:error, _} = error), do: error
 
-  # A catalog/route mutation changes the routing snapshot: drop it. Errors
-  # leave the cache alone.
+  # A catalog/route mutation changes the routing snapshot and the Smart Router
+  # snapshot built from it: drop both. Errors leave the caches alone.
   defp invalidate_catalog({:ok, value}) do
     Tokengate.Routing.Cache.invalidate_all()
+    # The Smart Router snapshot embeds offer prices, key pools and route
+    # priority for a minute: an offer or route edit must not keep ranking on
+    # the stale row.
+    Tokengate.SmartRouter.invalidate()
     {:ok, value}
   end
 
