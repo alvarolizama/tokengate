@@ -15,11 +15,14 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
 
   ## What is aggregated
 
-  Served traffic only: `request_type = 'router_decision'` rows are the
-  classifier's own billed call and are excluded, exactly like
-  `Tokengate.SmartRouter.Analytics` excludes them. Their spend is not lost —
-  it lives in `request_logs.router_decision_cost_usd` / the decision rows and
-  is read by the FinOps queries in `Tokengate.Metrics.Rollup`.
+  Every `request_logs` row: served traffic per `(hour, user, membership,
+  model, provider, subject_type, service, request_type, agent_type)` bucket,
+  plus the classifier's own billed call (`request_type =
+  'router_decision'`) in its own bucket. Decisions never touch
+  `request_count` / `cost_micro` (their measures are filtered on
+  `is_decision`), but their spend is kept in `decision_count` /
+  `decision_cost_micro` so the FinOps reads can report it without going back
+  to the raw table — exactly like `SmartRouter.Analytics` separates it.
 
   ## Cost precision
 
@@ -49,6 +52,10 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
   # is normal and is repaired by the worker's tail refresh — only a BIGGER lag
   # means the readers are already falling back to raw.
   @reader_tail_hours 3
+
+  # Days re-aggregated per `backfill_gap/1` tick to repair buckets written
+  # before the FinOps dimensions existed (see `repair_dimensions/1`).
+  @dimension_repair_days 3
 
   @doc """
   Re-aggregates the UTC hours covered by `[from, to)` into
@@ -96,27 +103,43 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
         rl.group_member_id,
         rl.model_id,
         rl.provider_id,
+        rl.subject_type,
+        rl.service_id,
+        COALESCE(rl.request_type, 'chat') AS request_type,
+        rl.agent_type,
         rl.status_code,
+        rl.provider_status_code,
         rl.prompt_tokens,
         rl.completion_tokens,
         rl.cache_read_tokens,
         rl.cache_creation_tokens,
         rl.provider_cost_usd,
-        rl.latency_ms
+        rl.router_decision_cost_usd,
+        rl.prompt_tokens_saved_est,
+        rl.latency_ms,
+        rl.think,
+        rl.effort_applied,
+        rl.cache_hit,
+        rl.credit_topup_id,
+        -- The classifier's own billed call. It is NOT served traffic
+        -- (`request_count` filters it out) but its spend is real, so it is
+        -- kept in its own measure and, with `request_type` in the bucket
+        -- key, in its own bucket (`request_type = 'router_decision'`).
+        COALESCE(rl.request_type, 'chat') = 'router_decision' AS is_decision
       FROM request_logs rl
       WHERE rl.inserted_at >= $1 AND rl.inserted_at < $2
-        -- `router_decision` rows are the classifier's OWN billed call, not
-        -- served traffic (same rule `SmartRouter.Analytics` applies). Counting
-        -- them inflated every rollup read (requests, cost, tokens) and made the
-        -- dashboard KPI disagree with the router tab by one row per classified
-        -- request.
-        AND (rl.request_type IS NULL OR rl.request_type <> 'router_decision')
     )
     INSERT INTO request_metrics_hourly
       (id, day, hour_utc, user_id, group_member_id, model_id, provider_id,
+       subject_type, service_id, request_type, agent_type,
        request_count, error_count, prompt_tokens, completion_tokens,
        cache_read_tokens, cache_creation_tokens, cost_micro,
-       total_latency_ms, latency_count, inserted_at, updated_at)
+       total_latency_ms, latency_count, error_cost_micro,
+       billable_request_count, fallback_recovered_count, think_count,
+       think_cost_micro, think_cost_ok_micro, think_completion_tokens,
+       local_cache_hit_count, topup_count, topup_cost_micro,
+       prompt_tokens_saved_est, decision_count, decision_cost_micro,
+       router_decision_cost_micro, inserted_at, updated_at)
     SELECT
       gen_random_uuid(),
       b.hour_utc::date,
@@ -125,20 +148,59 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
       b.group_member_id,
       b.model_id,
       b.provider_id,
-      COUNT(*),
-      COUNT(*) FILTER (WHERE b.status_code >= 400),
-      COALESCE(SUM(b.prompt_tokens), 0)::bigint,
-      COALESCE(SUM(b.completion_tokens), 0)::bigint,
-      COALESCE(SUM(b.cache_read_tokens), 0)::bigint,
-      COALESCE(SUM(b.cache_creation_tokens), 0)::bigint,
-      COALESCE(SUM(ROUND(b.provider_cost_usd * 1000000)), 0)::bigint,
-      COALESCE(SUM(b.latency_ms), 0)::bigint,
-      COUNT(b.latency_ms),
+      b.subject_type,
+      b.service_id,
+      b.request_type,
+      b.agent_type,
+      COUNT(*) FILTER (WHERE NOT b.is_decision),
+      COUNT(*) FILTER (WHERE NOT b.is_decision AND b.status_code >= 400),
+      COALESCE(SUM(b.prompt_tokens) FILTER (WHERE NOT b.is_decision), 0)::bigint,
+      COALESCE(SUM(b.completion_tokens) FILTER (WHERE NOT b.is_decision), 0)::bigint,
+      COALESCE(SUM(b.cache_read_tokens) FILTER (WHERE NOT b.is_decision), 0)::bigint,
+      COALESCE(SUM(b.cache_creation_tokens) FILTER (WHERE NOT b.is_decision), 0)::bigint,
+      COALESCE(SUM(ROUND(COALESCE(b.provider_cost_usd, 0) * 1000000))
+        FILTER (WHERE NOT b.is_decision), 0)::bigint,
+      COALESCE(SUM(b.latency_ms) FILTER (WHERE NOT b.is_decision), 0)::bigint,
+      COUNT(b.latency_ms) FILTER (WHERE NOT b.is_decision),
+      COALESCE(SUM(ROUND(COALESCE(b.provider_cost_usd, 0) * 1000000))
+        FILTER (WHERE NOT b.is_decision AND b.status_code >= 400), 0)::bigint,
+      COUNT(*) FILTER (WHERE NOT b.is_decision AND COALESCE(b.provider_cost_usd, 0) > 0),
+      COUNT(*) FILTER (
+        WHERE NOT b.is_decision AND b.status_code = 200
+          AND b.provider_status_code IS NOT NULL AND b.provider_status_code <> 200
+      ),
+      COUNT(*) FILTER (
+        WHERE NOT b.is_decision AND (b.think = true OR b.effort_applied IS NOT NULL)
+      ),
+      COALESCE(SUM(ROUND(COALESCE(b.provider_cost_usd, 0) * 1000000))
+        FILTER (WHERE NOT b.is_decision AND (b.think = true OR b.effort_applied IS NOT NULL)),
+        0)::bigint,
+      COALESCE(SUM(ROUND(COALESCE(b.provider_cost_usd, 0) * 1000000))
+        FILTER (
+          WHERE NOT b.is_decision AND (b.think = true OR b.effort_applied IS NOT NULL)
+            AND (b.status_code < 400 OR b.status_code IS NULL)
+        ), 0)::bigint,
+      COALESCE(SUM(b.completion_tokens)
+        FILTER (WHERE NOT b.is_decision AND (b.think = true OR b.effort_applied IS NOT NULL)),
+        0)::bigint,
+      COUNT(*) FILTER (WHERE NOT b.is_decision AND b.cache_hit = true),
+      COUNT(*) FILTER (WHERE NOT b.is_decision AND b.credit_topup_id IS NOT NULL),
+      COALESCE(SUM(ROUND(COALESCE(b.provider_cost_usd, 0) * 1000000))
+        FILTER (WHERE NOT b.is_decision AND b.credit_topup_id IS NOT NULL), 0)::bigint,
+      COALESCE(SUM(COALESCE(b.prompt_tokens_saved_est, 0))
+        FILTER (WHERE NOT b.is_decision), 0)::bigint,
+      COUNT(*) FILTER (WHERE b.is_decision),
+      COALESCE(SUM(ROUND(COALESCE(b.provider_cost_usd, 0) * 1000000))
+        FILTER (WHERE b.is_decision), 0)::bigint,
+      COALESCE(SUM(ROUND(COALESCE(b.router_decision_cost_usd, 0) * 1000000))
+        FILTER (WHERE NOT b.is_decision), 0)::bigint,
       now(),
       now()
     FROM bucketed b
-    GROUP BY b.hour_utc, b.user_id, b.group_member_id, b.model_id, b.provider_id
-    ON CONFLICT (day, hour_utc, user_id, group_member_id, model_id, provider_id)
+    GROUP BY b.hour_utc, b.user_id, b.group_member_id, b.model_id, b.provider_id,
+             b.subject_type, b.service_id, b.request_type, b.agent_type
+    ON CONFLICT (day, hour_utc, user_id, group_member_id, model_id, provider_id,
+                 subject_type, service_id, request_type, agent_type)
     DO UPDATE SET
       request_count = EXCLUDED.request_count,
       error_count = EXCLUDED.error_count,
@@ -149,6 +211,20 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
       cost_micro = EXCLUDED.cost_micro,
       total_latency_ms = EXCLUDED.total_latency_ms,
       latency_count = EXCLUDED.latency_count,
+      error_cost_micro = EXCLUDED.error_cost_micro,
+      billable_request_count = EXCLUDED.billable_request_count,
+      fallback_recovered_count = EXCLUDED.fallback_recovered_count,
+      think_count = EXCLUDED.think_count,
+      think_cost_micro = EXCLUDED.think_cost_micro,
+      think_cost_ok_micro = EXCLUDED.think_cost_ok_micro,
+      think_completion_tokens = EXCLUDED.think_completion_tokens,
+      local_cache_hit_count = EXCLUDED.local_cache_hit_count,
+      topup_count = EXCLUDED.topup_count,
+      topup_cost_micro = EXCLUDED.topup_cost_micro,
+      prompt_tokens_saved_est = EXCLUDED.prompt_tokens_saved_est,
+      decision_count = EXCLUDED.decision_count,
+      decision_cost_micro = EXCLUDED.decision_cost_micro,
+      router_decision_cost_micro = EXCLUDED.router_decision_cost_micro,
       updated_at = now()
     """
 
@@ -299,8 +375,14 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
   A rollup with no data at all (fresh deploy) is backfilled from
   `retention_days` before the newest raw hour, one day per transaction.
 
+  Independently of the gap, it also repairs up to `:limit` (default
+  `#{@dimension_repair_days}`) of the oldest days whose buckets were written
+  before `request_metrics_hourly` carried the FinOps dimensions
+  (`subject_type IS NULL`) — see `repair_dimensions/1`. A "covered" rollup
+  can still hold those buckets, so this runs on every branch.
+
   Returns `{:ok, %{status: :covered | :backfilled | :no_data, gap_hours: f,
-  days: n, rows: n}}`.
+  days: n, rows: n, dimension_days: n, dimension_rows: n}}`.
   """
   @spec backfill_gap(keyword()) ::
           {:ok,
@@ -308,35 +390,114 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
              status: :covered | :backfilled | :no_data,
              gap_hours: float() | :empty,
              days: non_neg_integer(),
-             rows: non_neg_integer()
+             rows: non_neg_integer(),
+             dimension_days: non_neg_integer(),
+             dimension_rows: non_neg_integer()
            }}
   def backfill_gap(opts \\ []) do
     threshold_hours = Keyword.get(opts, :threshold_hours, @reader_tail_hours)
     retention_days = Keyword.get(opts, :retention_days, retention_days())
     gap = gap_hours()
 
-    case {gap, newest_raw_hour()} do
-      {:empty, nil} ->
-        {:ok, %{status: :no_data, gap_hours: :empty, days: 0, rows: 0}}
+    result =
+      case {gap, newest_raw_hour()} do
+        {:empty, nil} ->
+          {:ok, %{status: :no_data, gap_hours: :empty, days: 0, rows: 0}}
 
-      {gap, %DateTime{} = raw_to} ->
-        if is_float(gap) and gap <= threshold_hours do
-          {:ok, %{status: :covered, gap_hours: gap, days: 0, rows: 0}}
-        else
-          to = DateTime.add(raw_to, 3600, :second)
+        {gap, %DateTime{} = raw_to} ->
+          if is_float(gap) and gap <= threshold_hours do
+            {:ok, %{status: :covered, gap_hours: gap, days: 0, rows: 0}}
+          else
+            to = DateTime.add(raw_to, 3600, :second)
 
-          from =
-            case Tokengate.Metrics.Rollup.coverage().last_hour_utc do
-              nil -> DateTime.add(to, -retention_days * 86_400, :second)
-              covered -> covered
-            end
+            from =
+              case Tokengate.Metrics.Rollup.coverage().last_hour_utc do
+                nil -> DateTime.add(to, -retention_days * 86_400, :second)
+                covered -> covered
+              end
 
-          {:ok, %{days: days, rows: rows}} =
-            backfill(floor_hour(from), to, Keyword.take(opts, [:on_progress]))
+            {:ok, %{days: days, rows: rows}} =
+              backfill(floor_hour(from), to, Keyword.take(opts, [:on_progress]))
 
-          {:ok, %{status: :backfilled, gap_hours: gap, days: days, rows: rows}}
-        end
-    end
+            {:ok, %{status: :backfilled, gap_hours: gap, days: days, rows: rows}}
+          end
+      end
+
+    # Self-healing for the FinOps dimensions (a migration added them): days
+    # aggregated by an older version carry NULL `subject_type` and the
+    # FinOps reads refuse the rollup while they exist. This runs on both
+    # branches — a rollup that is "covered" by hours can still hold
+    # pre-dimension buckets — and is bounded to a few days per tick so a
+    # 90-day table converges over a handful of worker runs instead of
+    # blocking one tick on the whole history.
+    {:ok, repair} = repair_dimensions(opts)
+    {:ok, base} = result
+
+    {:ok, Map.merge(base, %{dimension_days: repair.days, dimension_rows: repair.rows})}
+  end
+
+  @doc """
+  Re-aggregates up to `:limit` (default `#{@dimension_repair_days}`) of the
+  oldest UTC days still holding buckets aggregated before the FinOps
+  dimensions existed (`subject_type IS NULL`), inside the retention window.
+
+  Returns `{:ok, %{days: n, rows: n}}`. A no-op once every day has been
+  re-aggregated.
+  """
+  @spec repair_dimensions(keyword()) :: {:ok, %{days: non_neg_integer(), rows: non_neg_integer()}}
+  def repair_dimensions(opts \\ []) do
+    days = stale_dimension_days(opts)
+
+    rows =
+      Enum.reduce(days, 0, fn day, acc ->
+        day_from = DateTime.new!(day, ~T[00:00:00], "Etc/UTC")
+        day_to = DateTime.new!(Date.add(day, 1), ~T[00:00:00], "Etc/UTC")
+        {:ok, day_rows} = aggregate_hours(day_from, day_to)
+        acc + day_rows
+      end)
+
+    {:ok, %{days: length(days), rows: rows}}
+  end
+
+  @doc """
+  The oldest UTC days (up to `:limit`) whose buckets were written before
+  `request_metrics_hourly` carried the FinOps dimensions. Backed by the
+  partial index `request_metrics_hourly_stale_dimensions_idx`, so the probe
+  only reads the not-yet-repaired rows.
+  """
+  @spec stale_dimension_days(keyword()) :: [Date.t()]
+  def stale_dimension_days(opts \\ []) do
+    limit = Keyword.get(opts, :limit, @dimension_repair_days)
+    cutoff = Date.add(Date.utc_today(), -Keyword.get(opts, :retention_days, retention_days()))
+
+    RequestMetricsHourly
+    |> where([m], is_nil(m.subject_type) and m.day >= ^cutoff)
+    |> distinct(true)
+    |> select([m], m.day)
+    |> order_by([m], m.day)
+    |> limit(^limit)
+    |> Repo.all(timeout: stats_timeout())
+  end
+
+  @doc """
+  True when every bucket in `[from, to)` carries the FinOps dimensions.
+
+  The per-user and per-member rollup reads keep only `subject_type = 'user'`
+  buckets, and a bucket aggregated before the column existed has it NULL:
+  filtering it out would silently drop its traffic. Callers must answer from
+  the raw logs for as long as a stale bucket sits inside their window; it goes
+  away when `repair_dimensions/1` re-aggregates its day.
+
+  Backed by the partial index `request_metrics_hourly_stale_dimensions_idx`,
+  so the probe only reads the not-yet-repaired rows.
+  """
+  @spec dimensions_populated?(DateTime.t(), DateTime.t()) :: boolean()
+  def dimensions_populated?(from, to) do
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> where([m], is_nil(m.subject_type))
+    |> Repo.exists?(timeout: stats_timeout())
+    |> Kernel.not()
   end
 
   # -----------------------------------------------------------------------

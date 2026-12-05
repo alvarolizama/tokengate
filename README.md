@@ -92,6 +92,34 @@ docker run -p 4000:4000 --env-file .env tokengate
 - Plain HTTP behind a VPN/LAN: build with `--build-arg DISABLE_FORCE_SSL=1` and set `PHX_SCHEME=http`.
 - Maintenance tasks: `mix tokengate.rollup.backfill` (`bin/rollup-backfill`), `mix tokengate.counters {backfill|reconcile}`, `mix tokengate.labs.snapshot`.
 
+### Metrics rollup upgrades
+
+`request_metrics_hourly` carries the dimensions and measures the `/stats`
+FinOps reads need (`subject_type`, `service_id`, `request_type`, `agent_type`
+plus the error/thinking/cache/top-up/decision counters). Buckets written before
+those columns existed have them NULL, and the FinOps reads fall back to raw
+`request_logs` while any bucket in the window is pre-migration — so the pages
+stay correct, just slow. Existing installs converge without manual steps
+(`RollupWorker` repairs a few days per tick, oldest first), or repair the whole
+retention window at once:
+
+```bash
+mix ecto.migrate                                   # adds the columns + the wider bucket key
+mix tokengate.rollup.backfill --days 90            # the whole retention window, idempotent
+```
+
+In a release (no Mix), the same repair through the release helper:
+
+```bash
+bin/tokengate eval 'Tokengate.Release.rollup_backfill(days: 90)'
+```
+
+From `iex -S mix` (any range, idempotent, one day per transaction):
+
+```elixir
+Tokengate.Metrics.Rollup.HourlyAggregate.backfill(~U[2026-09-01 00:00:00Z], nil)
+```
+
 ## Tests & Gates
 
 ```bash

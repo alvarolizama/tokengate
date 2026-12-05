@@ -306,7 +306,7 @@ defmodule TokengateWeb.SupervisedServicesLive do
               />
               <.metric_tile
                 id="totals-requests"
-                label="Requests"
+                label={gettext("Requests")}
                 value={Stats.format_number(@totals.request_count)}
                 icon="hero-bolt"
                 accent="accent"

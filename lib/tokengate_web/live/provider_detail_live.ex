@@ -24,7 +24,7 @@ defmodule TokengateWeb.ProviderDetailLive do
   use TokengateWeb, :live_view
 
   alias Tokengate.Providers
-  alias Tokengate.Providers.{Provider, ProviderLimits, ProviderPaths}
+  alias Tokengate.Providers.{Catalog, Provider, ProviderLimits, ProviderPaths}
   alias TokengateWeb.ProviderGeneralForm
   alias TokengateWeb.ProviderKeysSection
   alias TokengateWeb.ProviderModelsSection
@@ -50,6 +50,7 @@ defmodule TokengateWeb.ProviderDetailLive do
       |> assign(:path_values, %{})
       |> assign(:path_service_rows, [])
       |> assign(:path_override_count, 0)
+      |> assign(:decisions_shape?, false)
       |> assign(:key_count, 0)
       |> assign(:model_count, 0)
       # Shared sections' state — the assigns the sections read, so a section
@@ -148,7 +149,8 @@ defmodule TokengateWeb.ProviderDetailLive do
                     "max_rpm",
                     "max_concurrent",
                     "max_concurrent_per_user",
-                    "receive_timeout_ms"
+                    "receive_timeout_ms",
+                    "decisions_shape"
                   ]),
                 "path_overrides" => overrides
               })
@@ -291,7 +293,16 @@ defmodule TokengateWeb.ProviderDetailLive do
     |> assign(:key_count, length(Providers.list_api_keys_for_provider(provider.id)))
     |> assign(:model_count, length(Providers.list_provider_models(provider.id)))
     |> assign(:page_title, provider.name <> " · Tokengate")
+    |> assign(:decisions_shape?, decisions_shape_editable?(provider))
   end
+
+  # The explicit decisions wire is only shown where it is MEANINGFUL: a row the
+  # catalog code does not describe (`Catalog.customization/1 == nil`) — a
+  # CUSTOM host, or a lab models.dev publishes with no customization entry.
+  # Everything else has its decisions wire in code (`Catalog.decisions_shape/1`),
+  # and a selector there would promise a choice the changeset refuses to honour.
+  defp decisions_shape_editable?(provider),
+    do: Catalog.customization(provider.key) == nil
 
   # One section loaded per tab: switching tabs never mounts a section whose
   # provider is nil, and leaving one drops its half-typed modal.
@@ -444,7 +455,7 @@ defmodule TokengateWeb.ProviderDetailLive do
         key: description.key,
         label: description.label,
         placeholder: description.catalog || description.default,
-        hint: path_hint(description)
+        hint: path_hint(description, provider)
       }
     end)
   end
@@ -458,6 +469,21 @@ defmodule TokengateWeb.ProviderDetailLive do
     do: gettext("Catalog path · default: %{default}", default: default)
 
   defp path_hint(_description), do: gettext("Adapter default")
+
+  # A catalog provider's decisions wire is code; a CUSTOM row declares it
+  # with this path, so the operator needs to know what /systemone means.
+  defp path_hint(%{key: "decisions"} = description, provider) do
+    if Catalog.customization(provider.key) == nil do
+      gettext(
+        "Ends in /systemone when the server speaks TypeSafe System One (an oMLX host): the gateway translates the request · %{hint}",
+        hint: path_hint(description)
+      )
+    else
+      path_hint(description)
+    end
+  end
+
+  defp path_hint(description, _provider), do: path_hint(description)
 
   defp changeset_error_message(changeset) do
     details =
@@ -867,6 +893,7 @@ defmodule TokengateWeb.ProviderDetailLive do
                   path_values={@path_values}
                   path_service_rows={@path_service_rows}
                   capability_choices={capability_choices()}
+                  decisions_shape?={@decisions_shape?}
                   default_timeout_ms={ProviderLimits.default_receive_timeout_ms()}
                   path_override_count={@path_override_count}
                   provider_event="save_general"

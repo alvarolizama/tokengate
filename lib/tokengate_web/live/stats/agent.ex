@@ -31,6 +31,11 @@ defmodule TokengateWeb.StatsLive.Agent do
         >
           <.icon name="hero-arrow-left" class="w-4 h-4" /> {gettext("Agents")}
         </.link>
+        <Stats.csv_link
+          :if={@agent_detail}
+          id="csv-agent"
+          href={~p"/stats/export?type=agent&agent_key=#{@agent_key}&period=#{@period}"}
+        />
         <span class="text-xs text-base-content/60" id="agent-metrics-period">
           {gettext("Period: %{period}", period: Stats.period_label(@period))}
         </span>

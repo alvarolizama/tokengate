@@ -26,10 +26,17 @@
             id="stats-loading"
             title={gettext("Updating statistics…")}
           ></span>
+          <%!-- El CSV del Resumen vive a la altura del selector: exporta el
+               reparto (modelo × proveedor) del período en la URL. --%>
+          <Stats.csv_link
+            :if={@live_action == :index}
+            id="csv-overview"
+            href={~p"/stats/export?type=overview&period=#{@period}"}
+          />
           <.period_selector
             target={period_target(assigns)}
             period={@period}
-            extra_query={finops_extra_query(assigns)}
+            extra_query={stats_extra_query(assigns)}
             id="period-selector"
           />
         </div>
@@ -250,8 +257,7 @@
           <.providers
             provider_ranking={@provider_ranking}
             period={@period}
-            sort_field={@sort_field}
-            sort_direction={@sort_direction}
+            sorts={@sorts}
             per_page={@per_page}
             shown_counts={@shown_counts}
             list_search={@list_search}
@@ -278,8 +284,7 @@
           <.agents
             agent_ranking={@agent_ranking}
             period={@period}
-            sort_field={@sort_field}
-            sort_direction={@sort_direction}
+            sorts={@sorts}
             per_page={@per_page}
             shown_counts={@shown_counts}
             list_search={@list_search}
@@ -328,8 +333,7 @@
               drilldown_series_labels={@drilldown_series_labels}
               chart_metric={@chart_metric}
               period={@period}
-              sort_field={@sort_field}
-              sort_direction={@sort_direction}
+              sorts={@sorts}
               per_page={@per_page}
               shown_counts={@shown_counts}
               stats_loading={@stats_loading}
@@ -338,8 +342,7 @@
             <.models
               breakdown_model={@breakdown_model}
               period={@period}
-              sort_field={@sort_field}
-              sort_direction={@sort_direction}
+              sorts={@sorts}
               per_page={@per_page}
               shown_counts={@shown_counts}
               list_search={@list_search}
@@ -356,8 +359,7 @@
             drilldown_series_labels={@drilldown_series_labels}
             chart_metric={@chart_metric}
             period={@period}
-            sort_field={@sort_field}
-            sort_direction={@sort_direction}
+            sorts={@sorts}
             per_page={@per_page}
             shown_counts={@shown_counts}
             stats_loading={@stats_loading}
@@ -368,8 +370,7 @@
             group_budgets={@group_budgets}
             list_search={@list_search}
             period={@period}
-            sort_field={@sort_field}
-            sort_direction={@sort_direction}
+            sorts={@sorts}
             per_page={@per_page}
             shown_counts={@shown_counts}
           />
@@ -379,8 +380,7 @@
             service_budgets={@service_budgets}
             list_search={@list_search}
             period={@period}
-            sort_field={@sort_field}
-            sort_direction={@sort_direction}
+            sorts={@sorts}
             per_page={@per_page}
             shown_counts={@shown_counts}
           />
@@ -389,8 +389,7 @@
             breakdown_user={@breakdown_user}
             budgets_by_user={@budgets_by_user}
             period={@period}
-            sort_field={@sort_field}
-            sort_direction={@sort_direction}
+            sorts={@sorts}
             per_page={@per_page}
             shown_counts={@shown_counts}
             list_search={@list_search}

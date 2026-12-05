@@ -46,6 +46,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Metrics.RequestMetricsHourly
   alias Tokengate.Metrics.Rollup
+  alias Tokengate.Metrics.Rollup.HourlyAggregate
   alias Tokengate.Providers.Model
   alias Tokengate.Providers.Provider
   alias Tokengate.Repo
@@ -238,7 +239,7 @@ defmodule Tokengate.Metrics.StatsQueries do
     if hybrid?(opts) do
       {from, to} = rollup_window(opts)
 
-      if rollup_trusted?(opts, from, to) do
+      if rollup_trusted?(opts, from, to) and subject_dimensions_ready?(from, to) do
         merge_user_rows(rollup_by_user_rows(opts), raw_user_edges(opts))
       else
         # Rollup without coverage for the closed part: the WHOLE window raw,
@@ -272,7 +273,7 @@ defmodule Tokengate.Metrics.StatsQueries do
       hybrid?(opts) ->
         {from, to} = rollup_window(opts)
 
-        if rollup_trusted?(opts, from, to) do
+        if rollup_trusted?(opts, from, to) and subject_dimensions_ready?(from, to) do
           model_and_member_rows(rollup_model_member_rows(opts) ++ raw_model_member_edges(opts))
         else
           opts
@@ -494,6 +495,13 @@ defmodule Tokengate.Metrics.StatsQueries do
     rollup_trusted?(opts, from, to)
   end
 
+  # The per-user and per-member rollup halves keep only `subject_type = 'user'`
+  # buckets (a SERVICE row can carry a `user_id`). A bucket aggregated before
+  # the rollup carried the subject has it NULL and would be dropped by that
+  # filter, so a window holding one answers from the raw logs until
+  # `HourlyAggregate.repair_dimensions/1` re-aggregates its day.
+  defp subject_dimensions_ready?(from, to), do: HourlyAggregate.dimensions_populated?(from, to)
+
   # El offset de la zona en `from` y en el corte del rollup debe ser de
   # horas enteras (un DST que cae dentro de la ventana mueve el offset, no
   # lo vuelve fraccionario — se revisa en ambos extremos).
@@ -606,6 +614,11 @@ defmodule Tokengate.Metrics.StatsQueries do
 
     from(m in RequestMetricsHourly,
       where: m.hour_utc >= ^from and m.hour_utc < ^to,
+      # Same rule as the raw half (`subject_type = 'user'`): a SERVICE row
+      # can carry `user_id`, and without the filter the user ranking summed
+      # service traffic. Stale (NULL subject) buckets are kept out of the
+      # window by `subject_dimensions_ready?/2`, never silently dropped here.
+      where: m.subject_type == "user",
       left_join: tm in GroupMember,
       on: m.group_member_id == tm.id,
       as: :member,
@@ -810,11 +823,14 @@ defmodule Tokengate.Metrics.StatsQueries do
     buckets =
       from(m in RequestMetricsHourly,
         where: m.hour_utc >= ^from and m.hour_utc < ^to,
-        group_by: [m.user_id, m.group_member_id, m.model_id],
+        # The subject rides along so `member_rows/1` can keep user traffic
+        # only; the model rows sum both subjects, like the raw breakdown.
+        group_by: [m.user_id, m.group_member_id, m.model_id, m.subject_type],
         select: %{
           user_id: m.user_id,
           group_member_id: m.group_member_id,
           model_id: m.model_id,
+          subject_type: m.subject_type,
           request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
           cost_usd_raw: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
           prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
@@ -839,7 +855,7 @@ defmodule Tokengate.Metrics.StatsQueries do
       as: :member,
       left_join: t in assoc(tm, :group),
       as: :group,
-      group_by: [b.user_id, u.id, tm.id, t.id, ma.id],
+      group_by: [b.user_id, u.id, tm.id, t.id, ma.id, b.subject_type],
       select: %{
         user_id: b.user_id,
         user_email: u.email,
@@ -847,6 +863,7 @@ defmodule Tokengate.Metrics.StatsQueries do
         group_name: t.name,
         model_id: ma.id,
         model_name: ma.name,
+        subject_type: b.subject_type,
         request_count: fragment("COALESCE(SUM(?), 0)::bigint", b.request_count),
         cost_usd_raw: fragment("COALESCE(SUM(?), 0)::bigint", b.cost_usd_raw),
         prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.prompt_tokens),
@@ -869,11 +886,12 @@ defmodule Tokengate.Metrics.StatsQueries do
       |> maybe_member_ids(opts[:member_ids])
       |> maybe_user_ids(opts[:user_ids])
       |> maybe_provider_id(opts[:provider_id])
-      |> group_by([rl], [rl.user_id, rl.group_member_id, rl.model_id])
+      |> group_by([rl], [rl.user_id, rl.group_member_id, rl.model_id, rl.subject_type])
       |> select([rl], %{
         user_id: rl.user_id,
         group_member_id: rl.group_member_id,
         model_id: rl.model_id,
+        subject_type: rl.subject_type,
         request_count: count(),
         cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
         prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
@@ -895,7 +913,7 @@ defmodule Tokengate.Metrics.StatsQueries do
       as: :member,
       left_join: t in assoc(tm, :group),
       as: :group,
-      group_by: [b.user_id, u.id, tm.id, t.id, ma.id],
+      group_by: [b.user_id, u.id, tm.id, t.id, ma.id, b.subject_type],
       select: %{
         user_id: b.user_id,
         user_email: u.email,
@@ -903,6 +921,7 @@ defmodule Tokengate.Metrics.StatsQueries do
         group_name: t.name,
         model_id: ma.id,
         model_name: ma.name,
+        subject_type: b.subject_type,
         request_count: fragment("COALESCE(SUM(?), 0)::bigint", b.request_count),
         cost_usd: fragment("COALESCE(SUM(?), 0)", b.cost_usd),
         prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.prompt_tokens),
@@ -962,6 +981,9 @@ defmodule Tokengate.Metrics.StatsQueries do
   # absent from the member table even though it stays in the model table).
   defp member_rows(flat_rows) do
     flat_rows
+    # Same rule as `Rollup.breakdown_by_member/2`: a SERVICE row can carry a
+    # `user_id` and must not land in the member ranking.
+    |> Enum.reject(&(&1.subject_type != "user"))
     |> Enum.reject(&is_nil(&1.user_email))
     |> Enum.group_by(&{&1.user_id, &1.group_member_id, &1.group_name})
     |> Enum.map(fn {_identity, rows} ->
@@ -1098,7 +1120,11 @@ defmodule Tokengate.Metrics.StatsQueries do
     # aggregate is the heavy half. Running it only when the closed span is
     # provably covered avoids paying for a read whose result would be thrown
     # away on the fallback.
-    if rollup_trusted?(opts, from, to) do
+    # The member half keeps only `subject_type = 'user'` buckets (see
+    # `Rollup.breakdown_by_member_from_rollup/1`), so it also needs every
+    # bucket in the span to carry the subject.
+    if rollup_trusted?(opts, from, to) and
+         (kind != :member or subject_dimensions_ready?(from, to)) do
       merge_rows(rollup_breakdown(kind, opts), raw_breakdown(kind, group_id, opts))
     else
       # Full raw over the requested window — INCLUDING the tail — never just

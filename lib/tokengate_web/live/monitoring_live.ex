@@ -1465,7 +1465,7 @@ defmodule TokengateWeb.MonitoringLive do
                 type="select"
                 prompt={gettext("All")}
                 options={[{gettext("Yes"), "true"}, {gettext("No"), "false"}]}
-                label="Streaming"
+                label={gettext("Streaming")}
               />
               <.input
                 field={@form[:model_search]}
@@ -1493,7 +1493,7 @@ defmodule TokengateWeb.MonitoringLive do
                 type="select"
                 prompt={gettext("All keys")}
                 options={@api_key_options}
-                label="API Key"
+                label={gettext("API Key")}
               />
               <.input
                 field={@form[:agent_type]}
@@ -1515,7 +1515,7 @@ defmodule TokengateWeb.MonitoringLive do
                   {"bad_request", "bad_request"},
                   {"client_error", "client_error"}
                 ]}
-                label="Error"
+                label={gettext("Error")}
               />
               <.input
                 field={@form[:from]}
@@ -1749,10 +1749,10 @@ defmodule TokengateWeb.MonitoringLive do
                 </span>
               <% end %>
             </:col>
-            <:col :let={log} label="Think">
+            <:col :let={log} label={gettext("Think")}>
               <.think_badge value={log.think} />
             </:col>
-            <:col :let={log} label="Effort">
+            <:col :let={log} label={gettext("Effort")}>
               <span class="text-sm inline-flex items-center gap-1.5">
                 {log.effort || "—"}
                 <%!-- Operator effort policy rewrite: the client's

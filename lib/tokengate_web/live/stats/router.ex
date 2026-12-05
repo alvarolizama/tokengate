@@ -36,6 +36,10 @@ defmodule TokengateWeb.StatsLive.Router do
   def router(assigns) do
     ~H"""
     <div class="space-y-6" id="router-stats">
+      <%!-- CSV del desglose de casos de uso del período en la URL --%>
+      <div class="flex justify-end" id="router-csv-actions">
+        <Stats.csv_link id="csv-router" href={~p"/stats/export?type=router&period=#{@period}"} />
+      </div>
       <%= if @summary do %>
         <div
           class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5"

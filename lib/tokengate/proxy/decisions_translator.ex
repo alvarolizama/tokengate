@@ -5,8 +5,9 @@ defmodule Tokengate.Proxy.DecisionsTranslator do
   The gateway's public decisions surface is `POST /v1/decisions` — the OpenAI
   Decisions shape (`input` + an ordered `questions` list with `predicate`,
   `choice` and `score`). Providers that natively speak that shape (OpenAI,
-  Fireworks, oMLX…) get the request verbatim. Providers that speak the
-  System One shape (TypeSafe, OpenRouter, Cloudflare, and every Jev reseller)
+  Fireworks…) get the request verbatim. Providers that speak the
+  System One shape (TypeSafe, OpenRouter, Alibaba Token Plan, an oMLX host
+  and every Jev reseller)
   get it through this translator — ONE translation for all of them, because
   they all share the same envelope.
 
@@ -373,6 +374,239 @@ defmodule Tokengate.Proxy.DecisionsTranslator do
     end
   end
 
+  ## The client speaks System One ############################################
+
+  @systemone_types ~w(noul choice score)
+
+  @doc """
+  Validates a System One request (`POST /v1/systemone`) up front: the 400s a
+  malformed body deserves, before any credential is picked. `state` is a
+  string, an object or an array; `questions` is a non-empty object keyed by
+  question name, each with a `type` (`noul`, `choice`, `score`) and, for
+  `choice`, a `criteria` object (`option => description`) and, for `score`, a
+  `criteria` array of labels (lowest first).
+  """
+  @spec validate_systemone(map()) :: :ok | {:error, String.t()}
+  def validate_systemone(%{} = payload) do
+    with :ok <- validate_state(payload["state"]),
+         :ok <- validate_systemone_questions(payload["questions"]) do
+      :ok
+    end
+  end
+
+  @doc """
+  The request for an OpenAI Decisions provider, from a System One request,
+  plus the ctx `from_decisions/2` needs to key the answers back. Assumes
+  `validate_systemone/1` passed.
+  """
+  @spec to_decisions(map()) :: {:ok, map(), ctx()} | {:error, :bad_request, 400, String.t()}
+  def to_decisions(%{} = payload) do
+    questions = systemone_questions(payload["questions"])
+
+    with {:ok, input} <- input_from_state(payload["state"]) do
+      request = %{
+        "model" => payload["model"],
+        "input" => input,
+        "questions" => Enum.map(questions, &decision_question/1)
+      }
+
+      {:ok, request, %{questions: questions}}
+    end
+  end
+
+  @doc """
+  The OpenAI Decisions response mapped onto the System One shape: `answers`
+  keyed by the question names the caller sent. A score's probabilities are
+  keyed by level index and a choice's by option name, the way System One keys
+  them; a question the upstream did not answer stays missing.
+  """
+  @spec from_decisions(map(), ctx()) :: map()
+  def from_decisions(%{} = body, %{questions: questions} = _ctx) do
+    answers =
+      Map.new(questions, fn question ->
+        answer =
+          Enum.find(List.wrap(body["answers"]), fn
+            %{} = entry -> entry["name"] == question.name
+            _ -> false
+          end) || %{}
+
+        {question.name, systemone_answer(answer, question)}
+      end)
+
+    response = %{"answers" => answers}
+
+    case body["usage"] do
+      %{} = usage ->
+        Map.put(response, "usage", %{
+          "input_tokens" => Map.get(usage, "input_tokens", 0),
+          "output_tokens" => Map.get(usage, "output_tokens", 0)
+        })
+
+      _ ->
+        response
+    end
+  end
+
+  defp validate_state(state) when is_binary(state) or is_map(state) or is_list(state), do: :ok
+
+  defp validate_state(_), do: {:error, "state is required (string, object or array)"}
+
+  defp validate_systemone_questions(questions)
+       when is_map(questions) and map_size(questions) > 0 do
+    Enum.reduce_while(questions, :ok, fn {name, question}, :ok ->
+      case validate_systemone_question(name, question) do
+        :ok -> {:cont, :ok}
+        {:error, message} -> {:halt, {:error, message}}
+      end
+    end)
+  end
+
+  defp validate_systemone_questions(_), do: {:error, "questions must be a non-empty object"}
+
+  defp validate_systemone_question(name, %{} = question) do
+    cond do
+      question["type"] not in @systemone_types ->
+        {:error,
+         "questions.#{name}.type must be one of: #{Enum.join(@systemone_types, ", ")} (got #{inspect(question["type"])})"}
+
+      question["type"] == "choice" and not criteria_object?(question["criteria"]) ->
+        {:error, "questions.#{name}.criteria must be a non-empty object of {option: description}"}
+
+      question["type"] == "score" and not criteria_labels?(question["criteria"]) ->
+        {:error, "questions.#{name}.criteria must be a non-empty array of labels, lowest first"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp validate_systemone_question(name, _other),
+    do: {:error, "questions.#{name} must be an object"}
+
+  defp criteria_object?(criteria) when is_map(criteria) and map_size(criteria) > 0, do: true
+  defp criteria_object?(_), do: false
+
+  defp criteria_labels?(labels) when is_list(labels) and labels != [],
+    do: Enum.all?(labels, &scalar?/1)
+
+  defp criteria_labels?(_), do: false
+
+  # The System One questions map in key order, normalized to the shape the
+  # OpenAI side's ctx already uses (`normalize_question/2`), so the answers
+  # come back keyed exactly the way the caller named them.
+  defp systemone_questions(questions) when is_map(questions) do
+    Enum.map(questions, fn {name, question} ->
+      %{
+        name: name,
+        type: decision_type(question["type"]),
+        instructions: question["instructions"],
+        choices: choices_from_criteria(question["criteria"]),
+        levels: levels_from_criteria(question["criteria"])
+      }
+    end)
+  end
+
+  defp decision_type("noul"), do: "predicate"
+  defp decision_type(type), do: type
+
+  defp choices_from_criteria(%{} = criteria) do
+    Enum.map(criteria, fn
+      {value, nil} -> %{"value" => value}
+      {value, description} -> %{"value" => value, "description" => description}
+    end)
+  end
+
+  defp choices_from_criteria(_), do: []
+
+  defp levels_from_criteria(labels) when is_list(labels), do: Enum.map(labels, &%{"label" => &1})
+  defp levels_from_criteria(_), do: []
+
+  defp decision_question(%{type: "predicate"} = question) do
+    %{"type" => "predicate", "name" => question.name, "instructions" => question.instructions}
+  end
+
+  defp decision_question(%{type: "choice"} = question) do
+    %{
+      "type" => "choice",
+      "name" => question.name,
+      "instructions" => question.instructions,
+      "choices" => question.choices
+    }
+  end
+
+  defp decision_question(%{type: "score"} = question) do
+    %{
+      "type" => "score",
+      "name" => question.name,
+      "instructions" => question.instructions,
+      "levels" => question.levels
+    }
+  end
+
+  # `state` → `input`: the inverse of `state_from_input/1`. A string goes
+  # as-is; role/content items become message items; any other object rides
+  # as an `input_json` part.
+  defp input_from_state(state) when is_binary(state), do: {:ok, state}
+
+  defp input_from_state(state) when is_list(state) do
+    {:ok,
+     Enum.map(state, fn
+       %{} = item when is_map_key(item, "role") -> Map.take(item, ["role", "content"])
+       other -> %{"type" => "input_json", "json" => other}
+     end)}
+  end
+
+  defp input_from_state(%{} = state), do: {:ok, [%{"type" => "input_json", "json" => state}]}
+
+  defp input_from_state(_),
+    do: {:error, :bad_request, 400, "state is required (string, object or array)"}
+
+  defp systemone_answer(answer, %{type: "predicate"}) do
+    %{"type" => "noul", "noul" => answer["probability"]}
+  end
+
+  defp systemone_answer(answer, %{type: "choice"} = question) do
+    %{
+      "type" => "choice",
+      "choice" => option_key(answer["choice"], question),
+      "probabilities" => keyed_probabilities(answer["probabilities"], &option_key(&1, question)),
+      "confidence" => answer["confidence"]
+    }
+  end
+
+  defp systemone_answer(answer, %{type: "score"} = question) do
+    %{
+      "type" => "score",
+      "score" => answer["score"],
+      "probabilities" => keyed_probabilities(answer["probabilities"], &level_index(&1, question)),
+      "confidence" => answer["confidence"]
+    }
+  end
+
+  # System One keys a choice by the option's STRING form and a score by level
+  # index — the inverse of what `choice_probabilities/2` and
+  # `score_probabilities/2` undo on the way out.
+  defp option_key(nil, _question), do: nil
+  defp option_key(value, _question), do: to_string(value)
+
+  defp level_index(nil, _question), do: nil
+
+  defp level_index(value, question) do
+    index = Enum.find_index(question.levels, &(&1["label"] == value))
+    to_string(index || value)
+  end
+
+  defp keyed_probabilities(entries, key_of) when is_list(entries) do
+    entries
+    |> Enum.flat_map(fn
+      %{"value" => value, "probability" => probability} -> [{key_of.(value), probability}]
+      _ -> []
+    end)
+    |> Map.new()
+  end
+
+  defp keyed_probabilities(_, _), do: %{}
+
   ## Shared post #############################################################
 
   @doc false
@@ -403,6 +637,32 @@ defmodule Tokengate.Proxy.DecisionsTranslator do
       # traductor por su cuenta.
       {:error, message} ->
         {:error, :bad_request, 400, message}
+    end
+  end
+
+  @doc false
+  # The upstream call for an OpenAI Decisions provider when the CLIENT spoke
+  # System One: translate, POST to the provider's decisions path, translate
+  # the response back. Same result tuples as `OpenAIAdapter.service_post/5`.
+  def post_decisions(provider, credential, payload, opts) do
+    case to_decisions(payload) do
+      {:ok, decisions_payload, ctx} ->
+        case OpenAIAdapter.service_post(
+               provider,
+               credential,
+               :decisions,
+               decisions_payload,
+               opts
+             ) do
+          {:ok, body, latency, headers} ->
+            {:ok, from_decisions(body, ctx), latency, headers}
+
+          error ->
+            error
+        end
+
+      error ->
+        error
     end
   end
 end

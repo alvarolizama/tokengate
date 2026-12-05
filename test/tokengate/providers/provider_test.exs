@@ -69,6 +69,64 @@ defmodule Tokengate.Providers.ProviderTest do
       assert %{capabilities: [_]} = errors_on(changeset)
     end
 
+    # The explicit decisions wire: closed vocabulary, blank = inherit (nil).
+    test "casts the explicit decisions wire when it is a known shape" do
+      for shape <- ~w(openai systemone) do
+        changeset =
+          Provider.changeset(%Provider{}, %{
+            name: "omlx-host",
+            base_url: "http://127.0.0.1:8000/v1",
+            decisions_shape: shape
+          })
+
+        assert changeset.valid?
+        assert Ecto.Changeset.get_change(changeset, :decisions_shape) == shape
+      end
+    end
+
+    test "rejects an unknown decisions shape" do
+      changeset =
+        Provider.changeset(%Provider{}, %{
+          name: "test",
+          base_url: "https://api.example.com/v1",
+          decisions_shape: "anthropic-decisions"
+        })
+
+      refute changeset.valid?
+      assert %{decisions_shape: [_]} = errors_on(changeset)
+    end
+
+    test "a blank decisions shape means inherit (nil), not an invalid value" do
+      changeset =
+        Provider.changeset(%Provider{}, %{
+          name: "test",
+          base_url: "https://api.example.com/v1",
+          decisions_shape: ""
+        })
+
+      assert changeset.valid?
+      assert Ecto.Changeset.get_change(changeset, :decisions_shape) == nil
+    end
+
+    # The wire is operational, not identity: a builtin WITHOUT a catalog entry
+    # (e.g. a lab models.dev publishes bare) can declare it too.
+    test "a builtin without a catalog entry may set the decisions wire" do
+      builtin = %Provider{
+        source: "builtin",
+        key: "somelab",
+        name: "SomeLab",
+        base_url: "https://api.somelab.com/v1"
+      }
+
+      changeset =
+        Provider.changeset(builtin, %{
+          base_url: "https://api.somelab.com/v1",
+          decisions_shape: "systemone"
+        })
+
+      assert changeset.changes.decisions_shape == "systemone"
+    end
+
     test "accepts the whole capability vocabulary, not just llm/embedding" do
       changeset =
         Provider.changeset(%Provider{}, %{

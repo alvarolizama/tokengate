@@ -12,6 +12,8 @@ defmodule Tokengate.Metrics.StatsQueriesTest do
   alias Tokengate.Logs
   alias Tokengate.Logs.RequestLog
   alias Tokengate.Repo
+  alias Tokengate.Metrics.RequestMetricsHourly
+  alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.Rollup.HourlyAggregate
   alias Tokengate.Metrics.StatsQueries
   alias Tokengate.Providers
@@ -966,6 +968,73 @@ defmodule Tokengate.Metrics.StatsQueriesTest do
         StatsQueries.breakdown_by_model_and_member(opts ++ [user_ids: [member.user_id]])
 
       assert Enum.map(batch_models, & &1.request_count) == [3]
+    end
+  end
+
+  # A SERVICE row can carry a `user_id` (attribution and top-ups populate it).
+  # The per-user and per-member rankings keep it out on the raw half, so the
+  # rollup half must apply the same rule — and must not read a window whose
+  # buckets predate the subject column.
+  describe "service traffic attributed to a user" do
+    setup do
+      original = Application.get_env(:tokengate, :stats_rollup)
+      Application.put_env(:tokengate, :stats_rollup, hybrid: true)
+      on_exit(fn -> Application.put_env(:tokengate, :stats_rollup, original) end)
+      :ok
+    end
+
+    test "the user and member rankings keep only user-subject traffic" do
+      {member, _group} = group_member_fixture()
+      service = service_fixture()
+
+      log_request(member.id, hours_ago(48), cost_usd: Decimal.new("2.000000"))
+
+      log_service_request(service.id, hours_ago(48), %{
+        user_id: member.user_id,
+        cost_usd: Decimal.new("5.000000")
+      })
+
+      {:ok, _} = HourlyAggregate.aggregate_hours(hours_ago(72), hours_ago(3))
+
+      opts = [from: hours_ago(72), to: DateTime.utc_now() |> DateTime.truncate(:second)]
+
+      for {hybrid, raw, key} <- [
+            {StatsQueries.breakdown_by_user(opts), Rollup.breakdown_by_user(opts), :user_id},
+            {StatsQueries.breakdown_by_member(nil, opts), Rollup.breakdown_by_member(nil, opts),
+             :group_member_id}
+          ] do
+        assert_rows_match(hybrid, raw, key)
+        assert [%{request_count: 1}] = hybrid
+      end
+
+      # Model rows sum both subjects (the service traffic is the user's spend
+      # too); member rows keep the user subject only.
+      {_model_rows, pivot_members} =
+        StatsQueries.breakdown_by_model_and_member(Keyword.put(opts, :user_ids, [member.user_id]))
+
+      assert [%{request_count: 1, cost_usd: cost}] = pivot_members
+      assert Decimal.compare(cost, Decimal.new("2.000000")) == :eq
+    end
+
+    test "a bucket without subject in the window sends the ranking to the raw logs" do
+      {member, _group} = group_member_fixture()
+      log_request(member.id, hours_ago(48), cost_usd: Decimal.new("2.000000"))
+      {:ok, _} = HourlyAggregate.aggregate_hours(hours_ago(72), hours_ago(3))
+
+      # A bucket aggregated before the rollup carried the subject. Its counts
+      # still reconcile with the raw rows, so only the dimension check can
+      # tell that the subject filter would drop it.
+      Repo.update_all(RequestMetricsHourly, set: [subject_type: nil])
+
+      opts = [from: hours_ago(72), to: DateTime.utc_now() |> DateTime.truncate(:second)]
+
+      assert [%{request_count: 1}] = StatsQueries.breakdown_by_user(opts)
+      assert [%{request_count: 1}] = StatsQueries.breakdown_by_member(nil, opts)
+
+      assert {[_model_row], [%{request_count: 1}]} =
+               StatsQueries.breakdown_by_model_and_member(
+                 Keyword.put(opts, :user_ids, [member.user_id])
+               )
     end
   end
 

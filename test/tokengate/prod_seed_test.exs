@@ -55,6 +55,10 @@ defmodule Tokengate.ProdSeedTest do
   end
 
   test "crea el admin y nada más" do
+    # The catalog sync materializes the code-level offers (Token Plan's
+    # `decision-model`) on boot, outside the seed: the seed must add none.
+    provider_models_before = Repo.aggregate(ProviderModel, :count)
+
     eval_prod_seed()
 
     admin = Repo.get_by(User, email: @admin_email)
@@ -69,7 +73,7 @@ defmodule Tokengate.ProdSeedTest do
     refute Repo.exists?(GroupMember)
     assert Repo.aggregate(ApiKey, :count) == 0
     assert Repo.aggregate(ProviderApiKey, :count) == 0
-    assert Repo.aggregate(ProviderModel, :count) == 0
+    assert Repo.aggregate(ProviderModel, :count) == provider_models_before
     assert Repo.aggregate(Topup, :count) == 0
   end
 

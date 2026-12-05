@@ -32,8 +32,13 @@ defmodule TokengateWeb.ServiceStatsLive do
   # y la tabla de keys — una sola ventana por consulta. El periodo viaja en la
   # URL (?period=) con el set canónico de /stats; las bounds vienen SIEMPRE de
   # Periods.period_bounds/2 (fuente única — nada de period_from local).
-  # Every /stats page opens on the same window as the hub.
-  @default_period "today"
+  # Every /stats page opens on the same window as the hub. The value is the
+  # ONE default of the /stats area (TokengateWeb.StatsHelpers), shared with
+  # the other three LiveViews of the section.
+  @default_period TokengateWeb.StatsHelpers.default_period()
+
+  @doc "Default period of the /stats area (shared one source with the hub)."
+  def default_period, do: @default_period
 
   # Tabs del detalle (admin): overview, finops y logs en vivo. Sin tab de
   # config: la administración del servicio vive en /access/services. La lista

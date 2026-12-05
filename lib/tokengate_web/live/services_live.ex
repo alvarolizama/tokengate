@@ -1430,7 +1430,7 @@ defmodule TokengateWeb.ServicesLive do
             />
             <.metric_tile
               id="detail-stat-requests"
-              label="Requests"
+              label={gettext("Requests")}
               value={Stats.format_number(stats.total_requests)}
               icon="hero-bolt"
               accent="primary"
@@ -1438,7 +1438,7 @@ defmodule TokengateWeb.ServicesLive do
             />
             <.metric_tile
               id="detail-stat-tokens-in"
-              label="Tokens In"
+              label={gettext("Tokens In")}
               value={Stats.format_number(stats.total_input_tokens)}
               icon="hero-arrow-down-tray"
               accent="accent"
@@ -1446,7 +1446,7 @@ defmodule TokengateWeb.ServicesLive do
             />
             <.metric_tile
               id="detail-stat-tokens-out"
-              label="Tokens Out"
+              label={gettext("Tokens Out")}
               value={Stats.format_number(stats.total_output_tokens)}
               icon="hero-arrow-up-tray"
               accent="neutral"

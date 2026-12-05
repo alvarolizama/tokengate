@@ -121,7 +121,14 @@ if config_env() == :prod do
            pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
            # For machines with several cores, consider starting multiple pools of `pool_size`
            # pool_count: 4,
-           socket_options: maybe_ipv6
+           socket_options: maybe_ipv6,
+           # The /stats aggregates over 30-day windows sort up to ~1M rows per
+           # statement; with Postgres' stock `work_mem` (4 MB) those sorts spill
+           # to disk. Measured on ~1M request_logs: the same statements run
+           # 2.3x-4.2x faster with 64 MB (memory is taken per sort, only while
+           # it runs, so the proxy hot path — inserts and indexed lookups — is
+           # unaffected). Override with TOKENGATE_DB_WORK_MEM=32MB on small hosts.
+           parameters: [work_mem: System.get_env("TOKENGATE_DB_WORK_MEM") || "64MB"]
          ] ++ maybe_ssl
 
   # The secret key base is used to sign/encrypt cookies and other secrets.

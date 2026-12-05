@@ -73,6 +73,16 @@ defmodule Tokengate.Providers.Provider do
     # tunes where each service lives.
     field :path_overrides, :map, default: %{}
 
+    # The decisions wire, when the operator declares it explicitly: "openai"
+    # (the request IS the wire) or "systemone" (the request translates).
+    # nil inherits — the catalog code decides first and, for a key with no
+    # code entry, the decisions path speaks. Operational, not identity: a
+    # builtin without a catalog entry (a lab models.dev publishes with no
+    # customization) can declare it too. A custom host (an oMLX relay) is the
+    # main case: its row is the only place the wire can live when the path
+    # does not already spell it out.
+    field :decisions_shape, :string
+
     has_many :api_keys, Tokengate.Providers.ProviderApiKey
     has_many :provider_models, Tokengate.Providers.ProviderModel
 
@@ -96,6 +106,10 @@ defmodule Tokengate.Providers.Provider do
   # paths.
   @limit_fields [:max_rpm, :max_concurrent, :max_concurrent_per_user, :receive_timeout_ms]
 
+  # The decisions wire values a row may declare. `nil` (absent) is the
+  # inherited state, not a value here.
+  @decisions_shapes ~w(openai systemone)
+
   @doc false
   def changeset(provider, attrs) do
     provider
@@ -111,7 +125,8 @@ defmodule Tokengate.Providers.Provider do
         :dialect,
         :capabilities,
         :status,
-        :path_overrides
+        :path_overrides,
+        :decisions_shape
       ] ++ @limit_fields
     )
     |> validate_required([:name, :base_url])
@@ -119,6 +134,8 @@ defmodule Tokengate.Providers.Provider do
     |> validate_inclusion(:source, Catalog.sources())
     |> validate_inclusion(:dialect, Catalog.dialects())
     |> validate_subset(:capabilities, Catalog.capabilities())
+    |> blank_shape_to_nil()
+    |> validate_inclusion(:decisions_shape, @decisions_shapes)
     |> validate_path_overrides()
     |> validate_limits()
     |> put_default_source()
@@ -155,6 +172,18 @@ defmodule Tokengate.Providers.Provider do
 
   @doc "List of valid status values"
   def statuses, do: @statuses
+
+  @doc "Values the explicit decisions wire may take (nil inherits)."
+  def decisions_shapes, do: @decisions_shapes
+
+  # The Capacidades selector sends "" (nothing picked) to mean "inherit";
+  # like `normalize_urls`, empty has exactly one representation: NULL.
+  defp blank_shape_to_nil(changeset) do
+    case get_change(changeset, :decisions_shape) do
+      "" -> put_change(changeset, :decisions_shape, nil)
+      _ -> changeset
+    end
+  end
 
   # Fresh custom rows default to source custom / dialect openai / llm-only
   # when the attrs don't say otherwise.

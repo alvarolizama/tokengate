@@ -31,8 +31,7 @@ defmodule TokengateWeb.StatsLive.Group do
   attr :drilldown_series_labels, :any, required: true
   attr :chart_metric, :string, default: "requests"
   attr :period, :any, required: true
-  attr :sort_field, :any, required: true
-  attr :sort_direction, :any, required: true
+  attr :sorts, :map, required: true
   attr :per_page, :integer, default: 10
   attr :shown_counts, :map, required: true
   attr :stats_loading, :boolean, default: false
@@ -197,8 +196,9 @@ defmodule TokengateWeb.StatsLive.Group do
                   id="group-models"
                   rows={model_rows}
                   row_id={fn row -> "bd-group-model-#{row.model_id || "unknown"}" end}
-                  sort_field={@sort_field}
-                  sort_direction={@sort_direction}
+                  sort_field={Stats.sort_field_of(@sorts, "group-models", :cost_usd)}
+                  sort_direction={Stats.sort_direction_of(@sorts, "group-models", :desc)}
+                  sort_table_id="group-models"
                   sort_event="sort"
                 >
                   <:col :let={row} label={gettext("Model")} field={:model_name}>
@@ -320,8 +320,9 @@ defmodule TokengateWeb.StatsLive.Group do
                   id="group-members"
                   rows={member_rows}
                   row_id={fn row -> "bd-group-member-#{row.group_member_id}" end}
-                  sort_field={@sort_field}
-                  sort_direction={@sort_direction}
+                  sort_field={Stats.sort_field_of(@sorts, "group-members", :cost_usd)}
+                  sort_direction={Stats.sort_direction_of(@sorts, "group-members", :desc)}
+                  sort_table_id="group-members"
                   sort_event="sort"
                 >
                   <:col :let={row} label={gettext("User")} field={:user_email}>

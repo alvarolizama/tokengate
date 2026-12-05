@@ -58,6 +58,11 @@ defmodule TokengateWeb.UserStatsLive do
   alias TokengateWeb.StatsHelpers, as: Stats
   alias TokengateWeb.StatsLive.FinopsCharts
 
+  # Periodo por defecto del área /stats: una sola fuente compartida por las
+  # cuatro LiveViews de la sección (el moduledoc de arriba que decía "week"
+  # es histórico; hoy todas abren "today").
+  def default_period, do: Stats.default_period()
+
   @page_size 50
   @summary_refresh_interval_ms 2_000
 
@@ -84,7 +89,10 @@ defmodule TokengateWeb.UserStatsLive do
           |> assign(:page_title, gettext("Stats") <> " · #{user.email} · Tokengate")
           |> assign(:user, user)
           |> assign(:memberships, memberships)
-          |> assign(:period, Periods.normalize_period(params["period"], "today"))
+          |> assign(
+            :period,
+            Periods.normalize_period(params["period"], TokengateWeb.StatsHelpers.default_period())
+          )
           |> assign(:loaded_period, nil)
           |> assign(:timezone, socket.assigns[:timezone] || "Etc/UTC")
           |> assign(:is_admin, socket.assigns[:current_user].global_role == "admin")
@@ -117,7 +125,8 @@ defmodule TokengateWeb.UserStatsLive do
 
   @impl true
   def handle_params(params, _uri, %{assigns: %{user: _user}} = socket) do
-    period = Periods.normalize_period(params["period"], "today")
+    period =
+      Periods.normalize_period(params["period"], TokengateWeb.StatsHelpers.default_period())
 
     socket =
       if socket.assigns.loaded_period != period do

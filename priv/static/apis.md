@@ -76,6 +76,50 @@ models are reachable from this endpoint; image inputs (`input_image` parts)
 are rejected for System One providers (TypeSafe's asset flow) and pass
 through untouched for OpenAI-shape providers that support them.
 
+## POST /v1/systemone
+
+The same decisions surface in the TypeSafe System One shape: send `state` (a
+string, an object, or an array of role/content items) and a non-empty
+`questions` object keyed by question name. Answers come back keyed by the same
+names.
+
+```json
+{
+  "model": "jev-latest",
+  "state": "Customer message: I was charged twice for my order.",
+  "questions": {
+    "angry": {"type": "noul", "instructions": "Is the customer angry?"},
+    "route": {"type": "choice", "instructions": "Which team?",
+              "criteria": {"billing": "Payments and refunds", "technical": null}},
+    "urgency": {"type": "score", "instructions": "How urgent?",
+                "criteria": ["low", "high"]}
+  }
+}
+```
+
+```json
+{
+  "answers": {
+    "angry": {"type": "noul", "noul": 0.63},
+    "route": {"type": "choice", "choice": "billing",
+              "probabilities": {"billing": 0.99, "technical": 0.01}, "confidence": 0.99},
+    "urgency": {"type": "score", "score": 1.2,
+                "probabilities": {"0": 0.8, "1": 0.2}, "confidence": 0.6}
+  },
+  "usage": {"input_tokens": 239, "output_tokens": 0}
+}
+```
+
+- `noul` answers with the probability that the statement is true.
+- `choice` picks one option and returns per-option probabilities, keyed by
+  option name.
+- `score` returns the probability-weighted level index plus per-level
+  probabilities keyed by level index (0-based, lowest level first).
+
+`/v1/decisions` and `/v1/systemone` are the same service: whichever shape the
+caller speaks, the gateway translates to the provider's wire and back. Both
+endpoints reach every `decision` model, whatever the provider speaks.
+
 ## Path-routed services
 
 `POST /v1/audio/transcriptions` (multipart audio → text),

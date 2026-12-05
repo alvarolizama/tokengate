@@ -124,6 +124,31 @@ defmodule TokengateWeb.StatsHelpers do
   def canonical_period?(period), do: Tokengate.Periods.canonical_period?(period)
 
   @doc """
+  Periodo de apertura del área /stats: UNA sola constante para las cuatro
+  LiveViews de la sección (hub, usuarios, servicios y servicios supervisados),
+  para que ninguna página pueda volver a crecer su propio literal.
+  """
+  def default_period, do: "today"
+
+  @doc """
+  Estado de orden de UNA tabla: el campo activo del texto de la URL
+  (`?sort[<table_id>]=campo:direccion`) o el default de la tabla cuando no
+  trae estado. Cada tabla del hub guarda su propio orden, así que ordenar
+  una lista no mueve a las demás.
+  """
+  def sort_field_of(sorts, table_id, default_field) do
+    sorts |> default_entry(table_id, default_field) |> elem(0)
+  end
+
+  def sort_direction_of(sorts, table_id, default_direction \\ :desc) do
+    sorts |> default_entry(table_id, nil) |> elem(1) || default_direction
+  end
+
+  defp default_entry(sorts, table_id, default_field) do
+    Map.get(sorts, table_id, {default_field, :desc})
+  end
+
+  @doc """
   Selector de temporalidad compartido por todas las páginas de /stats.
 
   `target` es el path SIN query string (los tabs del hub, el detalle
@@ -802,6 +827,22 @@ defmodule TokengateWeb.StatsHelpers do
   end
 
   @doc """
+  Botón CSV compartido de las superficies de /stats: el mismo marcado en
+  cada vista (icono + etiqueta gettext "CSV"), un `href` por página. El id
+  (`csv-<sufijo>`) es el que los tests fijan (`#csv-models`, `#csv-overview`, …).
+  """
+  attr :href, :string, required: true
+  attr :id, :string, required: true
+
+  def csv_link(assigns) do
+    ~H"""
+    <.link href={@href} class="btn btn-sm btn-ghost" id={@id}>
+      <.icon name="hero-arrow-down-tray" class="w-4 h-4" /> {gettext("CSV")}
+    </.link>
+    """
+  end
+
+  @doc """
   Card skeleton shared by the six /stats ranked list tabs (models, providers,
   users, groups, services, agents): header (title + description), live search,
   CSV link, the table wrapper div, totals footer, "show more" button and the
@@ -869,13 +910,10 @@ defmodule TokengateWeb.StatsHelpers do
                 value={@list_search}
                 placeholder={@search_placeholder}
               />
-              <.link
+              <.csv_link
                 href={"/stats/export?type=#{@csv_type}&period=#{@period}"}
-                class="btn btn-sm btn-ghost"
                 id={"csv-#{@csv_type}"}
-              >
-                <.icon name="hero-arrow-down-tray" class="w-4 h-4" /> {gettext("CSV")}
-              </.link>
+              />
             </div>
           </div>
           <%= if @has_data or @show_table_when_empty do %>

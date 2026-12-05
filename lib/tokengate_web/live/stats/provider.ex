@@ -44,6 +44,11 @@ defmodule TokengateWeb.StatsLive.Provider do
         >
           <.icon name="hero-arrow-left" class="w-4 h-4" /> {gettext("Providers")}
         </.link>
+        <Stats.csv_link
+          :if={@provider}
+          id="csv-provider"
+          href={~p"/stats/export?type=provider&provider_id=#{@provider.id}&period=#{@period}"}
+        />
         <span class="text-xs text-base-content/60" id="provider-metrics-period">
           {gettext("Period: %{period}", period: Stats.period_label(@period))}
         </span>

@@ -216,13 +216,23 @@ defmodule Tokengate.Providers.Catalog do
     #     `parameters.format` obligatorio (el chat con `input_audio` da 400).
     # Por eso el dialecto `token_plan` tiene adaptador propio. El plan NO sirve
     # embeddings: su `/models` no trae ninguno, así que no se declara.
+    #
+    # Decisiones: el plan sirve su modelo de decisiones en el MISMO
+    # compatible-mode del chat — `POST /compatible-mode/v1/systemone`,
+    # protocolo TypeSafe System One, modelo `decision-model` — así que el
+    # sufijo `decisions: "/systemone"` resuelve sobre el base_url del plan y la
+    # superficie pública /v1/decisions pasa por DecisionsTranslator.
     "alibaba-token-plan" => %{
-      capabilities: ~w(llm image stt tts),
-      dialect: "token_plan"
+      capabilities: ~w(llm image stt tts decision),
+      dialect: "token_plan",
+      decisions_shape: :systemone,
+      paths: %{decisions: "/systemone"}
     },
     "alibaba-token-plan-cn" => %{
-      capabilities: ~w(llm image stt tts),
-      dialect: "token_plan"
+      capabilities: ~w(llm image stt tts decision),
+      dialect: "token_plan",
+      decisions_shape: :systemone,
+      paths: %{decisions: "/systemone"}
     },
     "opencode" => %{capabilities: ~w(llm)},
     "opencode-go" => %{capabilities: ~w(llm)},
@@ -668,14 +678,19 @@ defmodule Tokengate.Providers.Catalog do
     * `:openai` — the OpenAI Decisions shape (`POST /v1/decisions`,
       `input` + ordered questions with `predicate`/`choice`/`score`):
       the gateway's `/v1/decisions` request passes through verbatim
-      (OpenAI, Fireworks, oMLX…).
+      (OpenAI, Fireworks, Vercel AI Gateway…).
     * `:systemone` — the TypeSafe System One shape (`{model, state,
       questions}` map): the gateway translates through
-      `Tokengate.Proxy.DecisionsTranslator` (TypeSafe, OpenRouter and
-      every Jev reseller).
+      `Tokengate.Proxy.DecisionsTranslator` (TypeSafe, OpenRouter, Alibaba
+      Token Plan and every Jev reseller).
 
-  Defaults to `:openai`: an operator-added provider with a decisions
-  endpoint (an oMLX host, say) speaks the OpenAI shape by construction.
+  Defaults to `:openai`. An explicit row value (`providers.decisions_shape`,
+  set from the Capacidades modal) overrides this — see
+  `Tokengate.Proxy.Decisions.systemone?/1`. A key with no catalog entry — a
+  CUSTOM row, such as
+  an oMLX host, whose decision model lives at `/v1/systemone` — is not
+  decided here: `Proxy.Decisions.systemone?/1` reads the provider's
+  decisions path instead.
   """
   @spec decisions_shape(String.t() | nil) :: :openai | :systemone
   def decisions_shape(key) do

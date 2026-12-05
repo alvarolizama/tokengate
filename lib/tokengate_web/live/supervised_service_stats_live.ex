@@ -37,8 +37,14 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
   alias Tokengate.Providers
   alias TokengateWeb.ServiceStatsBody
 
-  # Every /stats page opens on the same window as the hub.
-  @default_period "today"
+  # Every /stats page opens on the same window as the hub. The value is the
+  # ONE default of the /stats area (TokengateWeb.StatsHelpers), shared with
+  # the other three LiveViews of the section.
+  @default_period TokengateWeb.StatsHelpers.default_period()
+
+  @doc "Default period of the /stats area (shared one source with the hub)."
+  def default_period, do: @default_period
+
   @page_size 25
   @summary_refresh_interval_ms 2_000
 

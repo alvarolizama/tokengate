@@ -259,6 +259,7 @@ defmodule TokengateWeb.Router do
     post "/audio/speech", ProxyController, :speech
     post "/images/generations", ProxyController, :image_generations
     post "/decisions", ProxyController, :decisions
+    post "/systemone", ProxyController, :systemone
   end
 
   # Other scopes may use custom stacks.

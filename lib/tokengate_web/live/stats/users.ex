@@ -17,8 +17,7 @@ defmodule TokengateWeb.StatsLive.Users do
   attr :breakdown_user, :any, required: true
   attr :budgets_by_user, :any, default: %{}
   attr :period, :any, required: true
-  attr :sort_field, :any, required: true
-  attr :sort_direction, :any, required: true
+  attr :sorts, :map, required: true
   attr :list_search, :any, required: true
   attr :per_page, :integer, default: 10
   attr :shown_counts, :map, required: true
@@ -84,8 +83,9 @@ defmodule TokengateWeb.StatsLive.Users do
           id="user-table"
           rows={list_rows}
           row_id={fn row -> "bd-user-#{row.user_id}" end}
-          sort_field={@sort_field}
-          sort_direction={@sort_direction}
+          sort_field={Stats.sort_field_of(@sorts, "user-table", :cost_usd)}
+          sort_direction={Stats.sort_direction_of(@sorts, "user-table", :desc)}
+          sort_table_id="user-table"
           sort_event="sort"
         >
           <:col :let={row} label={gettext("User")} field={:user_email}>

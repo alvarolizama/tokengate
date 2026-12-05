@@ -24,8 +24,7 @@ defmodule TokengateWeb.StatsLive.Providers do
 
   attr :provider_ranking, :any, required: true
   attr :period, :any, required: true
-  attr :sort_field, :any, required: true
-  attr :sort_direction, :any, required: true
+  attr :sorts, :map, required: true
   attr :list_search, :any, required: true
   attr :per_page, :integer, default: 10
   attr :shown_counts, :map, required: true
@@ -106,8 +105,9 @@ defmodule TokengateWeb.StatsLive.Providers do
           id="provider-table"
           rows={list_rows}
           row_id={fn row -> "provider-ranking-row-#{row.provider_id}" end}
-          sort_field={@sort_field}
-          sort_direction={@sort_direction}
+          sort_field={Stats.sort_field_of(@sorts, "provider-table", :score)}
+          sort_direction={Stats.sort_direction_of(@sorts, "provider-table", :desc)}
+          sort_table_id="provider-table"
           sort_event="sort"
         >
           <:col :let={row} label={gettext("Rank")} align="center">

@@ -4,12 +4,17 @@ defmodule TokengateWeb.StatsExportController do
 
   Accepts query params:
     * `type`   — `models`, `groups`, `providers`, `services`, `users`, `agents`,
-      `errors`, `logs`, `finops` or `router` (omitted = `models`)
+      `errors`, `logs`, `finops`, `router`, `overview` (the Resumen's
+      model × provider share), `model` / `provider` / `agent` (one detail
+      row per entry of the screen's main breakdown)
     * `period` — a canonical period: `today`, `yesterday`, `week`, `30d`
       (default: `week`; any other value — an old `month`/`last_month`/`7d`
       bookmark — degrades to the default instead of 500ing)
-    * `model_id` — filter by model (for models type only)
+    * `model_id` — filter by model (for the `models` and `model` types; the
+      detail export carries the id of the model opened in the detail)
     * `group_id`  — filter by group (for groups type only)
+    * `provider_id` — the provider detail export (`type=provider`)
+    * `agent_key` — the agent detail export (`type=agent`)
     * `view`     — `use_cases` (default) or `models` (for router type only)
     * `sort` / `direction` — optional ordering of the exported rows, with the
       same field vocabulary the tables use (`requests`, `cost`, `tokens_in`,
@@ -122,6 +127,13 @@ defmodule TokengateWeb.StatsExportController do
 
       {:error, :unknown_type} ->
         json_error(conn, 400, "tipo de exportación desconocido")
+
+      {:error, :missing_param} ->
+        json_error(
+          conn,
+          400,
+          "export de detalle requiere el id (?model_id=|provider_id|agent_key)"
+        )
     end
   end
 
@@ -326,11 +338,175 @@ defmodule TokengateWeb.StatsExportController do
     {:ok, build_models_csv(user, params["model_id"], timezone, opts, period, params)}
   end
 
+  # Resumen: el reparto modelo × proveedor del período, exactamente el
+  # agregado que pinta la sección de patrones de uso
+  # (`StatsQueries.usage_by_model_provider_stacked/1`, sin límite — la
+  # misma llamada del LiveView, mismo scope de miembro). Una fila por
+  # proveedor que sirvió cada modelo, plana desde el agregado apilado.
+  defp build_csv(user, "overview", params, opts, timezone, period) do
+    opts = Keyword.put(opts, :member_ids, Accounts.scope_member_ids(user))
+    {:ok, build_overview_csv(params, opts, timezone, period)}
+  end
+
+  # Detalle de un modelo: los proveedores que lo sirven (la MISMA tabla del
+  # hub, `Rollup.breakdown_by_provider_for_model/2`), con el mismo scoping
+  # de miembro que el export de la tabla de modelos.
+  defp build_csv(user, "model", params, opts, timezone, period) do
+    with {:ok, model_id} <- detail_uuid_param(params["model_id"]) do
+      opts = Keyword.put(opts, :member_ids, Accounts.scope_member_ids(user))
+      {:ok, build_model_detail_csv(model_id, opts, timezone, period)}
+    else
+      _ -> {:error, :missing_param}
+    end
+  end
+
+  # Detalle de un proveedor: los modelos que sirve (`Rollup.breakdown_by_model/1`
+  # filtrado por proveedor — la misma tabla del hub). La sección es
+  # admin-only en el hub; el export no baja el resto.
+  defp build_csv(user, "provider", params, opts, timezone, period) do
+    if admin?(user) do
+      with {:ok, provider_id} <- detail_uuid_param(params["provider_id"]) do
+        {:ok, build_provider_detail_csv(provider_id, opts, timezone, period)}
+      else
+        _ -> {:error, :missing_param}
+      end
+    else
+      {:error, :forbidden}
+    end
+  end
+
+  # Detalle de un agente: los modelos que el agente usó en el período
+  # (`Rollup.agent_detail/2`, la misma tabla del hub), con el mismo scope
+  # de miembro que el export del ranking de agentes.
+  defp build_csv(user, "agent", params, opts, timezone, period) do
+    case params["agent_key"] do
+      key when is_binary(key) and key != "" ->
+        opts = Keyword.put(opts, :member_ids, Accounts.scope_member_ids(user))
+        {:ok, build_agent_detail_csv(key, opts, timezone, period)}
+
+      _ ->
+        {:error, :missing_param}
+    end
+  end
+
   # Cualquier otro `type` (typo, bookmark viejo, param forjado) es un 400
   # explícito: el fallback silencioso a `models` devolvía un archivo que decía
   # `models` en el nombre y en las columnas — una respuesta equivocada
   # presentada como correcta.
   defp build_csv(_user, _type, _params, _opts, _timezone, _period), do: {:error, :unknown_type}
+
+  # ---------------------------------------------------------------------
+  # Cuerpos de los nuevos exports: helper coverage below the clause list
+  # keeps every `build_csv/6` clause contiguous (no grouping warnings).
+  # ---------------------------------------------------------------------
+
+  defp build_overview_csv(_params, opts, timezone, period) do
+    rows =
+      opts
+      |> Keyword.put(:limit, nil)
+      # Gasto desc: repite el orden por defecto de la página.
+      |> Keyword.put(:sort_by, :cost)
+      |> StatsQueries.usage_by_model_provider_stacked()
+      |> Enum.flat_map(fn row ->
+        Enum.map(row.providers, fn p ->
+          %{
+            model_name: row.model_name,
+            provider_name: p.provider_name,
+            requests: p.requests,
+            cost_usd: p.cost_usd
+          }
+        end)
+      end)
+
+    header = ~w(modelo proveedor requests costo_usd)
+
+    {export_filename("estadisticas_resumen", period, timezone), header,
+     {:mem, rows, &row_to_csv_overview/2}}
+  end
+
+  defp row_to_csv_overview(row, _labels) do
+    [
+      csv_escape(row.model_name),
+      csv_escape(row.provider_name),
+      row.requests,
+      decimal_to_csv(row.cost_usd)
+    ]
+  end
+
+  defp build_model_detail_csv(model_id, opts, timezone, period) do
+    rows = Rollup.breakdown_by_provider_for_model(model_id, opts)
+
+    header =
+      ~w(proveedor modelo_desplegado requests costo_usd tokens_in tokens_out latencia_ms errores)
+
+    {export_filename("estadisticas_modelo", period, timezone), header,
+     {:mem, rows, &row_to_csv_model_detail/2}}
+  end
+
+  defp row_to_csv_model_detail(row, _labels) do
+    [
+      csv_escape(Map.get(row, :provider_name) || "—"),
+      csv_escape(Map.get(row, :provider_model) || ""),
+      row.request_count,
+      decimal_to_csv(Map.get(row, :cost_usd)),
+      Map.get(row, :prompt_tokens, 0),
+      Map.get(row, :completion_tokens, 0),
+      csv_ms(Map.get(row, :avg_latency_ms)),
+      csv_percent(Map.get(row, :error_rate))
+    ]
+  end
+
+  defp build_provider_detail_csv(provider_id, opts, timezone, period) do
+    rows = Rollup.breakdown_by_model(nil, Keyword.put(opts, :provider_id, provider_id))
+
+    header = ~w(modelo requests costo_usd tokens_in tokens_out tps)
+
+    {export_filename("estadisticas_proveedor", period, timezone), header,
+     {:mem, rows, &row_to_csv_provider_detail/2}}
+  end
+
+  defp row_to_csv_provider_detail(row, _labels) do
+    [
+      csv_escape(Map.get(row, :model_name) || "—"),
+      row.request_count,
+      decimal_to_csv(Map.get(row, :cost_usd)),
+      Map.get(row, :prompt_tokens, 0),
+      Map.get(row, :completion_tokens, 0),
+      tps_to_csv(Map.get(row, :avg_tps))
+    ]
+  end
+
+  defp build_agent_detail_csv(agent_key, opts, timezone, period) do
+    rows =
+      case Rollup.agent_detail(agent_key, opts) do
+        %{models: rows} -> rows
+        _ -> []
+      end
+
+    header = ~w(modelo requests costo_usd tokens_in tokens_out errores)
+
+    {export_filename("estadisticas_agente", period, timezone), header,
+     {:mem, rows, &row_to_csv_agent_detail/2}}
+  end
+
+  defp row_to_csv_agent_detail(row, _labels) do
+    [
+      csv_escape(Map.get(row, :model_name) || "—"),
+      row.request_count,
+      decimal_to_csv(Map.get(row, :cost_usd)),
+      Map.get(row, :prompt_tokens, 0),
+      Map.get(row, :completion_tokens, 0),
+      Map.get(row, :error_count, 0)
+    ]
+  end
+
+  # Los detalles exportan SIEMPRE con el id en la URL: sin él no hay
+  # pantalla que reflejar, y un CSV silencioso de otra cosa sería
+  # información equivocada.
+  defp detail_uuid_param(nil), do: :error
+
+  defp detail_uuid_param(value) when is_binary(value), do: Ecto.UUID.cast(value)
+  defp detail_uuid_param(_), do: :error
 
   # The FinOps page filters travel in the CSV link; the aggregate honours the
   # same four scopes the page uses.

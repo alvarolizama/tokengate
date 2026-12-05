@@ -1250,7 +1250,7 @@ defmodule TokengateWeb.ProvidersLive do
                   <.input
                     field={@form[:base_url]}
                     type="text"
-                    label="Base URL"
+                    label={gettext("Base URL")}
                     placeholder="https://relay.example.com/v1"
                     disabled={@editing_provider_builtin?}
                     hint={gettext("URL base (OpenAI-compatible).")}
@@ -1301,7 +1301,7 @@ defmodule TokengateWeb.ProvidersLive do
                   <.input
                     field={@form[:max_rpm]}
                     type="number"
-                    label="Max RPM"
+                    label={gettext("Max RPM")}
                     hint={gettext("Requests per minute across the provider. Empty = no limit.")}
                   />
                   <.input
@@ -1319,7 +1319,7 @@ defmodule TokengateWeb.ProvidersLive do
                   <.input
                     field={@form[:receive_timeout_ms]}
                     type="number"
-                    label="Timeout (ms)"
+                    label={gettext("Timeout (ms)")}
                     hint={
                       gettext("Max wait per response. Empty = global default (%{ms} ms).",
                         ms: ProviderLimits.default_receive_timeout_ms()

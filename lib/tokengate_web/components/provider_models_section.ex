@@ -1149,7 +1149,7 @@ defmodule TokengateWeb.ProviderModelsSection do
               <.input
                 field={@form[:max_rpm]}
                 type="number"
-                label="Max RPM"
+                label={gettext("Max RPM")}
                 placeholder={inherited_placeholder(@provider.max_rpm)}
               />
               <.input
@@ -1167,7 +1167,7 @@ defmodule TokengateWeb.ProviderModelsSection do
               <.input
                 field={@form[:receive_timeout_ms]}
                 type="number"
-                label="Timeout (ms)"
+                label={gettext("Timeout (ms)")}
                 placeholder={
                   inherited_placeholder(
                     @provider.receive_timeout_ms || ProviderLimits.default_receive_timeout_ms()

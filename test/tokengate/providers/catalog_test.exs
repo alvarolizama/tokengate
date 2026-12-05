@@ -88,10 +88,14 @@ defmodule Tokengate.Providers.CatalogTest do
       refute Catalog.declares?("nan", "decision")
 
       # Alibaba Token Plan: chat + los tres servicios nativos de media (sus
-      # endpoints NO son los de `dashscope`, ver TokenPlanAdapter). No sirve
-      # embeddings: su /models no trae ninguno.
-      assert Catalog.capabilities("alibaba-token-plan") == ~w(llm image stt tts)
-      assert Catalog.capabilities("alibaba-token-plan-cn") == ~w(llm image stt tts)
+      # endpoints NO son los de `dashscope`, ver TokenPlanAdapter) + el modelo
+      # de decisiones en compatible-mode. No sirve embeddings: su /models no
+      # trae ninguno.
+      assert Catalog.capabilities("alibaba-token-plan") == ~w(llm image stt tts decision)
+
+      assert Catalog.capabilities("alibaba-token-plan-cn") ==
+               ~w(llm image stt tts decision)
+
       refute Catalog.declares?("alibaba-token-plan", "embedding")
 
       assert Catalog.capabilities("anthropic") == []
@@ -124,14 +128,29 @@ defmodule Tokengate.Providers.CatalogTest do
     end
 
     test "decisions: el shape del wire se declara por proveedor" do
-      # Los OpenAI-shape pasan verbatim (openai, fireworks y cualquier custom
-      # como un host oMLX); los System One van por el traductor.
+      # Los OpenAI-shape pasan verbatim (openai, fireworks); los System One van
+      # por el traductor. Un custom (un host oMLX) no tiene entrada en código:
+      # su wire lo decide la ruta de decisiones (Decisions.systemone?/1).
       assert Catalog.decisions_shape("openai") == :openai
       assert Catalog.decisions_shape("fireworks-ai") == :openai
       assert Catalog.decisions_shape("proveedor-custom") == :openai
       assert Catalog.decisions_shape(nil) == :openai
 
       assert Catalog.decisions_shape("typesafe") == :systemone
+
+      # Alibaba Token Plan serves its decision model in the plan's
+      # compatible-mode (`/compatible-mode/v1/systemone`): System One wire,
+      # declared as a capability so the model wizard offers the plan.
+      assert Catalog.decisions_shape("alibaba-token-plan") == :systemone
+      assert Catalog.decisions_shape("alibaba-token-plan-cn") == :systemone
+      assert Catalog.declares?("alibaba-token-plan", "decision")
+      assert Catalog.declares?("alibaba-token-plan-cn", "decision")
+
+      assert Tokengate.Providers.ProviderPaths.resolve(
+               %{key: "alibaba-token-plan"},
+               :decisions
+             ) == "/systemone"
+
       assert Catalog.decisions_shape("openrouter") == :systemone
     end
 

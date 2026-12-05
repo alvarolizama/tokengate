@@ -2,7 +2,7 @@ defmodule TokengateWeb.ProviderDetailTest do
   use TokengateWeb.ConnCase, async: false
 
   import Phoenix.LiveViewTest
-  alias Tokengate.{Accounts, Providers}
+  alias Tokengate.{Accounts, Providers, Repo}
   alias Tokengate.Logs.Inflight
   alias Tokengate.Providers.{ProviderLimits, ProviderPaths}
 
@@ -45,6 +45,74 @@ defmodule TokengateWeb.ProviderDetailTest do
     conn
     |> post(~p"/login", %{email: user.email, password: password})
     |> recycle()
+  end
+
+  # A catalog provider's decisions wire is code; a CUSTOM row declares it with
+  # the decisions path, so the form says what /systemone means.
+  test "a custom provider's decisions path explains the System One wire", %{conn: conn} do
+    %{user: admin, password: password} = register_admin()
+    conn = login(conn, admin, password)
+    provider = create_provider(%{capabilities: ["llm", "decision"]})
+
+    {:ok, view, _html} = live(conn, detail_path(provider))
+
+    assert render(element(view, "#detail-paths")) =~ "/systemone"
+  end
+
+  # La fila puede declarar el wire EXPLÍCITAMENTE (providers.decisions_shape):
+  # gana sobre el código del catálogo y sobre la inferencia por path.
+  test "un custom declara el wire de decisiones con el selector", %{conn: conn} do
+    %{user: admin, password: password} = register_admin()
+    conn = login(conn, admin, password)
+    provider = create_provider(%{capabilities: ["llm", "decision"]})
+
+    {:ok, view, _html} = live(conn, detail_path(provider))
+    assert has_element?(view, "#detail-decisions-shape select")
+
+    html =
+      view
+      |> form("#detail-provider-form", provider: %{decisions_shape: "systemone"})
+      |> render_submit()
+
+    assert html =~ "Proveedor actualizado."
+    assert Providers.get_provider!(provider.id).decisions_shape == "systemone"
+  end
+
+  # Donde el catálogo decide el wire (una entrada de personalización para la
+  # key), el selector mentiría: no se pinta.
+  test "un builtin con entrada de catálogo no muestra el selector", %{conn: conn} do
+    %{user: admin, password: password} = register_admin()
+    conn = login(conn, admin, password)
+
+    # `typesafe` declara su wire en código (@customizations); el sync de
+    # arranque ya la materializó fuera del sandbox, así que se BALA esa fila
+    # (o se siembra como lo hace CatalogSync si esta partición no la tiene).
+    builtin =
+      Repo.get_by(Providers.Provider, key: "typesafe") ||
+        %Providers.Provider{}
+        |> Ecto.Changeset.change(
+          key: "typesafe",
+          name: "TypeSafe",
+          base_url: "https://api.typesafe.ai/v1",
+          source: "builtin",
+          dialect: "typesafe",
+          capabilities: ["decision"]
+        )
+        |> Tokengate.Repo.insert!()
+
+    {:ok, view, _html} = live(conn, detail_path(builtin))
+    refute has_element?(view, "#detail-decisions-shape")
+  end
+
+  # Un builtin SIN entrada de catálogo sí la necesita: su fila es el único
+  # sitio donde el wire puede declararse (junto al path de decisiones).
+  test "un builtin sin entrada de catálogo muestra el selector", %{conn: conn} do
+    %{user: admin, password: password} = register_admin()
+    conn = login(conn, admin, password)
+    builtin = create_builtin()
+
+    {:ok, view, _html} = live(conn, detail_path(builtin))
+    assert has_element?(view, "#detail-decisions-shape select")
   end
 
   defp create_provider(attrs \\ %{}) do

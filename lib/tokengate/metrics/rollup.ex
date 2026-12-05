@@ -35,11 +35,21 @@ defmodule Tokengate.Metrics.Rollup do
   # (which would also cover the proxy auth/write path).
   @stats_timeout 120_000
 
+  # Coverage guard for the FinOps hybrid reads: buckets inside the last
+  # `@rollup_tail_hours` are still being re-aggregated by the worker, so the
+  # rollup half stops there (same bound as `StatsQueries`' hybrid split).
+  @rollup_tail_hours 3
+
+  # TTL of the FinOps rollup-coverage verdict, same rationale (and value) as
+  # `StatsQueries.@guard_cache_ttl_ms`.
+  @finops_guard_ttl_ms 60_000
+
   defp stats_timeout,
     do: Application.get_env(:tokengate, :stats_query_timeout_ms, @stats_timeout)
 
   alias Tokengate.Logs
   alias Tokengate.Logs.RequestLog
+  alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Metrics.RequestMetricsHourly
   alias Tokengate.Providers.Model
   alias Tokengate.Providers.ModelRoute
@@ -2667,6 +2677,10 @@ defmodule Tokengate.Metrics.Rollup do
       # Sólo buckets con usuario atribuible (los de servicio llevan
       # user_id nil): los rankings de miembros enlazan user_id/user_email.
       |> where([user: u], not is_nil(u.id))
+      # Misma regla que `breakdown_by_member/2` en crudo: una fila de
+      # SERVICIO puede llevar `user_id` (atribución/recargas), y sin el filtro
+      # el ranking de miembros sumaba su tráfico.
+      |> where([m], m.subject_type == "user")
       |> group_by([member: tm, group: t, user: u], [tm.id, t.id, u.id])
       |> order_by([m], desc: fragment("COALESCE(SUM(?), 0)", m.cost_micro))
       |> select([m, member: tm, group: t, user: u], %{
@@ -2813,6 +2827,17 @@ defmodule Tokengate.Metrics.Rollup do
 
   defp maybe_rollup_provider_id(query, provider_id) when is_binary(provider_id) do
     where(query, [m], m.provider_id == ^provider_id)
+  end
+
+  # Micro-USD → a 6-dp Decimal, the SCALE `SUM(numeric(12,6))` yields for the
+  # raw path. The FinOps mappings must keep it: the CSV export prints
+  # `Decimal.to_string/1` verbatim, so "identical numbers" includes the
+  # rendering (`0.020000`, not `0.02`).
+  defp finops_usd_from_micro(micro) when is_integer(micro) do
+    sign = if micro < 0, do: "-", else: ""
+    micro = abs(micro)
+    fraction = micro |> rem(1_000_000) |> Integer.to_string() |> String.pad_leading(6, "0")
+    Decimal.new("#{sign}#{div(micro, 1_000_000)}.#{fraction}")
   end
 
   # Integer micro-USD → Decimal USD (6dp), same convention as the Collector.
@@ -3384,10 +3409,19 @@ defmodule Tokengate.Metrics.Rollup do
   # `router_decision_cost_usd` (the decision step's price) and, when the
   # operator bills it to the subject, a separate `router_decision` row carries
   # it in `provider_cost_usd`. Adding both would report the routing cost twice,
-  # so `:router_decision_cost_usd` is taken from ONE source per window: the
-  # decision rows when any exist (they are the actual debit), the served column
-  # otherwise (the absorbed-cost mode). `finops_overview_rows/1` is that single
-  # choice, written once.
+  # so `:router_decision_cost_usd` adds the decision rows' cost to the served
+  # column, which is non-zero only in the absorbed-cost mode (no decision row).
+  # `finops_overview_rows/1` writes that formula once, over the measure
+  # columns, so the rollup and the raw fallback cannot disagree on it.
+  #
+  # ## Rollup-backed
+  #
+  # These reads are hybrid (see `finops_source/2`): the closed part of the
+  # window comes from `request_metrics_hourly` when the rollup vouches for it,
+  # the partial first hour and the <= 3 h tail come from `request_logs`, and
+  # an untrusted span — missing bucket, or a bucket written before the FinOps
+  # dimensions existed — makes the WHOLE window raw. The return shapes are
+  # unchanged: the rollup's measures are the raw aggregates, pre-computed.
 
   @doc """
   FinOps overview of the window in a SINGLE pass: served traffic, money, and
@@ -3434,8 +3468,7 @@ defmodule Tokengate.Metrics.Rollup do
 
     rows =
       window
-      |> finops_base_rows(opts)
-      |> finops_overview_rows()
+      |> finops_overview_rows(opts)
       |> Repo.all(timeout: stats_timeout())
 
     by_scope = Map.new(rows, fn row -> {finops_scope_key(row), row} end)
@@ -3498,14 +3531,14 @@ defmodule Tokengate.Metrics.Rollup do
         request_count: finops_int(row.request_count),
         user_requests: finops_int(row.user_requests),
         service_requests: finops_int(row.service_requests),
-        cost_usd: finops_usd(row.cost_usd),
-        user_cost_usd: finops_usd(row.user_cost_usd),
-        service_cost_usd: finops_usd(row.service_cost_usd),
+        cost_usd: finops_usd_from_micro(finops_int(row.cost_micro)),
+        user_cost_usd: finops_usd_from_micro(finops_int(row.user_cost_micro)),
+        service_cost_usd: finops_usd_from_micro(finops_int(row.service_cost_micro)),
         prompt_tokens: finops_int(row.prompt_tokens),
         completion_tokens: finops_int(row.completion_tokens),
         cache_read_tokens: finops_int(row.cache_read_tokens),
         error_count: finops_int(row.error_count),
-        error_cost_usd: finops_usd(row.error_cost_usd)
+        error_cost_usd: finops_usd_from_micro(finops_int(row.error_cost_micro))
       }
     end)
   end
@@ -3540,14 +3573,14 @@ defmodule Tokengate.Metrics.Rollup do
         request_count: finops_int(row.request_count),
         billable_requests: finops_int(row.billable_requests),
         local_cache_hits: finops_int(row.local_cache_hits),
-        cost_usd: finops_usd(row.cost_usd),
+        cost_usd: finops_usd_from_micro(finops_int(row.cost_micro)),
         prompt_tokens: finops_int(row.prompt_tokens),
         completion_tokens: finops_int(row.completion_tokens),
         cache_read_tokens: finops_int(row.cache_read_tokens),
         error_count: finops_int(row.error_count),
-        error_cost_usd: finops_usd(row.error_cost_usd),
-        think_cost_usd: finops_usd(row.think_cost_usd),
-        topup_cost_usd: finops_usd(row.topup_cost_usd)
+        error_cost_usd: finops_usd_from_micro(finops_int(row.error_cost_micro)),
+        think_cost_usd: finops_usd_from_micro(finops_int(row.think_cost_micro)),
+        topup_cost_usd: finops_usd_from_micro(finops_int(row.topup_cost_micro))
       }
     end)
     |> Enum.sort_by(& &1.cost_usd, &decimal_desc/2)
@@ -3571,35 +3604,21 @@ defmodule Tokengate.Metrics.Rollup do
     dimension = if kind == :model, do: :model_id, else: :provider_id
 
     rows =
-      RequestLog
-      |> where([rl], rl.inserted_at >= ^window.from)
-      |> maybe_to(window.to)
-      |> finops_scope(opts)
-      |> where([rl], fragment("COALESCE(?, '') <> 'router_decision'", rl.request_type))
-      |> group_by([rl], field(rl, ^dimension))
-      |> select([rl], %{
-        entity_id: field(rl, ^dimension),
-        request_count: count(rl.id),
-        billable_requests:
-          fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
-        cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
-        think_cost_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ? = true OR ? IS NOT NULL), 0)",
-            rl.provider_cost_usd,
-            rl.think,
-            rl.effort_applied
-          ),
-        error_cost_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ? >= 400), 0)",
-            rl.provider_cost_usd,
-            rl.status_code
-          ),
-        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.prompt_tokens),
-        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.completion_tokens),
-        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.cache_read_tokens)
-      })
+      from(b in subquery(finops_source(window, opts)),
+        where: b.request_type != "router_decision",
+        group_by: field(b, ^dimension),
+        select: %{
+          entity_id: field(b, ^dimension),
+          request_count: fragment("COALESCE(SUM(?), 0)::bigint", b.request_count),
+          billable_requests: fragment("COALESCE(SUM(?), 0)::bigint", b.billable_request_count),
+          cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.cost_micro),
+          think_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.think_cost_micro),
+          error_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.error_cost_micro),
+          prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.prompt_tokens),
+          completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.completion_tokens),
+          cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.cache_read_tokens)
+        }
+      )
       |> Repo.all(timeout: stats_timeout())
 
     labels = finops_entity_labels(kind, Enum.map(rows, & &1.entity_id))
@@ -3612,9 +3631,9 @@ defmodule Tokengate.Metrics.Rollup do
         label: Map.get(labels, row.entity_id, "—"),
         requests: finops_int(row.request_count),
         billable_requests: finops_int(row.billable_requests),
-        cost_usd: finops_usd(row.cost_usd),
-        think_cost_usd: finops_usd(row.think_cost_usd),
-        error_cost_usd: finops_usd(row.error_cost_usd),
+        cost_usd: finops_usd_from_micro(finops_int(row.cost_micro)),
+        think_cost_usd: finops_usd_from_micro(finops_int(row.think_cost_micro)),
+        error_cost_usd: finops_usd_from_micro(finops_int(row.error_cost_micro)),
         prompt_tokens: finops_int(row.prompt_tokens),
         completion_tokens: finops_int(row.completion_tokens),
         cache_read_tokens: finops_int(row.cache_read_tokens)
@@ -3754,43 +3773,406 @@ defmodule Tokengate.Metrics.Rollup do
     |> then(fn window -> %{from: Map.fetch!(window, :from), to: Map.get(window, :to)} end)
   end
 
-  # The window's rows, TAGGED with everything the FinOps aggregates need:
-  # `is_decision` classifies the classifier's own row once, so every aggregate
-  # below can filter it with a boolean instead of repeating the request_type
-  # predicate (and re-parsing it) a dozen times.
+  # -----------------------------------------------------------------------
+  # FinOps source: rollup + raw edge, as ONE measure-level row set
+  # -----------------------------------------------------------------------
   #
-  # Selecting into a subquery is deliberate: the aggregates then read a narrow,
-  # already-bounded row set and the `GROUP BY` keys are plain columns.
-  defp finops_base_rows(%{from: from, to: to}, opts) do
-    RequestLog
-    |> where([rl], rl.inserted_at >= ^from)
-    |> maybe_to(to)
-    |> finops_scope(opts)
-    |> select([rl], %{
-      inserted_at: rl.inserted_at,
-      subject_type: rl.subject_type,
-      is_decision: fragment("COALESCE(?, '') = 'router_decision'", rl.request_type),
-      request_type: rl.request_type,
-      user_id: rl.user_id,
-      service_id: rl.service_id,
-      model_id: rl.model_id,
-      api_key_id: rl.api_key_id,
-      status_code: rl.status_code,
-      provider_status_code: rl.provider_status_code,
-      provider_cost_usd: rl.provider_cost_usd,
-      router_decision_cost_usd: rl.router_decision_cost_usd,
-      prompt_tokens: rl.prompt_tokens,
-      completion_tokens: rl.completion_tokens,
-      cache_read_tokens: rl.cache_read_tokens,
-      cache_creation_tokens: rl.cache_creation_tokens,
-      prompt_tokens_saved_est: rl.prompt_tokens_saved_est,
-      think: rl.think,
-      effort_applied: rl.effort_applied,
-      cache_hit: rl.cache_hit,
-      credit_topup_id: rl.credit_topup_id
-    })
-    |> subquery()
+  # Every FinOps aggregate below reads from `finops_source/2` instead of
+  # touching `request_logs` directly. The source is a UNION ALL of
+  #
+  #   * the ROLLUP buckets for the closed part of the window
+  #     (`request_metrics_hourly`), and
+  #   * the RAW edge rows outside that part — the partial first hour, the
+  #     last <= 3 h tail, and (when the rollup is not trusted) the whole
+  #     window.
+  #
+  # Both branches project the SAME measure columns (counts as integers,
+  # costs as integer micro-USD, `is_decision` already folded into them), so
+  # the aggregates are plain additive SUMs and the totals Postgres computes
+  # cannot differ between the two branches: the rollup-backed answer and the
+  # raw answer are the same query over a different row supply. That is also
+  # why the raw fallback needs no separate implementation — it is the same
+  # source with an empty rollup half.
+  #
+  # The rollup half is only used when `finops_rollup_span/2` vouches for it
+  # (see `finops_rollup_covered?/3`): the span is fully covered, reconciles
+  # row-for-row with the raw side (the exact check `StatsQueries` applies to
+  # its hybrid reads) and holds no bucket written before the FinOps
+  # dimensions existed (`subject_type IS NULL`).
+
+  # One closed, hour-aligned span the rollup may answer, or `nil` when the
+  # window must be read raw. Mirrors `StatsQueries.rollup_window/1` +
+  # `rollup_trusted?/4`: whole hours only, at least `@rollup_tail_hours`
+  # behind the clock (the worker re-aggregates that tail every 60s), and
+  # nothing the rollup cannot filter (`api_key_id` is not a rollup column).
+  defp finops_rollup_span(%{from: from, to: to}, opts) do
+    with true <- rollup_reads_enabled?(),
+         %DateTime{} <- to,
+         false <- api_key_scoped?(opts) do
+      rollup_from = ceil_hour(from)
+      rollup_to = min_dt(floor_hour(to), rollup_tail_floor())
+
+      if DateTime.compare(rollup_to, rollup_from) == :gt and
+           finops_rollup_covered?(opts, rollup_from, rollup_to) do
+        %{from: rollup_from, to: rollup_to}
+      end
+    else
+      _ -> nil
+    end
   end
+
+  defp rollup_reads_enabled? do
+    Application.get_env(:tokengate, :stats_rollup, hybrid: true)[:hybrid] != false
+  end
+
+  defp api_key_scoped?(opts), do: Keyword.get(opts, :api_key_id) not in [nil, "all", :all]
+
+  # Two conditions, cheapest first:
+  #
+  #   1. no bucket inside the span predates the FinOps dimensions (a NULL
+  #      `subject_type` bucket cannot be attributed to a subject kind or a
+  #      service, so it would silently under-report a user/service slice);
+  #   2. the rollup's request_count for the span equals the raw count —
+  #      the same reconciliation `StatsQueries.rollup_trusted?/4` uses, which
+  #      catches a missing interior hour, a partial tail bucket and a deleted
+  #      raw day in one comparison.
+  #
+  # The verdict is memoized for `@finops_guard_ttl_ms`: the span is closed
+  # and hour-aligned, so the answer cannot change except by a repair run.
+  defp finops_rollup_covered?(opts, from, to) do
+    key = {:finops_rollup_guard, finops_guard_scope(opts), from, to}
+
+    case cached_finops_verdict(key) do
+      {:ok, verdict} ->
+        verdict
+
+      :miss ->
+        verdict =
+          rollup_stale_dimension_count(opts, from, to) == 0 and
+            rollup_served_count(opts, from, to) == raw_served_count(opts, from, to)
+
+        cache_finops_verdict(key, verdict)
+        verdict
+    end
+  end
+
+  defp finops_guard_scope(opts) do
+    {filter_or_all(opts, :service_id), filter_or_all(opts, :user_id),
+     filter_or_all(opts, :model_id), filter_or_all(opts, :provider_id),
+     filter_or_all(opts, :member_ids), filter_or_all(opts, :user_ids)}
+  end
+
+  defp filter_or_all(opts, key) do
+    case Keyword.get(opts, key) do
+      value when value in [nil, "all", :all] -> nil
+      value -> value
+    end
+  end
+
+  defp verdict_cache_enabled?,
+    do: Application.get_env(:tokengate, :stats_structural_cache, enabled: true)[:enabled] != false
+
+  defp cached_finops_verdict(key) do
+    if verdict_cache_enabled?() and DashboardCache.available?() do
+      case DashboardCache.fetch(key) do
+        {:ok, verdict} -> {:ok, verdict}
+        :miss -> :miss
+      end
+    else
+      :miss
+    end
+  end
+
+  defp cache_finops_verdict(key, verdict) do
+    if verdict_cache_enabled?() and DashboardCache.available?() do
+      DashboardCache.put(key, verdict, @finops_guard_ttl_ms)
+    end
+
+    verdict
+  end
+
+  defp rollup_stale_dimension_count(opts, from, to) do
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> where([m], is_nil(m.subject_type))
+    |> finops_rollup_scope(opts)
+    |> Repo.aggregate(:count, :id, timeout: stats_timeout())
+  end
+
+  defp rollup_served_count(opts, from, to) do
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> finops_rollup_scope(opts)
+    |> select([m], %{n: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count)})
+    |> Repo.one(timeout: stats_timeout())
+    |> case do
+      nil -> 0
+      %{n: n} -> n
+    end
+  end
+
+  # Same predicate `HourlyAggregate` applies: the classifier's own billed
+  # call is not served traffic, so it does not enter the reconciliation.
+  defp raw_served_count(opts, from, to) do
+    RequestLog
+    |> where([rl], rl.inserted_at >= ^from and rl.inserted_at < ^to)
+    |> where([rl], fragment("COALESCE(?, '') <> 'router_decision'", rl.request_type))
+    |> finops_scope(opts)
+    |> Repo.aggregate(:count, :id, timeout: stats_timeout())
+  end
+
+  defp finops_source(%{from: from, to: to} = window, opts) do
+    case finops_rollup_span(window, opts) do
+      nil ->
+        finops_raw_measure_rows(from, to, opts, nil)
+
+      %{from: rollup_from, to: rollup_to} ->
+        raw = finops_raw_measure_rows(from, to, opts, {rollup_from, rollup_to})
+        rollup = finops_rollup_measure_rows(rollup_from, rollup_to, opts)
+
+        union_all(raw, ^rollup)
+    end
+  end
+
+  # Raw rows in measure shape. `edges: {rollup_from, rollup_to}` keeps only
+  # the rows OUTSIDE the rollup span (the union's raw half); `nil` keeps the
+  # whole `[from, to]` window (the rollup-less fallback).
+  defp finops_raw_measure_rows(from, to, opts, edges) do
+    base =
+      RequestLog
+      |> where([rl], rl.inserted_at >= ^from)
+      |> maybe_finops_to(to)
+      |> finops_outside_span(edges)
+      |> finops_scope(opts)
+      |> select([rl], %{
+        inserted_at: rl.inserted_at,
+        subject_type: rl.subject_type,
+        user_id: rl.user_id,
+        service_id: rl.service_id,
+        model_id: rl.model_id,
+        provider_id: rl.provider_id,
+        request_type: fragment("COALESCE(?, 'chat')", rl.request_type),
+        is_decision: fragment("COALESCE(?, '') = 'router_decision'", rl.request_type),
+        status_code: rl.status_code,
+        provider_status_code: rl.provider_status_code,
+        prompt_tokens: fragment("COALESCE(?, 0)::bigint", rl.prompt_tokens),
+        completion_tokens: fragment("COALESCE(?, 0)::bigint", rl.completion_tokens),
+        cache_read_tokens: fragment("COALESCE(?, 0)::bigint", rl.cache_read_tokens),
+        cache_creation_tokens: fragment("COALESCE(?, 0)::bigint", rl.cache_creation_tokens),
+        prompt_tokens_saved_est: fragment("COALESCE(?, 0)::bigint", rl.prompt_tokens_saved_est),
+        cost_micro: fragment("ROUND(COALESCE(?, 0) * 1000000)::bigint", rl.provider_cost_usd),
+        router_decision_cost_micro:
+          fragment("ROUND(COALESCE(?, 0) * 1000000)::bigint", rl.router_decision_cost_usd),
+        think: fragment("COALESCE(?, false)", rl.think),
+        effort_applied: rl.effort_applied,
+        cache_hit: fragment("COALESCE(?, false)", rl.cache_hit),
+        has_topup: fragment("(? IS NOT NULL)", rl.credit_topup_id)
+      })
+      |> subquery()
+
+    from(b in base,
+      select: %{
+        inserted_at: b.inserted_at,
+        subject_type: b.subject_type,
+        user_id: b.user_id,
+        service_id: b.service_id,
+        model_id: b.model_id,
+        provider_id: b.provider_id,
+        request_type: b.request_type,
+        request_count: fragment("CASE WHEN ? THEN 0 ELSE 1 END::bigint", b.is_decision),
+        error_count:
+          fragment(
+            "CASE WHEN NOT ? AND ? >= 400 THEN 1 ELSE 0 END::bigint",
+            b.is_decision,
+            b.status_code
+          ),
+        billable_request_count:
+          fragment(
+            "CASE WHEN NOT ? AND ? > 0 THEN 1 ELSE 0 END::bigint",
+            b.is_decision,
+            b.cost_micro
+          ),
+        fallback_recovered_count:
+          fragment(
+            "CASE WHEN NOT ? AND ? = 200 AND ? IS NOT NULL AND ? <> 200 THEN 1 ELSE 0 END::bigint",
+            b.is_decision,
+            b.status_code,
+            b.provider_status_code,
+            b.provider_status_code
+          ),
+        think_count:
+          fragment(
+            "CASE WHEN NOT ? AND (? OR ? IS NOT NULL) THEN 1 ELSE 0 END::bigint",
+            b.is_decision,
+            b.think,
+            b.effort_applied
+          ),
+        local_cache_hit_count:
+          fragment("CASE WHEN NOT ? AND ? THEN 1 ELSE 0 END::bigint", b.is_decision, b.cache_hit),
+        topup_count:
+          fragment("CASE WHEN NOT ? AND ? THEN 1 ELSE 0 END::bigint", b.is_decision, b.has_topup),
+        prompt_tokens:
+          fragment("CASE WHEN ? THEN 0 ELSE ? END::bigint", b.is_decision, b.prompt_tokens),
+        completion_tokens:
+          fragment("CASE WHEN ? THEN 0 ELSE ? END::bigint", b.is_decision, b.completion_tokens),
+        cache_read_tokens:
+          fragment("CASE WHEN ? THEN 0 ELSE ? END::bigint", b.is_decision, b.cache_read_tokens),
+        cache_creation_tokens:
+          fragment(
+            "CASE WHEN ? THEN 0 ELSE ? END::bigint",
+            b.is_decision,
+            b.cache_creation_tokens
+          ),
+        prompt_tokens_saved_est:
+          fragment(
+            "CASE WHEN ? THEN 0 ELSE ? END::bigint",
+            b.is_decision,
+            b.prompt_tokens_saved_est
+          ),
+        think_completion_tokens:
+          fragment(
+            "CASE WHEN NOT ? AND (? OR ? IS NOT NULL) THEN ? ELSE 0 END::bigint",
+            b.is_decision,
+            b.think,
+            b.effort_applied,
+            b.completion_tokens
+          ),
+        cost_micro:
+          fragment("CASE WHEN ? THEN 0 ELSE ? END::bigint", b.is_decision, b.cost_micro),
+        error_cost_micro:
+          fragment(
+            "CASE WHEN NOT ? AND ? >= 400 THEN ? ELSE 0 END::bigint",
+            b.is_decision,
+            b.status_code,
+            b.cost_micro
+          ),
+        think_cost_micro:
+          fragment(
+            "CASE WHEN NOT ? AND (? OR ? IS NOT NULL) THEN ? ELSE 0 END::bigint",
+            b.is_decision,
+            b.think,
+            b.effort_applied,
+            b.cost_micro
+          ),
+        think_cost_ok_micro:
+          fragment(
+            "CASE WHEN NOT ? AND (? OR ? IS NOT NULL) AND (? < 400 OR ? IS NULL) THEN ? ELSE 0 END::bigint",
+            b.is_decision,
+            b.think,
+            b.effort_applied,
+            b.status_code,
+            b.status_code,
+            b.cost_micro
+          ),
+        topup_cost_micro:
+          fragment(
+            "CASE WHEN NOT ? AND ? THEN ? ELSE 0 END::bigint",
+            b.is_decision,
+            b.has_topup,
+            b.cost_micro
+          ),
+        decision_count: fragment("CASE WHEN ? THEN 1 ELSE 0 END::bigint", b.is_decision),
+        decision_cost_micro:
+          fragment("CASE WHEN ? THEN ? ELSE 0 END::bigint", b.is_decision, b.cost_micro),
+        router_decision_cost_micro:
+          fragment(
+            "CASE WHEN ? THEN 0 ELSE ? END::bigint",
+            b.is_decision,
+            b.router_decision_cost_micro
+          )
+      }
+    )
+  end
+
+  defp maybe_finops_to(query, nil), do: query
+  defp maybe_finops_to(query, %DateTime{} = to), do: where(query, [rl], rl.inserted_at <= ^to)
+
+  defp finops_outside_span(query, nil), do: query
+
+  defp finops_outside_span(query, {rollup_from, rollup_to}) do
+    where(query, [rl], rl.inserted_at < ^rollup_from or rl.inserted_at >= ^rollup_to)
+  end
+
+  # Rollup buckets in measure shape: the measures are already filtered (the
+  # decision bucket carries `request_count = 0`), so the projection is a
+  # rename, not a computation.
+  defp finops_rollup_measure_rows(from, to, opts) do
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> finops_rollup_scope(opts)
+    |> select([m], %{
+      inserted_at: m.hour_utc,
+      subject_type: m.subject_type,
+      user_id: m.user_id,
+      service_id: m.service_id,
+      model_id: m.model_id,
+      provider_id: m.provider_id,
+      request_type: fragment("COALESCE(?, 'chat')", m.request_type),
+      request_count: m.request_count,
+      error_count: m.error_count,
+      billable_request_count: m.billable_request_count,
+      fallback_recovered_count: m.fallback_recovered_count,
+      think_count: m.think_count,
+      local_cache_hit_count: m.local_cache_hit_count,
+      topup_count: m.topup_count,
+      prompt_tokens: m.prompt_tokens,
+      completion_tokens: m.completion_tokens,
+      cache_read_tokens: m.cache_read_tokens,
+      cache_creation_tokens: m.cache_creation_tokens,
+      prompt_tokens_saved_est: m.prompt_tokens_saved_est,
+      think_completion_tokens: m.think_completion_tokens,
+      cost_micro: m.cost_micro,
+      error_cost_micro: m.error_cost_micro,
+      think_cost_micro: m.think_cost_micro,
+      think_cost_ok_micro: m.think_cost_ok_micro,
+      topup_cost_micro: m.topup_cost_micro,
+      decision_count: m.decision_count,
+      decision_cost_micro: m.decision_cost_micro,
+      router_decision_cost_micro: m.router_decision_cost_micro
+    })
+  end
+
+  defp finops_rollup_scope(query, opts) do
+    query
+    |> finops_rollup_where(:service_id, filter_or_all(opts, :service_id))
+    |> finops_rollup_where(:user_id, filter_or_all(opts, :user_id))
+    |> finops_rollup_where(:model_id, filter_or_all(opts, :model_id))
+    |> finops_rollup_where(:provider_id, filter_or_all(opts, :provider_id))
+    |> finops_rollup_where(:group_member_id, normalize_ids(filter_or_all(opts, :member_ids)))
+    |> finops_rollup_where(:user_id, normalize_ids(filter_or_all(opts, :user_ids)))
+  end
+
+  defp finops_rollup_where(query, _field, nil), do: query
+
+  defp finops_rollup_where(query, field, value) when is_list(value),
+    do: where(query, [m], field(m, ^field) in ^value)
+
+  defp finops_rollup_where(query, field, value),
+    do: where(query, [m], field(m, ^field) == ^value)
+
+  defp normalize_ids(nil), do: nil
+  defp normalize_ids(value), do: List.wrap(value)
+
+  defp ceil_hour(%DateTime{} = dt) do
+    floored = floor_hour(dt)
+
+    if DateTime.compare(floored, dt) == :lt,
+      do: DateTime.add(floored, 3600, :second),
+      else: floored
+  end
+
+  defp floor_hour(%DateTime{} = dt), do: %{dt | minute: 0, second: 0, microsecond: {0, 0}}
+
+  # Same bound `StatsQueries` uses for its hybrid reads: buckets inside the
+  # last `@rollup_tail_hours` are being rewritten by the worker, so they are
+  # read raw until they close.
+  defp rollup_tail_floor do
+    DateTime.utc_now()
+    |> DateTime.add(-@rollup_tail_hours * 3600, :second)
+    |> floor_hour()
+  end
+
+  defp min_dt(a, b), do: if(DateTime.compare(a, b) == :gt, do: b, else: a)
 
   defp finops_scope(query, opts) do
     query
@@ -3824,125 +4206,51 @@ defmodule Tokengate.Metrics.Rollup do
   # per subject kind PLUS the grand total, all from the same scan (the total is
   # computed by Postgres, so `:overall` can never disagree with its parts by a
   # rounding or a filter applied in Elixir).
-  defp finops_overview_rows(base) do
-    from(b in base,
+  #
+  # Every measure arrives pre-filtered by the source (served-vs-decision is
+  # already folded in), so this is plain addition — the same SQL shape serves
+  # the rollup and the raw fallback, which is what makes the two agree.
+  defp finops_overview_rows(window, opts) do
+    from(b in subquery(finops_source(window, opts)),
       group_by: fragment("GROUPING SETS ((?), ())", b.subject_type),
       select: %{
         subject_type: b.subject_type,
         is_total: fragment("GROUPING(?)", b.subject_type),
-        request_count: fragment("COUNT(*) FILTER (WHERE NOT ?)", b.is_decision),
-        cost_usd:
-          fragment("COALESCE(SUM(?) FILTER (WHERE NOT ?), 0)", b.provider_cost_usd, b.is_decision),
-        prompt_tokens:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE NOT ?), 0)::bigint",
-            b.prompt_tokens,
-            b.is_decision
-          ),
-        completion_tokens:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE NOT ?), 0)::bigint",
-            b.completion_tokens,
-            b.is_decision
-          ),
-        cache_read_tokens:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE NOT ?), 0)::bigint",
-            b.cache_read_tokens,
-            b.is_decision
-          ),
-        cache_creation_tokens:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE NOT ?), 0)::bigint",
-            b.cache_creation_tokens,
-            b.is_decision
-          ),
-        error_requests:
-          fragment("COUNT(*) FILTER (WHERE NOT ? AND ? >= 400)", b.is_decision, b.status_code),
-        error_cost_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE NOT ? AND ? >= 400), 0)",
-            b.provider_cost_usd,
-            b.is_decision,
-            b.status_code
-          ),
+        request_count: fragment("COALESCE(SUM(?), 0)::bigint", b.request_count),
+        cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.cost_micro),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.completion_tokens),
+        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.cache_read_tokens),
+        cache_creation_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.cache_creation_tokens),
+        error_requests: fragment("COALESCE(SUM(?), 0)::bigint", b.error_count),
+        error_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.error_cost_micro),
         fallback_recovered_count:
-          fragment(
-            "COUNT(*) FILTER (WHERE NOT ? AND ? = 200 AND ? IS NOT NULL AND ? <> 200)",
-            b.is_decision,
-            b.status_code,
-            b.provider_status_code,
-            b.provider_status_code
-          ),
-        think_requests:
-          fragment(
-            "COUNT(*) FILTER (WHERE NOT ? AND (? = true OR ? IS NOT NULL))",
-            b.is_decision,
-            b.think,
-            b.effort_applied
-          ),
-        think_cost_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE NOT ? AND (? = true OR ? IS NOT NULL)), 0)",
-            b.provider_cost_usd,
-            b.is_decision,
-            b.think,
-            b.effort_applied
-          ),
-        # Razonamiento de las llamadas que SÍ respondieron: la anatomía del
-        # gasto cuenta primero los errores y sólo después el thinking, para que
-        # los dos buckets sean mutuamente excluyentes y el total cuadre.
-        think_cost_ok_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE NOT ? AND (? = true OR ? IS NOT NULL) AND (? < 400 OR ? IS NULL)), 0)",
-            b.provider_cost_usd,
-            b.is_decision,
-            b.think,
-            b.effort_applied,
-            b.status_code,
-            b.status_code
-          ),
+          fragment("COALESCE(SUM(?), 0)::bigint", b.fallback_recovered_count),
+        think_requests: fragment("COALESCE(SUM(?), 0)::bigint", b.think_count),
+        think_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.think_cost_micro),
+        think_cost_ok_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.think_cost_ok_micro),
         think_completion_tokens:
+          fragment("COALESCE(SUM(?), 0)::bigint", b.think_completion_tokens),
+        local_cache_hits: fragment("COALESCE(SUM(?), 0)::bigint", b.local_cache_hit_count),
+        # Decision spend: the classifier's own bucket plus the absorbed
+        # `router_decision_cost_usd` of the served rows (the two modes raw
+        # `finops_overview/1` reports as one number).
+        router_decision_cost_micro:
           fragment(
-            "COALESCE(SUM(?) FILTER (WHERE NOT ? AND (? = true OR ? IS NOT NULL)), 0)::bigint",
-            b.completion_tokens,
-            b.is_decision,
-            b.think,
-            b.effort_applied
-          ),
-        local_cache_hits:
-          fragment("COUNT(*) FILTER (WHERE NOT ? AND ? = true)", b.is_decision, b.cache_hit),
-        router_decision_cost_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ?), 0) + COALESCE(SUM(?) FILTER (WHERE NOT ?), 0)",
-            b.provider_cost_usd,
-            b.is_decision,
-            b.router_decision_cost_usd,
-            b.is_decision
+            "COALESCE(SUM(? + ?), 0)::bigint",
+            b.decision_cost_micro,
+            b.router_decision_cost_micro
           ),
         prompt_tokens_saved_est:
-          fragment(
-            "COALESCE(SUM(COALESCE(?, 0)) FILTER (WHERE NOT ?), 0)::bigint",
-            b.prompt_tokens_saved_est,
-            b.is_decision
-          ),
-        topup_requests:
-          fragment(
-            "COUNT(*) FILTER (WHERE NOT ? AND ? IS NOT NULL)",
-            b.is_decision,
-            b.credit_topup_id
-          ),
-        topup_cost_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE NOT ? AND ? IS NOT NULL), 0)",
-            b.provider_cost_usd,
-            b.is_decision,
-            b.credit_topup_id
-          ),
+          fragment("COALESCE(SUM(?), 0)::bigint", b.prompt_tokens_saved_est),
+        topup_requests: fragment("COALESCE(SUM(?), 0)::bigint", b.topup_count),
+        topup_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.topup_cost_micro),
+        # A bucket whose only traffic was a decision carries
+        # `request_count = 0`; it must not make its subject "active".
         active_users:
-          fragment("COUNT(DISTINCT ?) FILTER (WHERE NOT ?)", b.user_id, b.is_decision),
+          fragment("COUNT(DISTINCT ?) FILTER (WHERE ? > 0)", b.user_id, b.request_count),
         active_services:
-          fragment("COUNT(DISTINCT ?) FILTER (WHERE NOT ?)", b.service_id, b.is_decision)
+          fragment("COUNT(DISTINCT ?) FILTER (WHERE ? > 0)", b.service_id, b.request_count)
       }
     )
   end
@@ -3950,15 +4258,9 @@ defmodule Tokengate.Metrics.Rollup do
   # Hour/day buckets of served traffic per subject kind. ONE shape for both
   # series readers: `finops_subject_series/1` charts it as-is and
   # `service_finops_series/2` folds the (single) service's rows together.
-  defp finops_series_rows(%{from: from, to: to}, opts, granularity) do
+  defp finops_series_rows(window, opts, granularity) do
     timezone = finops_timezone(opts)
-
-    base =
-      RequestLog
-      |> where([rl], rl.inserted_at >= ^from)
-      |> maybe_to(to)
-      |> finops_scope(opts)
-      |> where([rl], fragment("COALESCE(?, '') <> 'router_decision'", rl.request_type))
+    base = subquery(finops_source(window, opts))
 
     case granularity do
       :hour ->
@@ -3966,63 +4268,43 @@ defmodule Tokengate.Metrics.Rollup do
         # Ecto binds `$n` per occurrence, so the same expression written twice
         # is not the SAME expression to Postgres (param 1 vs param 5) and the
         # planner rejects it as "must appear in GROUP BY".
-        from(rl in base,
+        from(b in base,
+          where: b.request_type != "router_decision",
           group_by: [fragment("1"), fragment("2")],
           select: %{
             bucket:
               fragment(
                 "date_trunc('hour', (? AT TIME ZONE 'Etc/UTC') AT TIME ZONE ?) AT TIME ZONE ?",
-                rl.inserted_at,
+                b.inserted_at,
                 ^timezone,
                 ^timezone
               ),
-            subject_type: rl.subject_type,
-            request_count: count(rl.id),
-            cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
-            error_cost_usd:
-              fragment(
-                "COALESCE(SUM(?) FILTER (WHERE ? >= 400), 0)",
-                rl.provider_cost_usd,
-                rl.status_code
-              ),
-            think_cost_usd:
-              fragment(
-                "COALESCE(SUM(?) FILTER (WHERE ? = true OR ? IS NOT NULL), 0)",
-                rl.provider_cost_usd,
-                rl.think,
-                rl.effort_applied
-              )
+            subject_type: b.subject_type,
+            request_count: fragment("COALESCE(SUM(?), 0)::bigint", b.request_count),
+            cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.cost_micro),
+            error_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.error_cost_micro),
+            think_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.think_cost_micro)
           }
         )
         |> Repo.all(timeout: stats_timeout())
         |> Enum.map(&finops_series_row/1)
 
       _ ->
-        from(rl in base,
+        from(b in base,
+          where: b.request_type != "router_decision",
           group_by: [fragment("1"), fragment("2")],
           select: %{
             bucket:
               fragment(
                 "((? AT TIME ZONE 'Etc/UTC') AT TIME ZONE ?)::date",
-                rl.inserted_at,
+                b.inserted_at,
                 ^timezone
               ),
-            subject_type: rl.subject_type,
-            request_count: count(rl.id),
-            cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
-            error_cost_usd:
-              fragment(
-                "COALESCE(SUM(?) FILTER (WHERE ? >= 400), 0)",
-                rl.provider_cost_usd,
-                rl.status_code
-              ),
-            think_cost_usd:
-              fragment(
-                "COALESCE(SUM(?) FILTER (WHERE ? = true OR ? IS NOT NULL), 0)",
-                rl.provider_cost_usd,
-                rl.think,
-                rl.effort_applied
-              )
+            subject_type: b.subject_type,
+            request_count: fragment("COALESCE(SUM(?), 0)::bigint", b.request_count),
+            cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.cost_micro),
+            error_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.error_cost_micro),
+            think_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.think_cost_micro)
           }
         )
         |> Repo.all(timeout: stats_timeout())
@@ -4035,51 +4317,50 @@ defmodule Tokengate.Metrics.Rollup do
       bucket: row.bucket,
       subject_type: row.subject_type,
       request_count: finops_int(row.request_count),
-      cost_usd: finops_usd(row.cost_usd),
-      error_cost_usd: finops_usd(row.error_cost_usd),
-      think_cost_usd: finops_usd(row.think_cost_usd)
+      cost_usd: finops_usd_from_micro(finops_int(row.cost_micro)),
+      error_cost_usd: finops_usd_from_micro(finops_int(row.error_cost_micro)),
+      think_cost_usd: finops_usd_from_micro(finops_int(row.think_cost_micro))
     }
   end
 
-  defp finops_request_type_rows(%{from: from, to: to}, opts) do
-    base =
-      RequestLog
-      |> where([rl], rl.inserted_at >= ^from)
-      |> maybe_to(to)
-      |> finops_scope(opts)
-      |> where([rl], fragment("COALESCE(?, '') <> 'router_decision'", rl.request_type))
-
-    from(rl in base,
-      group_by: rl.request_type,
-      order_by: [desc: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd)],
+  defp finops_request_type_rows(window, opts) do
+    from(b in subquery(finops_source(window, opts)),
+      where: b.request_type != "router_decision",
+      group_by: b.request_type,
+      order_by: [desc: fragment("COALESCE(SUM(?), 0)", b.cost_micro)],
       select: %{
-        request_type: rl.request_type,
-        request_count: count(rl.id),
-        user_requests: fragment("COUNT(*) FILTER (WHERE ? = 'user')", rl.subject_type),
-        service_requests: fragment("COUNT(*) FILTER (WHERE ? = 'service')", rl.subject_type),
-        cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
-        user_cost_usd:
+        request_type: b.request_type,
+        request_count: fragment("COALESCE(SUM(?), 0)::bigint", b.request_count),
+        user_requests:
           fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ? = 'user'), 0)",
-            rl.provider_cost_usd,
-            rl.subject_type
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'user'), 0)::bigint",
+            b.request_count,
+            b.subject_type
           ),
-        service_cost_usd:
+        service_requests:
           fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ? = 'service'), 0)",
-            rl.provider_cost_usd,
-            rl.subject_type
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'service'), 0)::bigint",
+            b.request_count,
+            b.subject_type
           ),
-        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.prompt_tokens),
-        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.completion_tokens),
-        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.cache_read_tokens),
-        error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
-        error_cost_usd:
+        cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.cost_micro),
+        user_cost_micro:
           fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ? >= 400), 0)",
-            rl.provider_cost_usd,
-            rl.status_code
-          )
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'user'), 0)::bigint",
+            b.cost_micro,
+            b.subject_type
+          ),
+        service_cost_micro:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'service'), 0)::bigint",
+            b.cost_micro,
+            b.subject_type
+          ),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.completion_tokens),
+        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.cache_read_tokens),
+        error_count: fragment("COALESCE(SUM(?), 0)::bigint", b.error_count),
+        error_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.error_cost_micro)
       }
     )
   end
@@ -4087,53 +4368,27 @@ defmodule Tokengate.Metrics.Rollup do
   # Names joined onto the AGGREGATE (two dimension tables, one statement):
   # joining them into the aggregate itself would hash-join the whole window
   # before reducing it, the exact shape this module avoids elsewhere.
-  defp finops_subject_scatter_rows(%{from: from, to: to}, opts) do
-    base =
-      RequestLog
-      |> where([rl], rl.inserted_at >= ^from)
-      |> maybe_to(to)
-      |> finops_scope(opts)
-      |> where([rl], fragment("COALESCE(?, '') <> 'router_decision'", rl.request_type))
-      |> where([rl], rl.subject_type in ["user", "service"])
-
+  defp finops_subject_scatter_rows(window, opts) do
     buckets =
-      from(rl in base,
-        group_by: [rl.subject_type, rl.user_id, rl.service_id],
+      from(b in subquery(finops_source(window, opts)),
+        where: b.request_type != "router_decision",
+        where: b.subject_type in ["user", "service"],
+        group_by: [b.subject_type, b.user_id, b.service_id],
         select: %{
-          subject_type: rl.subject_type,
-          user_id: rl.user_id,
-          service_id: rl.service_id,
-          request_count: count(rl.id),
-          # Requests que SÍ se facturaron: la base del `$/req` honesto del mapa
-          # de eficiencia. Los hits de caché local escriben `$0` y, si entraran
-          # al denominador, un sujeto con mucho caché se vería "eficiente".
-          billable_requests:
-            fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
-          local_cache_hits: fragment("COUNT(*) FILTER (WHERE ? = true)", rl.cache_hit),
-          cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
-          prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.prompt_tokens),
-          completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.completion_tokens),
-          cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.cache_read_tokens),
-          error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
-          error_cost_usd:
-            fragment(
-              "COALESCE(SUM(?) FILTER (WHERE ? >= 400), 0)",
-              rl.provider_cost_usd,
-              rl.status_code
-            ),
-          think_cost_usd:
-            fragment(
-              "COALESCE(SUM(?) FILTER (WHERE ? = true OR ? IS NOT NULL), 0)",
-              rl.provider_cost_usd,
-              rl.think,
-              rl.effort_applied
-            ),
-          topup_cost_usd:
-            fragment(
-              "COALESCE(SUM(?) FILTER (WHERE ? IS NOT NULL), 0)",
-              rl.provider_cost_usd,
-              rl.credit_topup_id
-            )
+          subject_type: b.subject_type,
+          user_id: b.user_id,
+          service_id: b.service_id,
+          request_count: fragment("COALESCE(SUM(?), 0)::bigint", b.request_count),
+          billable_requests: fragment("COALESCE(SUM(?), 0)::bigint", b.billable_request_count),
+          local_cache_hits: fragment("COALESCE(SUM(?), 0)::bigint", b.local_cache_hit_count),
+          cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.cost_micro),
+          prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.prompt_tokens),
+          completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.completion_tokens),
+          cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", b.cache_read_tokens),
+          error_count: fragment("COALESCE(SUM(?), 0)::bigint", b.error_count),
+          error_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.error_cost_micro),
+          think_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.think_cost_micro),
+          topup_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.topup_cost_micro)
         }
       )
       |> subquery()
@@ -4153,14 +4408,14 @@ defmodule Tokengate.Metrics.Rollup do
         request_count: b.request_count,
         billable_requests: b.billable_requests,
         local_cache_hits: b.local_cache_hits,
-        cost_usd: b.cost_usd,
+        cost_micro: b.cost_micro,
         prompt_tokens: b.prompt_tokens,
         completion_tokens: b.completion_tokens,
         cache_read_tokens: b.cache_read_tokens,
         error_count: b.error_count,
-        error_cost_usd: b.error_cost_usd,
-        think_cost_usd: b.think_cost_usd,
-        topup_cost_usd: b.topup_cost_usd
+        error_cost_micro: b.error_cost_micro,
+        think_cost_micro: b.think_cost_micro,
+        topup_cost_micro: b.topup_cost_micro
       }
     )
   end
@@ -4333,23 +4588,23 @@ defmodule Tokengate.Metrics.Rollup do
   defp finops_totals(row) do
     %{
       requests: finops_int(row.request_count),
-      cost_usd: finops_usd(row.cost_usd),
+      cost_usd: finops_usd_from_micro(finops_int(row.cost_micro)),
       prompt_tokens: finops_int(row.prompt_tokens),
       completion_tokens: finops_int(row.completion_tokens),
       cache_read_tokens: finops_int(row.cache_read_tokens),
       cache_creation_tokens: finops_int(row.cache_creation_tokens),
       error_requests: finops_int(row.error_requests),
-      error_cost_usd: finops_usd(row.error_cost_usd),
+      error_cost_usd: finops_usd_from_micro(finops_int(row.error_cost_micro)),
       fallback_recovered_count: finops_int(row.fallback_recovered_count),
       think_requests: finops_int(row.think_requests),
-      think_cost_usd: finops_usd(row.think_cost_usd),
-      think_cost_ok_usd: finops_usd(row.think_cost_ok_usd),
+      think_cost_usd: finops_usd_from_micro(finops_int(row.think_cost_micro)),
+      think_cost_ok_usd: finops_usd_from_micro(finops_int(row.think_cost_ok_micro)),
       think_completion_tokens: finops_int(row.think_completion_tokens),
       local_cache_hits: finops_int(row.local_cache_hits),
-      router_decision_cost_usd: finops_usd(row.router_decision_cost_usd),
+      router_decision_cost_usd: finops_usd_from_micro(finops_int(row.router_decision_cost_micro)),
       prompt_tokens_saved_est: finops_int(row.prompt_tokens_saved_est),
       topup_requests: finops_int(row.topup_requests),
-      topup_cost_usd: finops_usd(row.topup_cost_usd)
+      topup_cost_usd: finops_usd_from_micro(finops_int(row.topup_cost_micro))
     }
   end
 

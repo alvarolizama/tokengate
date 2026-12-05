@@ -351,4 +351,164 @@ defmodule Tokengate.Proxy.DecisionsTranslatorTest do
       assert values == labels
     end
   end
+
+  # El mismo request en el shape System One: lo que un cliente manda a
+  # /v1/systemone.
+  @systemone_request %{
+    "model" => "jev-latest",
+    "state" =>
+      "Customer message: I was charged twice for my order last week and nobody has replied.",
+    "questions" => %{
+      "route" => %{
+        "type" => "choice",
+        "instructions" => "Which team should handle this?",
+        "criteria" => %{
+          "billing" => "Payments and refunds",
+          "shipping" => nil,
+          "technical" => nil
+        }
+      },
+      "angry" => %{"type" => "noul", "instructions" => "Is the customer angry?"},
+      "urgency" => %{
+        "type" => "score",
+        "instructions" => "How urgent is this?",
+        "criteria" => ["can wait", "this week", "today", "right now"]
+      }
+    }
+  }
+
+  @openai_response %{
+    "answers" => [
+      %{"type" => "predicate", "name" => "angry", "probability" => 0.6328},
+      %{
+        "type" => "choice",
+        "name" => "route",
+        "choice" => "billing",
+        "probabilities" => [
+          %{"value" => "billing", "probability" => 0.9998},
+          %{"value" => "shipping", "probability" => 0.0001}
+        ],
+        "confidence" => 0.9997
+      },
+      %{
+        "type" => "score",
+        "name" => "urgency",
+        "score" => 2.0858,
+        "probabilities" => [
+          %{"value" => "can wait", "probability" => 0.0023},
+          %{"value" => "today", "probability" => 0.6753}
+        ],
+        "confidence" => 0.673
+      }
+    ],
+    "usage" => %{"input_tokens" => 239}
+  }
+
+  describe "validate_systemone/1" do
+    test "accepts the documented request" do
+      assert DecisionsTranslator.validate_systemone(@systemone_request) == :ok
+    end
+
+    test "rejects a malformed body naming the offending field" do
+      assert {:error, "state is required (string, object or array)"} =
+               DecisionsTranslator.validate_systemone(Map.delete(@systemone_request, "state"))
+
+      assert {:error, "questions must be a non-empty object"} =
+               DecisionsTranslator.validate_systemone(
+                 Map.put(@systemone_request, "questions", [])
+               )
+
+      bad_type = put_in(@systemone_request["questions"]["angry"]["type"], "boolean")
+
+      assert {:error,
+              "questions.angry.type must be one of: noul, choice, score (got \"boolean\")"} =
+               DecisionsTranslator.validate_systemone(bad_type)
+
+      list_criteria = put_in(@systemone_request["questions"]["route"]["criteria"], ["billing"])
+
+      assert {:error,
+              "questions.route.criteria must be a non-empty object of {option: description}"} =
+               DecisionsTranslator.validate_systemone(list_criteria)
+    end
+  end
+
+  describe "to_decisions/1" do
+    test "maps state and the questions map onto the OpenAI Decisions request" do
+      {:ok, request, ctx} = DecisionsTranslator.to_decisions(@systemone_request)
+
+      assert request["model"] == "jev-latest"
+      assert request["input"] == @systemone_request["state"]
+
+      by_name = Map.new(request["questions"], &{&1["name"], &1})
+
+      assert %{"type" => "predicate", "instructions" => "Is the customer angry?"} =
+               by_name["angry"]
+
+      assert %{"type" => "choice", "choices" => choices} = by_name["route"]
+
+      assert choices == [
+               %{"value" => "billing", "description" => "Payments and refunds"},
+               %{"value" => "shipping"},
+               %{"value" => "technical"}
+             ]
+
+      assert %{"type" => "score", "levels" => levels} = by_name["urgency"]
+
+      assert levels == [
+               %{"label" => "can wait"},
+               %{"label" => "this week"},
+               %{"label" => "today"},
+               %{"label" => "right now"}
+             ]
+
+      assert Enum.map(ctx.questions, & &1.name) == ["angry", "route", "urgency"]
+    end
+
+    test "a role item becomes a message and any other object an input_json part" do
+      state = [%{"role" => "user", "content" => "hello"}, %{"id" => 7}]
+
+      {:ok, request, _ctx} =
+        DecisionsTranslator.to_decisions(Map.put(@systemone_request, "state", state))
+
+      assert request["input"] == [
+               %{"role" => "user", "content" => "hello"},
+               %{"type" => "input_json", "json" => %{"id" => 7}}
+             ]
+    end
+  end
+
+  describe "from_decisions/2" do
+    test "keys the answers by name the way System One does" do
+      {:ok, _request, ctx} = DecisionsTranslator.to_decisions(@systemone_request)
+
+      response = DecisionsTranslator.from_decisions(@openai_response, ctx)
+
+      assert response["answers"]["angry"] == %{"type" => "noul", "noul" => 0.6328}
+      assert response["answers"]["route"]["choice"] == "billing"
+
+      assert response["answers"]["route"]["probabilities"] ==
+               %{"billing" => 0.9998, "shipping" => 0.0001}
+
+      assert response["answers"]["route"]["confidence"] == 0.9997
+
+      # A score is keyed by level index: "today" is the third level.
+      assert response["answers"]["urgency"]["score"] == 2.0858
+
+      assert response["answers"]["urgency"]["probabilities"] ==
+               %{"0" => 0.0023, "2" => 0.6753}
+
+      assert response["usage"] == %{"input_tokens" => 239, "output_tokens" => 0}
+    end
+
+    test "a question the upstream did not answer stays missing" do
+      {:ok, _request, ctx} = DecisionsTranslator.to_decisions(@systemone_request)
+
+      response = DecisionsTranslator.from_decisions(%{"answers" => []}, ctx)
+
+      assert response["answers"]["angry"] == %{"type" => "noul", "noul" => nil}
+      assert response["answers"]["route"]["choice"] == nil
+      assert response["answers"]["route"]["probabilities"] == %{}
+      refute Map.has_key?(response, "usage")
+    end
+  end
 end

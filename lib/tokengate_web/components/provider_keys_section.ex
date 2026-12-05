@@ -626,7 +626,7 @@ defmodule TokengateWeb.ProviderKeysSection do
             <.input
               field={@form[:name]}
               type="text"
-              label="Alias"
+              label={gettext("Alias")}
               placeholder={gettext("Production")}
               hint={gettext("Name to identify this credential.")}
             />

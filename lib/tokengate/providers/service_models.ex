@@ -308,13 +308,19 @@ defmodule Tokengate.Providers.ServiceModels do
     "alibaba-token-plan" => %{
       "stt" => ~w(qwen-audio-3.0-asr-flash),
       "tts" => ~w(qwen-audio-3.0-tts-plus),
-      "image" => ~w(qwen-image-3.0-pro wan2.7-image wan2.7-image-pro)
+      "image" => ~w(qwen-image-3.0-pro wan2.7-image wan2.7-image-pro),
+      # El plan sirve su modelo de decisiones en compatible-mode con el
+      # protocolo TypeSafe System One y el id EXACTO `decision-model`
+      # (docs de Model Studio); el sync lo materializa como oferta
+      # (`CatalogSync.materialize/0`), no hay que darlo de alta a mano.
+      "decision" => ~w(decision-model)
     },
     # El plan de la región de China sirve el mismo catálogo en su host.
     "alibaba-token-plan-cn" => %{
       "stt" => ~w(qwen-audio-3.0-asr-flash),
       "tts" => ~w(qwen-audio-3.0-tts-plus),
-      "image" => ~w(qwen-image-3.0-pro wan2.7-image wan2.7-image-pro)
+      "image" => ~w(qwen-image-3.0-pro wan2.7-image wan2.7-image-pro),
+      "decision" => ~w(decision-model)
     }
   }
 

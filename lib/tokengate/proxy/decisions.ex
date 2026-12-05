@@ -7,12 +7,20 @@ defmodule Tokengate.Proxy.Decisions do
 
     * `:openai` (default) — the request IS the wire: passthrough to
       `{base}` + the path `ProviderPaths` resolves for `:decisions`
-      (OpenAI, Fireworks, an oMLX host, Vercel AI Gateway…).
+      (OpenAI, Fireworks, Vercel AI Gateway…).
     * `:systemone` — the request translates through
       `Tokengate.Proxy.DecisionsTranslator` and posts to the provider's
       System One endpoint (TypeSafe's `/systemone`, OpenRouter's absolute
-      alpha URL…). One translation covers every Jev reseller: they all
-      speak the same envelope.
+      alpha URL, Alibaba Token Plan's `/compatible-mode/v1/systemone`…).
+      One translation covers every System One speaker: they all share the
+      same envelope.
+
+  A key the catalog has no entry for (a CUSTOM row — an oMLX host serves
+  its decision model at `/v1/systemone`) declares its wire with the
+  decisions path: `/systemone` means System One (`systemone?/1`). An
+  operator can also declare the wire EXPLICITLY on the row
+  (`providers.decisions_shape`), which wins over code and path alike — see
+  the `systemone?/1` precedence.
 
   Error classification stays in `ProviderAdapter` via `OpenAIAdapter`, so
   the fallback matrix treats a decisions attempt like any other service.
@@ -26,7 +34,7 @@ defmodule Tokengate.Proxy.Decisions do
   """
 
   alias Tokengate.Proxy.{DecisionsTranslator, OpenAIAdapter}
-  alias Tokengate.Providers.Catalog
+  alias Tokengate.Providers.{Catalog, ProviderPaths}
 
   @doc """
   POSTs one decisions request upstream, translating when the provider's
@@ -38,17 +46,86 @@ defmodule Tokengate.Proxy.Decisions do
           | {:error, Tokengate.Proxy.ProviderAdapter.failure_reason(),
              status :: non_neg_integer() | nil, error_message :: String.t() | nil}
   def post(provider, credential, payload, opts) do
-    if systemone_shape?(provider) do
+    if systemone?(provider) do
       DecisionsTranslator.post_systemone(provider, credential, payload, opts)
     else
       OpenAIAdapter.service_post(provider, credential, :decisions, payload, opts)
     end
   end
 
-  # Identity is the provider's key (models.dev id or the custom's own):
-  # shape is code, not row data.
-  defp systemone_shape?(provider) do
+  @doc """
+  POSTs one decisions request upstream when the CLIENT spoke System One
+  (`POST /v1/systemone`). Same rule both ways: the provider's wire decides
+  whether a translation is needed — passthrough to a System One speaker,
+  `DecisionsTranslator.post_decisions/4` to an OpenAI Decisions speaker.
+  """
+  @spec post(:systemone, map(), map(), map(), keyword()) ::
+          {:ok, map(), latency_ms :: non_neg_integer(),
+           resp_headers :: [{String.t(), String.t()}]}
+          | {:error, Tokengate.Proxy.ProviderAdapter.failure_reason(),
+             status :: non_neg_integer() | nil, error_message :: String.t() | nil}
+  def post(:systemone, provider, credential, payload, opts) do
+    if systemone?(provider) do
+      OpenAIAdapter.service_post(provider, credential, :decisions, payload, opts)
+    else
+      DecisionsTranslator.post_decisions(provider, credential, payload, opts)
+    end
+  end
+
+  @doc """
+  `true` when `provider` speaks the System One wire on the decisions surface.
+
+  The precedence, highest first:
+
+    1. **the row's explicit value** — `providers.decisions_shape`
+       (`"systemone"` | `"openai"`, set from the Capacidades modal). What the
+       operator declared wins over everything else, code included: it is the
+       only knob that describes the server actually in front of them.
+    2. **the catalog code** — `Catalog.decisions_shape/1` for the provider's
+       key. A builtin's shape is code, not row data.
+    3. **the decisions path** — only for a key the catalog has no
+       customization entry for (a CUSTOM row, such as an oMLX host): a
+       resolved path ending in `/systemone` is the System One wire, anything
+       else is the OpenAI passthrough.
+  """
+  @spec systemone?(map()) :: boolean()
+  def systemone?(provider) do
+    case row_shape(provider) do
+      "systemone" -> true
+      "openai" -> false
+      _ -> shape_from_code_or_path?(provider)
+    end
+  end
+
+  # Tier 2 + 3: the catalog code, then the path when (and only when) the key
+  # has no customization entry.
+  defp shape_from_code_or_path?(provider) do
     key = Map.get(provider, :key) || Map.get(provider, "key")
-    Catalog.decisions_shape(key) == :systemone
+
+    case Catalog.decisions_shape(key) do
+      :systemone -> true
+      :openai -> Catalog.customization(key) == nil and systemone_path?(provider)
+    end
+  end
+
+  # Tier 1: what the row declares, atom or string — the routing cache hands
+  # plain maps with string keys, the schema struct uses atom keys.
+  defp row_shape(provider) do
+    wrap = fn value ->
+      case value do
+        shape when shape in ["systemone", :systemone] -> "systemone"
+        shape when shape in ["openai", :openai] -> "openai"
+        _ -> nil
+      end
+    end
+
+    wrap.(Map.get(provider, :decisions_shape)) || wrap.(Map.get(provider, "decisions_shape"))
+  end
+
+  defp systemone_path?(provider) do
+    case ProviderPaths.resolve(provider, :decisions) do
+      nil -> false
+      path -> String.ends_with?(path, "/systemone")
+    end
   end
 end

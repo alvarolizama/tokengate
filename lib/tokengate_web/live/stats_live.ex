@@ -58,8 +58,12 @@ defmodule TokengateWeb.StatsLive do
 
   alias TokengateWeb.StatsHelpers, as: Stats
 
-  # Breakdown assigns whose tables have sortable column headers. The "sort"
-  # event re-orders these in memory — see resort_breakdowns/3.
+  # Periodo por defecto del área /stats: una sola fuente compartida por las
+  # cuatro LiveViews de la sección.
+  def default_period, do: Stats.default_period()
+
+  # Tables with sortable column headers (one entry per `<.table>`): see
+  # @sortable_tables below.
   #
   # Resumen: cadencia de recarga de los contadores tras un broadcast
   # `logs:new` (son los únicos que el tráfico nuevo invalida).
@@ -101,17 +105,28 @@ defmodule TokengateWeb.StatsLive do
     "service_name" => :service_name
   }
 
-  @sortable_breakdowns [
-    :breakdown_model,
-    :breakdown_member,
-    :breakdown_group,
-    :breakdown_provider,
-    :breakdown_service,
-    :breakdown_agent,
-    :breakdown_user,
-    :agent_ranking,
-    :provider_ranking
-  ]
+  # Tables with sortable column headers, one entry per `<.table>`: the
+  # sort state is keyed BY TABLE so sorting one list never moves another.
+  # Each entry maps the table id to the breakdown assign that renders in it
+  # plus the sort field the tab opens on (Providers prioritizes
+  # reliability, everything else the impact in money).
+  @sortable_tables %{
+    "model-table" => {:breakdown_model, :cost_usd},
+    "provider-table" => {:provider_ranking, :score},
+    "group-table" => {:breakdown_group, :cost_usd},
+    "user-table" => {:breakdown_user, :cost_usd},
+    "service-table" => {:breakdown_service, :cost_usd},
+    "agents-table" => {:agent_ranking, :cost_usd},
+    "model-providers" => {:breakdown_provider, :cost_usd},
+    "model-groups" => {:breakdown_group, :cost_usd},
+    "model-members" => {:breakdown_member, :cost_usd},
+    "group-models" => {:breakdown_model, :cost_usd},
+    "group-members" => {:breakdown_member, :cost_usd}
+  }
+
+  # Validated per-table sort state from the URL. Entries are
+  # `{table_id => {field, direction}}`; a forged table id, field or
+  # direction is ignored (never `String.to_atom/1` on user input).
 
   @impl true
   def mount(_params, _session, socket) do
@@ -120,7 +135,7 @@ defmodule TokengateWeb.StatsLive do
     socket =
       socket
       |> assign(:page_title, tab_title(socket.assigns.live_action) <> " · Tokengate")
-      |> assign(:period, "today")
+      |> assign(:period, Stats.default_period())
       |> assign(:model_filter, nil)
       |> assign(:group_filter, nil)
       |> assign(:scope_label, scope_label_for(user))
@@ -128,8 +143,7 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:group_id, nil)
       |> assign(:agent_key, nil)
       |> assign(:shadow_config_id, nil)
-      |> assign(:sort_field, :cost_usd)
-      |> assign(:sort_direction, :desc)
+      |> assign(:sorts, %{})
       |> assign(:chart_metric, "requests")
       |> assign(:overview_metric, "cost")
       |> assign(:finops_metric, "cost")
@@ -235,38 +249,31 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:agent_key, agent_key)
       |> assign(:shadow_config_id, shadow_config_id)
 
-    # Cada sección tiene su propio listado: el filtro de la anterior no
-    # aplica y escondería filas sin que se vea por qué. Pero cambiar de
-    # PERIODO (patch dentro de la misma sección) no debe borrarlo.
-    entering? = socket.assigns[:last_live_action] != socket.assigns.live_action
+    # Cada sección tiene su propio listado: el filtro y el orden de la
+    # anterior no aplican y esconderían filas sin que se vea por qué.
+    # Ambos viven en la URL de la sección (?q=, ?sort[<tabla>]=campo:dir):
+    # entrar a un tab sin esos parámetros está limpio por construcción, y
+    # cambiar de PERIODO (patch dentro de la misma sección) no los borra —
+    # el selector de período arrastra la query completa.
+    socket = assign(socket, :last_live_action, socket.assigns.live_action)
 
+    # El buscador del listado vive en la URL (`?q=…`): un link compartido
+    # abre la sección YA filtrada. No dispara carga de datos: el texto
+    # también llega por el evento `filter_list` y se filtra en el render.
     socket =
-      if entering? do
-        assign(socket, :list_search, "")
-      else
-        socket
-      end
-      |> assign(:last_live_action, socket.assigns.live_action)
+      socket
+      |> assign(:list_search, list_search_param(params))
+      |> assign(:synced_query, socket.assigns.list_search)
 
-    # Cada sección entra ordenada por impacto en dinero (`cost_usd` desc),
-    # salvo Providers que prioriza confiabilidad (`score` desc). Cambiar de
-    # período dentro de la misma pestaña respeta el orden elegido por el usuario.
-    socket =
-      cond do
-        entering? and socket.assigns.live_action == :providers ->
-          assign(socket, sort_field: :score, sort_direction: :desc)
-
-        entering? ->
-          assign(socket, sort_field: :cost_usd, sort_direction: :desc)
-
-        true ->
-          socket
-      end
+    # Orden POR TABLA (`?sort[<table_id>]=campo:direccion`): cada tabla
+    # sortable guarda y comparte su propio orden por URL. Las asignaciones
+    # de orden de las tablas se aplican al aterrizar los datos.
+    socket = assign(socket, :sorts, parse_sorts(params))
 
     socket =
       case socket.assigns.live_action do
         :live -> load_live_data(socket)
-        _ -> start_data_load(socket)
+        _ -> load_or_skip(socket)
       end
 
     {:noreply, socket}
@@ -312,21 +319,67 @@ defmodule TokengateWeb.StatsLive do
 
   def period_target(_), do: "/stats/overview"
 
-  # Filtros activos de FinOps como sufijo de query (`&model_id=…`), para que el
-  # selector de período los conserve al cambiar de ventana. Vacío en el resto
-  # de las pestañas: ahí un filtro de la sección anterior no aplica.
-  def finops_extra_query(%{live_action: :finops} = assigns) do
-    [
-      {"model_id", Map.get(assigns, :model_filter)},
-      {"provider_id", Map.get(assigns, :provider_id)},
-      {"user_id", Map.get(assigns, :finops_user_id)},
-      {"service_id", Map.get(assigns, :finops_service_id)}
-    ]
-    |> Enum.reject(fn {_key, value} -> is_nil(value) end)
-    |> Enum.map_join("", fn {key, value} -> "&#{key}=#{value}" end)
+  # Query de la sección como sufijo de la URL del selector de período
+  # (`&model_id=…`): los filtros de FinOps, el texto del buscador (?q=) y
+  # el orden por tabla (?sort[<tabla>]=...) viajan juntos, así que cambiar
+  # de ventana no tira ninguno.
+  def stats_extra_query(assigns) do
+    case stats_extras_query(assigns, assigns[:sorts] || %{}) do
+      [] -> ""
+      pairs -> "&" <> URI.encode_query(pairs)
+    end
   end
 
-  def finops_extra_query(_assigns), do: ""
+  def finops_extra_query(assigns), do: stats_extra_query(assigns)
+
+  # `?sort[<table_id>]=campo:direccion`: la key lleva brackets, que Plug
+  # expande al submap que `parse_sorts/1` consume del otro lado.
+  defp sort_pairs(%{} = sorts) do
+    Enum.map(sorts, fn {table_id, {field, direction}} ->
+      {"sort[#{table_id}]", "#{field}:#{direction}"}
+    end)
+  end
+
+  defp sort_pairs(_), do: []
+
+  # The section URL for pushes (`stats_url/1` and the period selector):
+  # only the period itself.
+  defp stats_query(assigns) do
+    [{"period", assigns.period} | stats_extras_query(assigns, assigns[:sorts] || %{})]
+  end
+
+  # Extras of the section URL in a deterministic order: FinOps filters,
+  # the list search text and per-table sort entries. Only the FinOps tab
+  # carries its filters (a previous section's filter never applies); the
+  # search is shared by every list that renders the `list_search` component
+  # (`?q=`). Non-binary values (forged links) collapse to an empty entry —
+  # they never reach `URI.encode_query/1` as a crash.
+  defp stats_extras_query(assigns, sorts) do
+    [
+      {"model_id", finops_filter(assigns.model_filter, assigns)},
+      {"provider_id", finops_filter(assigns[:provider_id], assigns)},
+      {"user_id", finops_filter(assigns[:finops_user_id], assigns)},
+      {"service_id", finops_filter(assigns[:finops_service_id], assigns)},
+      {"q", search_text(assigns)}
+    ]
+    |> Enum.reject(fn {_key, value} -> value == "" end)
+    |> Enum.map(fn {key, value} -> {key, to_string(value)} end)
+    |> Kernel.++(sort_pairs(sorts))
+  end
+
+  # FinOps filters travel only inside that tab; the other sections receive
+  # no model/provider/user/service filter.
+  defp finops_filter(nil, _assigns), do: ""
+  defp finops_filter(value, %{live_action: :finops}), do: value
+  defp finops_filter(_value, _assigns), do: ""
+
+  # The `?q=` value is text: a non-binary (forged link) is empty text.
+  defp search_text(%{list_search: q}) when is_binary(q), do: q
+  defp search_text(_assigns), do: ""
+
+  defp list_search_param(%{"q" => q}) when is_binary(q), do: q
+  defp list_search_param(%{} = _params), do: ""
+  defp list_search_param(_), do: ""
 
   # The browser tab names the section: the nine tabs shared one title before.
   defp tab_title(:live), do: gettext("Live")
@@ -347,37 +400,64 @@ defmodule TokengateWeb.StatsLive do
 
   # Buscador de los listados rankeados (Users, Models, Providers). El texto
   # vive en el socket y las secciones filtran sus propias filas en el render:
-  # no toca la DB ni las claves del DashboardCache.
+  # no toca la DB ni las claves del DashboardCache. La URL se sincroniza con
+  # un patch (!q=…) SOLO cuando el texto cambia respecto del de la URL: la
+  # carga de datos está bloqueada para un patch que no mueve la ventana
+  # (load_or_skip) y el input conserva su foco.
   @impl true
   def handle_event("filter_list", %{"value" => query}, socket) do
-    {:noreply, assign(socket, :list_search, query || "")}
+    query = if is_binary(query), do: query, else: ""
+
+    case query != socket.assigns[:synced_query] do
+      false ->
+        {:noreply, assign(socket, :list_search, query)}
+
+      true ->
+        {assigns, socket} =
+          socket.assigns
+          |> Map.put(:list_search, query)
+          |> Map.put(:synced_query, query)
+          |> then(&{&1, assign(socket, list_search: query, synced_query: query)})
+
+        {:noreply, push_patch(socket, to: stats_url(assigns))}
+    end
   end
 
-  def handle_event("sort", %{"field" => field}, socket) do
-    case Map.fetch(@allowed_sort_fields, field) do
-      {:ok, field} ->
-        {sort_field, sort_direction} =
-          if socket.assigns.sort_field == field do
-            {field, toggle_direction(socket.assigns.sort_direction)}
-          else
-            {field, :desc}
-          end
+  # Orden POR TABLA: el payload lleva `table` (el id del <.table> que el
+  # core component pinta en phx-value-table). Cada tabla guarda su propio
+  # par {campo, dirección}; las demás no se tocan.
+  #
+  # Ordenar es un estado de la URL: se aplica de golpe en las filas ya
+  # cargadas y el URL se sincroniza con `?sort[<tabla>]=campo:dir`, de la
+  # misma manera que el período — un link compartido y un patch posterior
+  # (período, buscador) conservan el orden.
+  def handle_event("sort", %{"field" => field, "table" => table_id}, socket)
+      when is_binary(table_id) do
+    with {rows_key, default_field} <- table_definition(table_id),
+         field when is_atom(field) <- Map.get(@allowed_sort_fields, field),
+         entry <- next_sort_entry(socket.assigns.sorts, table_id, field, default_field) do
+      {sort_field, sort_direction} = entry
 
-        {:noreply,
-         socket
-         |> assign(:sort_field, sort_field)
-         |> assign(:sort_direction, sort_direction)
-         |> resort_breakdowns(sort_field, sort_direction)}
+      socket = assign(socket, :sorts, Map.put(socket.assigns.sorts, table_id, entry))
 
-      :error ->
-        {:noreply, socket}
+      socket =
+        socket
+        |> resort_table(rows_key, sort_field, sort_direction)
+        |> push_patch(to: stats_url(socket.assigns))
+
+      {:noreply, socket}
+    else
+      _ -> {:noreply, socket}
     end
   end
 
   def handle_event("sort", _params, socket), do: {:noreply, socket}
 
   def handle_event("refresh", _params, socket) do
-    {:noreply, start_data_load(socket)}
+    {:noreply,
+     socket
+     |> start_data_load()
+     |> assign(:loaded_params, data_signature(socket.assigns))}
   end
 
   def handle_event("set_chart_metric", %{"metric" => metric}, socket)
@@ -487,17 +567,80 @@ defmodule TokengateWeb.StatsLive do
   defp toggle_direction(:asc), do: :desc
   defp toggle_direction(:desc), do: :asc
 
-  # Re-apply sort_rows to every breakdown list already loaded in the socket.
-  # Sorting is client-side over the current period's rows — no need to hit the
-  # DB again. Only assigns that exist are touched (each live_action loads a
-  # different subset).
-  defp resort_breakdowns(socket, field, direction) do
-    Enum.reduce(@sortable_breakdowns, socket, fn key, acc ->
-      case acc.assigns[key] do
-        nil -> acc
-        rows -> assign(acc, key, sort_rows(rows, field, direction))
-      end
+  # Order state that travels per table in the URL (`?sort[<table_id>]=field:dir`).
+  # Parsing is defensive: unknown table ids, unknown fields and foreign
+  # values are ignored — never `String.to_atom/1` on user input.
+  defp parse_sorts(%{"sort" => entries}) when is_map(entries) do
+    Enum.reduce(entries, %{}, fn
+      {table_id, spec}, acc when is_binary(table_id) and is_binary(spec) ->
+        case sort_entry_spec(spec) do
+          {field, direction} when is_atom(field) and direction in [:asc, :desc] ->
+            if Map.has_key?(@sortable_tables, table_id),
+              do: Map.put(acc, table_id, {field, direction}),
+              else: acc
+
+          _ ->
+            acc
+        end
+
+      _other, acc ->
+        acc
     end)
+  end
+
+  defp parse_sorts(_params), do: %{}
+
+  # The shared `<.table>` component emits `field:direction`; the direction
+  # is optional and falls back to `desc` (the way a fresh column sort works).
+  defp sort_entry_spec(spec) when is_binary(spec) do
+    case String.split(spec, ":", parts: 2) do
+      [field, direction] ->
+        field = Map.get(@allowed_sort_fields, field)
+
+        direction =
+          case direction do
+            "asc" -> :asc
+            "desc" -> :desc
+            _ -> :desc
+          end
+
+        {field, direction}
+
+      _ ->
+        {nil, nil}
+    end
+  end
+
+  defp table_definition(table_id) when is_binary(table_id),
+    do: @sortable_tables[table_id]
+
+  # The entry a fresh click lands on: the same field toggles the
+  # direction (counting the table's default state, not just the URL), a
+  # new field starts descending (same vocabulary every table had).
+  defp next_sort_entry(sorts, table_id, field, default_field) do
+    {current_field, current_direction} = Map.get(sorts, table_id, {default_field, :desc})
+
+    if current_field == field do
+      {field, toggle_direction(current_direction)}
+    else
+      {field, :desc}
+    end
+  end
+
+  # Re-apply ONE table's order over the rows already loaded in the socket —
+  # the other tables keep whatever order their own state says.
+  defp resort_table(socket, key, field, direction) do
+    case socket.assigns do
+      %{^key => rows} when is_list(rows) -> assign(socket, key, sort_rows(rows, field, direction))
+      _ -> socket
+    end
+  end
+
+  # URL of the section for a push (sort/search): the same path the period
+  # selector uses, carrying the whole current query (período, filtros de
+  # FinOps, ?q= y ?sort[<tabla>]=).
+  defp stats_url(assigns) do
+    period_target(assigns) <> "?" <> URI.encode_query(stats_query(assigns))
   end
 
   ## Data loading ---------------------------------------------------------
@@ -627,7 +770,7 @@ defmodule TokengateWeb.StatsLive do
             |> assign(:stats_loading, false)
             |> assign(:load_error, false)
             |> assign(empty_structural_assigns(params.live_action))
-            |> assign(apply_sorting(bundle, params))
+            |> assign(apply_sorting(bundle, socket.assigns.sorts))
 
           :miss ->
             socket
@@ -662,10 +805,32 @@ defmodule TokengateWeb.StatsLive do
       shadow_config_id: assigns[:shadow_config_id],
       scope_member_ids: assigns.scope_member_ids,
       live_action: assigns.live_action,
-      timezone: assigns[:timezone] || "Etc/UTC",
-      sort_field: assigns.sort_field,
-      sort_direction: assigns.sort_direction
+      timezone: assigns[:timezone] || "Etc/UTC"
     }
+  end
+
+  # Gate de cargas: un patch que no mueve el resultado (período, filtros,
+  # drilldown y versión shadow idénticos) NO relanza queries — la timezone
+  # entra en la firma porque los buckets horarios dependen de ella. Los
+  # patches de presentación (?q=, ?sort[<tabla>]=) caen aquí y regresan sin
+  # tocar la DB: el estado ya vive en el socket.
+  defp load_or_skip(socket) do
+    signature = data_signature(socket.assigns)
+
+    if socket.assigns[:loaded_params] == signature do
+      socket
+    else
+      socket
+      |> start_data_load()
+      |> assign(:loaded_params, data_signature(socket.assigns))
+    end
+  end
+
+  defp data_signature(assigns) do
+    {assigns.live_action, assigns.period, assigns.model_filter, assigns.group_filter,
+     assigns.group_id, assigns[:provider_id], assigns[:finops_user_id],
+     assigns[:finops_service_id], assigns[:agent_key], assigns[:shadow_config_id],
+     assigns[:timezone] || "Etc/UTC"}
   end
 
   @impl true
@@ -675,7 +840,7 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:stats_loading, false)
       |> assign(:load_error, false)
       |> assign(empty_structural_assigns(socket.assigns.live_action))
-      |> assign(apply_sorting(data, data_params(socket.assigns)))
+      |> assign(apply_sorting(data, socket.assigns.sorts))
 
     {:noreply, socket}
   end
@@ -1506,11 +1671,19 @@ defmodule TokengateWeb.StatsLive do
     Enum.find(rows, fn row -> row.group.id == group_id end)
   end
 
-  defp apply_sorting(data, %{sort_field: field, sort_direction: direction}) do
-    Enum.reduce(@sortable_breakdowns, data, fn key, acc ->
+  # One order state per table: each `<.table>` renders sorted by its own
+  # state (default field when the URL carries no entry yet), so the bundle
+  # is computed once and every list lands already in the order its header
+  # shows.
+  defp apply_sorting(data, sorts) when is_map(sorts) do
+    Enum.reduce(@sortable_tables, data, fn {table_id, {key, default_field}}, acc ->
       case acc do
-        %{^key => rows} -> Map.put(acc, key, sort_rows(rows, field, direction))
-        _ -> acc
+        %{^key => rows} ->
+          {field, direction} = Map.get(sorts, table_id, {default_field, :desc})
+          Map.put(acc, key, sort_rows(rows, field, direction))
+
+        _ ->
+          acc
       end
     end)
   end
@@ -1840,7 +2013,7 @@ defmodule TokengateWeb.StatsLive do
 
   defp cast_uuid(_), do: nil
 
-  defp parse_period(nil), do: "today"
+  defp parse_period(nil), do: Stats.default_period()
   defp parse_period(period), do: Periods.normalize_period(period)
 
   defp empty_metrics do

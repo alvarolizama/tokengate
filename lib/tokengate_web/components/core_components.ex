@@ -420,6 +420,13 @@ defmodule TokengateWeb.CoreComponents do
   attr :sort_field, :any, default: nil, doc: "the field currently sorted (enables the arrow)"
   attr :sort_direction, :any, default: nil, doc: ":asc | :desc"
   attr :sort_event, :string, default: "sort", doc: "phx-click event fired by sortable headers"
+
+  attr :sort_table_id, :string,
+    default: nil,
+    doc:
+      "table id carried as `table` in the sort payload, so a LiveView can keep" <>
+        " one sort state per table (`?sort[<id>]=field:dir`)"
+
   attr :empty?, :boolean, default: false, doc: "force the empty state (required for streams)"
   attr :empty_text, :string, default: nil, doc: "fallback empty-state message"
 
@@ -464,6 +471,7 @@ defmodule TokengateWeb.CoreComponents do
                   type="button"
                   phx-click={@sort_event}
                   phx-value-field={col[:field]}
+                  phx-value-table={@sort_table_id}
                   class={[
                     "flex items-center gap-1 hover:text-primary",
                     col[:align] == "right" && "justify-end w-full"

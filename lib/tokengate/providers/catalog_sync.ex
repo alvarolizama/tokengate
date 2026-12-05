@@ -13,7 +13,10 @@ defmodule Tokengate.Providers.CatalogSync do
     * rows are only written when a value actually changed, so a boot with an
       unchanged catalog issues zero updates;
     * `source: "custom"` rows are never touched, and nothing is ever deleted
-      (a materialized provider may be serving traffic).
+      (a materialized provider may be serving traffic);
+    * the decision offers the code declares (`ServiceModels.@known_ids`) are
+      materialized as `provider_models` as well, INSERT-if-absent — the
+      surface the gateway can route out of the box travels with the release.
 
   Also seeds the mirrors from the vendored snapshots when they are empty
   (providers and labs), so `sync/0` is the single entry point that makes a fresh
@@ -41,7 +44,9 @@ defmodule Tokengate.Providers.CatalogSync do
     Catalog,
     CatalogProvider,
     CatalogSeed,
-    Provider
+    Provider,
+    ProviderModel,
+    ServiceModels
   }
 
   alias Tokengate.Repo
@@ -83,6 +88,8 @@ defmodule Tokengate.Providers.CatalogSync do
         end
       end)
 
+    materialize_seed_offers("decision")
+
     if skipped > 0 do
       Logger.debug("[catalog sync] #{materialized} provider(s) materialized, #{skipped} skipped")
     end
@@ -90,6 +97,65 @@ defmodule Tokengate.Providers.CatalogSync do
     :ok
   rescue
     e -> Logger.error("[catalog sync] failed: #{Exception.message(e)}")
+  end
+
+  # The offers the CODE itself declares, as provider_models.
+  #
+  # `ServiceModels.@known_ids` is the single code-level declaration of verified
+  # upstream ids per provider — the same table the model alta reads when the
+  # provider publishes no live catalogue — so the ids materialized here come
+  # from that table, never restated. Materializing means the surface works
+  # without an operator remembering to retype the id.
+  #
+  # Scope: ONLY the Token Plan. Its decision model exists as exactly ONE id
+  # (`decision-model`, the wire's own contract with Model Studio), publishes no
+  # per-service catalog to list it from, and there is nothing for the operator
+  # to describe — leaving it out (or typing it by hand) is what made the
+  # decisions surface dead on a fresh plan row. Every other seed in
+  # `@known_ids` (TypeSafe's Jev aliases, the media ids…) stays picker-only:
+  # which alias and what pricing are operator choices.
+  #
+  # INSERT-if-absent, race-free via the (provider_id, upstream_model) unique
+  # index: an offer the operator already created, edited or disabled is theirs
+  # and is never touched again.
+  @code_offer_keys ~w(alibaba-token-plan alibaba-token-plan-cn)
+
+  defp materialize_seed_offers(type) do
+    providers =
+      from(p in Provider, where: p.key in ^@code_offer_keys and p.source == "builtin")
+      |> Repo.all()
+      |> Map.new(&{&1.key, &1})
+
+    Enum.each(@code_offer_keys, fn provider_key ->
+      case Map.get(providers, provider_key) do
+        nil ->
+          :ok
+
+        provider ->
+          # The seed of the key WINS over the shared surface: the Token Plan
+          # declares its own exactly because its subset differs from DashScope.
+          Enum.each(ServiceModels.known_ids(provider_key, type), fn upstream_model ->
+            ensure_seed_offer(provider, upstream_model, type)
+          end)
+      end
+    end)
+
+    :ok
+  end
+
+  defp ensure_seed_offer(provider, upstream_model, model_type) do
+    %ProviderModel{provider_id: provider.id}
+    |> Ecto.Changeset.change(%{
+      upstream_model: upstream_model,
+      model_type: model_type,
+      enabled: true
+    })
+    |> Repo.insert(
+      on_conflict: :nothing,
+      conflict_target: [:provider_id, :upstream_model]
+    )
+
+    :ok
   end
 
   @doc """

@@ -1022,4 +1022,249 @@ defmodule TokengateWeb.StatsExportControllerTest do
       assert disposition =~ "estadisticas_servicios_today_"
     end
   end
+
+  describe "new exports: resumen, detalle de modelo, proveedor y agente" do
+    defp log_for(member, provider, model, cost, count \\ 1) do
+      Enum.each(1..count//1, fn _ ->
+        {:ok, _} =
+          Logs.log_request(%{
+            group_member_id: member.id,
+            provider_id: provider.id,
+            model_id: model.id,
+            model_requested: model.name,
+            model_responded: model.name,
+            agent_type: "api",
+            client_agent: "codex/0.9",
+            status_code: 200,
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            provider_cost_usd: cost,
+            latency_ms: 42,
+            streaming: false,
+            inserted_at: DateTime.utc_now() |> DateTime.truncate(:second)
+          })
+      end)
+
+      :ok
+    end
+
+    test "resumen export: el reparto modelo × proveedor de la página, mismo scope", %{conn: conn} do
+      u = unique()
+      tag = "exp-model-#{u}"
+
+      {:ok, group} = Accounts.create_group(%{name: "Export Group #{u}"})
+
+      {:ok, owner} =
+        Accounts.register_user(%{
+          email: "export-owner-#{u}@example.com",
+          name: "Owner #{u}",
+          password: "password-secret-#{u}1"
+        })
+
+      {:ok, member} = Accounts.create_group_member(%{user_id: owner.id, group_id: group.id})
+
+      {:ok, provider} =
+        Providers.create_provider(%{name: "Exp Prov A #{u}", base_url: "http://localhost:1"})
+
+      {:ok, cheap_provider} =
+        Providers.create_provider(%{name: "Exp Prov B #{u}", base_url: "http://localhost:1"})
+
+      {:ok, model} =
+        Providers.create_model(%{name: tag, context_window: 128_000})
+
+      # El proveedor caro (1 request de 0.5) y el barato (2 de 0.001) sirven
+      # el mismo modelo: dos filas del reparto del Resumen.
+      log_for(member, provider, model, "0.500")
+      log_for(member, cheap_provider, model, "0.001", 2)
+
+      %{user: admin, password: password} = register("admin")
+
+      conn =
+        conn
+        |> login(admin, password)
+        |> get(~p"/stats/export?type=overview&period=today")
+
+      body = response(conn, 200)
+
+      assert body =~ "modelo,proveedor,requests,costo_usd"
+      rows = body |> String.split("\n") |> Enum.filter(&String.contains?(&1, tag))
+      assert length(rows) == 2
+
+      expensive_row = rows |> Enum.find(&String.contains?(&1, "Exp Prov A"))
+      cheap_row = rows |> Enum.find(&String.contains?(&1, "Exp Prov B"))
+
+      assert expensive_row =~ ",1,0.500000"
+      assert cheap_row =~ ",2,0.002000"
+      refute expensive_row == cheap_row
+
+      # El nombre del archivo del Resumen se distingue del resto de exports.
+      [disposition] = get_resp_header(conn, "content-disposition")
+      assert disposition =~ "estadisticas_resumen_"
+      assert disposition =~ ".csv"
+    end
+
+    test "model detail export: mismos proveedores que la tabla, con sus métricas", %{conn: conn} do
+      u = unique()
+      tag = "detail-model-#{u}"
+
+      {:ok, group} = Accounts.create_group(%{name: "Export Group #{u}"})
+
+      {:ok, owner} =
+        Accounts.register_user(%{
+          email: "export-owner-#{u}@example.com",
+          name: "Owner #{u}",
+          password: "password-secret-#{u}1"
+        })
+
+      {:ok, member} = Accounts.create_group_member(%{user_id: owner.id, group_id: group.id})
+
+      {:ok, provider} =
+        Providers.create_provider(%{name: "Detail Prov #{u}", base_url: "http://localhost:1"})
+
+      {:ok, model} = Providers.create_model(%{name: tag, context_window: 128_000})
+
+      log_for(member, provider, model, "0.250")
+
+      %{user: admin, password: password} = register("admin")
+
+      conn =
+        conn
+        |> login(admin, password)
+        |> get(~p"/stats/export?type=model&model_id=#{model.id}&period=today")
+
+      body = response(conn, 200)
+
+      assert body =~
+               "proveedor,modelo_desplegado,requests,costo_usd,tokens_in,tokens_out,latencia_ms,errores"
+
+      assert body =~ provider.name
+      row = body |> String.split("\n") |> Enum.find(&String.contains?(&1, provider.name))
+      assert row =~ "1,0.250000,100,50,42"
+      assert row =~ "0.0"
+
+      [disposition] = get_resp_header(conn, "content-disposition")
+      assert disposition =~ "estadisticas_modelo_"
+
+      # Sin model_id (o con id malformado) es 400 explícito: un CSV
+      # silencioso de OTRA cosa sería información equivocada.
+      admin_conn = conn |> login(admin, password)
+
+      assert admin_conn
+             |> get(~p"/stats/export?type=model&period=today")
+             |> json_response(400)
+             |> Map.get("error")
+
+      assert admin_conn
+             |> get(~p"/stats/export?type=model&model_id=no-es-un-uuid&period=today")
+             |> json_response(400)
+             |> Map.get("error")
+    end
+
+    test "provider export: los modelos servidos, sólo para admins; sin id es 400", %{conn: conn} do
+      u = unique()
+      tag = "prov-model-#{u}"
+
+      {:ok, group} = Accounts.create_group(%{name: "Export Group #{u}"})
+
+      {:ok, owner} =
+        Accounts.register_user(%{
+          email: "export-owner-#{u}@example.com",
+          name: "Owner #{u}",
+          password: "password-secret-#{u}1"
+        })
+
+      {:ok, member} = Accounts.create_group_member(%{user_id: owner.id, group_id: group.id})
+
+      {:ok, provider} =
+        Providers.create_provider(%{name: "Prov Only #{u}", base_url: "http://localhost:1"})
+
+      {:ok, model} = Providers.create_model(%{name: tag, context_window: 128_000})
+      log_for(member, provider, model, "0.007", 3)
+
+      %{user: admin, password: password} = register("admin")
+
+      conn =
+        conn
+        |> login(admin, password)
+        |> get(~p"/stats/export?type=provider&provider_id=#{provider.id}&period=today")
+
+      body = response(conn, 200)
+      assert body =~ "modelo,requests,costo_usd,tokens_in,tokens_out,tps"
+      assert body =~ tag
+      row = body |> String.split("\n") |> Enum.find(&String.contains?(&1, tag))
+      assert row =~ "3,0.021000,300,150"
+
+      [disposition] = get_resp_header(conn, "content-disposition")
+      assert disposition =~ "estadisticas_proveedor_"
+
+      # La pestaña es admin-only: el export tampoco baja para un usuario común.
+      %{user: plain, password: plain_password} = register("user")
+
+      assert build_conn()
+             |> login(plain, plain_password)
+             |> get(~p"/stats/export?type=provider&provider_id=#{provider.id}&period=today")
+             |> json_response(403) == %{"error" => "no autorizado"}
+    end
+
+    test "agent export: los modelos que usó el agente, con el mismo scope", %{conn: conn} do
+      u = unique()
+      tag = "agent-model-#{u}"
+
+      {:ok, group} = Accounts.create_group(%{name: "Export Group #{u}"})
+
+      {:ok, owner} =
+        Accounts.register_user(%{
+          email: "export-owner-#{u}@example.com",
+          name: "Owner #{u}",
+          password: "password-secret-#{u}1"
+        })
+
+      {:ok, member} = Accounts.create_group_member(%{user_id: owner.id, group_id: group.id})
+
+      {:ok, provider} =
+        Providers.create_provider(%{name: "Agent Prov #{u}", base_url: "http://localhost:1"})
+
+      {:ok, model} = Providers.create_model(%{name: tag, context_window: 128_000})
+      log_for(member, provider, model, "0.100", 2)
+
+      %{user: admin, password: password} = register("admin")
+
+      conn = conn |> login(admin, password)
+
+      # La key canónica la genera `Tokengate.Agents.identify/2` a partir del
+      # client_agent + agent_type del log: es la misma identidad que la
+      # pestaña de agentes del hub agrupa.
+      key = agent_key_of("codex/0.9", "api")
+
+      resp_conn = conn |> get(~p"/stats/export?type=agent&agent_key=#{key}&period=today")
+
+      body = response(resp_conn, 200)
+
+      assert body =~ "modelo,requests,costo_usd,tokens_in,tokens_out,errores"
+      assert body =~ tag
+
+      row = body |> String.split("\n") |> Enum.find(&String.contains?(&1, tag))
+      assert row =~ "2,0.200000,200,100"
+
+      [disposition] = get_resp_header(resp_conn, "content-disposition")
+      assert disposition =~ "estadisticas_agente_"
+
+      # Sin agent_key no hay pantalla que reflejar: 400 explícito.
+      assert conn
+             |> get(~p"/stats/export?type=agent&period=today")
+             |> json_response(400)
+             |> Map.get("error")
+
+      # Y sin matches del período, el CSV queda con su encabezado intacto
+      # (no 500).
+      assert conn
+             |> get(~p"/stats/export?type=agent&agent_key=never-existed-agent-key&period=30d")
+             |> response(200)
+             |> String.split("\n")
+             |> Enum.at(0) =~ "modelo,requests,costo_usd,tokens_in,tokens_out,errores"
+    end
+
+    defp agent_key_of(client_agent, agent_type),
+      do: Tokengate.Agents.identify(client_agent, agent_type).key
+  end
 end

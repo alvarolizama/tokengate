@@ -529,7 +529,7 @@ defmodule TokengateWeb.LabsLive do
               <.input
                 field={@form[:key]}
                 type="text"
-                label="Key"
+                label={gettext("Key")}
                 placeholder={gettext("my-lab")}
                 disabled={@editing_key != :new}
                 hint={

@@ -28,8 +28,7 @@ defmodule TokengateWeb.StatsLive.Model do
   attr :drilldown_series_labels, :any, required: true
   attr :chart_metric, :string, default: "requests"
   attr :period, :any, required: true
-  attr :sort_field, :any, required: true
-  attr :sort_direction, :any, required: true
+  attr :sorts, :map, required: true
   attr :per_page, :integer, default: 10
   attr :shown_counts, :map, required: true
   attr :stats_loading, :boolean, default: false
@@ -45,6 +44,11 @@ defmodule TokengateWeb.StatsLive.Model do
         >
           <.icon name="hero-arrow-left" class="w-4 h-4" /> {gettext("Models")}
         </.link>
+        <Stats.csv_link
+          :if={@model}
+          id="csv-model"
+          href={~p"/stats/export?type=model&model_id=#{@model.id}&period=#{@period}"}
+        />
         <span class="text-xs text-base-content/60" id="model-metrics-period">
           {gettext("Period: %{period}", period: Stats.period_label(@period))}
         </span>
@@ -169,8 +173,9 @@ defmodule TokengateWeb.StatsLive.Model do
                   id="model-providers"
                   rows={Enum.with_index(provider_rows, 1)}
                   row_id={fn {row, _idx} -> "bd-provider-#{row.model_provider_id || "unknown"}" end}
-                  sort_field={@sort_field}
-                  sort_direction={@sort_direction}
+                  sort_field={Stats.sort_field_of(@sorts, "model-providers", :cost_usd)}
+                  sort_direction={Stats.sort_direction_of(@sorts, "model-providers", :desc)}
+                  sort_table_id="model-providers"
                   sort_event="sort"
                 >
                   <:col :let={{_row, idx}} label="#" align="center">
@@ -311,8 +316,9 @@ defmodule TokengateWeb.StatsLive.Model do
                   id="model-groups"
                   rows={group_rows}
                   row_id={fn row -> "bd-model-group-#{row.group_id}" end}
-                  sort_field={@sort_field}
-                  sort_direction={@sort_direction}
+                  sort_field={Stats.sort_field_of(@sorts, "model-groups", :cost_usd)}
+                  sort_direction={Stats.sort_direction_of(@sorts, "model-groups", :desc)}
+                  sort_table_id="model-groups"
                   sort_event="sort"
                 >
                   <:col :let={row} label={gettext("Limit profile")} field={:group_name}>
@@ -381,8 +387,9 @@ defmodule TokengateWeb.StatsLive.Model do
                   id="model-members"
                   rows={member_rows}
                   row_id={fn row -> "bd-model-member-#{row.group_member_id}" end}
-                  sort_field={@sort_field}
-                  sort_direction={@sort_direction}
+                  sort_field={Stats.sort_field_of(@sorts, "model-members", :cost_usd)}
+                  sort_direction={Stats.sort_direction_of(@sorts, "model-members", :desc)}
+                  sort_table_id="model-members"
                   sort_event="sort"
                 >
                   <:col :let={row} label={gettext("Limit profile")} field={:group_name}>

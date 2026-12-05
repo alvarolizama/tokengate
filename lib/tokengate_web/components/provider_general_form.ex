@@ -21,6 +21,7 @@ defmodule TokengateWeb.ProviderGeneralForm do
   attr :path_values, :map, default: %{}
   attr :path_service_rows, :list, default: []
   attr :capability_choices, :list, default: []
+  attr :decisions_shape?, :boolean, default: false
   attr :default_timeout_ms, :integer, required: true
   attr :path_override_count, :integer, default: 0
   attr :provider_event, :string, required: true
@@ -63,7 +64,7 @@ defmodule TokengateWeb.ProviderGeneralForm do
           <.input
             field={@form[:base_url]}
             type="text"
-            label="Base URL"
+            label={gettext("Base URL")}
             placeholder="https://relay.example.com/v1"
             disabled={@builtin?}
             hint={gettext("Base URL (OpenAI-compatible).")}
@@ -114,7 +115,7 @@ defmodule TokengateWeb.ProviderGeneralForm do
             <.input
               field={@form[:max_rpm]}
               type="number"
-              label="Max RPM"
+              label={gettext("Max RPM")}
               hint={gettext("Requests per minute across the provider. Empty = no limit.")}
             />
             <.input
@@ -132,7 +133,7 @@ defmodule TokengateWeb.ProviderGeneralForm do
             <.input
               field={@form[:receive_timeout_ms]}
               type="number"
-              label="Timeout (ms)"
+              label={gettext("Timeout (ms)")}
               hint={
                 gettext("Max wait per response. Empty = global default (%{ms} ms).",
                   ms: @default_timeout_ms
@@ -168,6 +169,30 @@ defmodule TokengateWeb.ProviderGeneralForm do
           </p>
 
           <input type="hidden" name="paths[provider_id]" value={@provider_id} />
+
+          <%!-- The explicit decisions wire. Only for a row the catalog code
+               does not describe (Catalog.customization/1 == nil): a CUSTOM
+               host, or a lab models.dev publishes with no customization.
+               For the rest the wire is code and the selector would lie.
+               "" = inherit: the catalog first, then the decisions path. --%>
+          <div :if={@decisions_shape?} id={"#{@id_prefix}-decisions-shape"} class="sm:max-w-xs">
+            <.input
+              field={@form[:decisions_shape]}
+              type="select"
+              label={gettext("Decisions wire")}
+              hint={
+                gettext(
+                  "How this server serves decisions. Inherit = the catalog decides, or the decisions path for a custom host."
+                )
+              }
+              options={[
+                {gettext("Inherit (automatic)"), ""},
+                {"OpenAI Decisions", "openai"},
+                {"TypeSafe System One", "systemone"}
+              ]}
+            />
+          </div>
+
           <div class="grid grid-cols-1 gap-x-4 gap-y-5 sm:grid-cols-2">
             <.input
               :for={service <- @path_service_rows}

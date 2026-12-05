@@ -1006,6 +1006,27 @@ defmodule TokengateWeb.ProxyController do
     end
   end
 
+  # POST /v1/systemone — the same decisions surface in the TypeSafe System
+  # One shape (`state` + a `questions` map with noul/choice/score). Whichever
+  # shape the caller speaks, the provider's wire decides the translation:
+  # passthrough when both speak System One, the OpenAI Decisions shape in
+  # between otherwise. Same validation-before-gates rule as `decisions/2`.
+  def systemone(conn, _params) do
+    payload = conn.body_params
+
+    with :ok <- DecisionsTranslator.validate_systemone(payload) do
+      simple_proxy(
+        conn,
+        payload,
+        "decision",
+        &Tokengate.Proxy.Decisions.post(:systemone, &1, &2, &3, &4),
+        :decision
+      )
+    else
+      {:error, message} -> render_proxy_error(conn, {:invalid_request, message})
+    end
+  end
+
   # The service through the dialect adapter of the routed provider: the
   # adapter owns the URL (base_url + the path `ProviderPaths` resolves) and the
   # body it receives in `opts[:raw_body]` travels byte-for-byte, with the

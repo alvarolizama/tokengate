@@ -16,8 +16,7 @@ defmodule TokengateWeb.StatsLive.Services do
   attr :service_budgets, :any, default: []
   attr :list_search, :any, default: ""
   attr :period, :any, required: true
-  attr :sort_field, :any, required: true
-  attr :sort_direction, :any, required: true
+  attr :sorts, :map, required: true
   attr :per_page, :integer, default: 10
   attr :shown_counts, :map, required: true
 
@@ -86,8 +85,9 @@ defmodule TokengateWeb.StatsLive.Services do
           id="service-table"
           rows={list_rows}
           row_id={fn row -> "bd-service-#{row.service_id}" end}
-          sort_field={@sort_field}
-          sort_direction={@sort_direction}
+          sort_field={Stats.sort_field_of(@sorts, "service-table", :cost_usd)}
+          sort_direction={Stats.sort_direction_of(@sorts, "service-table", :desc)}
+          sort_table_id="service-table"
           sort_event="sort"
         >
           <:col :let={row} label={gettext("Service")} field={:service_name}>
