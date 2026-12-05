@@ -7,8 +7,8 @@ defmodule Tokengate.Metrics.Activity do
   cannot drift apart:
 
       * `now/1` — short raw windows (minutes): the served totals of the last
-        5 minutes split between users and services, the previous window and
-        the change.
+        5 minutes split between users and services, the previous window, the
+        change and the last hour bucketed by minute for the chart.
       * `period/1` — a whole period and its previous one, read from the hourly
         rollup when it can be trusted and from the raw logs otherwise.
 
@@ -30,9 +30,13 @@ defmodule Tokengate.Metrics.Activity do
   alias Tokengate.Metrics.Activity.Now
   alias Tokengate.Metrics.Activity.Period
   alias Tokengate.Metrics.Activity.Providers
+  alias Tokengate.Metrics.Activity.Series
 
   @now_window_seconds 300
   @consumers_limit 10
+
+  # The chart reads the same hour the Live tab shows: 60 one-minute buckets.
+  @series_minutes 60
 
   # The pool has 10 connections: three queries at a time leaves room for the
   # rest of the app while the bundle is being built.
@@ -57,6 +61,7 @@ defmodule Tokengate.Metrics.Activity do
           consumers: %{users: [Activity.Consumer.t()], services: [Activity.Consumer.t()]},
           providers: [Activity.Provider.t()],
           attention: [Activity.Alert.t()],
+          series: [Activity.Series.bucket()],
           source: :raw | nil
         }
 
@@ -64,7 +69,8 @@ defmodule Tokengate.Metrics.Activity do
   What is happening right now: the served totals of the last 5 minutes,
   split between users and services, with the previous 5 minutes and the
   change; who is consuming in the last 15 minutes against the 15 before;
-  the providers with their breakers; and what deserves attention.
+  the providers with their breakers; what deserves attention; and the last
+  60 minutes as one bucket per minute for the chart.
 
   Options:
 
@@ -86,7 +92,8 @@ defmodule Tokengate.Metrics.Activity do
         {:totals, fn -> Now.totals(window_seconds: window_seconds, now: now) end},
         {:users, fn -> Consumers.fetch(:users, consumers_opts) end},
         {:services, fn -> Consumers.fetch(:services, consumers_opts) end},
-        {:providers, fn -> Providers.now(window_seconds: window_seconds, now: now) end}
+        {:providers, fn -> Providers.now(window_seconds: window_seconds, now: now) end},
+        {:series, fn -> Series.fetch(now: now, minutes: @series_minutes) end}
       ]
       |> run_parallel()
 
@@ -100,6 +107,7 @@ defmodule Tokengate.Metrics.Activity do
       consumers: %{users: parts.users, services: parts.services},
       providers: parts.providers,
       attention: Attention.build(parts.providers, users: parts.users, services: parts.services),
+      series: parts.series,
       source: :raw
     }
   end
@@ -145,6 +153,9 @@ defmodule Tokengate.Metrics.Activity do
       consumers: %{users: parts.users, services: parts.services},
       providers: parts.providers,
       attention: Attention.build(parts.providers, users: parts.users, services: parts.services),
+      # A chart of minutes has no meaning over a whole period: the period
+      # bundle carries the series empty instead of inventing buckets.
+      series: [],
       source: parts.totals.source
     }
   end

@@ -1,0 +1,226 @@
+defmodule TokengateWeb.ActivityTotals do
+  @moduledoc """
+  The band at the top of the live dashboard: what the last 5 minutes cost,
+  consumed and served — each figure split between users and services and with
+  its change against the 5 minutes before — plus what is moving right now:
+  requests in flight, providers up and down, and the breakers open.
+
+  Every number is read off the package the caller passes in
+  (`Tokengate.Metrics.Activity.now/1`): the component fetches nothing. A change
+  without a baseline renders `—`, never an invented zero.
+  """
+
+  use Phoenix.Component
+  use Gettext, backend: TokengateWeb.Gettext
+
+  import TokengateWeb.CoreComponents
+
+  alias TokengateWeb.StatsHelpers, as: Stats
+
+  attr :id, :string, required: true, doc: "prefix of every DOM id of the band"
+  attr :totals, :map, required: true, doc: "`Activity.Totals` of the last 5 minutes"
+  attr :previous, :map, required: true, doc: "`Activity.Totals` of the 5 minutes before"
+  attr :deltas, :map, required: true, doc: "percent change against `previous`"
+  attr :providers, :list, required: true, doc: "`Activity.Provider` rows"
+
+  def activity_totals(assigns) do
+    assigns =
+      assign(assigns,
+        tokens: tokens(assigns.totals),
+        inflight: inflight(assigns.providers),
+        open_breakers: open_breakers(assigns.providers),
+        providers_up: count_state(assigns.providers, :up),
+        providers_down: count_state(assigns.providers, :down)
+      )
+
+    ~H"""
+    <div id={@id} class="card bg-base-100 border border-base-300 shadow-sm">
+      <div class="card-body p-4 gap-3">
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="card-title text-base">
+            <.icon name="hero-bolt" class="w-5 h-5 text-base-content/60" />
+            {gettext("Rolling 5-minute window")}
+          </h2>
+          <span class="text-[10px] text-base-content/40" id={"#{@id}-caption"}>
+            {gettext("vs previous period")}
+          </span>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <.total
+            id={"#{@id}-cost"}
+            icon="hero-currency-dollar"
+            label={gettext("Cost")}
+            value={Stats.money(@totals.cost_usd)}
+            previous={Stats.money(@previous.cost_usd)}
+            delta={@deltas[:cost_usd]}
+            by_subject={@totals.by_subject}
+            metric={:cost_usd}
+            total={@totals.cost_usd}
+          />
+          <.total
+            id={"#{@id}-tokens"}
+            icon="hero-cpu-chip"
+            label={gettext("Tokens")}
+            value={Stats.format_compact(@tokens)}
+            previous={Stats.format_compact(tokens(@previous))}
+            delta={@deltas[:tokens]}
+            by_subject={@totals.by_subject}
+            metric={:tokens}
+            total={@tokens}
+          />
+          <.total
+            id={"#{@id}-requests"}
+            icon="hero-arrow-trending-up"
+            label={gettext("Requests")}
+            value={Stats.format_number(@totals.requests)}
+            previous={Stats.format_number(@previous.requests)}
+            delta={@deltas[:requests]}
+            by_subject={@totals.by_subject}
+            metric={:requests}
+            total={@totals.requests}
+          />
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-3 border-t border-base-200">
+          <.stat
+            id={"#{@id}-inflight"}
+            icon="hero-paper-airplane"
+            label={gettext("In flight")}
+            title={gettext("requests in flight right now")}
+          >
+            {Stats.format_number(@inflight)}
+          </.stat>
+          <.stat id={"#{@id}-providers"} icon="hero-server-stack" label={gettext("Providers")}>
+            <span id={"#{@id}-providers-up"}>{@providers_up} {gettext("up")}</span>
+            <span class="text-base-content/30">·</span>
+            <span id={"#{@id}-providers-down"}>{@providers_down} {gettext("down")}</span>
+          </.stat>
+          <.stat id={"#{@id}-breakers"} icon="hero-shield-exclamation" label={gettext("Breakers")}>
+            {@open_breakers} {gettext("open")}
+          </.stat>
+        </div>
+      </div>
+    </div>
+    """
+  end
+
+  ## One metric of the band -------------------------------------------------
+
+  attr :id, :string, required: true
+  attr :icon, :string, required: true
+  attr :label, :string, required: true
+  attr :value, :string, required: true
+  attr :previous, :string, required: true
+  attr :delta, :any, required: true
+  attr :by_subject, :map, required: true
+  attr :metric, :atom, required: true, values: [:requests, :tokens, :cost_usd]
+  attr :total, :any, required: true
+
+  defp total(assigns) do
+    assigns =
+      assign(assigns,
+        user_share: share(assigns.by_subject, :user, assigns.metric, assigns.total),
+        service_share: share(assigns.by_subject, :service, assigns.metric, assigns.total)
+      )
+
+    ~H"""
+    <div class="rounded-lg bg-base-200/40 p-3" id={@id}>
+      <div class="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-base-content/50">
+        <.icon name={@icon} class="w-4 h-4" />
+        {@label}
+      </div>
+      <div class="mt-1 flex items-baseline gap-2">
+        <span class="text-xl font-semibold font-mono tabular-nums" id={"#{@id}-value"}>{@value}</span>
+        <span
+          id={"#{@id}-delta"}
+          class={["text-xs font-mono tabular-nums", delta_class(@delta)]}
+          title={@previous}
+        >
+          {delta_label(@delta)}
+        </span>
+      </div>
+      <div
+        class="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-base-content/50"
+        id={"#{@id}-split"}
+      >
+        <span id={"#{@id}-share-user"}>
+          {gettext("Users")} {Stats.format_percent(@user_share)}
+        </span>
+        <span id={"#{@id}-share-service"}>
+          {gettext("Services")} {Stats.format_percent(@service_share)}
+        </span>
+      </div>
+    </div>
+    """
+  end
+
+  ## One live counter -------------------------------------------------------
+
+  attr :id, :string, required: true
+  attr :icon, :string, required: true
+  attr :label, :string, required: true
+  attr :title, :string, default: nil
+  slot :inner_block, required: true
+
+  defp stat(assigns) do
+    ~H"""
+    <div class="flex items-center gap-2" id={@id} title={@title}>
+      <.icon name={@icon} class="w-4 h-4 shrink-0 text-base-content/40" />
+      <div class="min-w-0">
+        <div class="text-[10px] uppercase tracking-wide text-base-content/40">{@label}</div>
+        <div class="text-sm font-mono tabular-nums" id={"#{@id}-value"}>
+          {render_slot(@inner_block)}
+        </div>
+      </div>
+    </div>
+    """
+  end
+
+  ## Figures ----------------------------------------------------------------
+
+  defp tokens(%{prompt_tokens: prompt, completion_tokens: completion}), do: prompt + completion
+  defp tokens(_totals), do: 0
+
+  # Share of the metric each subject carries, as a 0..1 float, or nil when the
+  # window has no total to split (the band then renders "—", not 0%).
+  defp share(by_subject, subject, metric, total) do
+    total = number(total)
+    value = by_subject |> Map.get(subject, %{}) |> value_of(metric) |> number()
+
+    if total > 0, do: value / total, else: nil
+  end
+
+  defp value_of(subject_totals, :requests), do: Map.get(subject_totals, :requests, 0)
+  defp value_of(subject_totals, :tokens), do: tokens(subject_totals)
+  defp value_of(subject_totals, :cost_usd), do: Map.get(subject_totals, :cost_usd, 0)
+
+  defp number(%Decimal{} = value), do: Decimal.to_float(value)
+  defp number(nil), do: 0
+  defp number(value) when is_number(value), do: value
+
+  defp inflight(providers) do
+    Enum.reduce(providers, 0, fn provider, acc ->
+      acc + Enum.reduce(provider.credentials, 0, &(&1.inflight + &2))
+    end)
+  end
+
+  defp open_breakers(providers) do
+    Enum.reduce(providers, 0, fn provider, acc ->
+      acc + Enum.count(provider.credentials, &(&1.breaker == :open))
+    end)
+  end
+
+  defp count_state(providers, state), do: Enum.count(providers, &(&1.state == state))
+
+  defp delta_label(nil), do: "—"
+  defp delta_label(delta) when delta > 0, do: "+" <> percent(delta)
+  defp delta_label(delta), do: percent(delta)
+
+  defp percent(value), do: :erlang.float_to_binary(value * 1.0, decimals: 1) <> "%"
+
+  defp delta_class(nil), do: "text-base-content/30"
+  defp delta_class(delta) when delta > 0, do: "text-warning"
+  defp delta_class(delta) when delta < 0, do: "text-success"
+  defp delta_class(_delta), do: "text-base-content/40"
+end

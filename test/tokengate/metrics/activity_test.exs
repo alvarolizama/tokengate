@@ -123,6 +123,121 @@ defmodule Tokengate.Metrics.ActivityTest do
     end
   end
 
+  describe "now/1 series" do
+    test "equals a direct aggregation by minute and by subject" do
+      {member, _group} = group_member_fixture()
+      {:ok, service} = Accounts.create_service(%{name: "activity-series-svc"})
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      # Two different minutes for the user and two for the service.
+      log(member, minutes_ago(now, 1),
+        cost_usd: "1.000000",
+        prompt_tokens: 10,
+        completion_tokens: 5
+      )
+
+      log(member, minutes_ago(now, 3),
+        cost_usd: "2.000000",
+        prompt_tokens: 20,
+        completion_tokens: 7
+      )
+
+      service_log(service, minutes_ago(now, 1),
+        cost_usd: "0.500000",
+        prompt_tokens: 100,
+        completion_tokens: 50
+      )
+
+      service_log(service, minutes_ago(now, 9), cost_usd: "0.250000")
+
+      # The classifier's own call, in a minute that already has served traffic.
+      log(member, minutes_ago(now, 1),
+        cost_usd: "0.010000",
+        request_type: "router_decision"
+      )
+
+      series = Activity.now(now: now).series
+
+      assert length(series) == 60
+
+      direct = direct_series(hd(series).minute, now)
+      # Three minutes carry traffic: minute 1 (user + service), 3 and 9.
+      assert map_size(direct) == 3
+
+      # Every bucket, minute by minute, is the direct aggregation of its rows:
+      # zeros where the direct aggregation found no traffic.
+      for bucket <- series do
+        expected =
+          Map.merge(
+            %{user: zero_subject(), service: zero_subject()},
+            Map.get(direct, bucket.minute, %{})
+          )
+
+        assert bucket.by_subject == expected,
+               "minute #{inspect(bucket.minute)} != #{inspect(expected)}"
+      end
+
+      # The hour adds up to the window, tokens included, with no router row.
+      assert series_total(series, :requests) == 4
+      assert series_total(series, :tokens) == 342
+      assert Decimal.equal?(series_cost(series), Decimal.new("3.750000"))
+    end
+
+    test "a router_decision row is never served traffic" do
+      {member, _group} = group_member_fixture()
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      minute = minutes_ago(now, 2) |> truncate_to_minute()
+
+      log(member, minutes_ago(now, 2),
+        cost_usd: "0.010000",
+        prompt_tokens: 900,
+        request_type: "router_decision"
+      )
+
+      log(member, minutes_ago(now, 2),
+        cost_usd: "1.000000",
+        prompt_tokens: 10,
+        completion_tokens: 5
+      )
+
+      series = Activity.now(now: now).series
+      bucket = Enum.find(series, &(&1.minute == minute))
+
+      assert bucket.by_subject[:user] == %{
+               requests: 1,
+               tokens: 15,
+               cost_usd: Decimal.new("1.000000")
+             }
+
+      assert series_total(series, :requests) == 1
+      assert series_total(series, :tokens) == 15
+    end
+
+    test "the series is 60 consecutive minutes, zero-filled where there is no traffic" do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      series = Activity.now(now: now).series
+
+      minutes = Enum.map(series, & &1.minute)
+
+      assert length(minutes) == 60
+      assert minutes == Enum.sort(minutes)
+      assert minutes == Enum.uniq(minutes)
+
+      assert Enum.all?(
+               Enum.chunk_every(minutes, 2, 1, :discard),
+               fn [earlier, later] -> NaiveDateTime.diff(later, earlier, :second) == 60 end
+             )
+
+      expected_last = now |> DateTime.to_naive() |> truncate_to_minute()
+      assert List.last(minutes) == expected_last
+
+      # No traffic at all: every bucket carries both subjects, at zero.
+      for bucket <- series do
+        assert bucket.by_subject == %{user: zero_subject(), service: zero_subject()}
+      end
+    end
+  end
+
   describe "period/1" do
     setup do
       original = Application.get_env(:tokengate, :stats_rollup)
@@ -553,6 +668,67 @@ defmodule Tokengate.Metrics.ActivityTest do
   end
 
   defp minutes_ago(now, minutes), do: DateTime.add(now, -minutes * @minute, :second)
+
+  defp truncate_to_minute(%DateTime{} = dt),
+    do: %{dt | second: 0, microsecond: {0, 0}} |> DateTime.to_naive()
+
+  defp truncate_to_minute(%NaiveDateTime{} = dt),
+    do: %{dt | second: 0, microsecond: {0, 0}}
+
+  defp zero_subject, do: %{requests: 0, tokens: 0, cost_usd: Decimal.new(0)}
+
+  # The same window aggregated row by row in Elixir: minute -> subject -> figures.
+  defp direct_series(from, to) do
+    Repo.all(
+      from rl in RequestLog,
+        where: rl.inserted_at >= ^from and rl.inserted_at < ^to,
+        where: is_nil(rl.request_type) or rl.request_type != "router_decision",
+        select: %{
+          inserted_at: rl.inserted_at,
+          subject_type: rl.subject_type,
+          prompt_tokens: rl.prompt_tokens,
+          completion_tokens: rl.completion_tokens,
+          provider_cost_usd: rl.provider_cost_usd
+        }
+    )
+    |> Enum.reduce(%{}, fn row, acc ->
+      minute = minute_of(row.inserted_at)
+      subject = if row.subject_type == "service", do: :service, else: :user
+      value = %{requests: 1, tokens: row.prompt_tokens + row.completion_tokens}
+      entry = Map.put(value, :cost_usd, row.provider_cost_usd)
+
+      Map.update(acc, minute, %{subject => entry}, fn bucket ->
+        Map.update(bucket, subject, entry, fn current ->
+          %{
+            requests: current.requests + 1,
+            tokens: current.tokens + value.tokens,
+            cost_usd: Decimal.add(current.cost_usd, row.provider_cost_usd)
+          }
+        end)
+      end)
+    end)
+  end
+
+  # The loaded `inserted_at` is a `DateTime`; the buckets are naive UTC.
+  defp minute_of(%DateTime{} = dt), do: dt |> DateTime.to_naive() |> minute_of()
+
+  defp minute_of(%NaiveDateTime{} = dt),
+    do: %{dt | second: 0, microsecond: {0, 0}}
+
+  defp series_total(series, key) do
+    Enum.reduce(series, 0, fn bucket, acc ->
+      acc + bucket.by_subject[:user][key] + bucket.by_subject[:service][key]
+    end)
+  end
+
+  defp series_cost(series) do
+    Enum.reduce(series, Decimal.new(0), fn bucket, acc ->
+      Decimal.add(
+        acc,
+        Decimal.add(bucket.by_subject[:user].cost_usd, bucket.by_subject[:service].cost_usd)
+      )
+    end)
+  end
 
   defp hours_before(base, hours), do: DateTime.add(base, -hours * 3600, :second)
 
