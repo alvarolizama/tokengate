@@ -11,6 +11,7 @@ defmodule Tokengate.Metrics.Activity.Providers do
 
   alias Tokengate.Logs.Inflight
   alias Tokengate.Metrics.Activity.Now
+  alias Tokengate.Metrics.Activity.Period
 
   alias Tokengate.Metrics.Activity.Provider,
     as: ActivityProvider
@@ -21,6 +22,10 @@ defmodule Tokengate.Metrics.Activity.Providers do
   alias Tokengate.Providers.ProviderApiKey
   alias Tokengate.Repo
   alias Tokengate.Routing.CircuitBreakerManager
+
+  # A provider with traffic in the period but no breaker transition has zero
+  # outages, not unknown ones. `nil` is reserved for the now mode.
+  @no_outages %{opens: 0, minutes_open: 0.0}
 
   @doc """
   Every active provider with the state of its credentials and its served
@@ -56,6 +61,7 @@ defmodule Tokengate.Metrics.Activity.Providers do
 
     fallbacks = Now.provider_totals(from, to) |> Map.new(&{&1.provider_id, &1})
     by_id = Map.new(catalog(), &{&1.id, &1})
+    outages = Period.provider_outages(Map.values(by_id), from, to || default_now())
     {breakers, inflight} = live_state()
 
     for {provider_id, row} <- ranked do
@@ -78,7 +84,7 @@ defmodule Tokengate.Metrics.Activity.Providers do
           }
         end)
 
-      build(provider, traffic, breakers, inflight)
+      build(provider, traffic, breakers, inflight, Map.get(outages, provider_id, @no_outages))
     end
   end
 
@@ -125,7 +131,7 @@ defmodule Tokengate.Metrics.Activity.Providers do
     {breakers, inflight}
   end
 
-  defp build(provider, traffic, breakers, inflight) do
+  defp build(provider, traffic, breakers, inflight, outages \\ nil) do
     credentials =
       Enum.map(provider.credentials, fn key ->
         %{
@@ -153,7 +159,7 @@ defmodule Tokengate.Metrics.Activity.Providers do
       cost_usd: Map.get(traffic, :cost_usd, Decimal.new(0)),
       avg_latency_ms: Map.get(traffic, :avg_latency_ms),
       fallbacks: Map.get(traffic, :fallback_count, 0),
-      outages: nil
+      outages: outages
     }
   end
 

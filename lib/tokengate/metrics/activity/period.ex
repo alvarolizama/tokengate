@@ -15,6 +15,7 @@ defmodule Tokengate.Metrics.Activity.Period do
   alias Tokengate.Metrics.RequestMetricsHourly
   alias Tokengate.Metrics.StatsQueries
   alias Tokengate.Repo
+  alias Tokengate.Routing.BreakerEvent
 
   @doc """
   Served totals of `[from, to)` and of the window right before it.
@@ -36,6 +37,42 @@ defmodule Tokengate.Metrics.Activity.Period do
     {previous_totals, _} = window_totals(opts, previous.from, previous.to)
 
     %{totals: totals, previous: previous_totals, source: source}
+  end
+
+  @doc """
+  Breaker outages per provider over `[from, to)`: how many times its breakers
+  opened and how many minutes they stayed open.
+
+  The read is one grouped statement for every credential in `providers` (see
+  `Tokengate.Routing.BreakerEvent.outages_by_credential/3`), merged per
+  provider, so the period costs the same statement no matter how many
+  providers it has.
+  """
+  @spec provider_outages([map()], DateTime.t(), DateTime.t()) :: %{
+          String.t() => %{opens: non_neg_integer(), minutes_open: float()}
+        }
+  def provider_outages(providers, from, to) do
+    pairs =
+      Enum.flat_map(providers, fn provider ->
+        Enum.map(Map.get(provider, :credentials, []), &{&1.id, provider.id})
+      end)
+
+    provider_by_credential = Map.new(pairs)
+
+    provider_by_credential
+    |> Map.keys()
+    |> BreakerEvent.outages_by_credential(from, to)
+    |> Enum.reduce(%{}, fn {credential_id, outage}, outages ->
+      provider_id = Map.fetch!(provider_by_credential, credential_id)
+      Map.update(outages, provider_id, outage, &merge_outages(&1, outage))
+    end)
+  end
+
+  defp merge_outages(left, right) do
+    %{
+      opens: left.opens + right.opens,
+      minutes_open: Float.round(left.minutes_open + right.minutes_open, 1)
+    }
   end
 
   @doc """

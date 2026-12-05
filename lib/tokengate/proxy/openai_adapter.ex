@@ -39,6 +39,18 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
 
   ## Public API ###############################################################
 
+  @doc """
+  Scrubs secrets from a provider error message and truncates it to the size
+  the gateway persists.
+
+  This is the exact transform the adapter applies to upstream error envelopes
+  before they reach a request log; exposing it keeps every persisted error
+  message (logs and breaker events alike) in one vocabulary.
+  """
+  @spec scrub_error_message(String.t() | nil) :: String.t() | nil
+  def scrub_error_message(message) when is_binary(message), do: sanitize_msg(message)
+  def scrub_error_message(nil), do: nil
+
   @impl true
   def chat_completion(provider, credential, payload, opts \\ []) do
     post_json(
