@@ -647,7 +647,17 @@ defmodule TokengateWeb.StatsHelpers do
   @doc "Sort a breakdown list by field and direction."
   def sort_rows([], _field, _direction), do: []
 
-  def sort_rows(rows, field, direction) do
+  # The sort state is shared by every table of the page: a table that does not
+  # carry the sort field keeps its own (rank) order instead of being shuffled.
+  def sort_rows(rows, field, direction) when is_atom(field) do
+    if Enum.any?(rows, &(Map.get(&1, field) != nil)),
+      do: sort_ranked(rows, field, direction),
+      else: rows
+  end
+
+  def sort_rows(rows, field, direction), do: sort_ranked(rows, field, direction)
+
+  defp sort_ranked(rows, field, direction) do
     Enum.sort_by(rows, &Map.get(&1, field), fn a, b ->
       case {a, b} do
         {nil, nil} ->
@@ -787,6 +797,133 @@ defmodule TokengateWeb.StatsHelpers do
       >
         {gettext("Show more (%{count} remaining)", count: @total - @top)}
       </button>
+    </div>
+    """
+  end
+
+  @doc """
+  Card skeleton shared by the six /stats ranked list tabs (models, providers,
+  users, groups, services, agents): header (title + description), live search,
+  CSV link, the table wrapper div, totals footer, "show more" button and the
+  "no data for this period" paragraph.
+
+  The tabs keep only what genuinely differs: the row computation (filter,
+  rank-by-period) and the `<.table>` itself with its columns, passed through
+  the `:table` slot (the default `*-list-empty` inner block is provided by
+  `Stats.ranked_list_table_empty`), and the metric spans of the totals footer
+  as a `:totals` slot. When `show_table_when_empty` is false (default) and
+  `has_data` is false, everything after the header collapses to the "no data
+  for this period" paragraph, exactly as the original tabs did; agents renders
+  the table even with no data, so it passes `show_table_when_empty`.
+  """
+  attr :id_key, :string,
+    required: true,
+    doc: "prefix of the tab's DOM ids (`<id_key>-ranking`, `<id_key>-list-search`, …)"
+
+  attr :icon, :string, required: true, doc: "hero icon of the card title"
+  attr :title, :string, required: true
+  attr :csv_type, :string, required: true, doc: "export type and `csv-*` link id suffix"
+  attr :period, :any, required: true
+  attr :search_placeholder, :string, required: true
+  attr :list_search, :any, default: ""
+  attr :has_data, :boolean, required: true
+
+  attr :show_table_when_empty, :boolean,
+    default: false,
+    doc: "agents renders the table even with no data"
+
+  attr :no_data_text, :string, default: nil
+
+  attr :table_id, :string,
+    required: true,
+    doc: "id of the tab's `<.table>` (`*-table-totals` derives from it)"
+
+  attr :rows, :list, required: true, doc: "filtered rows (show-more uses its length)"
+  attr :list_rows, :list, required: true
+  attr :totals_data, :any, default: nil, doc: "totals map; when nil the metric spans are skipped"
+  attr :total_line, :string, required: true, doc: "`Total · N <noun>` line (already translated)"
+
+  slot :table, required: true, doc: "the tab's `<.table>` with its columns and `:empty` block"
+  slot :totals, doc: "metric spans of the totals footer (only rendered when `totals_data` is set)"
+  slot :description, required: true
+
+  def ranked_list_card(assigns) do
+    ~H"""
+    <div class="space-y-6">
+      <div class="card bg-base-100 border border-base-300 shadow-sm" id={"#{@id_key}-ranking"}>
+        <div class="card-body">
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div class="min-w-0">
+              <h2 class="card-title text-base">
+                <.icon name={@icon} class="w-5 h-5 text-base-content/60 shrink-0" />
+                {@title}
+              </h2>
+              <p class="text-xs text-base-content/60 mt-1">
+                {render_slot(@description)}
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <.list_search
+                :if={@has_data}
+                id={"#{@id_key}-list-search"}
+                value={@list_search}
+                placeholder={@search_placeholder}
+              />
+              <.link
+                href={"/stats/export?type=#{@csv_type}&period=#{@period}"}
+                class="btn btn-sm btn-ghost"
+                id={"csv-#{@csv_type}"}
+              >
+                <.icon name="hero-arrow-down-tray" class="w-4 h-4" /> {gettext("CSV")}
+              </.link>
+            </div>
+          </div>
+          <%= if @has_data or @show_table_when_empty do %>
+            <div class="mt-3 overflow-x-auto">
+              {render_slot(@table)}
+            </div>
+            <div
+              id={"#{@table_id}-totals"}
+              class="mt-3 flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1 text-xs"
+            >
+              <span class="font-semibold text-base-content/70">
+                {@total_line}
+              </span>
+              <%= if @totals_data do %>
+                <div class="flex flex-wrap items-baseline gap-x-5 gap-y-1 font-mono tabular-nums text-base-content/80">
+                  {render_slot(@totals)}
+                </div>
+              <% end %>
+            </div>
+            <.show_more
+              key={"#{@id_key}-list"}
+              id={"#{@id_key}-list-more"}
+              top={length(@list_rows)}
+              total={length(@rows)}
+            />
+          <% else %>
+            <p id={"#{@id_key}-empty"} class="text-sm text-base-content/40 py-6 text-center">
+              {@no_data_text}
+            </p>
+          <% end %>
+        </div>
+      </div>
+    </div>
+    """
+  end
+
+  @doc """
+  Default empty-state block of the ranked list tables: the `*-list-empty`
+  inner block with the magnifying-glass icon and the "No matches." message.
+  The id keeps the `<tab>-list-empty` shape each tab already pinned.
+  """
+  attr :id, :string, required: true, doc: "existing DOM id (`model-list-empty`, …)"
+
+  def ranked_list_table_empty(assigns) do
+    ~H"""
+    <div id={@id}>
+      <.icon name="hero-magnifying-glass" class="w-10 h-10 mx-auto mb-2 opacity-40" />
+      <p>{gettext("No matches.")}</p>
     </div>
     """
   end

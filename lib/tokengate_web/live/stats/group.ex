@@ -110,7 +110,7 @@ defmodule TokengateWeb.StatsLive.Group do
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <.kpi_card
             id="group-kpi-requests"
-            label="Requests"
+            label={gettext("Requests")}
             icon="hero-arrow-trending-up"
             accent="primary"
           >
@@ -137,7 +137,7 @@ defmodule TokengateWeb.StatsLive.Group do
 
           <.kpi_card
             id="group-kpi-tokens"
-            label="Tokens"
+            label={gettext("Tokens")}
             icon="hero-cpu-chip"
             accent="primary"
             title={
@@ -146,10 +146,10 @@ defmodule TokengateWeb.StatsLive.Group do
           >
             <span class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
               {Stats.format_compact(@metrics.prompt_tokens)}
-              <span class="text-sm text-base-content/50">in</span>
+              <span class="text-sm text-base-content/50">{gettext("in")}</span>
               <span class="text-base-content/30">/</span>
               {Stats.format_compact(@metrics.completion_tokens)}
-              <span class="text-sm text-base-content/50">out</span>
+              <span class="text-sm text-base-content/50">{gettext("out")}</span>
             </span>
             <:sub>
               cache · {format_hit_rate(
@@ -161,7 +161,7 @@ defmodule TokengateWeb.StatsLive.Group do
             </:sub>
           </.kpi_card>
 
-          <.kpi_card id="group-kpi-tps" label="TPS" icon="hero-bolt" accent="accent">
+          <.kpi_card id="group-kpi-tps" label={gettext("TPS")} icon="hero-bolt" accent="accent">
             {Stats.format_tps(@metrics.avg_tps)}
           </.kpi_card>
         </div>

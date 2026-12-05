@@ -84,7 +84,7 @@ defmodule TokengateWeb.UserStatsLive do
           |> assign(:page_title, gettext("Stats") <> " · #{user.email} · Tokengate")
           |> assign(:user, user)
           |> assign(:memberships, memberships)
-          |> assign(:period, Periods.normalize_period(params["period"]))
+          |> assign(:period, Periods.normalize_period(params["period"], "today"))
           |> assign(:loaded_period, nil)
           |> assign(:timezone, socket.assigns[:timezone] || "Etc/UTC")
           |> assign(:is_admin, socket.assigns[:current_user].global_role == "admin")
@@ -117,7 +117,7 @@ defmodule TokengateWeb.UserStatsLive do
 
   @impl true
   def handle_params(params, _uri, %{assigns: %{user: _user}} = socket) do
-    period = Periods.normalize_period(params["period"])
+    period = Periods.normalize_period(params["period"], "today")
 
     socket =
       if socket.assigns.loaded_period != period do
@@ -226,6 +226,11 @@ defmodule TokengateWeb.UserStatsLive do
       |> start_logs_load(:reset)
 
     {:noreply, socket}
+  end
+
+  # Retry from the error banner: the same load a period change runs.
+  def handle_event("refresh", _params, socket) do
+    {:noreply, socket |> start_summary_load() |> start_logs_load(:reset)}
   end
 
   def handle_event("load_more", _params, socket) do
@@ -542,8 +547,15 @@ defmodule TokengateWeb.UserStatsLive do
         >
           <.icon name="hero-exclamation-triangle" class="w-5 h-5 shrink-0" />
           <span>
-            {gettext("Could not load this period. The data below is from the previous period.")}
+            {gettext("Could not load this period. What you see may be out of date.")}
           </span>
+          <button
+            type="button"
+            class="btn btn-xs btn-outline ml-auto shrink-0"
+            phx-click="refresh"
+          >
+            <.icon name="hero-arrow-path" class="w-3.5 h-3.5" /> {gettext("Retry")}
+          </button>
         </div>
 
         <div

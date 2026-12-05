@@ -352,8 +352,8 @@ defmodule TokengateWeb.ServiceStatsLiveTest do
       wait_loaded(view_bogus)
 
       assert has_element?(view_bogus, "#api-key-row-#{key.id}")
-      # Vuelve al selector con el periodo default resuelto (week).
-      assert has_element?(view_bogus, "#period-week.btn-primary")
+      # Vuelve al selector con el periodo default resuelto (hoy, igual que el hub).
+      assert has_element?(view_bogus, "#period-today.btn-primary")
     end
 
     test "the table's requests add up to the KPI", %{conn: conn} do
@@ -537,7 +537,7 @@ defmodule TokengateWeb.ServiceStatsLiveTest do
       %{user: admin, password: password} = register("admin")
       conn = login(conn, admin, password)
 
-      {:ok, view, _html} = live(conn, ~p"/stats/services/#{service.id}")
+      {:ok, view, _html} = live(conn, ~p"/stats/services/#{service.id}?period=week")
       wait_loaded(view)
 
       cost = render(element(view, "#kpi-cost"))

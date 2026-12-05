@@ -129,7 +129,7 @@ defmodule TokengateWeb.StatsLive.Index do
                   </span>
                   <span class="font-mono tabular-nums text-xs">
                     <%= if cost_mode? and Map.has_key?(row, :cost_usd) do %>
-                      <span class="text-warning font-semibold">${Stats.format_decimal(row.cost_usd)}</span>
+                      <span class="text-warning font-semibold">{Stats.money(row.cost_usd)}</span>
                       <span class="text-base-content/40">· {Stats.format_number(row.request_count)} req</span>
                     <% else %>
                       {Stats.format_number(row.request_count)}
@@ -167,7 +167,7 @@ defmodule TokengateWeb.StatsLive.Index do
                   </span>
                   <span class="font-mono tabular-nums text-xs">
                     <%= if cost_mode? and Map.has_key?(row, :cost_usd) do %>
-                      <span class="text-warning font-semibold">${Stats.format_decimal(row.cost_usd)}</span>
+                      <span class="text-warning font-semibold">{Stats.money(row.cost_usd)}</span>
                       <span class="text-base-content/40">· {Stats.format_number(row.request_count)} req</span>
                     <% else %>
                       {Stats.format_number(row.request_count)}
@@ -255,7 +255,7 @@ defmodule TokengateWeb.StatsLive.Index do
                   </:leading>
                   <:metrics>
                     <Stats.metric_cell
-                      label="Requests"
+                      label={gettext("Requests")}
                       value={Stats.format_number(row.requests)}
                     />
                     <Stats.metric_cell
@@ -270,7 +270,7 @@ defmodule TokengateWeb.StatsLive.Index do
                     <%= if Decimal.compare(row.cost_usd, Decimal.new(0)) == :gt do %>
                       <Stats.metric_cell
                         label={gettext("Cost")}
-                        value={"$" <> Stats.format_decimal(row.cost_usd)}
+                        value={Stats.money(row.cost_usd)}
                         class="text-warning"
                       />
                     <% end %>
@@ -315,7 +315,7 @@ defmodule TokengateWeb.StatsLive.Index do
                 >
                   <:metrics>
                     <Stats.metric_cell
-                      label="Requests"
+                      label={gettext("Requests")}
                       value={Stats.format_number(row.requests)}
                     />
                     <Stats.metric_cell
@@ -334,7 +334,7 @@ defmodule TokengateWeb.StatsLive.Index do
                     <%= if Decimal.compare(row.cost_usd, Decimal.new(0)) == :gt do %>
                       <Stats.metric_cell
                         label={gettext("Cost")}
-                        value={"$" <> Stats.format_decimal(row.cost_usd)}
+                        value={Stats.money(row.cost_usd)}
                         class="text-warning"
                       />
                     <% end %>
@@ -394,14 +394,17 @@ defmodule TokengateWeb.StatsLive.Index do
                 id={"overview-consumer-row-#{rank}"}
               >
                 <:metrics>
-                  <Stats.metric_cell label="Requests" value={Stats.format_number(row.request_count)} />
+                  <Stats.metric_cell
+                    label={gettext("Requests")}
+                    value={Stats.format_number(row.request_count)}
+                  />
                   <Stats.metric_cell
                     label={gettext("Share")}
                     value={"#{Stats.cost_share_pct(row.cost_usd, @metrics.cost_usd)}%"}
                   />
                   <Stats.metric_cell
                     label={gettext("Cost")}
-                    value={"$" <> Stats.format_decimal(row.cost_usd)}
+                    value={Stats.money(row.cost_usd)}
                     class="text-warning"
                   />
                 </:metrics>
@@ -440,14 +443,17 @@ defmodule TokengateWeb.StatsLive.Index do
                   <.agent_logo logo={row.logo} icon={row.icon} />
                 </:leading>
                 <:metrics>
-                  <Stats.metric_cell label="Requests" value={Stats.format_number(row.request_count)} />
+                  <Stats.metric_cell
+                    label={gettext("Requests")}
+                    value={Stats.format_number(row.request_count)}
+                  />
                   <Stats.metric_cell
                     label={gettext("Share")}
                     value={"#{Stats.cost_share_pct(row.cost_usd, @metrics.cost_usd)}%"}
                   />
                   <Stats.metric_cell
                     label={gettext("Cost")}
-                    value={"$" <> Stats.format_decimal(row.cost_usd)}
+                    value={Stats.money(row.cost_usd)}
                     class="text-warning"
                   />
                 </:metrics>

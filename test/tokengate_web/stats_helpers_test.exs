@@ -5,6 +5,22 @@ defmodule TokengateWeb.StatsHelpersTest do
 
   alias TokengateWeb.StatsHelpers, as: Stats
 
+  describe "sort_rows/3" do
+    test "a table that does not carry the sort field keeps its own order" do
+      rows = [%{name: "b", rank: 2}, %{name: "a", rank: 1}]
+
+      assert Stats.sort_rows(rows, :cost_usd, :desc) == rows
+    end
+
+    test "a table that carries the sort field is sorted by it" do
+      assert Enum.map(Stats.sort_rows([%{cost: 2}, %{cost: 1}], :cost, :asc), & &1.cost) ==
+               [1, 2]
+
+      assert Enum.map(Stats.sort_rows([%{cost: 2}, %{cost: 1}], :cost, :desc), & &1.cost) ==
+               [2, 1]
+    end
+  end
+
   describe "canonical_periods/0" do
     test "el set canónico es exactamente today/yesterday/week/30d" do
       assert Stats.canonical_periods() == ~w(today yesterday week 30d)

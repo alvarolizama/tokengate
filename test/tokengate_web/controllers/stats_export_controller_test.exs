@@ -821,6 +821,60 @@ defmodule TokengateWeb.StatsExportControllerTest do
 
       assert json_response(conn, 403) == %{"error" => "no autorizado"}
     end
+
+    test "admin: the CSV honours the FinOps page filters", %{conn: conn} do
+      u = unique()
+      {:ok, group} = Accounts.create_group(%{name: "Fin Filter Group #{u}"})
+
+      {:ok, picked} =
+        Accounts.register_user(%{
+          email: "fin-picked-#{u}@example.com",
+          name: "Picked #{u}",
+          password: "password-secret-#{u}1"
+        })
+
+      {:ok, other} =
+        Accounts.register_user(%{
+          email: "fin-other-#{u}@example.com",
+          name: "Other #{u}",
+          password: "password-secret-#{u}1"
+        })
+
+      # Two users spent the same; the page is filtered to one of them.
+      for user <- [picked, other] do
+        {:ok, member} = Accounts.create_group_member(%{user_id: user.id, group_id: group.id})
+
+        {:ok, _} =
+          Logs.log_request(%{
+            subject_type: "user",
+            group_member_id: member.id,
+            user_id: user.id,
+            model_requested: "gpt-4o",
+            model_responded: "gpt-4o",
+            request_type: "chat",
+            agent_type: "api",
+            status_code: 200,
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            provider_cost_usd: "0.010",
+            latency_ms: 10,
+            streaming: false,
+            inserted_at: DateTime.utc_now() |> DateTime.truncate(:second)
+          })
+      end
+
+      %{user: admin, password: password} = register("admin")
+
+      body =
+        conn
+        |> login(admin, password)
+        |> get(~p"/stats/export?type=finops&period=today&user_id=#{picked.id}")
+        |> response(200)
+
+      assert body =~ picked.email
+      # A filtered page must not download the unfiltered organization.
+      refute body =~ other.email
+    end
   end
 
   ## Router export ----------------------------------------------------------

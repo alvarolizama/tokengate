@@ -77,7 +77,7 @@ defmodule TokengateWeb.StatsLive.Agent do
 
           <.kpi_card
             id="agent-kpi-requests"
-            label="Requests"
+            label={gettext("Requests")}
             icon="hero-arrow-trending-up"
             accent="primary"
           >
@@ -92,17 +92,17 @@ defmodule TokengateWeb.StatsLive.Agent do
 
           <.kpi_card
             id="agent-kpi-tokens"
-            label="Tokens"
+            label={gettext("Tokens")}
             icon="hero-cpu-chip"
             accent="primary"
             title={"#{Stats.format_number(sum.prompt_tokens)} in / #{Stats.format_number(sum.completion_tokens)} out"}
           >
             <span class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
               {Stats.format_compact(sum.prompt_tokens)}
-              <span class="text-sm text-base-content/50">in</span>
+              <span class="text-sm text-base-content/50">{gettext("in")}</span>
               <span class="text-base-content/30">/</span>
               {Stats.format_compact(sum.completion_tokens)}
-              <span class="text-sm text-base-content/50">out</span>
+              <span class="text-sm text-base-content/50">{gettext("out")}</span>
             </span>
             <:sub>
               cache · {Stats.cache_hit_pct(sum.prompt_tokens, sum.cache_read_tokens)} hit · out/in {Stats.out_in_ratio(

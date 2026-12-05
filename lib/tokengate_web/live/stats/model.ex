@@ -83,7 +83,7 @@ defmodule TokengateWeb.StatsLive.Model do
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <.kpi_card
             id="model-kpi-requests"
-            label="Requests"
+            label={gettext("Requests")}
             icon="hero-server-stack"
             accent="primary"
           >
@@ -118,7 +118,7 @@ defmodule TokengateWeb.StatsLive.Model do
 
           <.kpi_card
             id="model-kpi-tokens"
-            label="Tokens"
+            label={gettext("Tokens")}
             icon="hero-cpu-chip"
             accent="primary"
             title={
@@ -127,17 +127,17 @@ defmodule TokengateWeb.StatsLive.Model do
           >
             <span class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
               {Stats.format_compact(@metrics.prompt_tokens)}
-              <span class="text-sm text-base-content/50">in</span>
+              <span class="text-sm text-base-content/50">{gettext("in")}</span>
               <span class="text-base-content/30">/</span>
               {Stats.format_compact(@metrics.completion_tokens)}
-              <span class="text-sm text-base-content/50">out</span>
+              <span class="text-sm text-base-content/50">{gettext("out")}</span>
             </span>
             <:sub>
               cache · {Stats.cache_hit_pct(@metrics.prompt_tokens, @metrics.cache_read_tokens)} hit
             </:sub>
           </.kpi_card>
 
-          <.kpi_card id="model-kpi-tps" label="TPS" icon="hero-bolt" accent="accent">
+          <.kpi_card id="model-kpi-tps" label={gettext("TPS")} icon="hero-bolt" accent="accent">
             {Stats.format_tps(@metrics.avg_tps)}
           </.kpi_card>
         </div>
@@ -395,7 +395,7 @@ defmodule TokengateWeb.StatsLive.Model do
                   </:col>
                   <:col :let={row} label={gettext("User")} field={:user_email}>
                     <.link
-                      navigate={~p"/stats/users/#{row.user_id}"}
+                      navigate={~p"/stats/users/#{row.user_id}?period=#{@period}"}
                       class="link link-hover font-mono text-sm"
                     >
                       {row.user_email}

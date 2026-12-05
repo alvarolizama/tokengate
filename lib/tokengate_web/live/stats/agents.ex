@@ -2,6 +2,13 @@ defmodule TokengateWeb.StatsLive.Agents do
   @moduledoc """
   Sección agents de /stats — ranking de gasto por agente de código
   (identidad normalizada en lectura desde `client_agent` / `agent_type`).
+
+  La tarjeta del listado (cabecera, buscador, CSV, totales y "Ver más") vive
+  en `Stats.ranked_list_card`; a diferencia de las demás pestañas, esta
+  sección no tiene párrafo "without data": la tabla se renderiza siempre y el
+  estado vacío vive en `#agent-empty`
+  (`show_table_when_empty`), así que aporta el cálculo de filas, la
+  clasificación por costo y las columnas de la tabla.
   """
   use TokengateWeb, :html
 
@@ -19,218 +26,190 @@ defmodule TokengateWeb.StatsLive.Agents do
 
   def agents(assigns) do
     ~H"""
-    <div class="space-y-6">
-      <div class="card bg-base-100 border border-base-300 shadow-sm" id="agent-ranking">
-        <div class="card-body">
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-            <div class="min-w-0">
-              <h2 class="card-title text-base">
-                <.icon name="hero-command-line" class="w-5 h-5 text-base-content/60 shrink-0" />
-                {gettext("Agents")}
-              </h2>
-              <p class="text-xs text-base-content/60 mt-1">
-                {gettext(
-                  "One row per coding agent identified from its client identity (X-Agent-Type / User-Agent), with its consumption for the period (%{period}).",
-                  period: Stats.period_label(@period)
+    <% ranks =
+      @agent_ranking
+      |> Enum.sort(&agent_before?/2)
+      |> Enum.map(& &1.key)
+      |> Enum.with_index(1)
+      |> Map.new() %>
+    <% rows =
+      Enum.filter(
+        @agent_ranking,
+        &Stats.matches?(@list_search, [&1.label, &1.family, &1.key])
+      ) %>
+    <% list_rows = Stats.shown_rows(rows, "agent-list", @shown_counts, @per_page) %>
+    <% totals = Stats.breakdown_total(rows) %>
+    <Stats.ranked_list_card
+      id_key="agent"
+      icon="hero-command-line"
+      title={gettext("Agents")}
+      csv_type="agents"
+      period={@period}
+      search_placeholder={gettext("Filter by agent…")}
+      list_search={@list_search}
+      has_data={Stats.has_data?(@agent_ranking)}
+      show_table_when_empty
+      table_id="agents-table"
+      rows={rows}
+      list_rows={list_rows}
+      totals_data={totals}
+      total_line={gettext("Total · %{count} agents", count: length(rows))}
+    >
+      <:description>
+        {gettext(
+          "One row per coding agent identified from its client identity (X-Agent-Type / User-Agent), with its consumption for the period (%{period}).",
+          period: Stats.period_label(@period)
+        )}
+      </:description>
+      <:totals>
+        <span>
+          <span class="text-base-content/40">{gettext("Requests")}</span>
+          <span class="ml-1">{Stats.format_number(totals.request_count)}</span>
+        </span>
+        <span>
+          <span class="text-base-content/40">{gettext("Cost")}</span>
+          <span class="ml-1">{Stats.money(totals.cost_usd)}</span>
+        </span>
+        <span>
+          <span class="text-base-content/40">{gettext("Tokens in")}</span>
+          <span class="ml-1">{Stats.format_number(totals.prompt_tokens)}</span>
+        </span>
+        <span>
+          <span class="text-base-content/40">{gettext("Tokens out")}</span>
+          <span class="ml-1">{Stats.format_number(totals.completion_tokens)}</span>
+        </span>
+      </:totals>
+      <:table>
+        <.table
+          id="agents-table"
+          rows={list_rows}
+          row_id={fn row -> "agent-row-#{row.key}" end}
+          sort_field={@sort_field}
+          sort_direction={@sort_direction}
+          sort_event="sort"
+        >
+          <:col :let={row} label={gettext("Rank")} align="center">
+            <span class="inline-flex w-6 justify-center">
+              <%= if rank = Map.get(ranks, row.key) do %>
+                <Stats.medal rank={rank} />
+              <% end %>
+            </span>
+          </:col>
+          <:col :let={row} label={gettext("Agent")} field={:label}>
+            <div class="flex items-center gap-2 min-w-0">
+              <.agent_logo logo={row.logo} icon={row.icon} size="md" />
+              <div class="min-w-0">
+                <.link
+                  patch={~p"/stats/agents/#{row.key}?period=#{@period}"}
+                  class="link link-hover font-medium truncate block"
+                  id={"agent-link-#{row.key}"}
+                  title={row.key}
+                >
+                  {row.label}
+                </.link>
+                <div class="text-[10px] uppercase tracking-wide text-base-content/40">
+                  {row.family}
+                </div>
+              </div>
+            </div>
+          </:col>
+          <:col :let={row} label={gettext("Requests")} field={:request_count} align="right">
+            <span class="font-mono tabular-nums">
+              {Stats.format_number(row.request_count)}
+            </span>
+          </:col>
+          <:col :let={row} label={gettext("Cost")} field={:cost_usd} align="right">
+            <span class="font-mono tabular-nums">
+              {Stats.money(row.cost_usd)}
+            </span>
+          </:col>
+          <:col
+            :let={row}
+            label={gettext("Share")}
+            field={:share}
+            align="right"
+            tooltip={gettext("Share of the period's cost")}
+          >
+            <span class="font-mono tabular-nums">{Stats.format_percent(row.share)}</span>
+          </:col>
+          <:col :let={row} label={gettext("Cost / req")} align="right">
+            <span class="font-mono tabular-nums text-base-content/70">
+              {Stats.cost_per_request(row.cost_usd, row.request_count)}
+            </span>
+          </:col>
+          <:col
+            :let={row}
+            label={gettext("Cache %")}
+            align="right"
+            tooltip={gettext("Percentage of prompt tokens with cache hit")}
+          >
+            <span class="font-mono tabular-nums">
+              {Stats.cache_hit_pct(row.prompt_tokens, Map.get(row, :cache_read_tokens, 0))}
+            </span>
+          </:col>
+          <:col
+            :let={row}
+            label={gettext("Tokens in")}
+            field={:prompt_tokens}
+            align="right"
+          >
+            <span class="font-mono tabular-nums">
+              {Stats.format_number(row.prompt_tokens)}
+            </span>
+          </:col>
+          <:col
+            :let={row}
+            label={gettext("Tokens out")}
+            field={:completion_tokens}
+            align="right"
+          >
+            <span class="font-mono tabular-nums">
+              {Stats.format_number(row.completion_tokens)}
+            </span>
+          </:col>
+          <:col
+            :let={row}
+            label={gettext("Latency")}
+            field={:avg_latency_ms}
+            align="right"
+          >
+            <span class="font-mono tabular-nums">
+              {Stats.format_ms(row.avg_latency_ms)}
+            </span>
+          </:col>
+          <:col :let={row} label={gettext("Errors")} field={:error_rate} align="right">
+            <span class={[
+              "font-mono tabular-nums",
+              row.error_count > 0 && "text-error"
+            ]}>
+              {Stats.format_number(row.error_count)}
+            </span>
+            <span class="ml-1 text-[10px] text-base-content/40">
+              {Stats.format_percent(row.error_rate)}
+            </span>
+          </:col>
+          <:empty>
+            <div id="agent-empty">
+              <.icon
+                name={
+                  if(Stats.has_data?(@agent_ranking),
+                    do: "hero-magnifying-glass",
+                    else: "hero-command-line"
+                  )
+                }
+                class="w-10 h-10 mx-auto mb-2 opacity-40"
+              />
+              <p>
+                {if(Stats.has_data?(@agent_ranking),
+                  do: gettext("No matches."),
+                  else: gettext("No agent traffic in this period.")
                 )}
               </p>
             </div>
-            <div class="flex flex-wrap items-center gap-2 shrink-0">
-              <Stats.list_search
-                :if={Stats.has_data?(@agent_ranking)}
-                id="agent-list-search"
-                value={@list_search}
-                placeholder={gettext("Filter by agent…")}
-              />
-              <.link
-                href={"/stats/export?type=agents&period=#{@period}"}
-                class="btn btn-sm btn-ghost"
-                id="csv-agents"
-              >
-                <.icon name="hero-arrow-down-tray" class="w-4 h-4" /> CSV
-              </.link>
-            </div>
-          </div>
-
-          <% ranks =
-            @agent_ranking
-            |> Enum.sort(&agent_before?/2)
-            |> Enum.map(& &1.key)
-            |> Enum.with_index(1)
-            |> Map.new() %>
-          <% rows =
-            Enum.filter(
-              @agent_ranking,
-              &Stats.matches?(@list_search, [&1.label, &1.family, &1.key])
-            ) %>
-          <% list_rows = Stats.shown_rows(rows, "agent-list", @shown_counts, @per_page) %>
-          <div class="mt-3 overflow-x-auto">
-            <.table
-              id="agents-table"
-              rows={list_rows}
-              row_id={fn row -> "agent-row-#{row.key}" end}
-              sort_field={@sort_field}
-              sort_direction={@sort_direction}
-              sort_event="sort"
-            >
-              <:col :let={row} label={gettext("Rank")} align="center">
-                <span class="inline-flex w-6 justify-center">
-                  <%= if rank = Map.get(ranks, row.key) do %>
-                    <Stats.medal rank={rank} />
-                  <% end %>
-                </span>
-              </:col>
-              <:col :let={row} label={gettext("Agent")} field={:label}>
-                <div class="flex items-center gap-2 min-w-0">
-                  <.agent_logo logo={row.logo} icon={row.icon} size="md" />
-                  <div class="min-w-0">
-                    <.link
-                      patch={~p"/stats/agents/#{row.key}?period=#{@period}"}
-                      class="link link-hover font-medium truncate block"
-                      id={"agent-link-#{row.key}"}
-                      title={row.key}
-                    >
-                      {row.label}
-                    </.link>
-                    <div class="text-[10px] uppercase tracking-wide text-base-content/40">
-                      {row.family}
-                    </div>
-                  </div>
-                </div>
-              </:col>
-              <:col :let={row} label={gettext("Requests")} field={:request_count} align="right">
-                <span class="font-mono tabular-nums">
-                  {Stats.format_number(row.request_count)}
-                </span>
-              </:col>
-              <:col :let={row} label={gettext("Cost")} field={:cost_usd} align="right">
-                <span class="font-mono tabular-nums">
-                  {Stats.money(row.cost_usd)}
-                </span>
-              </:col>
-              <:col
-                :let={row}
-                label={gettext("Share")}
-                field={:share}
-                align="right"
-                tooltip={gettext("Share of the period's cost")}
-              >
-                <span class="font-mono tabular-nums">{Stats.format_percent(row.share)}</span>
-              </:col>
-              <:col :let={row} label={gettext("Cost / req")} align="right">
-                <span class="font-mono tabular-nums text-base-content/70">
-                  {Stats.cost_per_request(row.cost_usd, row.request_count)}
-                </span>
-              </:col>
-              <:col
-                :let={row}
-                label={gettext("Cache %")}
-                align="right"
-                tooltip={gettext("Percentage of prompt tokens with cache hit")}
-              >
-                <span class="font-mono tabular-nums">
-                  {Stats.cache_hit_pct(row.prompt_tokens, Map.get(row, :cache_read_tokens, 0))}
-                </span>
-              </:col>
-              <:col
-                :let={row}
-                label={gettext("Tokens in")}
-                field={:prompt_tokens}
-                align="right"
-              >
-                <span class="font-mono tabular-nums">
-                  {Stats.format_number(row.prompt_tokens)}
-                </span>
-              </:col>
-              <:col
-                :let={row}
-                label={gettext("Tokens out")}
-                field={:completion_tokens}
-                align="right"
-              >
-                <span class="font-mono tabular-nums">
-                  {Stats.format_number(row.completion_tokens)}
-                </span>
-              </:col>
-              <:col
-                :let={row}
-                label={gettext("Latency")}
-                field={:avg_latency_ms}
-                align="right"
-              >
-                <span class="font-mono tabular-nums">
-                  {Stats.format_ms(row.avg_latency_ms)}
-                </span>
-              </:col>
-              <:col :let={row} label={gettext("Errors")} field={:error_rate} align="right">
-                <span class={[
-                  "font-mono tabular-nums",
-                  row.error_count > 0 && "text-error"
-                ]}>
-                  {Stats.format_number(row.error_count)}
-                </span>
-                <span class="ml-1 text-[10px] text-base-content/40">
-                  {Stats.format_percent(row.error_rate)}
-                </span>
-              </:col>
-              <:empty>
-                <div id="agent-empty">
-                  <.icon
-                    name={
-                      if(Stats.has_data?(@agent_ranking),
-                        do: "hero-magnifying-glass",
-                        else: "hero-command-line"
-                      )
-                    }
-                    class="w-10 h-10 mx-auto mb-2 opacity-40"
-                  />
-                  <p>
-                    {if(Stats.has_data?(@agent_ranking),
-                      do: gettext("No matches."),
-                      else: gettext("No agent traffic in this period.")
-                    )}
-                  </p>
-                </div>
-              </:empty>
-            </.table>
-          </div>
-          <div
-            id="agents-table-totals"
-            class="mt-3 flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1 text-xs"
-          >
-            <span class="font-semibold text-base-content/70">
-              {gettext("Total · %{count} agents", count: length(rows))}
-            </span>
-            <%= if totals = Stats.breakdown_total(rows) do %>
-              <div class="flex flex-wrap items-baseline gap-x-5 gap-y-1 font-mono tabular-nums text-base-content/80">
-                <span>
-                  <span class="text-base-content/40">{gettext("Requests")}</span>
-                  <span class="ml-1">{Stats.format_number(totals.request_count)}</span>
-                </span>
-                <span>
-                  <span class="text-base-content/40">{gettext("Cost")}</span>
-                  <span class="ml-1">{Stats.money(totals.cost_usd)}</span>
-                </span>
-                <span>
-                  <span class="text-base-content/40">{gettext("Tokens in")}</span>
-                  <span class="ml-1">{Stats.format_number(totals.prompt_tokens)}</span>
-                </span>
-                <span>
-                  <span class="text-base-content/40">{gettext("Tokens out")}</span>
-                  <span class="ml-1">{Stats.format_number(totals.completion_tokens)}</span>
-                </span>
-              </div>
-            <% end %>
-          </div>
-          <Stats.show_more
-            key="agent-list"
-            id="agent-list-more"
-            top={length(list_rows)}
-            total={length(rows)}
-          />
-        </div>
-      </div>
-    </div>
+          </:empty>
+        </.table>
+      </:table>
+    </Stats.ranked_list_card>
     """
   end
 

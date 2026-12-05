@@ -32,7 +32,8 @@ defmodule TokengateWeb.ServiceStatsLive do
   # y la tabla de keys — una sola ventana por consulta. El periodo viaja en la
   # URL (?period=) con el set canónico de /stats; las bounds vienen SIEMPRE de
   # Periods.period_bounds/2 (fuente única — nada de period_from local).
-  @default_period "week"
+  # Every /stats page opens on the same window as the hub.
+  @default_period "today"
 
   # Tabs del detalle (admin): overview, finops y logs en vivo. Sin tab de
   # config: la administración del servicio vive en /access/services. La lista
@@ -182,6 +183,11 @@ defmodule TokengateWeb.ServiceStatsLive do
       |> ServiceStatsBody.load_logs(:reset)
 
     {:noreply, socket}
+  end
+
+  # Retry from the error banner: the same load a period change runs.
+  def handle_event("refresh", _params, socket) do
+    {:noreply, load_stats_async(socket)}
   end
 
   def handle_event("load_more", _params, socket) do
@@ -343,8 +349,15 @@ defmodule TokengateWeb.ServiceStatsLive do
         >
           <.icon name="hero-exclamation-triangle" class="w-5 h-5 shrink-0" />
           <span>
-            {gettext("Could not load this period. The data below is from the previous period.")}
+            {gettext("Could not load this period. What you see may be out of date.")}
           </span>
+          <button
+            type="button"
+            class="btn btn-xs btn-outline ml-auto shrink-0"
+            phx-click="refresh"
+          >
+            <.icon name="hero-arrow-path" class="w-3.5 h-3.5" /> {gettext("Retry")}
+          </button>
         </div>
 
         <ServiceStatsBody.panel

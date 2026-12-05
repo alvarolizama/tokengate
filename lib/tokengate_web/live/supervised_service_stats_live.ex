@@ -37,7 +37,8 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
   alias Tokengate.Providers
   alias TokengateWeb.ServiceStatsBody
 
-  @default_period "30d"
+  # Every /stats page opens on the same window as the hub.
+  @default_period "today"
   @page_size 25
   @summary_refresh_interval_ms 2_000
 

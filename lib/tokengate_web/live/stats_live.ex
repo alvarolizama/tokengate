@@ -119,7 +119,7 @@ defmodule TokengateWeb.StatsLive do
 
     socket =
       socket
-      |> assign(:page_title, gettext("Statistics") <> " · Tokengate")
+      |> assign(:page_title, tab_title(socket.assigns.live_action) <> " · Tokengate")
       |> assign(:period, "today")
       |> assign(:model_filter, nil)
       |> assign(:group_filter, nil)
@@ -305,6 +305,7 @@ defmodule TokengateWeb.StatsLive do
   def period_target(%{live_action: :router}), do: "/stats/router"
   def period_target(%{live_action: :groups}), do: "/stats/profiles"
   def period_target(%{live_action: :services}), do: "/stats/services"
+
   def period_target(%{live_action: :users}), do: "/stats/users"
 
   def period_target(%{live_action: :finops}), do: "/stats/finops"
@@ -326,6 +327,23 @@ defmodule TokengateWeb.StatsLive do
   end
 
   def finops_extra_query(_assigns), do: ""
+
+  # The browser tab names the section: the nine tabs shared one title before.
+  defp tab_title(:live), do: gettext("Live")
+  defp tab_title(:index), do: gettext("Overview")
+  defp tab_title(:finops), do: gettext("FinOps")
+  defp tab_title(:providers), do: gettext("Providers")
+  defp tab_title(:provider), do: gettext("Provider detail")
+  defp tab_title(:models), do: gettext("Models")
+  defp tab_title(:model), do: gettext("Model detail")
+  defp tab_title(:router), do: gettext("Router")
+  defp tab_title(:agents), do: gettext("Agents")
+  defp tab_title(:agent), do: gettext("Agent detail")
+  defp tab_title(:groups), do: gettext("Limit profiles")
+  defp tab_title(:group), do: gettext("Limit profile detail")
+  defp tab_title(:users), do: gettext("Users")
+  defp tab_title(:services), do: gettext("Services")
+  defp tab_title(_other), do: gettext("Statistics")
 
   # Buscador de los listados rankeados (Users, Models, Providers). El texto
   # vive en el socket y las secciones filtran sus propias filas en el render:
@@ -1302,7 +1320,39 @@ defmodule TokengateWeb.StatsLive do
             fn -> {:finops_request_types, Rollup.finops_request_type_breakdown(opts)} end,
             fn -> {:finops_scatter, Rollup.finops_subject_scatter(opts)} end,
             fn -> {:finops_models, Rollup.finops_entity_scatter(:model, opts)} end,
-            fn -> {:finops_providers, Rollup.finops_entity_scatter(:provider, opts)} end
+            fn -> {:finops_providers, Rollup.finops_entity_scatter(:provider, opts)} end,
+            # The CEO reads FinOps as "this period against the last one": the
+            # previous window under the same filters feeds the deltas.
+            fn ->
+              {:finops_prev_overview,
+               Rollup.finops_overview(previous_finops_opts(opts, params.period, params.timezone))}
+            end,
+            # The selected service's spend split by its own API keys.
+            fn ->
+              {:finops_service_keys, service_finops_keys(params[:finops_service_id], opts)}
+            end,
+            # "¿Qué creció?": the previous period per model, provider and
+            # subject, so every bar can show its change.
+            fn ->
+              {:finops_prev_models,
+               Rollup.finops_entity_scatter(
+                 :model,
+                 previous_finops_opts(opts, params.period, params.timezone)
+               )}
+            end,
+            fn ->
+              {:finops_prev_providers,
+               Rollup.finops_entity_scatter(
+                 :provider,
+                 previous_finops_opts(opts, params.period, params.timezone)
+               )}
+            end,
+            fn ->
+              {:finops_prev_scatter,
+               Rollup.finops_subject_scatter(
+                 previous_finops_opts(opts, params.period, params.timezone)
+               )}
+            end
           ]
         else
           []
@@ -1526,9 +1576,28 @@ defmodule TokengateWeb.StatsLive do
       finops_request_types: [],
       finops_scatter: [],
       finops_models: [],
-      finops_providers: []
+      finops_providers: [],
+      finops_prev_overview: nil,
+      finops_service_keys: [],
+      finops_prev_models: [],
+      finops_prev_providers: [],
+      finops_prev_scatter: []
     }
   end
+
+  # FinOps compares the period against the previous one under the same filters.
+  defp previous_finops_opts(opts, period, timezone) do
+    bounds = Periods.previous_period_bounds(period, timezone)
+
+    opts
+    |> Keyword.put(:from, bounds.from)
+    |> Keyword.put(:to, bounds.to)
+  end
+
+  defp service_finops_keys(nil, _opts), do: []
+
+  defp service_finops_keys(service_id, opts),
+    do: Rollup.service_finops_summary(service_id, opts).by_key
 
   ## Scoping helpers ------------------------------------------------------
 

@@ -286,6 +286,144 @@ defmodule TokengateWeb.StatsFinopsLiveTest do
     assert_patch(view, ~p"/stats/finops?period=30d")
   end
 
+  test "FinOps compara Usuarios vs Servicios métrica por métrica, con su diferencia", %{
+    conn: conn
+  } do
+    %{user: admin, password: password} = register("admin")
+    seed_finops_fixture()
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/stats/finops?period=week")
+    _ = render_async(view)
+
+    assert has_element?(view, "#finops-compare-table")
+
+    # Usuarios: $1.20 en 2 requests ($0.60 c/u) · Servicios: $0.20 en 2
+    # ($0.10 c/u). La diferencia va con signo (usuarios − servicios) y las dos
+    # frases dicen quién gasta cuántas veces el otro, sin comparar de memoria.
+    assert has_element?(view, "#finops-compare-cost", "$1.2000")
+    assert has_element?(view, "#finops-compare-cost", "$0.2000")
+    assert has_element?(view, "#finops-compare-cost", "+$1.0000")
+    assert has_element?(view, "#finops-compare-cpr", "+$0.5000")
+
+    assert has_element?(
+             view,
+             "#finops-compare-gap",
+             "Los usuarios gastan 6.0× lo que los servicios."
+           )
+
+    assert has_element?(
+             view,
+             "#finops-compare-gap",
+             "Los usuarios cuestan 6.0× más por request."
+           )
+  end
+
+  test "FinOps abre con la vista del CEO: gasto, su cambio y dónde se reparte", %{
+    conn: conn
+  } do
+    %{user: admin, password: password} = register("admin")
+    %{service: service, model_chat: model} = seed_finops_fixture()
+
+    # El periodo anterior tuvo un solo gasto, de un servicio: es la base de
+    # los deltas (hoy $1.40 contra $0.70).
+    prev = Tokengate.Periods.previous_period_bounds("week", "UTC")
+    mid = DateTime.from_unix!(div(DateTime.to_unix(prev.from) + DateTime.to_unix(prev.to), 2))
+
+    {:ok, _} =
+      Logs.log_request(%{
+        subject_type: "service",
+        service_id: service.id,
+        model_id: model.id,
+        model_requested: model.name,
+        request_type: "chat",
+        status_code: 200,
+        prompt_tokens: 500,
+        completion_tokens: 100,
+        provider_cost_usd: Decimal.new("0.7000"),
+        inserted_at: mid
+      })
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/stats/finops?period=week")
+    _ = render_async(view)
+
+    assert has_element?(view, "#finops-kpi-spend", "$1.4000")
+    assert has_element?(view, "#finops-kpi-spend", "+100.0%")
+    # $0.70 por request antes, $0.35 ahora.
+    assert has_element?(view, "#finops-kpi-cpr", "-50.0%")
+    # Los usuarios pagan el 85.7% del gasto, contra 0% en el periodo anterior.
+    assert has_element?(view, "#finops-kpi-users-share", "+85.7 pp")
+
+    assert has_element?(view, "#finops-takeaway-spend", "$1.4000")
+    assert has_element?(view, "#finops-takeaway-where", model.name)
+    assert has_element?(view, "#finops-by-model-row-1", model.name)
+    assert has_element?(view, "#finops-top-services-row-1", service.name)
+
+    # Cada barra lleva su cambio: el modelo pasó de $0.70 a $1.35 (+$0.65).
+    assert has_element?(view, "#finops-by-model-row-1", "+92.9%")
+    assert has_element?(view, "#finops-movers-row-1", "+$0.6500")
+    assert has_element?(view, "#finops-takeaway-growth", model.name)
+
+    # El nombre filtra la página dentro de FinOps; el ícono abre el detalle.
+    assert has_element?(
+             view,
+             "#finops-by-model-row-1 a[href='/stats/finops?period=week&model_id=#{model.id}']"
+           )
+
+    assert has_element?(
+             view,
+             "#finops-by-model-row-1 a[href='/stats/models/#{model.id}?period=week']"
+           )
+
+    # Sin un servicio seleccionado no hay reparto por API key.
+    refute has_element?(view, "#finops-service-keys")
+  end
+
+  test "FinOps reparte el gasto de un servicio entre sus API keys", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    %{service: service, model_chat: model} = seed_finops_fixture()
+
+    {_token, key_hash, key_prefix} = Accounts.generate_api_key_material()
+
+    {:ok, key} =
+      Accounts.create_api_key(%{
+        "subject_type" => "service",
+        "service_id" => service.id,
+        "key_hash" => key_hash,
+        "key_prefix" => key_prefix,
+        "status" => "active"
+      })
+
+    # El fixture deja $0.20 del servicio sin API key; esta key agrega $0.30.
+    {:ok, _} =
+      Logs.log_request(%{
+        subject_type: "service",
+        service_id: service.id,
+        api_key_id: key.id,
+        model_id: model.id,
+        model_requested: model.name,
+        request_type: "chat",
+        status_code: 200,
+        prompt_tokens: 500,
+        completion_tokens: 100,
+        provider_cost_usd: Decimal.new("0.3000")
+      })
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/stats/finops?period=week&service_id=#{service.id}")
+    _ = render_async(view)
+
+    assert has_element?(view, "#finops-service-keys")
+    assert has_element?(view, "#finops-service-keys-row-1", "$0.3000")
+    assert has_element?(view, "#finops-service-keys-row-2", "$0.2000")
+    # El CSV se lleva los filtros de la página.
+    assert has_element?(
+             view,
+             "#csv-finops[href='/stats/export?type=finops&period=week&service_id=#{service.id}']"
+           )
+  end
+
   test "listado Users mantiene Share del periodo real al filtrar por búsqueda", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     %{user_a: user_a, user_b: user_b} = seed_finops_fixture()

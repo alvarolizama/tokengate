@@ -178,8 +178,11 @@
       >
         <.icon name="hero-exclamation-triangle" class="w-5 h-5 shrink-0" />
         <span>
-          {gettext("Could not load this period. The data below is from the previous period.")}
+          {gettext("Could not load this period. What you see may be out of date.")}
         </span>
+        <button type="button" class="btn btn-xs btn-outline ml-auto shrink-0" phx-click="refresh">
+          <.icon name="hero-arrow-path" class="w-3.5 h-3.5" /> {gettext("Retry")}
+        </button>
       </div>
       <%= cond do %>
         <% @live_action == :live -> %>
@@ -228,6 +231,11 @@
             scatter={@finops_scatter}
             models={@finops_models}
             providers={@finops_providers}
+            prev_overview={@finops_prev_overview}
+            service_keys={@finops_service_keys}
+            prev_models={@finops_prev_models}
+            prev_providers={@finops_prev_providers}
+            prev_scatter={@finops_prev_scatter}
             entity={@finops_entity}
             entity_metric={@finops_entity_metric}
             model_filter={@model_filter}

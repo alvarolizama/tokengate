@@ -177,7 +177,7 @@ defmodule TokengateWeb.UserStatsLiveTest do
       assert has_element?(view, "#user-kpi-cost", "Costo")
       assert has_element?(view, "#user-kpi-cost", "$0.123")
       assert has_element?(view, "#period-selector")
-      assert has_element?(view, "#period-week.btn-primary")
+      assert has_element?(view, "#period-today.btn-primary")
     end
 
     test "period selector switches window via ?period= and scopes summary", %{conn: conn} do
@@ -206,8 +206,8 @@ defmodule TokengateWeb.UserStatsLiveTest do
       {:ok, view, _html} = live(conn, ~p"/stats/users/#{user.id}")
       wait_stats_loaded(view)
 
-      # Default is "week": 10-day-old log is outside the week window.
-      assert has_element?(view, "#period-week.btn-primary")
+      # Default is "today": the 10-day-old log is outside the window.
+      assert has_element?(view, "#period-today.btn-primary")
       assert has_element?(view, "#user-kpi-requests", "0")
 
       # Switching to 30d includes the 10-day-old log.

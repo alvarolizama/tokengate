@@ -349,10 +349,10 @@ defmodule TokengateWeb.SupervisedServiceStatsLiveTest do
     {:ok, _} = log_for(service, %{inserted_at: old_date})
 
     conn = login(conn, user, password)
-    {:ok, view, _html} = live(conn, ~p"/services/supervised/#{service.id}")
+    {:ok, view, _html} = live(conn, ~p"/services/supervised/#{service.id}?period=30d")
     wait_loaded(view)
 
-    # 30d default: both requests.
+    # 30d: both requests.
     assert render(element(view, "#kpi-cost")) =~ "$0.50"
 
     # Every period is a patch link (no event, nothing to halt).
@@ -383,10 +383,12 @@ defmodule TokengateWeb.SupervisedServiceStatsLiveTest do
     assert render(element(view_week, "#kpi-cost")) =~ "$0.25"
     refute render(element(view_week, "#kpi-cost")) =~ "$0.50"
 
-    # An unknown period falls back to the 30d default instead of crashing.
+    # An unknown period falls back to the default (today, like the hub) instead
+    # of crashing: only today's request.
     {:ok, view_bogus, _html} = live(conn, ~p"/services/supervised/#{service.id}?period=banana")
     wait_loaded(view_bogus)
-    assert render(element(view_bogus, "#kpi-cost")) =~ "$0.50"
+    assert render(element(view_bogus, "#kpi-cost")) =~ "$0.25"
+    refute render(element(view_bogus, "#kpi-cost")) =~ "$0.50"
   end
 
   # ----------------------------------------------------------------------

@@ -306,7 +306,7 @@ defmodule TokengateWeb.StatsExportController do
   # es org-wide (`Rollup.finops_subject_scatter/1`), así que sólo admin.
   defp build_csv(user, "finops", params, opts, timezone, period) do
     if admin?(user) do
-      {:ok, build_finops_csv(opts, timezone, period, params)}
+      {:ok, build_finops_csv(finops_filter_opts(params, opts), timezone, period, params)}
     else
       {:error, :forbidden}
     end
@@ -331,6 +331,19 @@ defmodule TokengateWeb.StatsExportController do
   # `models` en el nombre y en las columnas — una respuesta equivocada
   # presentada como correcta.
   defp build_csv(_user, _type, _params, _opts, _timezone, _period), do: {:error, :unknown_type}
+
+  # The FinOps page filters travel in the CSV link; the aggregate honours the
+  # same four scopes the page uses.
+  defp finops_filter_opts(params, opts) do
+    params
+    |> Map.take(~w(model_id provider_id user_id service_id))
+    |> Enum.reduce(opts, fn {key, value}, opts ->
+      case Ecto.UUID.cast(value) do
+        {:ok, id} -> Keyword.put(opts, String.to_existing_atom(key), id)
+        :error -> opts
+      end
+    end)
+  end
 
   # A group drill-down exposes every member's email and consumption, so only
   # admins may export it.

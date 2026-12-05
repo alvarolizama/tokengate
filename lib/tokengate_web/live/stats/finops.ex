@@ -45,6 +45,14 @@ defmodule TokengateWeb.StatsLive.Finops do
   attr :user_filter, :any, default: nil
   attr :service_filter, :any, default: nil
   attr :period, :any, required: true
+  # El periodo anterior bajo los mismos filtros (alimenta los deltas) y el
+  # gasto del servicio seleccionado repartido por sus API keys.
+  attr :prev_overview, :any, default: nil
+  attr :service_keys, :list, default: []
+  # El periodo anterior por modelo, proveedor y sujeto: el cambio de cada barra.
+  attr :prev_models, :list, default: []
+  attr :prev_providers, :list, default: []
+  attr :prev_scatter, :list, default: []
 
   def finops(assigns) do
     overview = assigns.overview || empty_overview()
@@ -105,9 +113,45 @@ defmodule TokengateWeb.StatsLive.Finops do
 
     router_cost = Map.get(overall, :router_decision_cost_usd) || Decimal.new(0)
 
+    gap_sentences =
+      [cost_gap_sentence(users, services), cpr_gap_sentence(users, services)]
+      |> Enum.reject(&is_nil/1)
+
+    prev_overview = assigns.prev_overview || empty_overview()
+
+    by_model =
+      spend_rows(
+        assigns.models || [],
+        total_cost,
+        :model,
+        assigns.period,
+        assigns.prev_models || []
+      )
+
+    by_provider =
+      spend_rows(
+        assigns.providers || [],
+        total_cost,
+        :provider,
+        assigns.period,
+        assigns.prev_providers || []
+      )
+
+    movers = mover_rows(by_model)
+
     assigns =
       assigns
       |> assign(:router_cost, router_cost)
+      |> assign(:comparison, compare_blocks(users, services))
+      |> assign(:gap_sentences, gap_sentences)
+      |> assign(:hero, hero_tiles(overall, users, prev_overview))
+      |> assign(
+        :takeaways,
+        takeaways(overall, users, services, prev_overview, by_model, movers)
+      )
+      |> assign(:by_model, by_model)
+      |> assign(:by_provider, by_provider)
+      |> assign(:movers, movers)
       |> assign(:model_options, model_options)
       |> assign(:provider_options, provider_options)
       |> assign(:user_options, user_options)
@@ -151,7 +195,7 @@ defmodule TokengateWeb.StatsLive.Finops do
           </p>
         </div>
         <a
-          href={"/stats/export?type=finops&period=#{@period}"}
+          href={csv_href(assigns)}
           id="csv-finops"
           class="btn btn-xs btn-ghost"
           download
@@ -225,6 +269,38 @@ defmodule TokengateWeb.StatsLive.Finops do
           {gettext("Clear")}
         </.link>
       </div>
+
+      <%!-- El periodo en una vista: lo que un CEO pregunta primero, cada cifra
+           con su cambio contra el periodo anterior, y la respuesta corta. --%>
+      <section id="finops-hero" class="space-y-3">
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <.kpi_tile :for={tile <- @hero} tile={tile} />
+        </div>
+
+        <div id="finops-takeaways" class="card bg-base-100 border border-base-300 shadow-sm">
+          <div class="card-body p-4 gap-2">
+            <h2 class="card-title text-sm">
+              <.icon name="hero-light-bulb" class="w-4 h-4 text-base-content/60" />
+              {gettext("The short answer")}
+            </h2>
+            <ul class="flex flex-col gap-1.5">
+              <li
+                :for={line <- @takeaways}
+                id={"finops-takeaway-#{line.id}"}
+                class="flex items-start gap-2 text-sm leading-snug"
+              >
+                <.icon name={line.icon} class="w-4 h-4 mt-0.5 text-base-content/50 shrink-0" />
+                <span>{line.text}</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <.question
+        title={gettext("Who moves the spend?")}
+        subtitle={gettext("Users and services, side by side")}
+      />
 
       <%!-- Proporción Usuarios vs Servicios: quién paga el período --%>
       <div
@@ -304,32 +380,106 @@ defmodule TokengateWeb.StatsLive.Finops do
         </div>
       </div>
 
-      <%!-- Doble marcador: la misma economía, lado a lado --%>
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4" id="finops-scorecards">
-        <.scorecard
-          id="finops-users-card"
-          icon="hero-users"
-          label={gettext("Users")}
-          block={@users}
-          total_cost={@total_cost}
-          total_requests={@total_requests}
-          per_subject_label={gettext("$/active user")}
-        />
-        <.scorecard
-          id="finops-services-card"
-          icon="hero-wrench-screwdriver"
-          label={gettext("Services")}
-          block={@services}
-          total_cost={@total_cost}
-          total_requests={@total_requests}
-          per_subject_label={gettext("$/active service")}
-        />
-      </div>
+      <%!-- Las métricas numéricas de cada lado van plegadas: la página
+           responde primero con lo visual y el detalle queda a un click. --%>
+      <details class="card bg-base-100 border border-base-300 shadow-sm" id="finops-metrics">
+        <summary class="px-4 py-3 cursor-pointer list-none flex items-center gap-2 text-sm font-medium">
+          <.icon
+            name="hero-chevron-right"
+            class="w-4 h-4 text-base-content/50 transition-transform"
+          />
+          {gettext("The metrics behind each side")}
+        </summary>
+        <div class="px-4 pb-4 space-y-4">
+          <%!-- Doble marcador: la misma economía, lado a lado --%>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4" id="finops-scorecards">
+            <.scorecard
+              id="finops-users-card"
+              icon="hero-users"
+              label={gettext("Users")}
+              block={@users}
+              total_cost={@total_cost}
+              total_requests={@total_requests}
+              per_subject_label={gettext("$/active user")}
+            />
+            <.scorecard
+              id="finops-services-card"
+              icon="hero-wrench-screwdriver"
+              label={gettext("Services")}
+              block={@services}
+              total_cost={@total_cost}
+              total_requests={@total_requests}
+              per_subject_label={gettext("$/active service")}
+            />
+          </div>
+
+          <%!-- La misma economía, lado a lado: cada métrica de los dos marcadores
+           con su diferencia (usuarios − servicios), para no comparar de memoria. --%>
+          <div class="card bg-base-100 border border-base-300 shadow-sm" id="finops-compare">
+            <div class="card-body p-4 gap-3">
+              <div class="flex items-start justify-between flex-wrap gap-2">
+                <h2 class="card-title text-base">
+                  <.icon name="hero-arrows-right-left" class="w-5 h-5 text-base-content/60" />
+                  {gettext("Users vs services, side by side")}
+                </h2>
+                <div
+                  :if={@gap_sentences != []}
+                  id="finops-compare-gap"
+                  class="text-xs text-base-content/60 space-y-0.5 text-right"
+                >
+                  <p :for={sentence <- @gap_sentences}>{sentence}</p>
+                </div>
+              </div>
+
+              <div class="overflow-x-auto">
+                <table class="table table-xs" id="finops-compare-table">
+                  <thead>
+                    <tr>
+                      <th>{gettext("Metric")}</th>
+                      <th class="text-right">{gettext("Users")}</th>
+                      <th class="text-right">{gettext("Services")}</th>
+                      <th class="text-right">{gettext("Users − services")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr :for={row <- @comparison} id={"finops-compare-#{row.id}"}>
+                      <td class="max-w-[180px] truncate text-base-content/60">{row.label}</td>
+                      <td class="text-right tabular-nums">{row.users}</td>
+                      <td class="text-right tabular-nums">{row.services}</td>
+                      <td class="text-right tabular-nums font-medium">{row.gap}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <.question
+        title={gettext("What is it spent on?")}
+        subtitle={gettext("Where the money goes, from models to providers")}
+      />
 
       <FinopsCharts.spend_anatomy_bar
         id="finops-anatomy"
         overview={@overview}
         title={gettext("Where every dollar went")}
+      />
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4" id="finops-spend-by">
+        <.spend_bars id="finops-by-model" title={gettext("Spend by model")} rows={@by_model} />
+        <.spend_bars id="finops-by-provider" title={gettext("Spend by provider")} rows={@by_provider} />
+      </div>
+
+      <%!-- Lo que más creció: los modelos que más dinero agregaron contra el
+           periodo anterior. --%>
+      <.spend_bars
+        :if={@movers != []}
+        id="finops-movers"
+        title={gettext("What grew the most? · models")}
+        rows={@movers}
+        signed
       />
 
       <FinopsCharts.dual_trend_chart
@@ -378,22 +528,30 @@ defmodule TokengateWeb.StatsLive.Finops do
         />
       </div>
 
+      <.question
+        title={gettext("Who spends the most?")}
+        subtitle={gettext("Top 5 of each side; click a name for its detail")}
+      />
+
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-4" id="finops-top">
-        <.top_subjects_table
+        <.spend_bars
           id="finops-top-users"
           title={gettext("Top 5 users by cost")}
-          subject="user"
-          rows={@top_users}
-          period={@period}
+          rows={subject_rows(@top_users, @total_cost, @period, @prev_scatter)}
         />
-        <.top_subjects_table
+        <.spend_bars
           id="finops-top-services"
           title={gettext("Top 5 services by cost")}
-          subject="service"
-          rows={@top_services}
-          period={@period}
+          rows={subject_rows(@top_services, @total_cost, @period, @prev_scatter)}
         />
       </div>
+
+      <.spend_bars
+        :if={@service_filter && @service_keys != []}
+        id="finops-service-keys"
+        title={gettext("API keys of this service")}
+        rows={key_rows(@service_keys, @total_cost)}
+      />
 
       <FinopsCharts.capability_bars
         id="finops-capabilities"
@@ -544,68 +702,408 @@ defmodule TokengateWeb.StatsLive.Finops do
     """
   end
 
-  ## Top 5 ----------------------------------------------------------------
+  ## Vista del CEO ---------------------------------------------------------
 
-  attr :id, :string, required: true
   attr :title, :string, required: true
-  attr :subject, :string, required: true
-  attr :rows, :list, required: true
-  attr :period, :any, required: true
+  attr :subtitle, :string, default: nil
 
-  defp top_subjects_table(assigns) do
+  # Cada bloque de la página responde una pregunta; el título es la pregunta.
+  defp question(assigns) do
     ~H"""
-    <div id={@id} class="card bg-base-100 border border-base-300 shadow-sm">
-      <div class="card-body p-4 gap-2">
-        <h2 class="card-title text-sm">{@title}</h2>
+    <div class="pt-2">
+      <h2 class="text-lg font-semibold">{@title}</h2>
+      <p :if={@subtitle} class="text-xs text-base-content/50">{@subtitle}</p>
+    </div>
+    """
+  end
 
-        <p :if={@rows == []} class="text-sm text-base-content/40 py-4 text-center">
-          {gettext("No data in this period.")}
-        </p>
+  attr :tile, :map, required: true
 
-        <div :if={@rows != []} class="overflow-x-auto">
-          <table class="table table-xs" id={"#{@id}-table"}>
-            <thead>
-              <tr>
-                <th>{if @subject == "user", do: gettext("User"), else: gettext("Service")}</th>
-                <th class="text-right">{gettext("Cost")}</th>
-                <th class="text-right">{gettext("$/req")}</th>
-                <th class="text-right">{gettext("Cache %")}</th>
-                <th class="text-right">{gettext("Error waste")}</th>
-                <th class="text-right">{gettext("Top-ups")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr :for={{row, index} <- Enum.with_index(@rows, 1)} id={"#{@id}-row-#{index}"}>
-                <td class="max-w-[180px] truncate">
-                  <a
-                    :if={row.subject_id}
-                    href={subject_href(row, @period)}
-                    class="link link-hover"
-                    title={row.label}
-                  >
-                    {row.label}
-                  </a>
-                  <span :if={!row.subject_id}>{row.label}</span>
-                </td>
-                <td class="text-right tabular-nums">{Stats.money(row.cost_usd)}</td>
-                <td class="text-right tabular-nums">
-                  {Stats.cost_per_request(row.cost_usd, row.request_count)}
-                </td>
-                <td class="text-right tabular-nums">
-                  {Stats.cache_hit_pct(row.prompt_tokens, row.cache_read_tokens)}
-                </td>
-                <td class="text-right tabular-nums text-error">
-                  {Stats.money(row.error_cost_usd)}
-                </td>
-                <td class="text-right tabular-nums">{Stats.money(row.topup_cost_usd)}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+  defp kpi_tile(assigns) do
+    ~H"""
+    <div id={"finops-kpi-#{@tile.id}"} class="card bg-base-100 border border-base-300 shadow-sm">
+      <div class="card-body p-4 gap-1">
+        <span class="text-[11px] uppercase tracking-wide text-base-content/50">{@tile.label}</span>
+        <span class="text-2xl font-semibold tabular-nums">{@tile.value}</span>
+        <span class={["text-xs tabular-nums", tone_class(@tile.tone)]}>
+          <%= if @tile.delta do %>
+            <span aria-hidden="true">{delta_arrow(@tile.delta)}</span> {@tile.delta}
+            <span class="text-base-content/40">{gettext("vs the previous period")}</span>
+          <% else %>
+            <span class="text-base-content/40">{gettext("no previous period to compare")}</span>
+          <% end %>
+        </span>
       </div>
     </div>
     """
   end
+
+  attr :id, :string, required: true
+  attr :title, :string, required: true
+  attr :rows, :list, required: true
+  # `true` when each amount is a change (the "what grew" list), not a total.
+  attr :signed, :boolean, default: false
+
+  # Barras horizontales: cada renglón es una parte del gasto y su ancho es la
+  # proporción del total, para que la suma se vea en lugar de calcularse. El
+  # nombre filtra toda la página por esa entidad; el ícono abre su pestaña de
+  # detalle. Cada renglón lleva su cambio contra el periodo anterior.
+  defp spend_bars(assigns) do
+    ~H"""
+    <div id={@id} class="card bg-base-100 border border-base-300 shadow-sm">
+      <div class="card-body p-4 gap-2">
+        <h2 class="card-title text-sm">{@title}</h2>
+        <p :if={@rows == []} class="text-sm text-base-content/40 py-4 text-center">
+          {gettext("No data in this period.")}
+        </p>
+        <ul :if={@rows != []} class="flex flex-col gap-2">
+          <li
+            :for={{row, index} <- Enum.with_index(@rows, 1)}
+            id={"#{@id}-row-#{index}"}
+            class="grid grid-cols-[minmax(0,8rem)_1fr_auto] items-center gap-3 text-sm"
+          >
+            <span class="flex items-center gap-1 min-w-0">
+              <a
+                :if={row.href}
+                href={row.href}
+                class="link link-hover truncate"
+                title={gettext("Filter the page by this name")}
+              >
+                {row.label}
+              </a>
+              <span :if={!row.href} class="truncate" title={row.label}>{row.label}</span>
+              <a
+                :if={row[:detail_href]}
+                href={row.detail_href}
+                class="link link-hover text-base-content/40 shrink-0"
+                title={gettext("Open detail")}
+              >
+                <.icon name="hero-arrow-top-right-on-square" class="w-3.5 h-3.5" />
+              </a>
+            </span>
+            <div class="h-2.5 rounded-full bg-base-200 overflow-hidden" title={row.sub}>
+              <div class="h-full rounded-full bg-primary" style={"width: #{min(row.share, 100.0)}%"} />
+            </div>
+            <span class="text-right tabular-nums whitespace-nowrap">
+              {signed_money(row.cost_usd, @signed)}
+              <span class="text-base-content/50 ml-1">{share_label(row.share)}</span>
+              <span
+                :if={row[:delta]}
+                class={["ml-1 text-[11px] tabular-nums", delta_class(row.delta)]}
+              >
+                {row.delta}
+              </span>
+            </span>
+          </li>
+        </ul>
+      </div>
+    </div>
+    """
+  end
+
+  defp signed_money(amount, true = _signed) do
+    if Decimal.compare(amount, Decimal.new(0)) == :gt,
+      do: "+" <> Stats.money(amount),
+      else: Stats.money(amount)
+  end
+
+  defp signed_money(amount, _signed), do: Stats.money(amount)
+
+  defp delta_class("new"), do: "text-warning"
+
+  defp delta_class(delta),
+    do: if(String.starts_with?(delta, "+"), do: "text-error", else: "text-success")
+
+  defp tone_class(:good), do: "text-success"
+  defp tone_class(:bad), do: "text-error"
+  defp tone_class(:neutral), do: "text-info"
+  defp tone_class(_other), do: "text-base-content/50"
+
+  defp delta_arrow(delta), do: if(String.starts_with?(delta, "+"), do: "▲", else: "▼")
+
+  # The four numbers a CEO asks for first, each with its change against the
+  # previous period. `good_when` says which direction is the healthy one.
+  defp hero_tiles(overall, users, prev_overview) do
+    prev = prev_overview.overall
+    prev_users = prev_overview.users
+    users_share = Stats.cost_share_pct(users.cost_usd, overall.cost_usd)
+
+    [
+      %{
+        id: "spend",
+        label: gettext("Spend"),
+        value: Stats.money(overall.cost_usd),
+        delta: pct_change(overall.cost_usd, prev.cost_usd),
+        good_when: :down
+      },
+      %{
+        id: "requests",
+        label: gettext("Requests"),
+        value: Stats.format_number(overall.requests),
+        delta: pct_change(Decimal.new(overall.requests), Decimal.new(prev.requests)),
+        good_when: :neutral
+      },
+      %{
+        id: "cpr",
+        label: gettext("$/req"),
+        value: Stats.cost_per_request(overall.cost_usd, overall.requests),
+        delta: cpr_change(overall, prev),
+        good_when: :down
+      },
+      %{
+        id: "users-share",
+        label: gettext("Users' share of spend"),
+        value: share_label(users_share),
+        delta:
+          if(Decimal.equal?(prev.cost_usd, Decimal.new(0)),
+            do: nil,
+            else: pp_change(users_share, Stats.cost_share_pct(prev_users.cost_usd, prev.cost_usd))
+          ),
+        good_when: :neutral
+      }
+    ]
+    |> Enum.map(&Map.put(&1, :tone, delta_tone(&1)))
+  end
+
+  defp delta_tone(%{delta: nil}), do: :none
+  defp delta_tone(%{delta: "0.0%"}), do: :flat
+  defp delta_tone(%{delta: "0.0 pp"}), do: :flat
+
+  defp delta_tone(%{delta: delta, good_when: :down}),
+    do: if(String.starts_with?(delta, "+"), do: :bad, else: :good)
+
+  defp delta_tone(_tile), do: :neutral
+
+  # `nil` when the previous period is zero: an infinite change says nothing.
+  defp pct_change(_current, %Decimal{coef: 0}), do: nil
+
+  defp pct_change(current, prev) do
+    value =
+      current
+      |> Decimal.sub(prev)
+      |> Decimal.div(prev)
+      |> Decimal.mult(100)
+      |> Decimal.round(1, :half_up)
+
+    if Decimal.compare(value, Decimal.new(0)) == :gt,
+      do: "+" <> Decimal.to_string(value) <> "%",
+      else: Decimal.to_string(value) <> "%"
+  end
+
+  defp cpr_change(overall, prev) when overall.requests > 0 and prev.requests > 0 do
+    pct_change(
+      Decimal.div(overall.cost_usd, overall.requests),
+      Decimal.div(prev.cost_usd, prev.requests)
+    )
+  end
+
+  defp cpr_change(_overall, _prev), do: nil
+
+  defp pp_change(current, prev) do
+    value = Float.round(current - prev, 1)
+    prefix = if(value > 0, do: "+", else: "")
+    prefix <> Float.to_string(value) <> " pp"
+  end
+
+  defp share_label(share), do: Float.to_string(share) <> "%"
+
+  # The short answer: what was spent, who moves it, where it went and how much
+  # of it was errors or thinking. A line with nothing behind it is dropped.
+  defp takeaways(overall, users, services, prev_overview, by_model, movers) do
+    spend_line =
+      case pct_change(overall.cost_usd, prev_overview.overall.cost_usd) do
+        nil ->
+          gettext("Spend was %{amount} this period.", amount: Stats.money(overall.cost_usd))
+
+        delta ->
+          gettext("Spend was %{amount}, %{delta} vs the previous period.",
+            amount: Stats.money(overall.cost_usd),
+            delta: delta
+          )
+      end
+
+    where_line =
+      case by_model do
+        [top | _] ->
+          gettext("The costliest model was %{model} (%{share} of the spend).",
+            model: top.label,
+            share: share_label(top.share)
+          )
+
+        [] ->
+          nil
+      end
+
+    waste = Decimal.add(overall.error_cost_usd, overall.think_cost_usd)
+
+    # "What grew" names the model that added the most money, with that money.
+    growth_line =
+      case movers do
+        [top | _] ->
+          gettext("The model that grew the most was %{model} (+%{amount}, %{delta}).",
+            model: top.label,
+            amount: Stats.money(top.cost_usd),
+            delta: top.delta || gettext("new")
+          )
+
+        [] ->
+          nil
+      end
+
+    [
+      %{id: "spend", icon: "hero-banknotes", text: spend_line},
+      %{id: "who", icon: "hero-user-group", text: cost_gap_sentence(users, services)},
+      %{id: "where", icon: "hero-cube", text: where_line},
+      %{id: "growth", icon: "hero-arrow-trending-up", text: growth_line},
+      %{
+        id: "waste",
+        icon: "hero-exclamation-triangle",
+        text:
+          gettext("Errors and thinking cost %{amount} (%{share} of the spend).",
+            amount: Stats.money(waste),
+            share: share_label(Stats.cost_share_pct(waste, overall.cost_usd))
+          )
+      }
+    ]
+    |> Enum.reject(&is_nil(&1.text))
+  end
+
+  defp spend_rows(rows, total_cost, kind, period, prev_rows) do
+    rows
+    |> Enum.sort_by(&as_float(&1.cost_usd), :desc)
+    |> Enum.take(7)
+    |> Enum.map(fn row ->
+      prev_cost = prev_cost(prev_rows, :entity_id, row.entity_id)
+
+      %{
+        label: row.label,
+        cost_usd: row.cost_usd,
+        share: Stats.cost_share_pct(row.cost_usd, total_cost),
+        sub: gettext("%{count} req", count: Stats.format_number(row.requests)),
+        delta: delta_label(row.cost_usd, prev_cost),
+        delta_amount: delta_amount(row.cost_usd, prev_cost),
+        href: filter_href(kind, row.entity_id, period),
+        detail_href: entity_href(kind, row.entity_id, period)
+      }
+    end)
+  end
+
+  defp subject_rows(rows, total_cost, period, prev_rows) do
+    Enum.map(rows, fn row ->
+      prev_cost = prev_cost(prev_rows, :subject_id, row.subject_id)
+
+      %{
+        label: row.label,
+        cost_usd: row.cost_usd,
+        share: Stats.cost_share_pct(row.cost_usd, total_cost),
+        sub: gettext("%{count} req", count: Stats.format_number(row.request_count)),
+        delta: delta_label(row.cost_usd, prev_cost),
+        delta_amount: nil,
+        href: filter_href(String.to_existing_atom(row.subject_type), row.subject_id, period),
+        detail_href: href_or_nil(subject_href(row, period))
+      }
+    end)
+  end
+
+  defp key_rows(keys, total_cost) do
+    keys
+    |> Enum.sort_by(&as_float(&1.cost_usd), :desc)
+    |> Enum.map(fn key ->
+      %{
+        label: key.label,
+        cost_usd: key.cost_usd,
+        share: Stats.cost_share_pct(key.cost_usd, total_cost),
+        sub: gettext("%{count} req", count: Stats.format_number(key.request_count)),
+        delta: nil,
+        delta_amount: nil,
+        href: nil,
+        detail_href: nil
+      }
+    end)
+  end
+
+  # The models whose spend grew the most against the previous period, by the
+  # money added (not by percentage: a new $0.01 model is not a mover).
+  defp mover_rows(by_model) do
+    movers =
+      by_model
+      |> Enum.filter(
+        &(is_struct(&1.delta_amount, Decimal) and
+            Decimal.compare(&1.delta_amount, Decimal.new(0)) == :gt)
+      )
+      |> Enum.sort_by(&as_float(&1.delta_amount), :desc)
+      |> Enum.take(5)
+
+    max = movers |> Enum.map(&as_float(&1.delta_amount)) |> Enum.max(fn -> 0.0 end)
+
+    Enum.map(movers, fn row ->
+      before = Decimal.sub(row.cost_usd, row.delta_amount)
+
+      %{
+        label: row.label,
+        cost_usd: row.delta_amount,
+        share: if(max > 0, do: as_float(row.delta_amount) / max * 100, else: 0.0),
+        sub:
+          gettext("from %{before} to %{after}",
+            before: Stats.money(before),
+            after: Stats.money(row.cost_usd)
+          ),
+        delta: row.delta,
+        delta_amount: nil,
+        href: row.href,
+        detail_href: row.detail_href
+      }
+    end)
+  end
+
+  defp prev_cost(prev_rows, key, id) do
+    case Enum.find(prev_rows, fn row -> Map.get(row, key) == id end) do
+      nil -> nil
+      row -> row.cost_usd
+    end
+  end
+
+  # `nil` when the entity did not exist before; "new" when it spent nothing.
+  defp delta_label(_cost, nil), do: nil
+  defp delta_label(cost, %Decimal{coef: 0}), do: if(as_float(cost) > 0, do: gettext("new"))
+  defp delta_label(cost, prev_cost), do: pct_change(cost, prev_cost)
+
+  defp delta_amount(_cost, nil), do: nil
+  defp delta_amount(cost, prev_cost), do: Decimal.sub(cost, prev_cost)
+
+  defp as_float(%Decimal{} = value), do: Decimal.to_float(value)
+  defp as_float(value) when is_number(value), do: value * 1.0
+
+  defp href_or_nil("#"), do: nil
+  defp href_or_nil(href), do: href
+
+  # The CSV carries the page's filters: a filtered view must not download the
+  # unfiltered organization.
+  defp csv_href(assigns) do
+    [
+      {"type", "finops"},
+      {"period", assigns.period},
+      {"model_id", assigns.model_filter},
+      {"provider_id", assigns.provider_filter},
+      {"user_id", assigns.user_filter},
+      {"service_id", assigns.service_filter}
+    ]
+    |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" end)
+    |> URI.encode_query()
+    |> then(&("/stats/export?" <> &1))
+  end
+
+  # Clicking a name keeps the reader in FinOps: the whole page is recomputed
+  # for that one model, provider, user or service.
+  defp filter_href(_kind, nil, _period), do: nil
+  defp filter_href(:model, id, period), do: "/stats/finops?period=#{period}&model_id=#{id}"
+  defp filter_href(:provider, id, period), do: "/stats/finops?period=#{period}&provider_id=#{id}"
+  defp filter_href(:user, id, period), do: "/stats/finops?period=#{period}&user_id=#{id}"
+  defp filter_href(:service, id, period), do: "/stats/finops?period=#{period}&service_id=#{id}"
+
+  defp entity_href(_kind, nil, _period), do: nil
+  defp entity_href(:model, id, period), do: "/stats/models/#{id}?period=#{period}"
+  defp entity_href(:provider, id, period), do: "/stats/providers/#{id}?period=#{period}"
 
   ## Helpers ---------------------------------------------------------------
 
@@ -619,6 +1117,180 @@ defmodule TokengateWeb.StatsLive.Finops do
 
   defp avg_tokens(tokens, requests) do
     tokens |> div(requests) |> Stats.format_compact()
+  end
+
+  ## Users vs services, side by side ----------------------------------------
+
+  # Every metric of the twin scorecards with the signed gap (users − services):
+  # positive reads "users higher", negative "services higher".
+  defp compare_blocks(users, services) do
+    [
+      compare_row(
+        "requests",
+        gettext("Requests"),
+        Stats.format_number(users.requests),
+        Stats.format_number(services.requests),
+        signed_number(users.requests - services.requests)
+      ),
+      compare_row(
+        "cost",
+        gettext("Cost"),
+        Stats.money(users.cost_usd),
+        Stats.money(services.cost_usd),
+        signed_money(Decimal.sub(users.cost_usd, services.cost_usd))
+      ),
+      compare_row(
+        "cpr",
+        gettext("$/req"),
+        Stats.cost_per_request(users.cost_usd, users.requests),
+        Stats.cost_per_request(services.cost_usd, services.requests),
+        decimal_gap(cost_per_request(users), cost_per_request(services))
+      ),
+      compare_row(
+        "per-1m",
+        gettext("$/1M tok"),
+        Stats.effective_cost_per_1m(
+          users.cost_usd,
+          users.prompt_tokens,
+          users.completion_tokens
+        ),
+        Stats.effective_cost_per_1m(
+          services.cost_usd,
+          services.prompt_tokens,
+          services.completion_tokens
+        ),
+        decimal_gap(cost_per_1m(users), cost_per_1m(services))
+      ),
+      compare_row(
+        "avg-out",
+        gettext("Avg out tokens/req"),
+        avg_out_label(users),
+        avg_out_label(services),
+        integer_gap(avg_out_tokens(users), avg_out_tokens(services))
+      ),
+      compare_row(
+        "cache",
+        gettext("Cache hit %"),
+        Stats.cache_hit_pct(users.prompt_tokens, users.cache_read_tokens),
+        Stats.cache_hit_pct(services.prompt_tokens, services.cache_read_tokens),
+        signed_pp(cache_pct(users), cache_pct(services))
+      ),
+      compare_row(
+        "errors",
+        gettext("Error waste"),
+        Stats.money(users.error_cost_usd),
+        Stats.money(services.error_cost_usd),
+        signed_money(Decimal.sub(users.error_cost_usd, services.error_cost_usd))
+      ),
+      compare_row(
+        "think",
+        gettext("Thinking tax"),
+        Stats.money(users.think_cost_usd),
+        Stats.money(services.think_cost_usd),
+        signed_money(Decimal.sub(users.think_cost_usd, services.think_cost_usd))
+      )
+    ]
+  end
+
+  defp compare_row(id, label, users, services, gap),
+    do: %{id: id, label: label, users: users, services: services, gap: gap}
+
+  defp cost_per_request(block) do
+    if block.requests > 0,
+      do: Decimal.div(block.cost_usd, Decimal.new(block.requests)),
+      else: nil
+  end
+
+  defp cost_per_1m(block) do
+    tokens = block.prompt_tokens + block.completion_tokens
+
+    if tokens > 0,
+      do: block.cost_usd |> Decimal.mult(1_000_000) |> Decimal.div(tokens),
+      else: nil
+  end
+
+  defp avg_out_tokens(block) do
+    if block.requests > 0, do: div(block.completion_tokens, block.requests)
+  end
+
+  defp avg_out_label(block) do
+    block.completion_tokens |> div(max(block.requests, 1)) |> Stats.format_compact()
+  end
+
+  # Same rounding as `Stats.cache_hit_pct/2`, as a bare number for the gap.
+  defp cache_pct(block) do
+    if block.prompt_tokens > 0,
+      do: Float.round(block.cache_read_tokens / block.prompt_tokens * 100, 1)
+  end
+
+  # Signed gaps: "+" when users are higher, "-" when services are, no sign when even.
+  defp signed_money(%Decimal{} = gap) do
+    case Decimal.compare(gap, Decimal.new(0)) do
+      :gt -> "+" <> Stats.money(gap)
+      :lt -> "-" <> Stats.money(Decimal.abs(gap))
+      :eq -> Stats.money(gap)
+    end
+  end
+
+  defp signed_number(gap) when gap > 0, do: "+" <> Stats.format_number(gap)
+  defp signed_number(gap) when gap < 0, do: "-" <> Stats.format_number(-gap)
+  defp signed_number(gap), do: Stats.format_number(gap)
+
+  defp decimal_gap(%Decimal{} = users, %Decimal{} = services),
+    do: signed_money(Decimal.sub(users, services))
+
+  defp decimal_gap(_users, _services), do: "—"
+
+  defp integer_gap(users, services)
+       when is_integer(users) and is_integer(services),
+       do: signed_number(users - services)
+
+  defp integer_gap(_users, _services), do: "—"
+
+  defp signed_pp(users, services) when is_float(users) and is_float(services),
+    do: signed_number(Float.round(users - services, 1)) <> " pp"
+
+  defp signed_pp(_users, _services), do: "—"
+
+  # Plain-language gap: who spends how many times the other, in total and per
+  # request. `nil` when both sides are even or the lagging one spent nothing.
+  defp cost_gap_sentence(users, services) do
+    case leading_side(users.cost_usd, services.cost_usd) do
+      {:users, ratio} -> gettext("Users spend %{ratio}× what services spend.", ratio: ratio)
+      {:services, ratio} -> gettext("Services spend %{ratio}× what users spend.", ratio: ratio)
+      nil -> nil
+    end
+  end
+
+  defp cpr_gap_sentence(users, services) do
+    case {cost_per_request(users), cost_per_request(services)} do
+      {%Decimal{} = users_cpr, %Decimal{} = services_cpr} ->
+        case leading_side(users_cpr, services_cpr) do
+          {:users, ratio} -> gettext("Users cost %{ratio}× more per request.", ratio: ratio)
+          {:services, ratio} -> gettext("Services cost %{ratio}× more per request.", ratio: ratio)
+          nil -> nil
+        end
+
+      _other ->
+        nil
+    end
+  end
+
+  # `{:users | :services, "6.0"}` for the leading side; `nil` when both are even
+  # or the lagging side is zero (an infinite ratio says nothing useful).
+  defp leading_side(users, services) do
+    case Decimal.compare(users, services) do
+      :gt -> leading_ratio(:users, users, services)
+      :lt -> leading_ratio(:services, services, users)
+      :eq -> nil
+    end
+  end
+
+  defp leading_ratio(side, lead, lag) do
+    if Decimal.compare(lag, Decimal.new(0)) == :gt do
+      ratio = lead |> Decimal.div(lag) |> Decimal.round(1, :half_up) |> Decimal.to_string()
+      if ratio == "1.0", do: nil, else: {side, ratio}
+    end
   end
 
   defp subject_href(%{subject_type: "user", subject_id: id}, period) when is_binary(id),
