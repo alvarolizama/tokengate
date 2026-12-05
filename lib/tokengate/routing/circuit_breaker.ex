@@ -201,7 +201,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
   def init(data) do
     case Registry.register(Tokengate.Routing.CircuitBreakerRegistry, data.credential_id, nil) do
       {:ok, _} ->
-        sync_ets(:closed, data)
+        sync_ets(:closed, :closed, data)
         {:ok, :closed, data}
 
       {:error, {:already_registered, _pid}} ->
@@ -243,7 +243,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
 
   def closed({:call, from}, :reset, data) do
     new_data = reset_data(data)
-    sync_ets(:closed, new_data)
+    sync_ets(:closed, :closed, new_data)
     {:keep_state, new_data, {:reply, from, :ok}}
   end
 
@@ -312,7 +312,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
 
   def open({:call, from}, :reset, data) do
     new_data = reset_data(data)
-    sync_ets(:closed, new_data)
+    sync_ets(:open, :closed, new_data, :admin_reset)
     {:next_state, :closed, new_data, {:reply, from, :ok}}
   end
 
@@ -338,7 +338,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
   def open(:cast, {:record_success, opts}, data) do
     if Keyword.get(opts, :source) == :health_check do
       new_data = reset_data(data)
-      sync_ets(:closed, new_data)
+      sync_ets(:open, :closed, new_data, :health_check)
       broadcast_closed(data.credential_id)
       {:next_state, :closed, new_data}
     else
@@ -372,7 +372,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
         next_probe_at: nil
     }
 
-    sync_ets(:half_open, new_data)
+    sync_ets(:open, :half_open, new_data, :cooldown_elapsed)
     broadcast_half_open(data.credential_id)
     {:next_state, :half_open, new_data}
   end
@@ -398,7 +398,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
       {:keep_state, data, {:reply, from, false}}
     else
       new_data = acquire_probe_lease(data, caller_pid)
-      sync_ets(:half_open, new_data)
+      sync_ets(:half_open, :half_open, new_data)
 
       {:keep_state, new_data,
        [{:reply, from, true}, {:state_timeout, data.probe_timeout_ms, :probe_timeout}]}
@@ -410,7 +410,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
       {:keep_state, data, {:reply, from, {:error, :probe_in_flight}}}
     else
       new_data = acquire_probe_lease(data, caller_pid)
-      sync_ets(:half_open, new_data)
+      sync_ets(:half_open, :half_open, new_data)
 
       {:keep_state, new_data,
        [
@@ -434,7 +434,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
       |> demonitor_probe()
       |> reset_data()
 
-    sync_ets(:closed, new_data)
+    sync_ets(:half_open, :closed, new_data, :admin_reset)
     {:next_state, :closed, new_data, {:reply, from, :ok}}
   end
 
@@ -471,7 +471,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
   def half_open(:cast, {:release_probe, caller_pid}, data) do
     if data.probe_in_flight? and (data.probe_owner == caller_pid or data.probe_owner == nil) do
       new_data = demonitor_probe(data)
-      sync_ets(:half_open, new_data)
+      sync_ets(:half_open, :half_open, new_data)
       {:keep_state, new_data, {:state_timeout, :cancel}}
     else
       {:keep_state, data}
@@ -489,7 +489,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
         |> demonitor_probe()
         |> reset_data()
 
-      sync_ets(:closed, new_data)
+      sync_ets(:half_open, :closed, new_data, :probe_success)
       broadcast_closed(data.credential_id)
       {:next_state, :closed, new_data}
     end
@@ -509,7 +509,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
         # breaker — just release the probe slot so the next real request can
         # test upstream health.
         new_data = demonitor_probe(data)
-        sync_ets(:half_open, new_data)
+        sync_ets(:half_open, :half_open, new_data)
         {:keep_state, new_data, {:state_timeout, :cancel}}
 
       true ->
@@ -522,7 +522,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
     # calling record_success or record_failure. Free the slot automatically so
     # the breaker never deadlocks in :half_open.
     new_data = %{data | probe_in_flight?: false, probe_ref: nil, probe_owner: nil}
-    sync_ets(:half_open, new_data)
+    sync_ets(:half_open, :half_open, new_data)
     {:keep_state, new_data, {:state_timeout, :cancel}}
   end
 
@@ -569,7 +569,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
             next_probe_at: next_probe_at
         }
 
-        sync_ets(:open, new_data)
+        sync_ets(:closed, :open, new_data, reason, error_message)
         {:next_state, :open, new_data, {:state_timeout, cooldown, :probe}}
       else
         {:keep_state,
@@ -599,7 +599,7 @@ defmodule Tokengate.Routing.CircuitBreaker do
         next_probe_at: next_probe_at
     }
 
-    sync_ets(:open, new_data)
+    sync_ets(:half_open, :open, new_data, reason, error_message)
     {:next_state, :open, new_data, {:state_timeout, cooldown, :probe}}
   end
 
@@ -719,7 +719,44 @@ defmodule Tokengate.Routing.CircuitBreaker do
     max(ms + delta, 500)
   end
 
-  defp sync_ets(state, data) do
+  # Publishes the state to ETS and, when the state actually changed, records
+  # the transition durably. The record call is fire-and-forget: the breaker
+  # never waits for Postgres and an event write can never change its logic,
+  # timings or return values.
+  defp sync_ets(previous_state, state, data, reason \\ nil, error_message \\ nil) do
+    if previous_state != state do
+      record_transition(previous_state, state, data, reason, error_message)
+    end
+
+    publish_ets(state, data)
+  end
+
+  defp record_transition(previous_state, state, data, reason, error_message) do
+    Tokengate.Routing.BreakerEvent.record_transition(%{
+      credential_id: data.credential_id,
+      previous_state: previous_state,
+      new_state: state,
+      reason: reason,
+      error_message: error_message
+    })
+  rescue
+    error ->
+      Logger.warning(
+        "circuit breaker: transition #{previous_state}->#{state} not recorded: #{inspect(error)}"
+      )
+
+      :ok
+  catch
+    kind, reason ->
+      Logger.warning(
+        "circuit breaker: transition #{previous_state}->#{state} not recorded: " <>
+          inspect({kind, reason})
+      )
+
+      :ok
+  end
+
+  defp publish_ets(state, data) do
     :ets.insert(
       @ets_table,
       {data.credential_id, state, data.probe_in_flight?, data.epoch}

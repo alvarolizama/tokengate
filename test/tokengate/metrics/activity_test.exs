@@ -18,6 +18,7 @@ defmodule Tokengate.Metrics.ActivityTest do
   alias Tokengate.Metrics.StatsQueries
   alias Tokengate.Providers
   alias Tokengate.Repo
+  alias Tokengate.Routing.BreakerEvent
   alias Tokengate.Routing.CircuitBreakerManager
 
   import Ecto.Query
@@ -541,6 +542,87 @@ defmodule Tokengate.Metrics.ActivityTest do
       refute Enum.any?(bundle.attention, &(&1.kind == :provider_failing))
       assert bundle.window.seconds == nil
     end
+
+    test "provider rows carry the breaker opens and open minutes of the period" do
+      {member, _group} = group_member_fixture()
+
+      {:ok, provider} =
+        Providers.create_provider(%{
+          name: "Breaker History Prov",
+          base_url: "https://breaker-history.example.com/v1"
+        })
+
+      {:ok, key} =
+        Providers.create_api_key(%{
+          provider_id: provider.id,
+          name: "History key",
+          api_key_encrypted: "***",
+          status: "active"
+        })
+
+      {:ok, other} =
+        Providers.create_provider(%{
+          name: "Breaker History Other",
+          base_url: "https://breaker-history-other.example.com/v1"
+        })
+
+      {:ok, other_key} =
+        Providers.create_api_key(%{
+          provider_id: other.id,
+          name: "Other key",
+          api_key_encrypted: "***",
+          status: "active"
+        })
+
+      # The provider rows only carry providers with traffic in the period.
+      base = floor_to_hour(DateTime.utc_now())
+      from = hours_before(base, 1)
+
+      log(member, minutes_ago(base, 50), provider_id: provider.id)
+      log(member, minutes_ago(base, 50), provider_id: other.id)
+
+      # A provider with traffic but no breaker transition: zero outages, not
+      # an unknown value.
+      {:ok, quiet} =
+        Providers.create_provider(%{
+          name: "Breaker History Quiet",
+          base_url: "https://breaker-history-quiet.example.com/v1"
+        })
+
+      log(member, minutes_ago(base, 50), provider_id: quiet.id)
+
+      at = fn minutes -> DateTime.add(from, minutes * @minute, :second) end
+
+      # Already open when the period starts: the interval is clipped to the
+      # window and the opening itself does not count for the period.
+      breaker_event(key.id, :closed, :open, minutes_ago(from, 10))
+      breaker_event(key.id, :open, :closed, at.(5))
+
+      # Two openings inside the period; the second is still open at its end.
+      breaker_event(key.id, :closed, :open, at.(20))
+      breaker_event(key.id, :open, :closed, at.(35))
+      breaker_event(key.id, :closed, :open, at.(40))
+
+      # Another provider opens once.
+      breaker_event(other_key.id, :closed, :open, at.(10))
+      breaker_event(other_key.id, :open, :closed, at.(20))
+
+      bundle = Activity.period(from: from, to: base)
+      rows = Map.new(bundle.providers, &{&1.id, &1})
+
+      # 5 clipped + 15 + 20 minutes still open at the end of the period.
+      assert %{outages: %{opens: 2, minutes_open: 40.0}} = rows[provider.id]
+      assert %{outages: %{opens: 1, minutes_open: 10.0}} = rows[other.id]
+
+      # A provider without any breaker event reports zeroes, not nil.
+      assert rows[quiet.id].outages == %{opens: 0, minutes_open: 0.0}
+
+      # Now mode has no durable breaker history to read.
+      now_bundle = Activity.now(now: base)
+      now_row = Enum.find(now_bundle.providers, &(&1.id == provider.id))
+
+      assert now_row.outages == nil
+    end
   end
 
   describe "Attention.build/2" do
@@ -667,7 +749,19 @@ defmodule Tokengate.Metrics.ActivityTest do
     end
   end
 
-  defp minutes_ago(now, minutes), do: DateTime.add(now, -minutes * @minute, :second)
+  defp minutes_ago(%DateTime{} = base, minutes),
+    do: DateTime.add(base, -minutes * @minute, :second)
+
+  defp breaker_event(credential_id, previous_state, new_state, at) do
+    {:ok, _event} =
+      BreakerEvent.create_event(%{
+        credential_id: credential_id,
+        previous_state: previous_state,
+        new_state: new_state,
+        reason: :server_error,
+        inserted_at: at
+      })
+  end
 
   defp truncate_to_minute(%DateTime{} = dt),
     do: %{dt | second: 0, microsecond: {0, 0}} |> DateTime.to_naive()

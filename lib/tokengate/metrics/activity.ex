@@ -14,7 +14,10 @@ defmodule Tokengate.Metrics.Activity do
 
   Both carry the same parts: `totals` with their split and change, the top
   `consumers` of each subject, the provider rows with their breakers, and the
-  list of what deserves `attention`.
+  list of what deserves `attention`. In period mode each provider row also
+  carries its breaker `outages` (opens and minutes open); in now mode that
+  field is `nil` — a window of minutes has no durable breaker history to
+  read.
 
   Every read counts served traffic only: a `router_decision` row is the
   classifier's own call and is never a user's or a service's request. Every
@@ -50,6 +53,13 @@ defmodule Tokengate.Metrics.Activity do
         }
 
   @type window :: %{from: DateTime.t(), to: DateTime.t(), seconds: pos_integer() | nil}
+
+  @typedoc """
+  Breaker outages of a provider over a period: how many times its breakers
+  opened and how many minutes they stayed open, clipped to the period (an
+  open that is still open at its end counts until the end). `nil` in `now/1`.
+  """
+  @type outages :: %{opens: non_neg_integer(), minutes_open: float()}
 
   @type t :: %{
           mode: :now | :period,
