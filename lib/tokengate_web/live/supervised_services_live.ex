@@ -11,7 +11,8 @@ defmodule TokengateWeb.SupervisedServicesLive do
       access on the next mount, and a view already open reacts in the same
       instant through the `{:supervisor_removed, service_id}` PubSub notice.
     * **A summary per service** — spend, volume, tokens, errors and latency for
-      the last 30 days, plus its API-key status and granted models. The full
+      the selected period (30 days by default, switchable from the header and
+      carried in the URL), plus its API-key status and granted models. The full
       breakdown (period selector, per-model table, daily chart, recent requests)
       lives in `SupervisedServiceStatsLive` at `/services/supervised/:id`.
 
@@ -28,6 +29,7 @@ defmodule TokengateWeb.SupervisedServicesLive do
   use TokengateWeb, :live_view
 
   import TokengateWeb.KpiHelpers, only: [metric_tile: 1]
+  import TokengateWeb.StatsHelpers, only: [period_selector: 1]
 
   alias Tokengate.Accounts
   alias Tokengate.Metrics.DashboardCache
@@ -36,7 +38,8 @@ defmodule TokengateWeb.SupervisedServicesLive do
   alias Tokengate.Providers
   alias TokengateWeb.StatsHelpers, as: Stats
 
-  # Same window the card labels advertise ("30 días").
+  # The window the cards open on: the supervised list is a month-long picture
+  # (the full detail carries the canonical selector with its own default).
   @summary_period "30d"
 
   # Events that do not touch service state: the app-wide sidebar timezone
@@ -54,10 +57,25 @@ defmodule TokengateWeb.SupervisedServicesLive do
     socket =
       socket
       |> assign(:page_title, gettext("My supervised services") <> " · Tokengate")
+      |> assign(:period, @summary_period)
       |> attach_read_only_hook()
       |> load_services()
 
     {:ok, socket}
+  end
+
+  ## The period lives in the URL, like every /stats surface. A bookmark
+  ## (`?period=week`) reopens the same window; anything outside the canonical
+  ## set degrades to the list's own default instead of raising.
+  @impl true
+  def handle_params(params, _uri, socket) do
+    period = Periods.normalize_period(params["period"], @summary_period)
+
+    if period == socket.assigns.period do
+      {:noreply, socket}
+    else
+      {:noreply, socket |> assign(:period, period) |> load_services()}
+    end
   end
 
   ## Defense-in-depth: this view is read-only by construction (no functional
@@ -135,7 +153,7 @@ defmodule TokengateWeb.SupervisedServicesLive do
       |> Enum.uniq()
       |> Providers.models_by_ids()
 
-    bounds = Periods.period_bounds(@summary_period, timezone)
+    bounds = Periods.period_bounds(socket.assigns.period, timezone)
 
     # One aggregate per service for the whole set, shared between every
     # supervisor looking at their page for ~5s (DashboardCache TTL): without
@@ -147,7 +165,7 @@ defmodule TokengateWeb.SupervisedServicesLive do
     # theirs, or zeros for one just added — for the rest of the TTL.
     summaries =
       DashboardCache.fetch_or_compute(
-        {:supervised_services_summary, user.id, @summary_period, timezone,
+        {:supervised_services_summary, user.id, socket.assigns.period, timezone,
          Enum.sort(service_ids)},
         fn -> Rollup.service_summaries(service_ids, from: bounds.from, to: bounds.to) end
       )
@@ -256,17 +274,20 @@ defmodule TokengateWeb.SupervisedServicesLive do
             {gettext("Services where you have supervision permissions (read-only view)")}
           </:subtitle>
           <:actions>
-            <span
-              id="supervised-readonly-badge"
-              class="badge badge-info badge-lg gap-1.5"
-              title={
-                gettext(
-                  "You cannot change these services here. Contact an administrator for changes."
-                )
-              }
-            >
-              <.icon name="hero-eye" class="w-4 h-4" /> {gettext("Read-only view")}
-            </span>
+            <div class="flex flex-wrap items-center gap-3">
+              <.period_selector target={~p"/services/supervised"} period={@period} />
+              <span
+                id="supervised-readonly-badge"
+                class="badge badge-info badge-lg gap-1.5"
+                title={
+                  gettext(
+                    "You cannot change these services here. Contact an administrator for changes."
+                  )
+                }
+              >
+                <.icon name="hero-eye" class="w-4 h-4" /> {gettext("Read-only view")}
+              </span>
+            </div>
           </:actions>
         </.header>
 
@@ -284,7 +305,7 @@ defmodule TokengateWeb.SupervisedServicesLive do
                 {gettext("Summary of your services")}
               </h2>
               <span class="text-[10px] text-base-content/40 hidden sm:inline">
-                {gettext("last 30 days")}
+                {Stats.period_label(@period)}
               </span>
             </div>
 
@@ -425,7 +446,7 @@ defmodule TokengateWeb.SupervisedServicesLive do
                   {unit_economics_label(summary_for(@summaries, service.id))}
                 </p>
               </:col>
-              <:col :let={service} label={gettext("Requests 30d")} align="right">
+              <:col :let={service} label={gettext("Requests")} align="right">
                 <% stats = summary_for(@summaries, service.id) %>
                 <p
                   class="font-mono text-sm whitespace-nowrap tabular-nums"
@@ -474,7 +495,9 @@ defmodule TokengateWeb.SupervisedServicesLive do
                 >
                   {Stats.format_ms(summary_for(@summaries, service.id).avg_latency_ms)}
                 </span>
-                <p class="text-[10px] text-base-content/40 whitespace-nowrap">{gettext("30 days")}</p>
+                <p class="text-[10px] text-base-content/40 whitespace-nowrap">
+                  {Stats.period_label(@period)}
+                </p>
               </:col>
               <:action :let={service}>
                 <.link

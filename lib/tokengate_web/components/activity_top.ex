@@ -30,6 +30,15 @@ defmodule TokengateWeb.ActivityTop do
 
   attr :window_label, :string, default: nil, doc: "the period, for the hint"
 
+  attr :kind, :atom,
+    default: :user,
+    values: [:user, :service],
+    doc: "the kind of peer the table ranks — it only changes the wording"
+
+  attr :subject_name, :string,
+    default: nil,
+    doc: "name of the subject's own row when it has no traffic (a service shows its own name)"
+
   def activity_top(assigns) do
     assigns = assign(assigns, :rows, ranked(assigns.rows, assigns.sort))
 
@@ -39,12 +48,10 @@ defmodule TokengateWeb.ActivityTop do
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 class="card-title text-base">
             <.icon name="hero-users" class="w-5 h-5 text-base-content/60" />
-            {gettext("What the others consumed")}
+            {title(@kind)}
           </h2>
           <span class="text-[10px] text-base-content/40" id={"#{@id}-hint"}>
-            {gettext("top 10 · %{window} · your row is highlighted",
-              window: @window_label || gettext("the period")
-            )}
+            {hint(@kind, @window_label)}
           </span>
         </div>
 
@@ -86,7 +93,7 @@ defmodule TokengateWeb.ActivityTop do
           <thead>
             <tr>
               <th class="w-16">{gettext("#")}</th>
-              <th>{gettext("User")}</th>
+              <th>{column(@kind)}</th>
               <th class="text-right">{gettext("Requests")}</th>
               <th class="text-right">{gettext("Cost")}</th>
             </tr>
@@ -101,13 +108,13 @@ defmodule TokengateWeb.ActivityTop do
               <td class="font-mono tabular-nums text-base-content/60">{position}</td>
               <td>
                 <div class="flex items-center gap-2 min-w-0">
-                  <span class="truncate">{row.label || gettext("You")}</span>
+                  <span class="truncate">{row.label || @subject_name || gettext("You")}</span>
                   <span
                     :if={row.subject?}
                     id={"#{@id}-row-#{row.id || "unknown"}-you"}
                     class="badge badge-xs badge-primary shrink-0"
                   >
-                    {gettext("You")}
+                    {subject_badge(@kind)}
                   </span>
                 </div>
               </td>
@@ -128,6 +135,31 @@ defmodule TokengateWeb.ActivityTop do
     </section>
     """
   end
+
+  ## Wording -----------------------------------------------------------------
+
+  # The table ranks peers of the subject's own kind: a supervisor reading a
+  # service sees "Service", never "User", and the own row is "this service".
+  defp title(:service), do: gettext("What the other services consumed")
+  defp title(_kind), do: gettext("What the others consumed")
+
+  defp hint(:service, window) do
+    gettext("top 10 · %{window} · this service's row is highlighted",
+      window: window || gettext("the period")
+    )
+  end
+
+  defp hint(_kind, window) do
+    gettext("top 10 · %{window} · your row is highlighted",
+      window: window || gettext("the period")
+    )
+  end
+
+  defp column(:service), do: gettext("Service")
+  defp column(_kind), do: gettext("User")
+
+  defp subject_badge(:service), do: gettext("This service")
+  defp subject_badge(_kind), do: gettext("You")
 
   ## Order -------------------------------------------------------------------
 

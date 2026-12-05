@@ -28,6 +28,11 @@ defmodule TokengateWeb.ActivityPosition do
     default: [],
     doc: "`Activity.Consumer` rows of the subject's models — the names and costs of each row"
 
+  attr :kind, :atom,
+    default: :user,
+    values: [:user, :service],
+    doc: "the kind of subject the strip ranks — it only changes the wording"
+
   def activity_position(assigns) do
     assigns =
       assign(assigns,
@@ -37,7 +42,8 @@ defmodule TokengateWeb.ActivityPosition do
           share(assigns.position[:share_requests], assigns.position[:rank_requests]),
         share_cost: share(assigns.position[:share_cost], assigns.position[:rank_cost]),
         peers: assigns.position[:peers],
-        model_rows: model_rows(assigns.position, assigns.models)
+        model_rows: model_rows(assigns.position, assigns.models),
+        title: title(assigns.kind)
       )
 
     ~H"""
@@ -46,10 +52,10 @@ defmodule TokengateWeb.ActivityPosition do
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 class="card-title text-base">
             <.icon name="hero-trophy" class="w-5 h-5 text-base-content/60" />
-            {gettext("Your position")}
+            {@title}
           </h2>
           <span class="text-[10px] text-base-content/40" id={"#{@id}-hint"}>
-            {gettext("among the users of the instance, by the selected period")}
+            {hint(@kind)}
           </span>
         </div>
 
@@ -72,9 +78,9 @@ defmodule TokengateWeb.ActivityPosition do
           <thead>
             <tr>
               <th>{gettext("Model")}</th>
-              <th class="text-right">{gettext("My cost")}</th>
-              <th class="text-right">{gettext("My rank")}</th>
-              <th class="text-right">{gettext("My share")}</th>
+              <th class="text-right">{cost_column(@kind)}</th>
+              <th class="text-right">{rank_column(@kind)}</th>
+              <th class="text-right">{share_column(@kind)}</th>
             </tr>
           </thead>
           <tbody>
@@ -110,6 +116,26 @@ defmodule TokengateWeb.ActivityPosition do
   end
 
   ## One figure of the strip -------------------------------------------------
+
+  # The strip is the subject's, not always the reader's: a supervisor looking at
+  # a service reads "the service's", never "my". The wording is the only thing
+  # the kind changes — the figures come from the same `position` map.
+  defp title(:service), do: gettext("Service position")
+  defp title(_kind), do: gettext("Your position")
+
+  defp hint(:service),
+    do: gettext("among the services of the instance, by the selected period")
+
+  defp hint(_kind), do: gettext("among the users of the instance, by the selected period")
+
+  defp cost_column(:service), do: gettext("Cost")
+  defp cost_column(_kind), do: gettext("My cost")
+
+  defp rank_column(:service), do: gettext("Rank")
+  defp rank_column(_kind), do: gettext("My rank")
+
+  defp share_column(:service), do: gettext("Share")
+  defp share_column(_kind), do: gettext("My share")
 
   attr :id, :string, required: true
   attr :label, :string, required: true
