@@ -109,6 +109,16 @@ msgstr "Sin presupuesto"
 msgid "Prefix"
 msgstr "Prefijo"
 
+#: lib/tokengate_web/live/supervised_service_stats_live.ex:676
+#, elixir-autogen, elixir-format
+msgid "Service consumption"
+msgstr "Consumo del servicio"
+
+#: lib/tokengate_web/components/activity_position.ex:121
+#, elixir-autogen, elixir-format
+msgid "Service position"
+msgstr "Posición del servicio"
+
 #: lib/tokengate_web/components/layouts.ex:791
 #, elixir-autogen, elixir-format
 msgid "Something went wrong!"
@@ -128,6 +138,11 @@ msgstr "Ruteo sticky y el panel completo de claves"
 #, elixir-autogen, elixir-format
 msgid "We can't find the internet"
 msgstr "No encontramos conexión a internet"
+
+#: lib/tokengate_web/components/activity_top.ex:141
+#, elixir-autogen, elixir-format
+msgid "What the other services consumed"
+msgstr "Lo que consumieron los demás servicios"
 
 #: lib/tokengate_web/components/activity_top.ex:42
 #, elixir-autogen, elixir-format
@@ -149,6 +164,11 @@ msgstr "Tu consumo"
 #, elixir-autogen, elixir-format
 msgid "Your position"
 msgstr "Tu posición"
+
+#: lib/tokengate_web/components/activity_position.ex:126
+#, elixir-autogen, elixir-format
+msgid "among the services of the instance, by the selected period"
+msgstr "entre los servicios de la instancia, por el período seleccionado"
 
 #: lib/tokengate_web/components/activity_position.ex:52
 #, elixir-autogen, elixir-format
@@ -2126,11 +2146,21 @@ msgstr "Override propio del usuario sobre el default del perfil de límites"
 msgid "This limit profile has no members yet."
 msgstr "Este perfil de límites no tiene miembros todavía."
 
+#: lib/tokengate_web/components/activity_top.ex:151
+#, elixir-autogen, elixir-format
+msgid "This service"
+msgstr "Este servicio"
+
 #: lib/tokengate_web/live/supervised_service_stats_live.ex:535
 #: lib/tokengate_web/live/supervised_services_live.ex:393
 #, elixir-autogen, elixir-format
 msgid "This service has no models assigned."
 msgstr "Este servicio no tiene models asignados."
+
+#: lib/tokengate_web/live/supervised_service_stats_live.ex:726
+#, elixir-autogen, elixir-format
+msgid "This service has no requests in this period."
+msgstr "Este servicio no tiene requests en este período."
 
 #: lib/tokengate_web/live/supervised_service_stats_live.ex:470
 #, elixir-autogen, elixir-format
@@ -11551,3 +11581,13 @@ msgstr "veces que el breaker de un proveedor se abrió en el período"
 #, elixir-autogen, elixir-format
 msgid "top 10 · %{window} · change vs the previous period"
 msgstr "top 10 · %{window} · cambio vs el período anterior"
+
+#: lib/tokengate_web/components/activity_top.ex:146
+#, elixir-autogen, elixir-format
+msgid "top 10 · %{window} · this service's row is highlighted"
+msgstr "top 10 · %{window} · la fila de este servicio está resaltada"
+
+#: lib/tokengate_web/live/supervised_service_stats_live.ex:667
+#, elixir-autogen, elixir-format
+msgid "Supervised by"
+msgstr "Supervisado por"

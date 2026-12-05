@@ -54,6 +54,12 @@ defmodule TokengateWeb.ActivityChart do
   attr :range_label, :string, default: nil, doc: "text of the left edge, in period mode"
   attr :end_label, :string, default: nil, doc: "text of the right edge, in period mode"
 
+  attr :legend_subjects, :list,
+    default: [:user, :service],
+    doc:
+      "which stacked series the legend names — a single subject shows only its own " <>
+        "kind, because the other one has no bars to point at"
+
   def activity_chart(assigns) do
     bars = bars(assigns.series, assigns.interval)
     previous = previous_values(assigns.previous_series, assigns.metric, length(bars))
@@ -132,10 +138,10 @@ defmodule TokengateWeb.ActivityChart do
             <% end %>
           </p>
           <div class="flex items-center gap-3 text-[10px] text-base-content/50" id={"#{@id}-legend"}>
-            <span class="inline-flex items-center gap-1">
+            <span :if={:user in @legend_subjects} class="inline-flex items-center gap-1">
               <span class="w-2 h-2 rounded-sm bg-primary/70"></span> {gettext("Users")}
             </span>
-            <span class="inline-flex items-center gap-1">
+            <span :if={:service in @legend_subjects} class="inline-flex items-center gap-1">
               <span class="w-2 h-2 rounded-sm bg-accent/70"></span> {gettext("Services")}
             </span>
             <span
