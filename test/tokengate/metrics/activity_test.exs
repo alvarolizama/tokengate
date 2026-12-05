@@ -13,6 +13,8 @@ defmodule Tokengate.Metrics.ActivityTest do
   alias Tokengate.Metrics.Activity
   alias Tokengate.Metrics.Activity.Alert
   alias Tokengate.Metrics.Activity.Consumer
+  alias Tokengate.Metrics.Activity.Series
+  alias Tokengate.Metrics.RequestMetricsHourly
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.Rollup.HourlyAggregate
   alias Tokengate.Metrics.StatsQueries
@@ -326,6 +328,68 @@ defmodule Tokengate.Metrics.ActivityTest do
                bundle.totals.prompt_tokens + bundle.totals.completion_tokens
 
       assert Decimal.equal?(series_cost(bundle.series), bundle.totals.cost_usd)
+    end
+  end
+
+  describe "period/1 series on the rollup" do
+    setup do
+      original = Application.get_env(:tokengate, :stats_rollup)
+      Application.put_env(:tokengate, :stats_rollup, hybrid: true)
+      on_exit(fn -> Application.put_env(:tokengate, :stats_rollup, original) end)
+    end
+
+    test "a trusted rollup and the raw logs return the same buckets" do
+      {member, _group} = group_member_fixture()
+      {:ok, service} = Accounts.create_service(%{name: "activity-series-source-svc"})
+      base = floor_to_hour(DateTime.utc_now())
+
+      # The window starts mid-hour: its first, partial hour can only come from
+      # the raw logs, exactly like the last hours after the rollup cutoff.
+      from = DateTime.add(hours_before(base, 48), 20 * 60, :second)
+      to = base
+
+      # Raw first half: ten minutes into the partial hour.
+      log(member, DateTime.add(from, 10 * 60, :second), cost_usd: "0.500000")
+
+      # Rolled up: one hour of user traffic and one of service traffic, plus
+      # the classifier's own call, which is never served traffic.
+      log(member, hours_before(base, 40), cost_usd: "1.000000")
+      service_log(service, hours_before(base, 30), cost_usd: "3.000000")
+      log(member, hours_before(base, 30), cost_usd: "0.010000", request_type: "router_decision")
+
+      # Raw tail: after the rollup cutoff, so always the raw logs.
+      log(member, minutes_ago(base, 90), cost_usd: "2.000000", status_code: 500)
+
+      opts = [from: from, to: to]
+
+      # Without a rollup behind the window the guard refuses it and the whole
+      # series comes from the raw logs.
+      raw_series = Series.fetch_period(opts)
+      assert Series.period_source(opts) == :raw
+
+      {:ok, _rows} = HourlyAggregate.aggregate_hours(from, to)
+
+      # With the rollup reconciled against the logs for the closed span, the
+      # series is served from it and the edges stay raw.
+      rollup_series = Series.fetch_period(opts)
+      assert Series.period_source(opts) == :rollup
+
+      assert_series_equal(rollup_series, raw_series)
+      assert series_total(rollup_series, :requests) == 4
+
+      # What the rollup aggregated is really in the bucket.
+      rolled = Enum.find(rollup_series, &(&1.at == DateTime.to_naive(hours_before(base, 40))))
+      assert rolled.by_subject[:user].requests == 1
+      assert rolled.by_subject[:user].tokens == 150
+      assert Decimal.equal?(rolled.by_subject[:user].cost_usd, Decimal.new("1.000000"))
+
+      # Removing the rollup sends the same window back to the raw logs, which
+      # answer with the same buckets.
+      Repo.delete_all(RequestMetricsHourly)
+
+      untrusted_series = Series.fetch_period(opts)
+      assert Series.period_source(opts) == :raw
+      assert_series_equal(untrusted_series, rollup_series)
     end
   end
 
@@ -902,6 +966,24 @@ defmodule Tokengate.Metrics.ActivityTest do
   defp series_total(series, key) do
     Enum.reduce(series, 0, fn bucket, acc ->
       acc + bucket.by_subject[:user][key] + bucket.by_subject[:service][key]
+    end)
+  end
+
+  # Same buckets, whatever produced them: the rollup's cost comes out of a
+  # numeric division, so the `Decimal` is compared by value, not structurally.
+  defp assert_series_equal(left, right) do
+    assert length(left) == length(right)
+
+    Enum.zip(left, right)
+    |> Enum.each(fn {a, b} ->
+      assert a.at == b.at
+      assert a.interval == b.interval
+
+      for subject <- [:user, :service] do
+        assert a.by_subject[subject].requests == b.by_subject[subject].requests
+        assert a.by_subject[subject].tokens == b.by_subject[subject].tokens
+        assert Decimal.equal?(a.by_subject[subject].cost_usd, b.by_subject[subject].cost_usd)
+      end
     end)
   end
 

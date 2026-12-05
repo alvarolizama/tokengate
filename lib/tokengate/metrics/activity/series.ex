@@ -14,6 +14,13 @@ defmodule Tokengate.Metrics.Activity.Series do
   the same steps and are zero-filled so the axis always renders the full
   window: a bucket without traffic is a bucket of zeros, never a gap.
 
+  The period series reads the hourly rollup for the closed, hour-aligned span
+  of the window when it is trusted — the same coverage guard the period
+  totals ask (`Activity.Period.window_source/3`) — and the raw logs for the
+  partial edges, so both halves line up with the totals and a 30 day window
+  no longer scans the raw table twice. An untrusted rollup sends the whole
+  window to the raw logs, and both paths return the same buckets.
+
   Every bucket carries, for users and for services separately:
 
       * `:requests` — requests served in the bucket
@@ -24,13 +31,15 @@ defmodule Tokengate.Metrics.Activity.Series do
   Every read counts served traffic only: a `router_decision` row is the
   classifier's own call and is never a user's or a service's request.
 
-  Cheap by design: ONE grouped range scan over `inserted_at`, no joins and no
-  per-bucket queries.
+  Cheap by design: ONE grouped read per half of the window (rollup and raw
+  edges), no joins and no per-bucket queries.
   """
 
   import Ecto.Query
 
   alias Tokengate.Logs.RequestLog
+  alias Tokengate.Metrics.Activity.Period
+  alias Tokengate.Metrics.RequestMetricsHourly
   alias Tokengate.Repo
 
   @minutes 60
@@ -116,6 +125,9 @@ defmodule Tokengate.Metrics.Activity.Series do
       * `:from` (required) — left edge of the window
       * `:to` — right edge of the window (default the current UTC time)
 
+  The closed, hour-aligned span of the window is read from the hourly rollup
+  when the same coverage guard the totals use trusts it; the partial edges
+  (and the whole window when it is not trusted) come from the raw logs.
   Buckets are zero-filled and always carry both subjects; `:at` is the UTC
   start of the bucket and `:interval` the step it covers.
   """
@@ -126,14 +138,32 @@ defmodule Tokengate.Metrics.Activity.Series do
 
     if DateTime.compare(to, from) == :gt do
       interval = if DateTime.diff(to, from) <= @hourly_max_seconds, do: :hour, else: :day
-      period_buckets(from, to, interval)
+      period_buckets(from, to, interval, opts)
     else
       []
     end
   end
 
-  defp period_buckets(from, to, interval) do
-    rows = period_rows(from, to, interval)
+  @doc """
+  Which half of the window `fetch_period/1` reads: `:rollup` when the closed,
+  hour-aligned span is trusted, `:raw` otherwise.
+
+  Exposed so the caller can tell the two sources apart without inspecting the
+  buckets; it asks the exact same guard the fetch does.
+  """
+  @spec period_source(keyword()) :: :rollup | :raw
+  def period_source(opts) do
+    from = opts |> Keyword.fetch!(:from) |> to_utc()
+    to = opts |> Keyword.get(:to, DateTime.utc_now()) |> to_utc()
+
+    case Period.window_source(opts, from, to) do
+      {:rollup, _rollup_from, _bound, _rows} -> :rollup
+      :raw -> :raw
+    end
+  end
+
+  defp period_buckets(from, to, interval, opts) do
+    rows = period_rows(from, to, interval, opts)
 
     from
     |> period_starts(to, interval)
@@ -165,12 +195,38 @@ defmodule Tokengate.Metrics.Activity.Series do
     |> Enum.to_list()
   end
 
-  # One grouped scan over the whole period: the database sums each
+  # The closed, hour-aligned span of the window is summed from the rollup when
+  # the totals trust it; the partial first and last buckets — and the whole
+  # window when the rollup is not trusted — are the raw grouped scan. Both
+  # halves are reduced into the same bucket keys, so a day bucket that the
+  # rollup and a raw edge both touch adds up instead of one replacing the
+  # other.
+  defp period_rows(from, to, interval, opts) do
+    case Period.window_source(opts, from, to) do
+      {:rollup, rollup_from, bound, _rows} ->
+        (raw_period_rows(from, min_dt(rollup_from, to), interval) ++
+           raw_period_rows(max_dt(bound, rollup_from), to, interval) ++
+           rollup_period_rows(rollup_from, bound, interval))
+        |> reduce_rows(interval)
+
+      :raw ->
+        from |> raw_period_rows(to, interval) |> reduce_rows(interval)
+    end
+  end
+
+  # One grouped scan over the raw half: the database sums each
   # (bucket, subject) pair and nothing else is read. The group by repeats the
   # exact fragment text of the select: Postgres matches the two expressions
-  # by text, so a second parameter for the same expression would be a
-  # different expression and the query would be rejected.
-  defp period_rows(from, to, :hour) do
+  # by text, so the select and the group by share the literal.
+  defp raw_period_rows(from, to, interval) do
+    if DateTime.compare(from, to) == :lt do
+      raw_period_query(from, to, interval) |> Repo.all()
+    else
+      []
+    end
+  end
+
+  defp raw_period_query(from, to, :hour) do
     RequestLog
     |> period_window(from, to)
     |> group_by([rl], [fragment("date_trunc('hour', ?)", rl.inserted_at), rl.subject_type])
@@ -182,11 +238,9 @@ defmodule Tokengate.Metrics.Activity.Series do
       completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.completion_tokens),
       cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd)
     })
-    |> Repo.all()
-    |> reduce_rows(:hour)
   end
 
-  defp period_rows(from, to, :day) do
+  defp raw_period_query(from, to, :day) do
     RequestLog
     |> period_window(from, to)
     |> group_by([rl], [fragment("date_trunc('day', ?)", rl.inserted_at), rl.subject_type])
@@ -198,8 +252,53 @@ defmodule Tokengate.Metrics.Activity.Series do
       completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.completion_tokens),
       cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd)
     })
-    |> Repo.all()
-    |> reduce_rows(:day)
+  end
+
+  # The same grouped sums over the hourly rollup: one row per (bucket,
+  # subject) of the closed span, cut with the same `date_trunc` the raw path
+  # uses so an hour bucket is the rollup's own hour and a day bucket adds the
+  # 24 hours that fall in it. `cost_micro` is integer micro-USD, so the sum
+  # divides once at the end.
+  defp rollup_period_rows(from, to, interval) do
+    if DateTime.compare(from, to) == :lt do
+      rollup_period_query(from, to, interval) |> Repo.all()
+    else
+      []
+    end
+  end
+
+  defp rollup_period_query(from, to, :hour) do
+    RequestMetricsHourly
+    |> rollup_window(from, to)
+    |> group_by([m], [fragment("date_trunc('hour', ?)", m.hour_utc), m.subject_type])
+    |> select([m], %{
+      at: fragment("date_trunc('hour', ?)", m.hour_utc),
+      subject_type: m.subject_type,
+      requests: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+      prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+      completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+      cost_usd: fragment("COALESCE(SUM(?), 0)::numeric / 1000000", m.cost_micro)
+    })
+  end
+
+  defp rollup_period_query(from, to, :day) do
+    RequestMetricsHourly
+    |> rollup_window(from, to)
+    |> group_by([m], [fragment("date_trunc('day', ?)", m.hour_utc), m.subject_type])
+    |> select([m], %{
+      at: fragment("date_trunc('day', ?)", m.hour_utc),
+      subject_type: m.subject_type,
+      requests: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+      prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+      completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+      cost_usd: fragment("COALESCE(SUM(?), 0)::numeric / 1000000", m.cost_micro)
+    })
+  end
+
+  defp rollup_window(query, from, to) do
+    query
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> where([m], is_nil(m.request_type) or m.request_type != "router_decision")
   end
 
   defp period_window(query, from, to) do
@@ -215,9 +314,20 @@ defmodule Tokengate.Metrics.Activity.Series do
       series = subject_series(row)
 
       Map.update(acc, key, %{by_subject: %{subject => series}}, fn bucket ->
-        %{bucket | by_subject: Map.put(bucket.by_subject, subject, series)}
+        by_subject = Map.update(bucket.by_subject, subject, series, &add_series(&1, series))
+        %{bucket | by_subject: by_subject}
       end)
     end)
+  end
+
+  # The rollup half and a raw edge can touch the same day bucket: their sums
+  # are added, never one overwriting the other.
+  defp add_series(left, right) do
+    %{
+      requests: left.requests + right.requests,
+      tokens: left.tokens + right.tokens,
+      cost_usd: Decimal.add(left.cost_usd, right.cost_usd)
+    }
   end
 
   # One grouped scan: the database sums each (minute, subject) pair and nothing
@@ -272,6 +382,17 @@ defmodule Tokengate.Metrics.Activity.Series do
 
   defp to_decimal(%Decimal{} = value), do: value
   defp to_decimal(value) when is_number(value), do: Decimal.new(to_string(value))
+
+  # Window edges clipped against each other: a raw half is only read when it
+  # still has a positive length (a window that fits inside one hour has no
+  # rollup span and one raw half).
+  defp min_dt(%DateTime{} = a, %DateTime{} = b) do
+    if DateTime.compare(a, b) == :lt, do: a, else: b
+  end
+
+  defp max_dt(%DateTime{} = a, %DateTime{} = b) do
+    if DateTime.compare(a, b) == :gt, do: a, else: b
+  end
 
   # Rows predating the subject dimension carry NULL: they were user traffic.
   defp normalize_subject(nil), do: :user

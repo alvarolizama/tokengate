@@ -97,19 +97,40 @@ defmodule Tokengate.Metrics.Activity.Period do
   defp default_now, do: DateTime.utc_now() |> DateTime.truncate(:second)
 
   defp window_totals(opts, from, to) do
+    case window_source(opts, from, to) do
+      {:rollup, rollup_from, bound, rollup_rows} ->
+        {Totals.from_rows(rollup_rows ++ raw_edge_rows(from, rollup_from, bound, to)), :rollup}
+
+      :raw ->
+        {raw_totals(from, to), :raw}
+    end
+  end
+
+  @doc """
+  Which half of the window answers, and where the rollup span ends.
+
+  Returns `{:rollup, rollup_from, bound, rows}` when the closed, hour-aligned
+  span `[rollup_from, bound)` is covered by the hourly rollup (the same
+  coverage guard `totals/1` asks), or `:raw` when the whole window has to be
+  read from the request logs. Public so the period series splits the window
+  exactly like the totals do instead of trusting the rollup on its own.
+  """
+  @spec window_source(keyword(), DateTime.t(), DateTime.t() | nil) ::
+          {:rollup, DateTime.t(), DateTime.t(), [map()]} | :raw
+  def window_source(opts, from, to) do
     if StatsQueries.hybrid?(Keyword.put(opts, :from, from)) do
       rollup_from = StatsQueries.ceil_hour(from)
       bound = StatsQueries.rollup_bound(to)
-      rollup_rows = rollup_rows(opts, rollup_from, bound)
-      rollup_requests = Enum.sum(Enum.map(rollup_rows, & &1.requests))
+      rows = rollup_rows(opts, rollup_from, bound)
+      rollup_requests = Enum.sum(Enum.map(rows, & &1.requests))
 
       if StatsQueries.rollup_trusted?(opts, rollup_from, bound, rollup_requests) do
-        {Totals.from_rows(rollup_rows ++ raw_edge_rows(from, rollup_from, bound, to)), :rollup}
+        {:rollup, rollup_from, bound, rows}
       else
-        {raw_totals(from, to), :raw}
+        :raw
       end
     else
-      {raw_totals(from, to), :raw}
+      :raw
     end
   end
 
