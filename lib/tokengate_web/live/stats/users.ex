@@ -77,6 +77,10 @@ defmodule TokengateWeb.StatsLive.Users do
           <span class="text-base-content/40">{gettext("Tokens out")}</span>
           <span class="ml-1">{Stats.format_number(user_total.completion_tokens)}</span>
         </span>
+        <span>
+          <span class="text-base-content/40">{gettext("Tokens total")}</span>
+          <span class="ml-1">{Stats.format_number(Stats.total_tokens(user_total))}</span>
+        </span>
       </:totals>
       <:table>
         <.table
@@ -134,6 +138,15 @@ defmodule TokengateWeb.StatsLive.Users do
             <span class="font-mono tabular-nums">
               {Stats.cache_hit_pct(row.prompt_tokens, Map.get(row, :cache_read_tokens, 0))}
             </span>
+          </:col>
+          <:col
+            :let={row}
+            label={gettext("Tokens total")}
+            field={:total_tokens}
+            align="right"
+            tooltip={Stats.total_tokens_hint()}
+          >
+            <span class="font-mono tabular-nums">{Stats.format_number(Stats.total_tokens(row))}</span>
           </:col>
           <:col :let={row} label={gettext("Errors")} field={:error_count} align="right">
             <% errs = Map.get(row, :error_count, 0) %>

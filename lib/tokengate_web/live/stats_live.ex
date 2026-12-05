@@ -34,6 +34,8 @@ defmodule TokengateWeb.StatsLive do
   alias Tokengate.Budgets
   alias Tokengate.Logs
   alias Tokengate.Logs.Inflight
+  alias Tokengate.Metrics.Activity
+  alias Tokengate.Metrics.Activity.Totals
   alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.StatsQueries
@@ -80,8 +82,30 @@ defmodule TokengateWeb.StatsLive do
   # debajo del bundle de 5s que lo servía antes).
   @pulse_cache_ttl_ms 3_500
 
+  # Overview requests table: the listing returns the newest rows of the window
+  # in its own keyset order, so the cost ranking only sees the newest
+  # `@overview_requests_limit` rows — `list_logs/1` clamps `:limit` to 500.
+  @overview_requests_limit 500
+  @overview_failed_limit 20
+
   # "En vivo" feed: how many recent requests to show.
   @live_feed_size 20
+
+  # The Live tab reads ONE activity package per refresh; the models ranking is
+  # the only dimension the package does not carry, so it is fetched through the
+  # same public API over the same 15 minute window the package uses.
+  @live_consumers_window_seconds 900
+
+  # Consumer tabs and chart metrics accepted from the client. A forged value is
+  # ignored, never turned into an atom.
+  @activity_tabs %{
+    "users" => :users,
+    "services" => :services,
+    "models" => :models,
+    "providers" => :providers
+  }
+
+  @activity_metrics %{"requests" => :requests, "tokens" => :tokens, "cost" => :cost}
 
   @allowed_sort_fields %{
     "request_count" => :request_count,
@@ -96,13 +120,16 @@ defmodule TokengateWeb.StatsLive do
     "error_rate" => :error_rate,
     "error_count" => :error_count,
     "cache_read_tokens" => :cache_read_tokens,
+    "total_tokens" => :total_tokens,
     "share" => :share,
     "label" => :label,
     "model_name" => :model_name,
     "provider_name" => :provider_name,
     "group_name" => :group_name,
     "user_email" => :user_email,
-    "service_name" => :service_name
+    "service_name" => :service_name,
+    "provider_cost_usd" => :provider_cost_usd,
+    "latency_ms" => :latency_ms
   }
 
   # Tables with sortable column headers, one entry per `<.table>`: the
@@ -121,7 +148,8 @@ defmodule TokengateWeb.StatsLive do
     "model-groups" => {:breakdown_group, :cost_usd},
     "model-members" => {:breakdown_member, :cost_usd},
     "group-models" => {:breakdown_model, :cost_usd},
-    "group-members" => {:breakdown_member, :cost_usd}
+    "group-members" => {:breakdown_member, :cost_usd},
+    "overview-requests" => {:requests_rows, :provider_cost_usd}
   }
 
   # Validated per-table sort state from the URL. Entries are
@@ -145,7 +173,13 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:shadow_config_id, nil)
       |> assign(:sorts, %{})
       |> assign(:chart_metric, "requests")
-      |> assign(:overview_metric, "cost")
+      |> assign(:activity_metric, :requests)
+      |> assign(:activity_consumer_tab, :users)
+      |> assign(:requests_mode, :cost)
+      |> assign(:requests_search, "")
+      |> assign(:requests_form, to_form(%{"q" => ""}, as: :requests))
+      |> assign(:log_paused, false)
+      |> assign(:paused_logs, [])
       |> assign(:finops_metric, "cost")
       |> assign(:finops_scatter_y, "cpr")
       |> assign(:finops_entity, "models")
@@ -165,6 +199,8 @@ defmodule TokengateWeb.StatsLive do
         top_agents: []
       })
       |> assign(:yesterday_pace, nil)
+      |> assign(:activity, empty_activity())
+      |> assign(:activity_models, [])
       |> assign(empty_data_assigns())
 
     socket =
@@ -467,12 +503,65 @@ defmodule TokengateWeb.StatsLive do
 
   def handle_event("set_chart_metric", _params, socket), do: {:noreply, socket}
 
-  def handle_event("set_overview_metric", %{"metric" => metric}, socket)
-      when metric in ~w(cost requests) do
-    {:noreply, assign(socket, :overview_metric, metric)}
+  # The single chart of the live dashboard: the selector only changes which
+  # metric the bars are drawn with — the series is already in the socket.
+  def handle_event("chart_metric", %{"metric" => metric}, socket) do
+    case Map.fetch(@activity_metrics, metric) do
+      {:ok, metric} -> {:noreply, assign(socket, :activity_metric, metric)}
+      :error -> {:noreply, socket}
+    end
   end
 
-  def handle_event("set_overview_metric", _params, socket), do: {:noreply, socket}
+  def handle_event("chart_metric", _params, socket), do: {:noreply, socket}
+
+  # Consumer tabs: all four lists are loaded with the activity package, so a
+  # switch is an assign — it never runs a query.
+  def handle_event("activity_consumers_tab", %{"tab" => tab}, socket) do
+    case Map.fetch(@activity_tabs, tab) do
+      {:ok, dimension} -> {:noreply, assign(socket, :activity_consumer_tab, dimension)}
+      :error -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("activity_consumers_tab", _params, socket), do: {:noreply, socket}
+
+  # Pause/resume of the live log: while paused the incoming rows are counted
+  # and kept aside; resuming inserts them into the stream (newest first) and
+  # never reloads the list.
+  def handle_event("toggle_live_log_pause", _params, socket) do
+    if socket.assigns[:log_paused] do
+      {:noreply, resume_live_log(socket)}
+    else
+      {:noreply, assign(socket, :log_paused, true)}
+    end
+  end
+
+  # The requests table of Overview: the two lists travel with the package, so
+  # both the switch and the search are assigns — neither runs a query.
+  @requests_modes %{"cost" => :cost, "errors" => :errors}
+
+  def handle_event("requests_mode", %{"mode" => mode}, socket) do
+    case Map.fetch(@requests_modes, mode) do
+      {:ok, mode} -> {:noreply, assign(socket, :requests_mode, mode)}
+      :error -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("requests_mode", _params, socket), do: {:noreply, socket}
+
+  def handle_event("filter_requests", params, socket) do
+    query =
+      case params do
+        %{"requests" => %{"q" => query}} when is_binary(query) -> query
+        %{"q" => query} when is_binary(query) -> query
+        _other -> ""
+      end
+
+    {:noreply,
+     socket
+     |> assign(:requests_search, query)
+     |> assign(:requests_form, to_form(%{"q" => query}, as: :requests))}
+  end
 
   # FinOps: métrica de la tendencia (costo / requests / $/req) y eje Y de la
   # dispersión ($/req / caché). Todo es de presentación: las filas ya están
@@ -887,10 +976,18 @@ defmodule TokengateWeb.StatsLive do
         # marca sucio y se programa UN :reload_pulse por intervalo; el valor
         # sale del DashboardCache (clave global, TTL 3.5s), así que N visores
         # comparten un solo cálculo.
+        #
+        # With the log paused the new row does not enter the stream: it is
+        # counted and kept aside to be inserted on resume. The loaded list is
+        # never reloaded.
         socket =
-          socket
-          |> stream_insert(:live_feed, log, at: 0, limit: @live_feed_size)
-          |> assign(:last_sync_at, DateTime.utc_now())
+          if socket.assigns[:log_paused] do
+            buffer_paused_log(socket, log)
+          else
+            socket
+            |> stream_insert(:live_feed, log, at: 0, limit: @live_feed_size)
+            |> assign(:last_sync_at, DateTime.utc_now())
+          end
 
         {:noreply, schedule_pulse_refresh(socket)}
 
@@ -1309,37 +1406,7 @@ defmodule TokengateWeb.StatsLive do
 
     case params.live_action do
       :index ->
-        admin? = params.user.global_role == "admin"
-
-        # El Resumen ya NO carga tops/rankings/tiers: se movieron a las stats
-        # de cada sección (models/groups/providers) para no recomputar los
-        # agregados caros (percentile_cont, sweep de concurrencia) en cada
-        # recarga del broadcast `logs:new`, que re-lanza el bundle completo.
-        #
-        # Tampoco carga el card del gasto del día UTC: ese card vive en En vivo
-        # (`live-org-budget`); con período "hoy" era el mismo card duplicado
-        # con la misma query.
-        # Con el período "Hoy" la gráfica de perfil horario mide el día UTC en
-        # curso — la misma ventana que los KPI — y sale del agregado del día
-        # (ver hour_usage_tasks/2), no del perfil del período.
-        index_admin_tasks(admin?, params, opts) ++
-          hour_usage_tasks(params, opts) ++
-          [
-            fn ->
-              {:model_provider_stacked,
-               StatsQueries.usage_by_model_provider_stacked(Keyword.put(opts, :limit, nil))}
-            end,
-            fn -> {:busiest_hours, StatsQueries.busiest_hours(nil, opts)} end,
-            fn ->
-              {:busiest_cost_hours,
-               StatsQueries.busiest_hours(nil, Keyword.put(opts, :metric, :cost))}
-            end,
-            fn -> {:busiest_minutes, Rollup.busiest_minutes(nil, opts)} end,
-            fn ->
-              {:busiest_cost_minutes,
-               Rollup.busiest_minutes(nil, Keyword.put(opts, :metric, :cost))}
-            end
-          ]
+        index_tasks(params, opts)
 
       :models ->
         # La pestaña es la tabla de consumo por modelo. El drill-down por query
@@ -1579,91 +1646,85 @@ defmodule TokengateWeb.StatsLive do
     end
   end
 
-  # Perfil horario (gráfica "Uso por hora del día"). Con ventanas de más de un
-  # día es el perfil del período en la hora local del usuario (rollup); con
-  # "Hoy" es el día UTC en curso — la misma ventana que los KPI y el tope, y la
-  # MISMA consulta del día que ya alimenta la tarjeta de En vivo, así que las
-  # dos pestañas dibujan el mismo día con las mismas horas. Las dos fuentes
-  # devuelven la forma que espera la tarjeta (`StatsLive.DayHourChart`).
-  defp hour_usage_tasks(%{period: "today"}, _opts) do
-    [fn -> {:hour_usage_by_provider, Logs.today_usage_by_hour_provider()} end]
-  end
-
-  defp hour_usage_tasks(_params, opts) do
-    [fn -> {:hour_usage_by_provider, StatsQueries.usage_by_hour_of_day_by_provider(opts)} end]
-  end
-
-  # Admin-only infra/org-wide queries on the index view. Ahora el Resumen solo
-  # conserva el pico de concurrencia (admin): rankings y tiers viven en las
-  # secciones models / groups / providers.
   # Filtro opcional de FinOps: `nil`/`"all"` no filtran; un uuid sí.
   defp put_finops_filter(opts, _key, nil), do: opts
   defp put_finops_filter(opts, _key, "all"), do: opts
   defp put_finops_filter(opts, key, value), do: Keyword.put(opts, key, value)
 
-  defp index_admin_tasks(true, params, opts) do
+  ## Overview data -----------------------------------------------------------
+
+  # Overview reads ONE activity package per period plus the package of the
+  # period right before it: the totals band, "what changed the most", the
+  # chart with the previous period over it, the consumer tabs and the
+  # providers table all come out of those two calls. The requests table is the
+  # only block with its own read, and it reuses the existing log listing of
+  # `Tokengate.Logs` over the same window.
+  #
+  # The models and providers dimensions are not in the package (the package
+  # ranks users and services), so both come from `Activity.consumers/2` over
+  # the same window — the same public API Live uses.
+
+  defp index_tasks(params, opts) do
+    previous = Periods.previous_period_bounds(params.period, params.timezone)
+
     [
+      fn -> {:activity, Activity.period(opts)} end,
+      fn -> {:previous_activity, Activity.period(previous_activity_opts(opts, previous))} end,
+      fn -> {:activity_models, Activity.consumers(:models, opts)} end,
+      fn -> {:activity_provider_consumers, Activity.consumers(:providers, opts)} end,
+      fn -> {:previous_consumers, previous_consumers(previous, opts)} end,
       fn -> {:peak_concurrency, Rollup.peak_concurrency(nil, opts)} end,
-      daily_series_task(params, opts),
+      fn -> {:requests_rows, overview_requests(opts)} end,
       fn ->
-        {:top_agents,
-         opts
-         |> TokengateWeb.StatsLive.Agents.build_ranking()
-         |> Enum.take(5)}
-      end,
-      fn -> {:top_consumers, compute_top_consumers(opts)} end
+        {:requests_failed_rows,
+         overview_requests(opts, status_class: "errors", limit: @overview_failed_limit)}
+      end
     ]
   end
 
-  defp index_admin_tasks(false, _params, _opts), do: []
+  # The previous period's package: only its series is rendered (the chart lays
+  # it over the current one), so its own comparison window is pinned to
+  # itself instead of reading a third, one-period-back window.
+  defp previous_activity_opts(opts, %{from: from, to: to}) do
+    opts
+    |> Keyword.put(:from, from)
+    |> Keyword.put(:to, to)
+    |> Keyword.put(:previous_from, from)
+    |> Keyword.put(:previous_to, to)
+  end
 
-  # La serie diaria sólo la pinta la tarjeta "Tendencia diaria por proveedor",
-  # que únicamente aparece en ventanas de varios días (week / 30d). Con
-  # "Hoy"/"Ayer" el Resumen dibuja el perfil horario, así que escanear el
-  # período por día era trabajo que el render tiraba en cada carga.
-  defp daily_series_task(%{period: period}, opts) when period in ["week", "30d"],
-    do: fn -> {:daily_series, StatsQueries.daily_series_by_provider(opts)} end
+  # The previous period's rankings, without their own comparison window: the
+  # error rate of a consumer moved by comparing these rows with the current
+  # ones, and a baseline of a baseline is not rendered anywhere.
+  defp previous_consumers(%{from: from, to: to}, opts) do
+    previous_opts =
+      opts
+      |> Keyword.put(:from, from)
+      |> Keyword.put(:to, to)
+      |> Keyword.put(:compare, false)
 
-  defp daily_series_task(_params, _opts), do: fn -> {:daily_series, []} end
+    %{
+      users: Activity.consumers(:users, previous_opts),
+      services: Activity.consumers(:services, previous_opts),
+      models: Activity.consumers(:models, previous_opts),
+      providers: Activity.consumers(:providers, previous_opts)
+    }
+  end
 
-  defp compute_top_consumers(opts) do
-    users =
-      StatsQueries.breakdown_by_user(opts)
-      |> Enum.map(fn u ->
-        %{
-          subject_type: "user",
-          subject_id: u.user_id,
-          label: u.user_name || u.user_email,
-          sublabel: if(u.user_name, do: u.user_email, else: nil),
-          request_count: u.request_count,
-          error_count: Map.get(u, :error_count, 0),
-          cost_usd: u.cost_usd
-        }
-      end)
+  # The requests table reuses the log listing as it is: the period bounds plus
+  # the status filter. The classifier's own calls are not served traffic and
+  # never reach the table.
+  defp overview_requests(opts, extra \\ []) do
+    filters = %{
+      from: opts[:from],
+      to: opts[:to],
+      limit: Keyword.get(extra, :limit, @overview_requests_limit)
+    }
 
-    services =
-      Rollup.breakdown_by_service(opts)
-      |> Enum.map(fn s ->
-        %{
-          subject_type: "service",
-          subject_id: s.service_id,
-          label: s.service_name,
-          sublabel: nil,
-          request_count: s.request_count,
-          error_count: Map.get(s, :error_count, 0),
-          cost_usd: s.cost_usd
-        }
-      end)
-
-    (users ++ services)
-    |> Enum.sort(fn a, b ->
-      case Decimal.compare(a.cost_usd, b.cost_usd) do
-        :eq -> a.request_count >= b.request_count
-        :gt -> true
-        :lt -> false
-      end
-    end)
-    |> Enum.take(8)
+    filters
+    |> Map.merge(Map.new(Keyword.delete(extra, :limit)))
+    |> Logs.list_logs()
+    |> Enum.reject(&(&1.request_type == "router_decision"))
   end
 
   # Picks a single group's budget row out of the group rollup.
@@ -1676,11 +1737,30 @@ defmodule TokengateWeb.StatsLive do
   # is computed once and every list lands already in the order its header
   # shows.
   defp apply_sorting(data, sorts) when is_map(sorts) do
-    Enum.reduce(@sortable_tables, data, fn {table_id, {key, default_field}}, acc ->
+    Enum.reduce(
+      @sortable_tables,
+      annotate_total_tokens(data),
+      fn {table_id, {key, default_field}}, acc ->
+        case acc do
+          %{^key => rows} ->
+            {field, direction} = Map.get(sorts, table_id, {default_field, :desc})
+            Map.put(acc, key, sort_rows(rows, field, direction))
+
+          _ ->
+            acc
+        end
+      end
+    )
+  end
+
+  # Total tokens come from counters every ranking row already carries, so
+  # each sortable list gets the key once, before sorting: templates, the sort
+  # itself and the CSV exports then read the same value.
+  defp annotate_total_tokens(data) do
+    Enum.reduce(@sortable_tables, data, fn {_table_id, {key, _default_field}}, acc ->
       case acc do
-        %{^key => rows} ->
-          {field, direction} = Map.get(sorts, table_id, {default_field, :desc})
-          Map.put(acc, key, sort_rows(rows, field, direction))
+        %{^key => rows} when is_list(rows) ->
+          Map.put(acc, key, Stats.with_total_tokens(rows))
 
         _ ->
           acc
@@ -1715,15 +1795,13 @@ defmodule TokengateWeb.StatsLive do
       provider_metrics: empty_provider_metrics(),
       model_ranking: [],
       group: nil,
-      hour_usage_by_provider: [],
-      model_provider_stacked: [],
-      daily_series: [],
-      top_agents: [],
-      top_consumers: [],
-      busiest_hours: [],
-      busiest_cost_hours: [],
-      busiest_minutes: [],
-      busiest_cost_minutes: [],
+      activity: empty_activity(),
+      previous_activity: empty_activity(),
+      activity_models: [],
+      activity_provider_consumers: [],
+      previous_consumers: %{users: [], services: [], models: [], providers: []},
+      requests_rows: [],
+      requests_failed_rows: [],
       peak_concurrency: nil,
       model: nil,
       drilldown_series: [],
@@ -1868,6 +1946,45 @@ defmodule TokengateWeb.StatsLive do
 
   ## "En vivo" data ---------------------------------------------------------
 
+  # Shape of the activity package with nothing in it: the first render (and
+  # every render before the load lands) reads the same keys as a real package
+  # instead of guarding every block.
+  defp empty_activity do
+    %{
+      mode: :now,
+      window: %{from: nil, to: nil, seconds: 300},
+      generated_at: nil,
+      totals: Totals.empty(),
+      previous: Totals.empty(),
+      deltas: %{requests: nil, tokens: nil, errors: nil, cost_usd: nil},
+      consumers: %{users: [], services: []},
+      providers: [],
+      attention: [],
+      series: [],
+      source: :raw
+    }
+  end
+
+  # A row that arrives while the log is paused is counted and kept aside (never
+  # inserted), bounded by the feed size: resuming inserts them newest first.
+  defp buffer_paused_log(socket, log) do
+    paused = socket.assigns[:paused_logs] || []
+    assign(socket, :paused_logs, Enum.take([log | paused], @live_feed_size))
+  end
+
+  defp resume_live_log(socket) do
+    paused = socket.assigns[:paused_logs] || []
+
+    socket =
+      paused
+      |> Enum.reverse()
+      |> Enum.reduce(assign(socket, :log_paused, false), fn log, acc ->
+        stream_insert(acc, :live_feed, log, at: 0, limit: @live_feed_size)
+      end)
+
+    assign(socket, :paused_logs, [])
+  end
+
   # Coalesce: un :reload_pulse pendiente absorbe todos los `logs:new` que
   # lleguen mientras tanto (flag por visor, cadencia la del tab).
   defp schedule_pulse_refresh(socket) do
@@ -1912,6 +2029,11 @@ defmodule TokengateWeb.StatsLive do
   # all come out of `Logs.today_live_bundle/0`; it used to be three scans)
   # and shared across connected live tabs via the DashboardCache TTL so a
   # busy proxy doesn't multiply Postgres load.
+  #
+  # The dashboard itself is ONE `Activity.now/1` per refresh: the band, the
+  # attention list, the chart series and the provider rows all come out of it.
+  # The models ranking is the only dimension the package does not carry, and
+  # `Activity.consumers/2` answers it over the same 15 minute window.
   defp load_live_data(socket) do
     # El p95 del día ordena TODA la partición del día (y crece con ella):
     # fuera del camino de 5s, con TTL propio de 60s.
@@ -1938,7 +2060,6 @@ defmodule TokengateWeb.StatsLive do
 
         %{
           today_metrics: live.today,
-          minute_series: Logs.requests_per_minute(60),
           day_by_hour: live.day_by_hour,
           org_budget: org_budget
         }
@@ -1959,7 +2080,9 @@ defmodule TokengateWeb.StatsLive do
         |> assign(:live_feed_loaded, true)
       end
 
-    minute_series = bundle.minute_series
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    activity = Activity.now(now: now)
+    activity_models = Activity.consumers(:models, consumers_window(now))
 
     socket
     |> assign(:stats_loading, false)
@@ -1969,34 +2092,23 @@ defmodule TokengateWeb.StatsLive do
     # El p95 va aparte del bundle: vive en su propio cache de 60s y no se
     # congela dentro del bundle de 5s.
     |> assign(:today_metrics, Map.put(bundle.today_metrics, :p95_latency_ms, p95_latency_ms))
-    |> assign(:minute_series, minute_series)
-    |> assign(:minute_series_max, minute_requests_max(minute_series))
-    |> assign(:minute_tokens_max, minute_tokens_max(minute_series))
-    |> assign(:minute_cost_max, minute_cost_max(minute_series))
+    |> assign(:activity, activity)
+    |> assign(:activity_models, activity_models)
     |> assign(:org_budget, bundle.org_budget)
     |> assign(:inflight_count, Inflight.count())
     |> assign(:day_by_hour, bundle.day_by_hour)
     |> assign(:last_sync_at, DateTime.utc_now())
   end
 
-  # Per-series maxima for the three "En vivo" bar charts. All three read the
-  # same 60-bucket series already in hand — no extra query.
-  defp minute_requests_max(series), do: series |> Enum.map(& &1.request_count) |> max_or_zero()
-
-  defp minute_tokens_max(series) do
-    series
-    |> Enum.map(&(&1.prompt_tokens + &1.completion_tokens))
-    |> max_or_zero()
+  # The 15 minute window the package ranks its consumers over: the models
+  # ranking has to rank the same stretch of time, so both calls share `now`.
+  defp consumers_window(now) do
+    [
+      from: DateTime.add(now, -@live_consumers_window_seconds, :second),
+      to: now,
+      limit: 10
+    ]
   end
-
-  defp minute_cost_max(series) do
-    series
-    |> Enum.map(&Decimal.to_float(&1.cost_usd))
-    |> Enum.max(fn -> 0.0 end)
-  end
-
-  defp max_or_zero([]), do: 0
-  defp max_or_zero(list), do: Enum.max(list)
 
   ## Helpers --------------------------------------------------------------
 

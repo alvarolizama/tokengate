@@ -136,9 +136,13 @@ defmodule Tokengate.Metrics.StatsQueries do
   # Fin de la parte rollup: la ventana acotada al corte fresco y alineada a
   # la hora — los buckets se leen con `<` (ver `maybe_rollup_to`), así que
   # el bucket que arranca exactamente en `bound` queda para el lado crudo.
-  defp rollup_bound(nil), do: tail_floor()
+  # The right edge of the rollup span of a window: the fresh cutoff, or the
+  # window's own end when it closes before it. Public so the activity bundle
+  # splits a period exactly like `summary/1` does.
+  @doc false
+  def rollup_bound(nil), do: tail_floor()
 
-  defp rollup_bound(%DateTime{} = to) do
+  def rollup_bound(%DateTime{} = to) do
     cutoff = tail_floor()
 
     if DateTime.compare(to, cutoff) == :lt, do: floor_hour(to), else: cutoff
@@ -186,7 +190,10 @@ defmodule Tokengate.Metrics.StatsQueries do
   defp floor_hour(%DateTime{} = dt),
     do: %{dt | minute: 0, second: 0, microsecond: {0, 0}}
 
-  defp ceil_hour(%DateTime{} = dt) do
+  # Start of the first whole hour inside a window. Public for the activity
+  # bundle, which must split a period the same way.
+  @doc false
+  def ceil_hour(%DateTime{} = dt) do
     floored = floor_hour(dt)
 
     if DateTime.compare(floored, dt) == :eq,
@@ -1181,7 +1188,10 @@ defmodule Tokengate.Metrics.StatsQueries do
   # rollup) — O(1) instead of O(n) — once gap instrumentation exists. A
   # watermark alone cannot tell a partial interior gap from a covered hour,
   # which is why the exact reconciliation stays the source of truth for now.
-  defp rollup_trusted?(opts, rollup_from, rollup_to, known_rollup_requests \\ nil) do
+  # watermarks once gap instrumentation exists. Public so the activity bundle
+  # asks the same question before trusting a rollup span.
+  @doc false
+  def rollup_trusted?(opts, rollup_from, rollup_to, known_rollup_requests \\ nil) do
     if DateTime.compare(rollup_to, rollup_from) != :gt do
       true
     else
@@ -1816,7 +1826,10 @@ defmodule Tokengate.Metrics.StatsQueries do
   # dimensions, so any filter it cannot express (`service_id`, `model_id`,
   # `group_id`, `provider_id`, …) forces the raw path — otherwise the rollup
   # half would silently ignore the filter and answer org-wide.
-  defp hybrid?(filters_or_opts) do
+  # half would silently ignore the filter and answer org-wide.
+  # Public so the activity bundle follows the same switch.
+  @doc false
+  def hybrid?(filters_or_opts) do
     from = get_from(filters_or_opts)
 
     hybrid_enabled?() and is_struct(from, DateTime) and

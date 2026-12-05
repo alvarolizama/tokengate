@@ -132,9 +132,16 @@ defmodule TokengateWeb.StatsDecisionFeaturesTest do
     conn = login(conn, admin, password)
     {:ok, view, _html} = live(conn, ~p"/stats")
 
-    assert has_element?(view, "#live-cost-drivers")
-    assert has_element?(view, "#live-drivers-models", model_exp.name)
-    assert has_element?(view, "#live-drivers-consumers", service.name)
+    # Las pestañas de consumidores reemplazan a las tarjetas de "cost drivers":
+    # modelos y servicios viven ahí, y los agentes conservan su tarjeta.
+    assert has_element?(view, "#live-consumers")
+
+    view |> element("#live-consumers-tab-models") |> render_click()
+    assert has_element?(view, "#live-consumers-panel", model_exp.name)
+
+    view |> element("#live-consumers-tab-services") |> render_click()
+    assert has_element?(view, "#live-consumers-panel", service.name)
+
     assert has_element?(view, "#live-drivers-agents", "Claude Code")
 
     # Toggle de métrica en la gráfica por hora (Requests -> Cost)
@@ -150,41 +157,57 @@ defmodule TokengateWeb.StatsDecisionFeaturesTest do
            )
   end
 
-  test "Overview muestra tendencia diaria (week), consumidores, agentes y toggle costo/requests (sin #overview-efficiency, movido a /stats/finops)",
+  test "Overview monta el tablero de En vivo en modo período (sin #overview-daily-chart ni #overview-efficiency)",
        %{conn: conn} do
     %{user: admin, password: password} = register("admin")
-    %{model_expensive: model_exp, owner: owner, service: service} = seed_fixture()
+    %{model_expensive: model_exp, owner: owner} = seed_fixture()
 
     conn = login(conn, admin, password)
     {:ok, view, _html} = live(conn, ~p"/stats/overview?period=week")
     view = wait_stats_loaded(view)
 
-    assert has_element?(view, "#overview-daily-chart")
+    # Los bloques del tablero nuevo están; los del Resumen viejo (tendencia
+    # diaria, top de consumidores, top de agentes, toggle de modelos) ya no.
+    assert has_element?(view, "#overview-totals")
+    assert has_element?(view, "#overview-changes")
+    assert has_element?(view, "#overview-chart")
+    assert has_element?(view, "#overview-consumers")
+    assert has_element?(view, "#overview-providers")
+    assert has_element?(view, "#overview-requests")
 
-    # En modo costo la tendencia declara que el número es gasto REAL (incluye
-    # al clasificador), porque FinOps muestra el costo servido.
-    refute has_element?(view, "#overview-daily-chart-hint")
-
-    view
-    |> element("#overview-daily-chart-metric-toggle button[phx-value-metric='cost']")
-    |> render_click()
-
-    assert has_element?(view, "#overview-daily-chart-hint", "SmartRouter")
+    refute has_element?(view, "#overview-daily-chart")
+    refute has_element?(view, "#overview-top-consumers")
+    refute has_element?(view, "#overview-top-agents")
+    refute has_element?(view, "#model-breakdown-row-1")
+    refute has_element?(view, "#overview-metric-toggle")
     refute has_element?(view, "#overview-efficiency")
-    assert has_element?(view, "#overview-finops-link")
-    assert has_element?(view, "#overview-top-consumers", owner.name)
-    assert has_element?(view, "#overview-top-consumers", service.name)
-    assert has_element?(view, "#overview-top-agents", "Claude Code")
+    # FinOps se alcanza por la navegación, no por un enlace del Resumen.
+    assert has_element?(view, "#nav-finops")
 
-    # Por defecto ordena By cost → model_expensive ($1.25, 1 req) va primero que model_cheap ($0.02, 2 reqs)
-    assert has_element?(view, "#model-breakdown-row-1", model_exp.name)
+    # "Lo que más cambió": sin tráfico en el período anterior, el modelo caro
+    # ($1.25) es el mayor movimiento de costo de la dimensión modelos.
+    assert has_element?(view, "#overview-changes-models-cost-row-0", model_exp.name)
+    assert has_element?(view, "#overview-changes-users-cost-row-0", owner.name)
 
-    # Cambiar a By requests pone al modelo barato (2 reqs) primero
+    # La pestaña de consumidores arranca en usuarios y cambia a servicios sin
+    # volver a leer nada (las cuatro listas ya viajan en el paquete).
+    assert has_element?(view, "#overview-consumers-tab-users[aria-pressed='true']")
+    assert has_element?(view, "#overview-consumers-panel[data-tab='users']")
+
     view
-    |> element("#overview-metric-toggle button[phx-value-metric='requests']")
+    |> element("#overview-consumers-tab-services")
     |> render_click()
 
-    refute has_element?(view, "#model-breakdown-row-1", model_exp.name)
+    assert has_element?(view, "#overview-consumers-panel[data-tab='services']")
+
+    # La gráfica cambia de métrica en el socket y el período anterior queda
+    # encima de las barras.
+    view
+    |> element("#overview-chart-metric-cost")
+    |> render_click()
+
+    assert has_element?(view, "#overview-chart-metric-cost.btn-primary")
+    assert :sys.get_state(view.pid).socket.assigns.activity_metric == :cost
   end
 
   test "Drill-down de agente (/stats/agents/:key) y enlaces desde modelo, proveedor y usuario", %{

@@ -4,9 +4,10 @@ defmodule TokengateWeb.StatsExportController do
 
   Accepts query params:
     * `type`   — `models`, `groups`, `providers`, `services`, `users`, `agents`,
-      `errors`, `logs`, `finops`, `router`, `overview` (the Resumen's
-      model × provider share), `model` / `provider` / `agent` (one detail
-      row per entry of the screen's main breakdown)
+      `errors`, `logs`, `finops`, `router`, `overview` (Overview's dashboard
+      for the period: totals, consumers, providers and requests), `model` /
+      `provider` / `agent` (one detail row per entry of the screen's main
+      breakdown)
     * `period` — a canonical period: `today`, `yesterday`, `week`, `30d`
       (default: `week`; any other value — an old `month`/`last_month`/`7d`
       bookmark — degrades to the default instead of 500ing)
@@ -59,6 +60,7 @@ defmodule TokengateWeb.StatsExportController do
   alias Tokengate.Accounts
   alias Tokengate.Accounts.ApiKey
   alias Tokengate.Logs
+  alias Tokengate.Metrics.Activity
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.StatsQueries
   alias Tokengate.Periods
@@ -70,6 +72,23 @@ defmodule TokengateWeb.StatsExportController do
 
   # Rows per DB cursor fetch, and lines per socket chunk.
   @chunk_rows 500
+
+  # The Overview CSV mirrors the screen's requests card: the cost ranking
+  # looks at the newest 500 requests of the period and lists the top 10, and
+  # the failed list is the newest 20 errors (`StatsLive.Index` and
+  # `ActivityRequests` render exactly these windows).
+  @overview_requests_limit 500
+  @overview_failed_limit 20
+  @overview_requests_shown 10
+
+  # One header for the whole Overview CSV: every part travels in the same
+  # file tagged by `seccion`, and a column that a part does not use stays
+  # empty. Plain names, the same vocabulary of the other exports.
+  @overview_columns ~w(seccion concepto nombre valor usuarios servicios requests
+    tokens costo_usd anterior cambio_pct usuarios_pct servicios_pct
+    tasa_error_pct latencia_ms fallbacks aperturas_breaker estado codigo_estado
+    cuando modelo proveedor)a
+  @overview_header Enum.map(@overview_columns, &Atom.to_string/1)
 
   # Explicit budget for one export: the cursor fetch and the transaction that
   # owns it. The default 15s DBConnection timeout aborts a long window halfway
@@ -90,6 +109,8 @@ defmodule TokengateWeb.StatsExportController do
     "prompt_tokens" => :prompt_tokens,
     "tokens_out" => :completion_tokens,
     "completion_tokens" => :completion_tokens,
+    "tokens_total" => :total_tokens,
+    "total_tokens" => :total_tokens,
     "tps" => :avg_tps,
     "avg_tps" => :avg_tps,
     "errors" => :error_count,
@@ -338,11 +359,12 @@ defmodule TokengateWeb.StatsExportController do
     {:ok, build_models_csv(user, params["model_id"], timezone, opts, period, params)}
   end
 
-  # Resumen: el reparto modelo × proveedor del período, exactamente el
-  # agregado que pinta la sección de patrones de uso
-  # (`StatsQueries.usage_by_model_provider_stacked/1`, sin límite — la
-  # misma llamada del LiveView, mismo scope de miembro). Una fila por
-  # proveedor que sirvió cada modelo, plana desde el agregado apilado.
+  # Overview: lo que la pantalla muestra para el periodo. Los totales y su
+  # reparto salen del MISMO paquete que pinta la banda (`Activity.period/1`),
+  # los consumidores de las MISMAS cuatro llamadas de `Activity.consumers/2`
+  # que llenan las pestañas, los proveedores de las filas del paquete y la
+  # tabla de requests de la MISMA consulta de `Logs.list_logs/1` que usa la
+  # pantalla. Va todo en un solo CSV con una columna `seccion`.
   defp build_csv(user, "overview", params, opts, timezone, period) do
     opts = Keyword.put(opts, :member_ids, Accounts.scope_member_ids(user))
     {:ok, build_overview_csv(params, opts, timezone, period)}
@@ -400,38 +422,251 @@ defmodule TokengateWeb.StatsExportController do
   # keeps every `build_csv/6` clause contiguous (no grouping warnings).
   # ---------------------------------------------------------------------
 
+  # Overview: the dashboard of the period and its filters, exported as the
+  # screen shows it. The totals and their split come from the SAME package the
+  # band renders (`Activity.period/1`), the consumer rows from the same four
+  # `Activity.consumers/2` calls that fill the tabs, the provider rows from the
+  # package's period providers (error rate, average latency, fallbacks and
+  # breaker opens) and the requests from the same `Logs.list_logs/1` read the
+  # requests card uses. Nothing here aggregates on its own.
   defp build_overview_csv(_params, opts, timezone, period) do
+    activity = Activity.period(opts)
+    consumers = overview_consumers(opts)
+    requests = overview_requests(opts)
+
     rows =
-      opts
-      |> Keyword.put(:limit, nil)
-      # Gasto desc: repite el orden por defecto de la página.
-      |> Keyword.put(:sort_by, :cost)
-      |> StatsQueries.usage_by_model_provider_stacked()
-      |> Enum.flat_map(fn row ->
-        Enum.map(row.providers, fn p ->
-          %{
-            model_name: row.model_name,
-            provider_name: p.provider_name,
-            requests: p.requests,
-            cost_usd: p.cost_usd
-          }
-        end)
-      end)
+      overview_total_rows(activity) ++
+        overview_consumer_rows(consumers) ++
+        overview_provider_rows(activity.providers) ++
+        overview_request_rows(requests)
 
-    header = ~w(modelo proveedor requests costo_usd)
-
-    {export_filename("estadisticas_resumen", period, timezone), header,
+    {export_filename("estadisticas_resumen", period, timezone), @overview_header,
      {:mem, rows, &row_to_csv_overview/2}}
   end
 
   defp row_to_csv_overview(row, _labels) do
+    Enum.map(@overview_columns, &Map.get(row, &1, ""))
+  end
+
+  # Overview totals: one row per metric of the band with its users/services
+  # split and its change, plus the period error rate, average latency and
+  # breaker opens.
+  defp overview_total_rows(activity) do
+    totals = activity.totals
+    previous = activity.previous
+    deltas = activity.deltas
+
     [
-      csv_escape(row.model_name),
-      csv_escape(row.provider_name),
-      row.requests,
-      decimal_to_csv(row.cost_usd)
+      overview_metric_row("costo", :cost_usd, totals, previous, deltas[:cost_usd]),
+      overview_metric_row("tokens", :tokens, totals, previous, deltas[:tokens]),
+      overview_metric_row("requests", :requests, totals, previous, deltas[:requests]),
+      %{
+        seccion: "totales",
+        concepto: "tasa_error",
+        tasa_error_pct: overview_number(totals.error_rate)
+      },
+      %{
+        seccion: "totales",
+        concepto: "latencia_promedio",
+        latencia_ms: overview_ms(totals.avg_latency_ms)
+      },
+      %{
+        seccion: "totales",
+        concepto: "aperturas_breaker",
+        aperturas_breaker: overview_number(overview_opens(activity.providers))
+      }
     ]
   end
+
+  defp overview_metric_row(concept, metric, totals, previous, delta) do
+    {total, users, services} = overview_split(totals, metric)
+
+    %{
+      seccion: "totales",
+      concepto: concept,
+      valor: overview_number(total),
+      usuarios: overview_number(users),
+      servicios: overview_number(services),
+      anterior: overview_number(overview_metric(previous, metric)),
+      cambio_pct: overview_number(delta),
+      usuarios_pct: overview_number(overview_share(users, total)),
+      servicios_pct: overview_number(overview_share(services, total))
+    }
+  end
+
+  defp overview_split(totals, metric) do
+    users = overview_metric(Map.get(totals.by_subject, :user), metric)
+    services = overview_metric(Map.get(totals.by_subject, :service), metric)
+
+    {overview_metric(totals, metric), users, services}
+  end
+
+  # A subject with no traffic is a zero of its own (the band paints it 0%),
+  # not a missing column: only a missing total has nothing to split.
+  defp overview_metric(nil, :requests), do: 0
+  defp overview_metric(nil, :tokens), do: 0
+  defp overview_metric(nil, :cost_usd), do: Decimal.new(0)
+
+  defp overview_metric(totals, :requests), do: Map.get(totals, :requests) || 0
+  defp overview_metric(totals, :cost_usd), do: Map.get(totals, :cost_usd) || Decimal.new(0)
+
+  defp overview_metric(totals, :tokens) do
+    (Map.get(totals, :prompt_tokens) || 0) + (Map.get(totals, :completion_tokens) || 0)
+  end
+
+  # The share is a percentage of the metric (the band paints it as `%`), and
+  # an empty total has no split to show: the cell stays empty, never a 0%.
+  defp overview_share(value, total) do
+    case overview_float(total) do
+      total when total > 0 -> Float.round(overview_float(value) / total * 100, 1)
+      _total -> nil
+    end
+  end
+
+  defp overview_float(%Decimal{} = value), do: Decimal.to_float(value)
+  defp overview_float(value) when is_number(value), do: value * 1.0
+  defp overview_float(_value), do: 0.0
+
+  # The four consumer tabs of the screen, each ranking over the same window
+  # and with its previous period attached (`Activity.consumers/2`). They fan
+  # out with the bundle's concurrency budget.
+  defp overview_consumers(opts) do
+    [:users, :services, :models, :providers]
+    |> Task.async_stream(fn dimension -> {dimension, Activity.consumers(dimension, opts)} end,
+      max_concurrency: 3,
+      timeout: :infinity,
+      on_timeout: :kill_task
+    )
+    |> Map.new(fn {:ok, {dimension, rows}} -> {dimension, rows} end)
+  end
+
+  defp overview_consumer_rows(consumers) do
+    for dimension <- [:users, :services, :models, :providers],
+        row <- Map.get(consumers, dimension, []) do
+      %{
+        seccion: "consumidores",
+        concepto: overview_dimension(dimension),
+        nombre: csv_escape(row.label || row.sublabel),
+        requests: overview_number(row.requests),
+        costo_usd: overview_number(row.cost_usd),
+        anterior: overview_number(overview_previous_cost(row)),
+        cambio_pct: overview_number(row.deltas && row.deltas[:cost_usd]),
+        tasa_error_pct: overview_number(row.error_rate)
+      }
+    end
+  end
+
+  defp overview_previous_cost(%{previous: %{cost_usd: cost_usd}}), do: cost_usd
+  defp overview_previous_cost(_row), do: nil
+
+  defp overview_dimension(:users), do: "usuarios"
+  defp overview_dimension(:services), do: "servicios"
+  defp overview_dimension(:models), do: "modelos"
+  defp overview_dimension(:providers), do: "proveedores"
+
+  # The providers table of the period: error rate, average latency, rescued
+  # fallbacks and the breaker opens the period's outage history counted.
+  defp overview_provider_rows(providers) do
+    Enum.map(providers, fn provider ->
+      %{
+        seccion: "proveedores",
+        concepto: "proveedor",
+        nombre: csv_escape(provider.name || provider.key),
+        requests: overview_number(provider.requests),
+        tasa_error_pct: overview_number(provider.error_rate),
+        latencia_ms: overview_ms(provider.avg_latency_ms),
+        fallbacks: overview_number(provider.fallbacks || 0),
+        aperturas_breaker: overview_number(provider_opens(provider)),
+        estado: csv_escape(overview_state(provider.state))
+      }
+    end)
+  end
+
+  defp overview_opens(providers), do: Enum.reduce(providers, 0, &(provider_opens(&1) + &2))
+
+  defp provider_opens(%{outages: %{opens: opens}}) when is_integer(opens), do: opens
+  defp provider_opens(_provider), do: 0
+
+  defp overview_state(:up), do: "arriba"
+  defp overview_state(:degraded), do: "degradado"
+  defp overview_state(:down), do: "caido"
+  defp overview_state(_state), do: ""
+
+  # The requests card: the newest window of the period, ranked by cost, and
+  # the newest failed ones, with the classifier's own calls left out.
+  defp overview_requests(opts) do
+    filters = %{from: opts[:from], to: opts[:to]}
+
+    [
+      {:cost, fn -> Logs.list_logs(Map.put(filters, :limit, @overview_requests_limit)) end},
+      {:errors,
+       fn ->
+         Logs.list_logs(
+           Map.merge(filters, %{status_class: "errors", limit: @overview_failed_limit})
+         )
+       end}
+    ]
+    |> Task.async_stream(fn {key, read} -> {key, read.()} end,
+      max_concurrency: 3,
+      timeout: :infinity,
+      on_timeout: :kill_task
+    )
+    |> Map.new(fn {:ok, {key, rows}} -> {key, rows} end)
+  end
+
+  defp overview_request_rows(%{cost: cost_rows, errors: error_rows}) do
+    cost =
+      cost_rows
+      |> served_requests()
+      |> Enum.sort(&overview_expensive?/2)
+      |> Enum.take(@overview_requests_shown)
+
+    errors = error_rows |> served_requests() |> Enum.take(@overview_failed_limit)
+
+    Enum.map(cost, &overview_request_row(&1, "mas_caro")) ++
+      Enum.map(errors, &overview_request_row(&1, "con_error"))
+  end
+
+  defp overview_expensive?(left, right) do
+    Decimal.compare(overview_cost(left), overview_cost(right)) != :lt
+  end
+
+  defp overview_cost(log), do: log.provider_cost_usd || Decimal.new(0)
+
+  defp served_requests(rows), do: Enum.reject(rows, &(&1.request_type == "router_decision"))
+
+  defp overview_request_row(log, concept) do
+    %{
+      seccion: "requests",
+      concepto: concept,
+      nombre: csv_escape(overview_subject(log)),
+      cuando: csv_escape(overview_when(log.inserted_at)),
+      modelo: csv_escape(log.model_requested || log.model_responded),
+      proveedor: csv_escape(log.provider && log.provider.name),
+      codigo_estado: overview_number(log.status_code),
+      latencia_ms: overview_ms(log.latency_ms),
+      costo_usd: overview_number(log.provider_cost_usd)
+    }
+  end
+
+  defp overview_subject(%{service: %{name: name}}) when is_binary(name), do: "servicio " <> name
+
+  defp overview_subject(%{group_member: %{user: %{email: email}}}) when is_binary(email),
+    do: email
+
+  defp overview_subject(_log), do: ""
+
+  defp overview_when(%DateTime{} = at), do: Calendar.strftime(at, "%Y-%m-%d %H:%M:%S")
+  defp overview_when(%NaiveDateTime{} = at), do: Calendar.strftime(at, "%Y-%m-%d %H:%M:%S")
+  defp overview_when(_at), do: ""
+
+  defp overview_number(nil), do: ""
+  defp overview_number(%Decimal{} = value), do: Decimal.to_string(value)
+  defp overview_number(value) when is_integer(value), do: Integer.to_string(value)
+  defp overview_number(value) when is_float(value), do: Float.to_string(Float.round(value, 2))
+
+  defp overview_ms(nil), do: ""
+  defp overview_ms(value) when is_number(value), do: Integer.to_string(round(value))
 
   defp build_model_detail_csv(model_id, opts, timezone, period) do
     rows = Rollup.breakdown_by_provider_for_model(model_id, opts)
@@ -536,9 +771,13 @@ defmodule TokengateWeb.StatsExportController do
   # pinta la tabla (`Rollup.provider_ranking/2`), así el CSV y la pantalla no
   # pueden decir cosas distintas — igual que el detalle de un proveedor.
   defp build_providers_csv(opts, timezone, period, params) do
-    rows = Rollup.provider_ranking(nil, opts) |> maybe_sort(params)
+    rows =
+      Rollup.provider_ranking(nil, opts)
+      |> StatsHelpers.with_total_tokens()
+      |> maybe_sort(params)
 
-    header = ~w(proveedor tier score requests fallos latencia_ms p95_ms ttft_ms)
+    header =
+      ~w(proveedor tier score requests fallos latencia_ms p95_ms ttft_ms tokens_in tokens_out tokens_cache_read tokens_total)
 
     {export_filename("estadisticas_proveedores", period, timezone), header,
      {:mem, rows, &row_to_csv_provider/2}}
@@ -553,7 +792,11 @@ defmodule TokengateWeb.StatsExportController do
       csv_percent(Map.get(row, :error_rate)),
       csv_ms(Map.get(row, :avg_latency_ms)),
       csv_ms(Map.get(row, :p95_latency_ms)),
-      csv_ms(Map.get(row, :avg_ttft_ms))
+      csv_ms(Map.get(row, :avg_ttft_ms)),
+      Map.get(row, :prompt_tokens, 0),
+      Map.get(row, :completion_tokens, 0),
+      Map.get(row, :cache_read_tokens, 0),
+      Map.get(row, :total_tokens, 0)
     ]
   end
 
@@ -574,9 +817,12 @@ defmodule TokengateWeb.StatsExportController do
   # (`Rollup.breakdown_by_service/1`): el CSV y la pantalla no pueden decir
   # cosas distintas — igual que proveedores.
   defp build_services_csv(opts, timezone, period, params) do
-    rows = Rollup.breakdown_by_service(opts) |> maybe_sort(params)
+    rows =
+      Rollup.breakdown_by_service(opts)
+      |> StatsHelpers.with_total_tokens()
+      |> maybe_sort(params)
 
-    header = ~w(servicio requests costo tokens_in tokens_out tps latencia_ms)
+    header = ~w(servicio requests costo tokens_in tokens_out tps latencia_ms tokens_total)
 
     {export_filename("estadisticas_servicios", period, timezone), header,
      {:mem, rows, &row_to_csv_service/2}}
@@ -590,7 +836,8 @@ defmodule TokengateWeb.StatsExportController do
       Map.get(row, :prompt_tokens, 0),
       Map.get(row, :completion_tokens, 0),
       tps_to_csv(Map.get(row, :avg_tps)),
-      latency_to_csv(Map.get(row, :avg_latency_ms))
+      latency_to_csv(Map.get(row, :avg_latency_ms)),
+      Map.get(row, :total_tokens, 0)
     ]
   end
 
@@ -607,9 +854,12 @@ defmodule TokengateWeb.StatsExportController do
   ## Users CSV ------------------------------------------------------------
 
   defp build_users_csv(opts, timezone, period, params) do
-    rows = StatsQueries.breakdown_by_user(opts) |> maybe_sort(params)
+    rows =
+      StatsQueries.breakdown_by_user(opts)
+      |> StatsHelpers.with_total_tokens()
+      |> maybe_sort(params)
 
-    header = ~w(usuario nombre perfiles requests costo tokens_in tokens_out tps)
+    header = ~w(usuario nombre perfiles requests costo tokens_in tokens_out tps tokens_total)
 
     {export_filename("estadisticas_usuarios", period, timezone), header,
      {:mem, rows, &row_to_csv_user/2}}
@@ -629,7 +879,8 @@ defmodule TokengateWeb.StatsExportController do
       decimal_to_csv(Map.get(row, :cost_usd)),
       Map.get(row, :prompt_tokens, 0),
       Map.get(row, :completion_tokens, 0),
-      tps_to_csv(Map.get(row, :avg_tps))
+      tps_to_csv(Map.get(row, :avg_tps)),
+      Map.get(row, :total_tokens, 0)
     ]
   end
 
@@ -637,10 +888,12 @@ defmodule TokengateWeb.StatsExportController do
 
   defp build_agents_csv(user, opts, timezone, period, params) do
     opts = Keyword.put(opts, :member_ids, Accounts.scope_member_ids(user))
-    rows = AgentsStats.build_ranking(opts) |> maybe_sort(params)
+
+    rows =
+      AgentsStats.build_ranking(opts) |> StatsHelpers.with_total_tokens() |> maybe_sort(params)
 
     header =
-      ~w(agente familia requests costo share_pct tokens_in tokens_out latencia_ms errores error_pct)
+      ~w(agente familia requests costo share_pct tokens_in tokens_out latencia_ms errores error_pct tokens_total)
 
     {export_filename("estadisticas_agentes", period, timezone), header,
      {:mem, rows, &row_to_csv_agent/2}}
@@ -657,7 +910,8 @@ defmodule TokengateWeb.StatsExportController do
       Map.get(row, :completion_tokens, 0),
       csv_ms(Map.get(row, :avg_latency_ms)),
       Map.get(row, :error_count, 0),
-      csv_percent(Map.get(row, :error_rate))
+      csv_percent(Map.get(row, :error_rate)),
+      Map.get(row, :total_tokens, 0)
     ]
   end
 
@@ -677,13 +931,13 @@ defmodule TokengateWeb.StatsExportController do
         Rollup.breakdown_by_model(nil, opts)
       end
 
-    rows = maybe_sort(rows, params)
+    rows = rows |> StatsHelpers.with_total_tokens() |> maybe_sort(params)
 
     header =
       if model_id do
-        ~w(proveedor_modelo requests costo tokens_in tokens_out tps)
+        ~w(proveedor_modelo requests costo tokens_in tokens_out tps tokens_total)
       else
-        ~w(modelo requests costo tokens_in tokens_out tps)
+        ~w(modelo requests costo tokens_in tokens_out tps tokens_total)
       end
 
     suffix = if model_id, do: "_modelo", else: ""
@@ -704,13 +958,13 @@ defmodule TokengateWeb.StatsExportController do
         load_group_breakdown(user, opts)
       end
 
-    rows = maybe_sort(rows, params)
+    rows = rows |> StatsHelpers.with_total_tokens() |> maybe_sort(params)
 
     header =
       if group_id do
-        ~w(usuario perfil requests costo tokens_in tokens_out tps)
+        ~w(usuario perfil requests costo tokens_in tokens_out tps tokens_total)
       else
-        ~w(perfil requests costo tokens_in tokens_out tps)
+        ~w(perfil requests costo tokens_in tokens_out tps tokens_total)
       end
 
     suffix = if group_id, do: "_perfil_limites", else: ""
@@ -1050,7 +1304,8 @@ defmodule TokengateWeb.StatsExportController do
       decimal_to_csv(Map.get(row, :cost_usd)),
       Map.get(row, :prompt_tokens, 0),
       Map.get(row, :completion_tokens, 0),
-      tps_to_csv(Map.get(row, :avg_tps))
+      tps_to_csv(Map.get(row, :avg_tps)),
+      Map.get(row, :total_tokens, 0)
     ]
   end
 
@@ -1076,7 +1331,8 @@ defmodule TokengateWeb.StatsExportController do
         decimal_to_csv(Map.get(row, :cost_usd)),
         Map.get(row, :prompt_tokens, 0),
         Map.get(row, :completion_tokens, 0),
-        tps_to_csv(Map.get(row, :avg_tps))
+        tps_to_csv(Map.get(row, :avg_tps)),
+        Map.get(row, :total_tokens, 0)
       ]
     else
       [
@@ -1085,7 +1341,8 @@ defmodule TokengateWeb.StatsExportController do
         decimal_to_csv(Map.get(row, :cost_usd)),
         Map.get(row, :prompt_tokens, 0),
         Map.get(row, :completion_tokens, 0),
-        tps_to_csv(Map.get(row, :avg_tps))
+        tps_to_csv(Map.get(row, :avg_tps)),
+        Map.get(row, :total_tokens, 0)
       ]
     end
   end

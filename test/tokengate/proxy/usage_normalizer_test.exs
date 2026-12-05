@@ -269,4 +269,33 @@ defmodule Tokengate.Proxy.UsageNormalizerTest do
       assert usage.cache_read_tokens == 0
     end
   end
+
+  describe "total_tokens/1" do
+    test "cache reads are not added again: they already sit inside the prompt" do
+      usage = %{
+        prompt_tokens: 100,
+        completion_tokens: 50,
+        cache_read_tokens: 80,
+        cache_creation_tokens: 0
+      }
+
+      assert UsageNormalizer.total_tokens(usage) == 150
+    end
+
+    test "cache writes are a separate counter and count" do
+      usage = %{
+        prompt_tokens: 100,
+        completion_tokens: 50,
+        cache_read_tokens: 20,
+        cache_creation_tokens: 30
+      }
+
+      assert UsageNormalizer.total_tokens(usage) == 180
+    end
+
+    test "a missing counter counts as zero" do
+      assert UsageNormalizer.total_tokens(%{prompt_tokens: 7}) == 7
+      assert UsageNormalizer.total_tokens(%{}) == 0
+    end
+  end
 end

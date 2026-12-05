@@ -143,8 +143,9 @@ defmodule TokengateWeb.StatsExportControllerTest do
 
     # La fila trae el mismo desglose que la tabla: con 1 request no hay tier ni
     # score (< 10 requests), los fallos van como porcentaje y las latencias en ms.
+    # Los tokens van al final: entrada, salida, lecturas de caché y el total.
     row = body |> String.split("\n") |> Enum.find(&String.contains?(&1, provider.name))
-    assert row == "#{provider.name},—,,1,0.0,42,42,"
+    assert row == "#{provider.name},—,,1,0.0,42,42,,100,50,0,150"
 
     [disposition] = get_resp_header(conn, "content-disposition")
     assert disposition =~ "estadisticas_proveedores_"
@@ -230,7 +231,7 @@ defmodule TokengateWeb.StatsExportControllerTest do
     assert body =~ "servicio,requests,costo,tokens_in,tokens_out,tps,latencia_ms"
 
     row = body |> String.split("\n") |> Enum.find(&String.contains?(&1, service.name))
-    [_, requests, cost, tin, tout, tps, latency] = String.split(row, ",")
+    [_, requests, cost, tin, tout, tps, latency, total] = String.split(row, ",")
 
     assert requests == "1"
     assert cost == "0.005000"
@@ -239,6 +240,7 @@ defmodule TokengateWeb.StatsExportControllerTest do
     # 50 tokens / 42 ms
     assert tps == "1190.5"
     assert latency == "42"
+    assert total == "150"
 
     [disposition] = get_resp_header(conn, "content-disposition")
     assert disposition =~ "estadisticas_servicios_"
@@ -288,7 +290,12 @@ defmodule TokengateWeb.StatsExportControllerTest do
       response(conn, 200) |> String.split("\n") |> Enum.find(&String.contains?(&1, service.name))
 
     refute row == nil
-    assert String.ends_with?(row, ",")
+
+    # La latencia sigue vacía en su columna; el total de tokens cierra la fila.
+    [_, _, _, _, _, _, latency, total] = String.split(row, ",")
+
+    assert latency == ""
+    assert total == "15"
   end
 
   test "users export: una fila por usuario, y sólo para admins", %{conn: conn} do
@@ -1024,7 +1031,20 @@ defmodule TokengateWeb.StatsExportControllerTest do
   end
 
   describe "new exports: resumen, detalle de modelo, proveedor y agente" do
-    defp log_for(member, provider, model, cost, count \\ 1) do
+    # The logs land one second in the past: `today` closes half-open at `now`,
+    # and a log written in the same second the export runs would fall outside
+    # the window (the screen's own boundary, not a query quirk).
+    defp log_for(member, provider, model, cost, opts \\ []) do
+      count = Keyword.get(opts, :count, 1)
+      status = Keyword.get(opts, :status, 200)
+
+      inserted_at =
+        Keyword.get(
+          opts,
+          :inserted_at,
+          DateTime.utc_now() |> DateTime.add(-1, :second) |> DateTime.truncate(:second)
+        )
+
       Enum.each(1..count//1, fn _ ->
         {:ok, _} =
           Logs.log_request(%{
@@ -1035,20 +1055,22 @@ defmodule TokengateWeb.StatsExportControllerTest do
             model_responded: model.name,
             agent_type: "api",
             client_agent: "codex/0.9",
-            status_code: 200,
+            status_code: status,
             prompt_tokens: 100,
             completion_tokens: 50,
             provider_cost_usd: cost,
             latency_ms: 42,
             streaming: false,
-            inserted_at: DateTime.utc_now() |> DateTime.truncate(:second)
+            inserted_at: inserted_at
           })
       end)
 
       :ok
     end
 
-    test "resumen export: el reparto modelo × proveedor de la página, mismo scope", %{conn: conn} do
+    test "overview export: totales, consumidores, proveedores y requests de la pantalla", %{
+      conn: conn
+    } do
       u = unique()
       tag = "exp-model-#{u}"
 
@@ -1072,10 +1094,11 @@ defmodule TokengateWeb.StatsExportControllerTest do
       {:ok, model} =
         Providers.create_model(%{name: tag, context_window: 128_000})
 
-      # El proveedor caro (1 request de 0.5) y el barato (2 de 0.001) sirven
-      # el mismo modelo: dos filas del reparto del Resumen.
+      # El proveedor caro (1 request de 0.5) y el barato (2 de 0.001, más un
+      # error de 0.002): el período completo de la pantalla.
       log_for(member, provider, model, "0.500")
-      log_for(member, cheap_provider, model, "0.001", 2)
+      log_for(member, cheap_provider, model, "0.001", count: 2)
+      log_for(member, cheap_provider, model, "0.002", status: 500)
 
       %{user: admin, password: password} = register("admin")
 
@@ -1086,18 +1109,79 @@ defmodule TokengateWeb.StatsExportControllerTest do
 
       body = response(conn, 200)
 
-      assert body =~ "modelo,proveedor,requests,costo_usd"
-      rows = body |> String.split("\n") |> Enum.filter(&String.contains?(&1, tag))
-      assert length(rows) == 2
+      assert String.split(body, "\n", trim: true) |> hd() ==
+               "seccion,concepto,nombre,valor,usuarios,servicios,requests,tokens,costo_usd," <>
+                 "anterior,cambio_pct,usuarios_pct,servicios_pct,tasa_error_pct,latencia_ms," <>
+                 "fallbacks,aperturas_breaker,estado,codigo_estado,cuando,modelo,proveedor"
 
-      expensive_row = rows |> Enum.find(&String.contains?(&1, "Exp Prov A"))
-      cheap_row = rows |> Enum.find(&String.contains?(&1, "Exp Prov B"))
+      rows = csv_rows(body)
 
-      assert expensive_row =~ ",1,0.500000"
-      assert cheap_row =~ ",2,0.002000"
-      refute expensive_row == cheap_row
+      # Totales: la banda del período, con su reparto usuarios/servicios.
+      cost = Enum.find(rows, &(&1["seccion"] == "totales" and &1["concepto"] == "costo"))
+      assert cost["valor"] == "0.504000"
+      assert cost["usuarios"] == "0.504000"
+      assert cost["servicios"] == "0"
+      assert cost["usuarios_pct"] == "100.0"
+      assert cost["servicios_pct"] == "0.0"
+      # El período anterior (ayer) no tuvo tráfico: sin base, sin cambio.
+      assert cost["anterior"] == "0"
+      assert cost["cambio_pct"] == ""
 
-      # El nombre del archivo del Resumen se distingue del resto de exports.
+      requests = Enum.find(rows, &(&1["seccion"] == "totales" and &1["concepto"] == "requests"))
+      assert requests["valor"] == "4"
+      assert requests["usuarios"] == "4"
+      assert requests["servicios"] == "0"
+
+      tokens = Enum.find(rows, &(&1["seccion"] == "totales" and &1["concepto"] == "tokens"))
+      assert tokens["valor"] == "600"
+
+      error = Enum.find(rows, &(&1["seccion"] == "totales" and &1["concepto"] == "tasa_error"))
+      assert error["tasa_error_pct"] == "25.0"
+
+      latency =
+        Enum.find(rows, &(&1["seccion"] == "totales" and &1["concepto"] == "latencia_promedio"))
+
+      assert latency["latencia_ms"] == "42"
+
+      # Consumidores: la fila del modelo de la pestaña, con su cifra.
+      model_row =
+        Enum.find(
+          rows,
+          &(&1["seccion"] == "consumidores" and &1["concepto"] == "modelos" and
+              &1["nombre"] == tag)
+        )
+
+      assert model_row["requests"] == "4"
+      assert model_row["costo_usd"] == "0.504000"
+
+      # Proveedores: tasa de error, latencia media, fallbacks y aperturas.
+      provider_row =
+        Enum.find(
+          rows,
+          &(&1["seccion"] == "proveedores" and &1["nombre"] == "Exp Prov B #{u}")
+        )
+
+      assert provider_row["requests"] == "3"
+      assert provider_row["tasa_error_pct"] == "33.3"
+      assert provider_row["latencia_ms"] == "42"
+      assert provider_row["fallbacks"] == "0"
+      assert provider_row["aperturas_breaker"] == "0"
+      # Sin credenciales activas el proveedor está caído, igual que en la tabla.
+      assert provider_row["estado"] == "caido"
+
+      # Requests: el más caro primero y el que falló, con su estado.
+      expensive = Enum.find(rows, &(&1["seccion"] == "requests" and &1["concepto"] == "mas_caro"))
+      assert expensive["costo_usd"] == "0.500000"
+      assert expensive["proveedor"] == "Exp Prov A #{u}"
+      assert expensive["modelo"] == tag
+      assert expensive["codigo_estado"] == "200"
+      assert expensive["cuando"] =~ ~r/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/
+
+      failed = Enum.find(rows, &(&1["seccion"] == "requests" and &1["concepto"] == "con_error"))
+      assert failed["codigo_estado"] == "500"
+      assert failed["costo_usd"] == "0.002000"
+
+      # El nombre del archivo sigue distinguiendo el Resumen del resto.
       [disposition] = get_resp_header(conn, "content-disposition")
       assert disposition =~ "estadisticas_resumen_"
       assert disposition =~ ".csv"
@@ -1179,7 +1263,7 @@ defmodule TokengateWeb.StatsExportControllerTest do
         Providers.create_provider(%{name: "Prov Only #{u}", base_url: "http://localhost:1"})
 
       {:ok, model} = Providers.create_model(%{name: tag, context_window: 128_000})
-      log_for(member, provider, model, "0.007", 3)
+      log_for(member, provider, model, "0.007", count: 3)
 
       %{user: admin, password: password} = register("admin")
 
@@ -1225,7 +1309,7 @@ defmodule TokengateWeb.StatsExportControllerTest do
         Providers.create_provider(%{name: "Agent Prov #{u}", base_url: "http://localhost:1"})
 
       {:ok, model} = Providers.create_model(%{name: tag, context_window: 128_000})
-      log_for(member, provider, model, "0.100", 2)
+      log_for(member, provider, model, "0.100", count: 2)
 
       %{user: admin, password: password} = register("admin")
 
@@ -1266,5 +1350,16 @@ defmodule TokengateWeb.StatsExportControllerTest do
 
     defp agent_key_of(client_agent, agent_type),
       do: Tokengate.Agents.identify(client_agent, agent_type).key
+  end
+
+  # The Overview CSV as a list of column -> cell maps, so an assertion names
+  # the column instead of counting commas.
+  defp csv_rows(body) do
+    [header | lines] = String.split(body, "\n", trim: true)
+    columns = String.split(header, ",")
+
+    Enum.map(lines, fn line ->
+      columns |> Enum.zip(String.split(line, ",")) |> Map.new()
+    end)
   end
 end

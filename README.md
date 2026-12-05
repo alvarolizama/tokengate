@@ -120,6 +120,37 @@ From `iex -S mix` (any range, idempotent, one day per transaction):
 Tokengate.Metrics.Rollup.HourlyAggregate.backfill(~U[2026-09-01 00:00:00Z], nil)
 ```
 
+### Stats activity bundle
+
+`Tokengate.Metrics.Activity` is the one read built for the live and the period
+views of `/stats`: both are meant to read the same bundle — totals split
+between users and services with the change against the previous window, the
+top consumers of each subject, the provider rows with their circuit breakers,
+and the list of what deserves attention — so the two screens cannot drift
+apart. No screen reads it yet: the Live and Overview redesigns are the next
+contracts. Both modes return the same shape:
+
+```elixir
+# What is happening now: the last 5 minutes against the 5 before them.
+Activity.now()
+
+# What happened in a period against the one right before it.
+Activity.period(from: from, to: to)
+```
+
+Every figure counts served traffic only (a `router_decision` row is the
+router's own call, not a request), every window is half-open (`[from, to)`, so
+two adjacent periods never share a request), and a change is `nil` — never an
+invented zero — when the previous window had nothing to compare against. The
+period read comes from the hourly rollup when it can be trusted and from the
+raw logs otherwise (`source` tells which). Breaker states and in-flight
+requests only exist in memory, so provider rows always carry the current ones.
+
+The attention rules live in `Tokengate.Metrics.Activity.Attention`: a provider
+with an open breaker, a provider failing over 10% of at least 5 requests, and
+a consumer spending at least 3× what it spent before (from $1). They read the
+rows the bundle already carries, so they add no queries.
+
 ## Tests & Gates
 
 ```bash

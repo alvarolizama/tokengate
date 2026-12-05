@@ -194,38 +194,42 @@
       <%= cond do %>
         <% @live_action == :live -> %>
           <.live
+            activity={@activity}
+            activity_models={@activity_models}
+            activity_consumer_tab={@activity_consumer_tab}
+            activity_metric={@activity_metric}
             pulse={@pulse}
             today_metrics={@today_metrics}
             org_budget={@org_budget}
             live_drivers={@live_drivers}
             yesterday_pace={@yesterday_pace}
             chart_metric={@chart_metric}
-            minute_series={@minute_series}
-            minute_series_max={@minute_series_max}
-            minute_tokens_max={@minute_tokens_max}
-            minute_cost_max={@minute_cost_max}
             inflight_count={@inflight_count}
             day_by_hour={@day_by_hour}
             last_sync_at={@last_sync_at}
             timezone={@timezone}
             stats_loading={@stats_loading}
+            log_paused={@log_paused}
+            paused_logs={@paused_logs}
             streams={@streams}
           />
         <% @live_action == :index -> %>
           <.index
             metrics={@metrics}
+            activity={@activity}
+            previous_activity={@previous_activity}
+            activity_models={@activity_models}
+            activity_provider_consumers={@activity_provider_consumers}
+            previous_consumers={@previous_consumers}
+            activity_consumer_tab={@activity_consumer_tab}
+            activity_metric={@activity_metric}
+            requests_rows={@requests_rows}
+            requests_failed_rows={@requests_failed_rows}
+            requests_mode={@requests_mode}
+            requests_search={@requests_search}
+            requests_form={@requests_form}
+            sorts={@sorts}
             peak_concurrency={@peak_concurrency}
-            daily_series={@daily_series}
-            top_agents={@top_agents}
-            top_consumers={@top_consumers}
-            busiest_hours={@busiest_hours}
-            busiest_cost_hours={@busiest_cost_hours}
-            busiest_minutes={@busiest_minutes}
-            busiest_cost_minutes={@busiest_cost_minutes}
-            hour_usage_by_provider={@hour_usage_by_provider}
-            model_provider_stacked={@model_provider_stacked}
-            chart_metric={@chart_metric}
-            overview_metric={@overview_metric}
             period={@period}
             timezone={@timezone}
             current_user={@current_user}

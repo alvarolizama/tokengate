@@ -4,6 +4,7 @@ defmodule TokengateWeb.StatsLiveTest do
   import Phoenix.LiveViewTest
   alias Tokengate.{Accounts, Logs, Periods, Providers}
   alias Tokengate.Logs.Inflight
+  alias TokengateWeb.StatsHelpers, as: Stats
 
   defp unique, do: System.unique_integer([:positive])
 
@@ -317,8 +318,6 @@ defmodule TokengateWeb.StatsLiveTest do
     |> Enum.count()
   end
 
-  defp pad_hour(hour), do: String.pad_leading(Integer.to_string(hour), 2, "0") <> ":00"
-
   defp group_with_log(opts) do
     u = unique()
 
@@ -517,7 +516,7 @@ defmodule TokengateWeb.StatsLiveTest do
     assert {:error, {:redirect, %{to: "/dashboard"}}} = live(conn, ~p"/stats/overview")
   end
 
-  test "admin sees usage patterns section on index", %{conn: conn} do
+  test "admin sees the activity dashboard on index", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     group_with_log(%{cost: "0.005"})
 
@@ -525,45 +524,43 @@ defmodule TokengateWeb.StatsLiveTest do
     {:ok, view, _html} = live(conn, ~p"/stats/overview")
     wait_stats_loaded(view)
 
-    assert has_element?(view, "#usage-patterns")
-    assert has_element?(view, "#busiest-hours")
-    assert has_element?(view, "#busiest-minutes")
+    # El Resumen monta el MISMO tablero que En vivo, sobre el período: banda,
+    # lo que más cambió, gráfica, pestañas de consumidores, proveedores y la
+    # tabla de requests. Los bloques sueltos de antes ya no están.
+    assert has_element?(view, "#overview-totals")
+    assert has_element?(view, "#overview-changes")
+    assert has_element?(view, "#overview-chart")
+    assert has_element?(view, "#overview-consumers")
+    assert has_element?(view, "#overview-providers")
+    assert has_element?(view, "#overview-requests")
     assert has_element?(view, "#peak-concurrency")
 
-    # El reparto del período: proveedor y modelo, los DOS del mismo agregado.
-    assert has_element?(view, "#provider-breakdown")
-    assert has_element?(view, "#model-breakdown")
+    refute has_element?(view, "#usage-patterns")
+    refute has_element?(view, "#provider-breakdown")
+    refute has_element?(view, "#model-breakdown")
+    refute has_element?(view, "#busiest-hours")
+    refute has_element?(view, "#busiest-minutes")
+    refute has_element?(view, "#hour-distribution")
+    refute has_element?(view, "#overview-daily-chart")
 
-    # Un solo log en el fixture → una fila por vista y el 100% del reparto:
-    # pincha que la fila se deriva del agregado ya cargado (no de una query
-    # nueva) y que el reparto se calcula sobre el total del período.
-    assert has_element?(view, "#provider-breakdown-row-1")
-    assert has_element?(view, "#provider-breakdown-row-1", "100.0%")
-    assert has_element?(view, "#model-breakdown-row-1")
-    assert has_element?(view, "#model-breakdown-row-1", "100.0%")
-    assert has_element?(view, "#model-breakdown-row-1", "$0.005")
+    # La banda reparte usuarios/servicios del período y la serie se dibuja por
+    # hora en "Hoy" (una barra por hora transcurrida del día UTC).
+    assert has_element?(view, "#overview-totals-cost-share-user")
+    assert has_element?(view, "#overview-totals-cost-share-service")
+    assert has_element?(view, "#overview-totals-requests-value")
+    assert has_element?(view, "#overview-chart-bars #overview-chart-bar-0")
 
-    # Con "Hoy" el perfil horario mide el día UTC en curso — la misma ventana
-    # que los KPI —, con la hora actual marcada: las horas ya
-    # completadas son las que traen tráfico y las que faltan quedan atenuadas.
-    assert has_element?(view, "#hour-distribution")
-    hour = DateTime.utc_now().hour
-    assert has_element?(view, "#hour-distribution", "ahora #{pad_hour(hour)} UTC")
-    assert has_element?(view, "#hour-distribution-hour-#{hour} div[class*='ring-primary']")
-    assert has_element?(view, "#hour-distribution-hint", "1 barra = 1 hora del día UTC")
-
-    # Con una ventana más larga es el perfil del período, en la hora local y
-    # sin marca de "ahora": un agregado de muchos días no tiene hora en curso.
+    # Con una ventana más larga que una semana la serie cambia a un punto por
+    # día (Q1 del diseño), y el periodo anterior va encima.
     {:ok, long, _html} = live(conn, ~p"/stats/overview?period=30d")
     wait_stats_loaded(long)
 
-    # Y es la MISMA tarjeta que En vivo — barras apiladas por proveedor con su
-    # leyenda — no el desglose sin costo / con costo que dibujaba el Resumen.
-    assert has_element?(long, "#hour-distribution")
-    assert has_element?(long, "#hour-distribution-legend")
-    assert has_element?(long, "#hour-distribution-hint", "hora en tu hora local")
-    refute has_element?(long, "#hour-distribution", "ahora ")
-    refute render(long) =~ "Sin costo"
+    assert :sys.get_state(long.pid).socket.assigns.activity.series
+           |> hd()
+           |> Map.fetch!(:interval) ==
+             :day
+
+    assert has_element?(long, "#overview-chart-legend-previous")
   end
 
   test "overview: volver a un periodo cacheado no deja el spinner colgado (HIT)", %{conn: conn} do
@@ -889,7 +886,7 @@ defmodule TokengateWeb.StatsLiveTest do
     assert redirected_to(conn, 302) =~ "/login"
   end
 
-  test "hour distribution uses the user's local timezone", %{conn: conn} do
+  test "the period series is drawn by hour for a day and by day beyond a week", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     {:ok, admin} = Accounts.update_user_timezone(admin, "America/Mexico_City")
 
@@ -905,20 +902,30 @@ defmodule TokengateWeb.StatsLiveTest do
     group_with_log(%{cost: "0.005", inserted_at: inserted_at})
 
     conn = login(conn, admin, password)
-    # El perfil horario sólo se dibuja con ventanas de más de un día: con "Hoy"
-    # ese día lo mide En vivo. La zona del usuario sigue mandando en el bucketing.
-    {:ok, view, _html} = live(conn, ~p"/stats/overview?period=30d")
-    html = render(wait_stats_loaded(view))
+    {:ok, view, _html} = live(conn, ~p"/stats/overview")
+    view = wait_stats_loaded(view)
 
-    # El log cayó en una hora local (01:00 local si candidate < now) y la
-    # distribución renderiza barras (max > 0)
-    assert html =~ "Uso por hora del día"
-    refute html =~ "Sin datos en este período."
-    # La barra de la hora local 1 (01:00) es la máxima
-    assert has_element?(view, "#kpi-requests")
+    # "Hoy" (≤ 7 días) → una barra por hora del día UTC: la serie del paquete
+    # lleva su propio paso y la gráfica lo dibuja tal cual.
+    today = :sys.get_state(view.pid).socket.assigns.activity
+
+    assert Enum.all?(today.series, &(&1.interval == :hour))
+    assert has_element?(view, "#overview-chart-hint")
+    # "Hoy" nunca pasa de 24 barras: una por hora transcurrida del día UTC.
+    refute has_element?(view, "#overview-chart-bar-24")
+
+    # 30 días (> 7 días) → un punto por día, con el periodo anterior encima.
+    {:ok, long, _html} = live(conn, ~p"/stats/overview?period=30d")
+    long = wait_stats_loaded(long)
+    series = :sys.get_state(long.pid).socket.assigns.activity.series
+
+    assert Enum.all?(series, &(&1.interval == :day))
+    assert has_element?(long, "#overview-chart-legend-previous")
+    # 30 días nunca caben en 24 barras: la serie es de un punto por día.
+    assert has_element?(long, "#overview-chart-bar-24")
   end
 
-  test "hour distribution excludes the previous UTC day", %{conn: conn} do
+  test "overview excludes the previous UTC day from today's window", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     {:ok, admin} = Accounts.update_user_timezone(admin, "America/Mexico_City")
 
@@ -932,9 +939,11 @@ defmodule TokengateWeb.StatsLiveTest do
     view = wait_stats_loaded(view) |> wait_counters_loaded()
 
     # El log de ayer UTC queda fuera de "Hoy": ni en los contadores del período
-    # ni en el reparto derivado del mismo agregado.
-    assert :sys.get_state(view.pid).socket.assigns.metrics.requests_total == 0
-    assert render(view) =~ "Sin datos en este período."
+    # ni en el paquete de actividad que dibuja la banda.
+    assigns = :sys.get_state(view.pid).socket.assigns
+    assert assigns.metrics.requests_total == 0
+    assert assigns.activity.totals.requests == 0
+    assert has_element?(view, "#overview-totals-requests-value", "0")
   end
 
   ## Live ("En vivo") tab ---------------------------------------------------
@@ -1202,39 +1211,170 @@ defmodule TokengateWeb.StatsLiveTest do
 
     refute Decimal.equal?(despues.metrics.cost_usd, antes.metrics.cost_usd)
 
-    # Y los agregados estructurales siguen siendo los mismos términos: el
-    # broadcast no re-ejecuta los scans crudos de ventana completa. Con el
+    # Y los agregados estructurales siguen siendo los mismos: el broadcast no
+    # re-ejecuta el paquete del período ni el sweep de concurrencia. Con el
     # reload completo de antes, el log nuevo aparecía en estas listas.
-    assert despues.hour_usage_by_provider == antes.hour_usage_by_provider
-    assert despues.model_provider_stacked == antes.model_provider_stacked
-    assert despues.busiest_minutes == antes.busiest_minutes
+    assert despues.activity == antes.activity
+    assert despues.previous_activity == antes.previous_activity
     assert despues.peak_concurrency == antes.peak_concurrency
   end
 
-  test "En vivo: las tres gráficas por minuto se renderizan juntas y siempre", %{conn: conn} do
+  test "En vivo: una sola gráfica de la última hora con su selector de métrica", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
 
-    # Sin tráfico en la última hora, el chart NO se sustituye por texto:
-    # el eje y el ancho de la ventana siguen visibles.
-    assert has_element?(view, "#live-minute-chart")
-    assert has_element?(view, "#live-tokens-minute-chart")
-    assert has_element?(view, "#live-cost-minute-chart")
-    refute has_element?(view, "#live-minute-chart p", "Sin requests en la última hora.")
+    # La gráfica única reemplaza a las tres por minuto (requests/tokens/costo).
+    assert has_element?(view, "#live-chart")
+    refute has_element?(view, "#live-minute-chart")
+    refute has_element?(view, "#live-tokens-minute-chart")
+    refute has_element?(view, "#live-cost-minute-chart")
 
-    # Orden de la fila: requests → tokens → costo → bloque inferior
+    # Sin tráfico dibuja la hora completa (60 barras de base) y lo dice: el eje
+    # no se sustituye por texto.
+    assert has_element?(view, "#live-chart-bars #live-chart-bar-0")
+    assert has_element?(view, "#live-chart-bar-59")
+    assert has_element?(view, "#live-chart-empty", "sin tráfico en la última hora")
+
+    # El selector ofrece las tres métricas por el evento `chart_metric`.
+    for metric <- ~w(requests tokens cost) do
+      assert has_element?(view, "#live-chart-metric-#{metric}")
+    end
+
+    assert has_element?(view, "#live-chart-metric-requests.btn-primary")
+    assert has_element?(view, "#live-chart-metric-tokens.btn-ghost")
+
+    # Orden del tablero: banda → atención → gráfica → consumidores → proveedores.
     html = render(view)
-    assert order_before?(html, "live-minute-chart", "live-tokens-minute-chart")
-    assert order_before?(html, "live-tokens-minute-chart", "live-cost-minute-chart")
-    assert order_before?(html, "live-cost-minute-chart", "live-day-hour-chart")
-    assert order_before?(html, "live-day-hour-chart", "live-feed-card")
+    assert order_before?(html, "live-totals", "live-attention")
+    assert order_before?(html, "live-attention", "live-chart")
+    assert order_before?(html, "live-chart", "live-consumers")
+    assert order_before?(html, "live-consumers", "live-providers")
+    assert order_before?(html, "live-providers", "live-feed-card")
 
-    # El desglose "en vuelo por modelo" salió de esta tarjeta: estaba vacía
-    # casi siempre (el registry ETS sólo tiene filas mientras hay una request
-    # en curso) y /logs ya lista esos pending con su modelo.
-    refute has_element?(view, "#live-inflight-models")
+    # Las Tarjetas "Hoy" no son parte del rediseño y siguen ahí.
+    assert has_element?(view, "#live-today-cost")
+
+    # El "en vuelo" ya vive en la banda: su KPI no se repite arriba.
+    refute has_element?(view, "#live-inflight")
+  end
+
+  test "En vivo: el selector de la gráfica cambia la métrica sin consultar", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    for i <- 1..3 do
+      group_with_log(%{
+        cost: Decimal.new("0.001#{i}"),
+        prompt_tokens: 100 * i,
+        completion_tokens: 40 * i,
+        inserted_at: DateTime.add(now, -10, :second)
+      })
+    end
+
+    {:ok, view, _html} = live(conn, ~p"/stats")
+
+    # La serie es la misma; el clic sólo cambia con qué métrica se dibujan las
+    # barras. Los datos del paquete no se recargan (ni hay consulta).
+    antes = :sys.get_state(view.pid).socket.assigns
+
+    view |> element("#live-chart-metric-tokens") |> render_click()
+
+    despues = :sys.get_state(view.pid).socket.assigns
+
+    assert despues.activity_metric == :tokens
+    assert despues.activity == antes.activity
+    assert has_element?(view, "#live-chart-metric-tokens.btn-primary")
+    assert has_element?(view, "#live-chart-metric-requests.btn-ghost")
+
+    # Con tokens seleccionados, el tooltip del minuto poblado los declara.
+    assert has_element?(view, "#live-chart-bars [title*='tok']")
+
+    # Y el costo sigue disponible en el mismo selector.
+    view |> element("#live-chart-metric-cost") |> render_click()
+
+    assert :sys.get_state(view.pid).socket.assigns.activity_metric == :cost
+    assert has_element?(view, "#live-chart-bars [title*='$']")
+  end
+
+  test "En vivo: las pestañas de consumidores cambian sin consultar", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    fixture = group_with_log(%{cost: "0.0500", inserted_at: DateTime.add(now, -5, :second)})
+    conn = login(conn, admin, password)
+
+    {:ok, view, _html} = live(conn, ~p"/stats")
+
+    # Todas las listas llegan con el paquete: Usuarios es la pestaña inicial.
+    assert has_element?(view, "#live-consumers")
+    assert has_element?(view, "#live-consumers-tab-users.btn-primary")
+    assert has_element?(view, "#live-consumers-panel[data-tab='users']")
+    assert has_element?(view, "#live-consumers-panel", fixture.owner.email)
+
+    antes = :sys.get_state(view.pid).socket.assigns
+
+    for tab <- ~w(services models providers) do
+      view |> element("#live-consumers-tab-#{tab}") |> render_click()
+
+      despues = :sys.get_state(view.pid).socket.assigns
+
+      assert despues.activity_consumer_tab == String.to_existing_atom(tab)
+      assert has_element?(view, "#live-consumers-tab-#{tab}.btn-primary")
+      assert has_element?(view, "#live-consumers-panel[data-tab='#{tab}']")
+
+      # El cambio de pestaña sólo mueve un assign: ni las filas ni las listas
+      # se volvieron a consultar.
+      assert despues.activity == antes.activity
+      assert despues.activity_models == antes.activity_models
+    end
+
+    # Modelos trae su fila ya cargada (el ranking vive en su propio assign) y
+    # servicios, sin tráfico de servicios, declara que no hay consumo.
+    view |> element("#live-consumers-tab-models") |> render_click()
+    assert has_element?(view, "#live-consumers-panel", fixture.model.name)
+
+    view |> element("#live-consumers-tab-services") |> render_click()
+    assert has_element?(view, "#live-consumers-empty")
+  end
+
+  test "En vivo: la tabla de proveedores trae breaker, en vuelo y tasa de error", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    fixture = group_with_log(%{cost: "0.0100", status_code: 502})
+    conn = login(conn, admin, password)
+
+    {:ok, view, _html} = live(conn, ~p"/stats")
+
+    assert has_element?(view, "#live-providers")
+    assert has_element?(view, "#live-providers-table")
+
+    assigns = :sys.get_state(view.pid).socket.assigns
+    index = Enum.find_index(assigns.activity.providers, &(&1.id == fixture.provider.id))
+    provider = assigns.activity.providers |> Enum.at(index)
+
+    # El proveedor del fixture está en la tabla con su estado, sus requests y
+    # su tasa de error del momento.
+    assert has_element?(view, "#live-providers-provider-#{index}", fixture.provider.name)
+    assert has_element?(view, "#live-providers-provider-#{index}-state")
+    assert has_element?(view, "#live-providers-provider-#{index}-requests")
+    assert has_element?(view, "#live-providers-provider-#{index}-error-rate")
+
+    # Cada credencial del proveedor dibuja su fila con breaker y en vuelo —
+    # ambos leídos de la memoria, no de la ventana.
+    for {_credential, key_index} <- Enum.with_index(provider.credentials) do
+      assert has_element?(
+               view,
+               "#live-providers-provider-#{index}-credential-#{key_index}-breaker"
+             )
+
+      assert has_element?(
+               view,
+               "#live-providers-provider-#{index}-credential-#{key_index}-inflight"
+             )
+    end
   end
 
   test "requests_per_minute/1 llena la ventana con todas las métricas en cero", %{conn: conn} do
@@ -1282,7 +1422,7 @@ defmodule TokengateWeb.StatsLiveTest do
     assert Enum.count(series, &(&1.request_count > 0)) == 1
   end
 
-  test "En vivo: con tráfico real las barras de las tres gráficas toman altura", %{conn: conn} do
+  test "En vivo: con tráfico real las barras de la gráfica toman altura", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     conn = login(conn, admin, password)
 
@@ -1293,30 +1433,28 @@ defmodule TokengateWeb.StatsLiveTest do
         cost: Decimal.new("0.001#{i}"),
         prompt_tokens: 100 * i,
         completion_tokens: 40 * i,
-        inserted_at: DateTime.add(now, -i, :second)
+        inserted_at: DateTime.add(now, -10, :second)
       })
     end
 
     {:ok, view, _html} = live(conn, ~p"/stats")
 
-    # Cada gráfica saca su propio pico del mismo minuto poblado.
-    assert has_element?(view, "#live-minute-chart [style*='height: 100%']")
-    assert has_element?(view, "#live-tokens-minute-chart [style*='height: 100%']")
-    assert has_element?(view, "#live-cost-minute-chart [style*='height: 100%']")
+    # Las tres requests caen en el mismo minuto: su barra es el pico de la hora
+    # (100%) y el reparto usuarios/servicios se apila dentro de ella.
+    assert has_element?(view, "#live-chart [style*='height: 100.0%']")
+    assert has_element?(view, "#live-chart-bars [id$='-users']")
 
     # El pie de "sin tráfico" desaparece cuando sí hay datos.
-    refute has_element?(view, "#live-minute-chart span", "sin tráfico en la última hora")
+    refute has_element?(view, "#live-chart-empty")
   end
 
-  test "En vivo: cada gráfica declara tipo y unidad (barras · 1 barra = 1 min)", %{conn: conn} do
+  test "En vivo: la gráfica declara tipo y unidad (barras · 1 barra = 1 min)", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
 
-    for id <- ~w(live-minute-chart live-tokens-minute-chart live-cost-minute-chart) do
-      assert has_element?(view, "##{id}-hint", "barras · 1 barra = 1 min · últimos 60 min")
-    end
+    assert has_element?(view, "#live-chart-hint", "barras · 1 barra = 1 min · últimos 60 min")
   end
 
   test "En vivo: la gráfica del día cruza hora × proveedor sobre el día UTC", %{conn: conn} do
@@ -1528,6 +1666,133 @@ defmodule TokengateWeb.StatsLiveTest do
     {:ok, view, _html} = live(conn, ~p"/stats")
 
     refute has_element?(view, "#live-feed-card .badge-error")
+  end
+
+  test "En vivo: el log trae columna de sujeto, pausa y filtro", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    fixture = group_with_log(%{cost: "0.002"})
+    conn = login(conn, admin, password)
+
+    {:ok, view, _html} = live(conn, ~p"/stats")
+
+    # La columna de sujeto es nueva: la cabecera la nombra y cada fila la trae.
+    assert has_element?(view, "#live-feed-header-subject", "Sujeto")
+    assert has_element?(view, "#live-feed .live-feed-subject", fixture.owner.email)
+
+    # Pausa y filtro viven en la tarjeta del log.
+    assert has_element?(view, "#live-feed-pause", "Pausar")
+    assert has_element?(view, "#live-feed-pause[aria-pressed='false']")
+    assert has_element?(view, "#live-feed-filter[phx-hook]")
+
+    # El filtro es un hook colocado: no se escribe ningún <script> crudo en la
+    # plantilla (el compilador lo extrae al bundle).
+    refute render(view) =~ "<script"
+  end
+
+  test "En vivo: logs:new inserta una fila sin recargar la lista", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    fixture = group_with_log(%{cost: "0.002"})
+    conn = login(conn, admin, password)
+
+    {:ok, view, _html} = live(conn, ~p"/stats")
+
+    filas_antes = feed_rows(view)
+
+    send(view.pid, {:new_log, feed_log("fresh-model")})
+    _ = :sys.get_state(view.pid)
+
+    # La fila nueva entra al stream, una sola vez, y la lista no se recargó:
+    # el feed inicial se monta UNA vez por proceso.
+    assert has_element?(view, "#live-feed .live-feed-subject", "svc · svc-fresh-model")
+    assert feed_rows(view) == filas_antes + 1
+    assert :sys.get_state(view.pid).socket.assigns.live_feed_loaded
+    assert has_element?(view, "#live-feed-card", fixture.owner.email)
+  end
+
+  test "En vivo: la pausa detiene el log y al reanudar entra lo que llegó", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+
+    {:ok, view, _html} = live(conn, ~p"/stats")
+
+    view |> element("#live-feed-pause") |> render_click()
+
+    assert has_element?(view, "#live-feed-pause[aria-pressed='true']")
+    assert :sys.get_state(view.pid).socket.assigns.log_paused
+
+    send(view.pid, {:new_log, feed_log("paused-model")})
+    _ = :sys.get_state(view.pid)
+
+    # Pausado: la fila se cuenta pero no entra al stream.
+    refute has_element?(view, "#live-feed", "paused-model")
+    assert has_element?(view, "#live-feed-paused", "1 nuevos")
+
+    view |> element("#live-feed-pause") |> render_click()
+
+    # Reanudar inserta lo que llegó; nunca recarga la lista.
+    assert has_element?(view, "#live-feed", "paused-model")
+    refute has_element?(view, "#live-feed-paused")
+    refute :sys.get_state(view.pid).socket.assigns.log_paused
+  end
+
+  test "En vivo: el refresco en vivo actualiza los números de la banda", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+
+    {:ok, view, _html} = live(conn, ~p"/stats")
+
+    antes = :sys.get_state(view.pid).socket.assigns.activity.totals.requests
+
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    group_with_log(%{
+      cost: "0.0100",
+      prompt_tokens: 1_000,
+      completion_tokens: 500,
+      inserted_at: DateTime.add(now, -5, :second)
+    })
+
+    # El camino real del refresco: `metrics:updated` coalesce en :reload_live,
+    # que vuelve a leer el paquete de actividad.
+    send(view.pid, :reload_live)
+    _ = :sys.get_state(view.pid)
+
+    despues = :sys.get_state(view.pid).socket.assigns.activity.totals.requests
+
+    assert despues > antes
+    assert has_element?(view, "#live-totals-requests-value", Stats.format_number(despues))
+  end
+
+  defp feed_rows(view) do
+    view
+    |> element("#live-feed")
+    |> render()
+    |> then(
+      &length(Regex.scan(~r/class="flex items-center justify-between gap-2 text-xs py-1/, &1))
+    )
+  end
+
+  # A log row the realtime broadcast would carry: only the fields the feed
+  # paints, so no database is needed to exercise the insert path.
+  defp feed_log(model) do
+    %{
+      id: Ecto.UUID.generate(),
+      model_requested: model,
+      model_responded: model,
+      subject_type: "service",
+      service: %{name: "svc-#{model}"},
+      group_member: nil,
+      group_member_id: nil,
+      provider: nil,
+      provider_status_code: nil,
+      error_reason: nil,
+      error_message: nil,
+      status_code: 200,
+      latency_ms: 12,
+      prompt_tokens: 10,
+      completion_tokens: 5,
+      provider_cost_usd: Decimal.new("0.000100")
+    }
   end
 
   defp order_before?(html, first, second) do
