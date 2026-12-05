@@ -223,9 +223,21 @@ defmodule Tokengate.Logs do
     # Only the associations the log rows render: member (email) + its group
     # (badge), the service name and the provider. The nested api_key preload
     # was dead weight — the key column reads `api_key_prefix`/`api_key_id`.
-    |> preload(group_member: [:user, :group])
-    |> preload(:service)
-    |> preload(:provider)
+    #
+    # One statement instead of one query per association: every association is
+    # a `belongs_to`, so the LEFT JOINs never multiply rows and the keyset
+    # page comes back intact — 5 round trips fewer per listing.
+    |> join(:left, [rl], gm in assoc(rl, :group_member))
+    |> join(:left, [rl, gm], u in assoc(gm, :user))
+    |> join(:left, [rl, gm, u], g in assoc(gm, :group))
+    |> join(:left, [rl, gm, u, g], s in assoc(rl, :service))
+    |> join(:left, [rl, gm, u, g, s], p in assoc(rl, :provider))
+    |> preload(
+      [rl, gm, u, g, s, p],
+      group_member: {gm, [user: u, group: g]},
+      service: s,
+      provider: p
+    )
     |> Repo.all()
   end
 
@@ -541,8 +553,16 @@ defmodule Tokengate.Logs do
 
   # The cutoff the purge uses: `today - retention_days`, at the start of that
   # UTC day. Same definition as the DROP, so "what survives" and "what the
-  # clamp allows" can never disagree.
-  defp retention_cutoff do
+  # clamp allows" can never disagree. Public so a reader that wants "all the
+  # retained history" can ask for it by name instead of passing no window.
+  @doc """
+  Start (UTC) of the oldest day `request_logs` still keeps.
+
+  Pass it as `from` when a read means "everything retained": that is the whole
+  history that exists, and it keeps `ensure_window!/2` from having to clamp.
+  """
+  @spec retention_cutoff() :: DateTime.t()
+  def retention_cutoff do
     Tokengate.Logs.PartitionWorker.cutoff_day() |> day_edge(:start)
   end
 
@@ -575,16 +595,17 @@ defmodule Tokengate.Logs do
           #{Tokengate.Logs.PartitionWorker.retention_days()} days, so an \
           unbounded window silently returns "last #{Tokengate.Logs.PartitionWorker.retention_days()} days" \
           as if it were the total. Pass an explicit `:from` (a DateTime, Date \
-          or ISO-8601 string) inside the retention window.
+          or ISO-8601 string) inside the retention window, or \
+          `Logs.retention_cutoff/0` when the read means all retained history.
           """
         else
-          warn_truncated_summary(:missing_from)
+          warn_truncated_summary(:missing_from, fun)
           Map.put(filters, :from, retention_cutoff())
         end
 
       %DateTime{} = from ->
         if DateTime.compare(from, retention_cutoff()) == :lt do
-          warn_truncated_summary({:before_cutoff, from})
+          warn_truncated_summary({:before_cutoff, from}, fun)
           Map.put(filters, :from, retention_cutoff())
         else
           filters
@@ -596,11 +617,13 @@ defmodule Tokengate.Logs do
     Application.get_env(:tokengate, :strict_stats_windows, false)
   end
 
-  defp warn_truncated_summary(reason) do
+  # `fun` names the facade that got clamped: the same warning serves every
+  # reader that goes through `ensure_window!/2`, not only `cost_summary/1`.
+  defp warn_truncated_summary(reason, fun \\ "Logs.cost_summary/1") do
     days = Tokengate.Logs.PartitionWorker.retention_days()
 
     Logger.warning(
-      "Logs.cost_summary/1 returned a TRUNCATED total (#{describe_truncation(reason)}). " <>
+      "#{fun} returned a TRUNCATED total (#{describe_truncation(reason)}). " <>
         "request_logs keeps only the last #{days} days " <>
         "(cutoff #{Date.to_iso8601(Tokengate.Logs.PartitionWorker.cutoff_day())}). " <>
         "Pass an explicit :from inside the window. Caller: #{summary_caller()}"

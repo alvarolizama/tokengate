@@ -42,6 +42,7 @@ defmodule TokengateWeb.DashboardLive do
 
   alias Tokengate.Accounts
   alias Tokengate.Accounts.ApiKey
+  alias Tokengate.Logs
   alias Tokengate.Logs.RequestLog
   alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Metrics.Rollup
@@ -617,10 +618,10 @@ defmodule TokengateWeb.DashboardLive do
 
   # Keys activas del usuario logueado + consumo por key (una sola query por
   # lote). Se cargan solo al abrir el modal: el dashboard no paga el costo en
-  # cada render.
+  # cada render. La ventana es toda la retenida: `request_logs` no conserva más.
   defp load_user_keys(socket, user_id) do
     keys = Accounts.list_api_keys_for_user(user_id)
-    spend = Accounts.spend_by_api_key(Enum.map(keys, & &1.id))
+    spend = Accounts.spend_by_api_key(Enum.map(keys, & &1.id), Logs.retention_cutoff())
 
     socket
     |> assign(:keys, keys)

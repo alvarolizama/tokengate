@@ -202,23 +202,25 @@ defmodule TokengateWeb.MonitoringLive do
     end
   end
 
+  # Only an entry this feed actually shows is removed here. EVERY finished
+  # request in the system broadcasts `:inflight_done`, and the unconditional
+  # `stream_delete` below marked the stream dirty and re-rendered the whole
+  # LiveView for entries that were never on screen (filtered out, out of
+  # scope): one wasted render per finished request, per open tab.
   def handle_info({:inflight_done, id}, socket) do
-    pending_before = socket.assigns[:pending]
-    removed? = Enum.any?(pending_before, &(&1.id == id))
+    case Enum.split_with(socket.assigns[:pending], &(&1.id == id)) do
+      {[], _pending} ->
+        {:noreply, socket}
 
-    socket =
-      socket
-      |> assign(:pending, Enum.reject(pending_before, &(&1.id == id)))
-      |> stream_delete(:logs, %{id: "pending-#{id}"})
+      {_removed, pending} ->
+        socket =
+          socket
+          |> assign(:pending, pending)
+          |> stream_delete(:logs, %{id: "pending-#{id}"})
+          |> assign(:stream_rows, max((socket.assigns[:stream_rows] || 0) - 1, 0))
 
-    socket =
-      if removed? do
-        assign(socket, :stream_rows, max((socket.assigns[:stream_rows] || 0) - 1, 0))
-      else
-        socket
-      end
-
-    {:noreply, socket}
+        {:noreply, socket}
+    end
   end
 
   def handle_info(_msg, socket), do: {:noreply, socket}

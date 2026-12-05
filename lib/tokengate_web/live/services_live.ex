@@ -1009,10 +1009,11 @@ defmodule TokengateWeb.ServicesLive do
 
   # Keys activas del servicio + consumo por key, cargadas solo al abrir el panel.
   # Revoked keys are soft-deleted: only active keys render (attribution survives
-  # in the DB, but revoked rows are never listed in the panel).
+  # in the DB, but revoked rows are never listed in the panel). The window is
+  # all the retained history: `request_logs` keeps nothing older.
   defp load_service_keys(socket, service_id) do
     keys = Accounts.list_api_keys_for_service(service_id)
-    spend = Accounts.spend_by_api_key(Enum.map(keys, & &1.id))
+    spend = Accounts.spend_by_api_key(Enum.map(keys, & &1.id), Logs.retention_cutoff())
 
     socket
     |> assign(:keys, keys)

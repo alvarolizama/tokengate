@@ -5,6 +5,7 @@ defmodule Tokengate.Accounts do
 
   import Ecto.Query
   alias Tokengate.Repo
+  alias Tokengate.Logs
   alias Tokengate.Logs.RequestLog
 
   alias Tokengate.Accounts.{
@@ -1677,33 +1678,33 @@ defmodule Tokengate.Accounts do
   Consumo por key desde los logs: `%{api_key_id => %{requests: n, cost_usd: Decimal}}`.
 
   Solo cuenta el histórico con `api_key_id` (las filas viejas se agrupan por
-  `api_key_prefix`). `from` acota la ventana; `nil` = todo el histórico.
+  `api_key_prefix`). `from` acota la ventana y pasa por `Logs.ensure_window!/2`:
+  sin ventana (o anterior al corte de retención) levanta en dev/test y en
+  producción se recorta al corte con un warning, porque "todo el histórico" aquí
+  solo puede ser lo que `request_logs` todavía conserva. Para pedir todo lo
+  retenido, pasar `Logs.retention_cutoff/0`.
 
   Las keys con soft-hide (`hidden_at`) quedan fuera aunque su id venga en la
   lista: borrar oculta la fila en todas las superficies, incluida ésta. La
   atribución cruda en `request_logs` no se toca (esa tabla no tiene FK).
   """
   def spend_by_api_key(api_key_ids, from \\ nil) when is_list(api_key_ids) do
+    # `from` cannot stay named `from`: it would shadow Ecto's `from` macro below.
+    since = Logs.ensure_window!(%{from: from}, "Accounts.spend_by_api_key/2")[:from]
     hidden_keys = from ak in ApiKey, where: not is_nil(ak.hidden_at), select: ak.id
 
-    query =
-      from rl in RequestLog,
+    rows =
+      from(rl in RequestLog,
         where: rl.api_key_id in ^api_key_ids,
         where: rl.api_key_id not in subquery(hidden_keys),
+        where: rl.inserted_at >= ^since,
         group_by: rl.api_key_id,
         select:
           {rl.api_key_id, count(rl.id), fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd)}
+      )
+      |> Repo.all()
 
-    query =
-      if from do
-        where(query, [rl], rl.inserted_at >= ^from)
-      else
-        query
-      end
-
-    query
-    |> Repo.all()
-    |> Map.new(fn {id, requests, cost} ->
+    Map.new(rows, fn {id, requests, cost} ->
       {id, %{requests: requests, cost_usd: Decimal.new(to_string(cost))}}
     end)
   end

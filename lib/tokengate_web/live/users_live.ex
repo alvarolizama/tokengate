@@ -22,6 +22,7 @@ defmodule TokengateWeb.UsersLive do
   alias Tokengate.Accounts
   alias Tokengate.Accounts.{ApiKey, User}
   alias Tokengate.Credits
+  alias Tokengate.Logs
   alias Tokengate.Metrics.DashboardCache
 
   # Paginado de la tabla: el listado completo se ordena en memoria (el orden
@@ -995,10 +996,11 @@ defmodule TokengateWeb.UsersLive do
 
   # Keys activas del usuario + consumo por key (una sola query por lote).
   # Revoked keys are soft-deleted: only active keys render. The revoked rows
-  # stay in the DB for attribution but are never listed in the panel.
+  # stay in the DB for attribution but are never listed in the panel. The
+  # window is all the retained history: `request_logs` keeps nothing older.
   defp load_user_keys(socket, user_id) do
     keys = Accounts.list_api_keys_for_user(user_id)
-    spend = Accounts.spend_by_api_key(Enum.map(keys, & &1.id))
+    spend = Accounts.spend_by_api_key(Enum.map(keys, & &1.id), Logs.retention_cutoff())
 
     socket
     |> assign(:keys, keys)

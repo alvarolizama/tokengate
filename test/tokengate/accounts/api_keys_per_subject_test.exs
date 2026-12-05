@@ -15,8 +15,11 @@ defmodule Tokengate.Accounts.ApiKeysPerSubjectTest do
 
   use Tokengate.DataCase, async: false
 
+  import ExUnit.CaptureLog
+
   alias Tokengate.{Accounts, Logs}
   alias Tokengate.Accounts.ApiKeyCache
+  alias Tokengate.Logs.PartitionWorker
 
   setup do
     # El cache es un ETS nombrado (singleton): se limpia entre tests.
@@ -200,6 +203,23 @@ defmodule Tokengate.Accounts.ApiKeysPerSubjectTest do
   # ---------------------------------------------------------------------------
 
   describe "spend_by_api_key/2" do
+    @week 7 * 24 * 3600
+
+    defp week_ago, do: DateTime.add(DateTime.utc_now(), -@week, :second)
+
+    defp log_spend(member, key, cost, inserted_at) do
+      {:ok, _} =
+        Logs.log_request(%{
+          group_member_id: member.id,
+          subject_type: "user",
+          model_requested: "test-model",
+          provider_cost_usd: cost,
+          api_key_id: key.id,
+          api_key_prefix: key.key_prefix,
+          inserted_at: inserted_at |> DateTime.truncate(:second)
+        })
+    end
+
     test "agrega requests y costo por key desde request_logs.api_key_id" do
       user = user_fixture()
       group = group_fixture()
@@ -219,7 +239,7 @@ defmodule Tokengate.Accounts.ApiKeysPerSubjectTest do
           })
       end
 
-      spend = Accounts.spend_by_api_key([k1.id])
+      spend = Accounts.spend_by_api_key([k1.id], week_ago())
 
       assert %{requests: 2, cost_usd: cost} = Map.fetch!(spend, k1.id)
       assert Decimal.equal?(cost, Decimal.new("2.00"))
@@ -229,7 +249,7 @@ defmodule Tokengate.Accounts.ApiKeysPerSubjectTest do
       user = user_fixture()
       {k1, _} = create_key_for(user, "sin-trafico")
 
-      assert Accounts.spend_by_api_key([k1.id]) == %{}
+      assert Accounts.spend_by_api_key([k1.id], week_ago()) == %{}
     end
 
     test "el consumo se puede acotar por ventana" do
@@ -271,13 +291,13 @@ defmodule Tokengate.Accounts.ApiKeysPerSubjectTest do
         })
 
       # Antes de borrar, el consumo se ve.
-      assert %{requests: 1} = Map.fetch!(Accounts.spend_by_api_key([k1.id]), k1.id)
+      assert %{requests: 1} = Map.fetch!(Accounts.spend_by_api_key([k1.id], week_ago()), k1.id)
 
       assert {:ok, hidden} = Accounts.hide_api_key(k1)
       refute is_nil(hidden.hidden_at)
 
       # Borrar oculta la fila en TODAS las superficies, incluido el consumo…
-      assert Accounts.spend_by_api_key([k1.id]) == %{}
+      assert Accounts.spend_by_api_key([k1.id], week_ago()) == %{}
 
       # …pero `request_logs` sigue apuntando a la key (no hay FK): la fila
       # histórica no se toca.
@@ -287,6 +307,70 @@ defmodule Tokengate.Accounts.ApiKeysPerSubjectTest do
                :id
              ) == 1
     end
+
+    # La ventana no es opcional: `request_logs` solo conserva
+    # `PartitionWorker.retention_days()` días, así que "todo el histórico" era
+    # "lo que sobrevivió" con cara de total.
+    test "sin ventana levanta en modo estricto (dev/test)" do
+      user = user_fixture()
+      {k1, _} = create_key_for(user, "sin-ventana")
+
+      # El default de config es estricto fuera de producción.
+      assert Application.get_env(:tokengate, :strict_stats_windows) == true
+
+      assert_raise ArgumentError,
+                   ~r/Accounts\.spend_by_api_key\/2 was called without :from/,
+                   fn ->
+                     Accounts.spend_by_api_key([k1.id])
+                   end
+    end
+
+    test "fuera de modo estricto (producción) recorta al corte y avisa" do
+      original = Application.get_env(:tokengate, :strict_stats_windows)
+      on_exit(fn -> Application.put_env(:tokengate, :strict_stats_windows, original) end)
+      Application.put_env(:tokengate, :strict_stats_windows, false)
+
+      user = user_fixture()
+      group = group_fixture()
+      member = member_fixture(user, group)
+      {k1, _} = create_key_for(user, "corte")
+
+      now = DateTime.utc_now()
+      log_spend(member, k1, "1.00", DateTime.add(now, -2 * 24 * 3600, :second))
+
+      # Anterior al corte: sigue en la tabla (nadie purgó en este test), pero es
+      # exactamente lo que el cron ya habría borrado.
+      log_spend(member, k1, "9.00", days_ago(PartitionWorker.retention_days() + 10))
+
+      log_output =
+        capture_log(fn ->
+          # No levanta: devuelve el número parcial, con warning.
+          assert %{requests: 1} = Map.fetch!(Accounts.spend_by_api_key([k1.id]), k1.id)
+        end)
+
+      assert log_output =~ "Accounts.spend_by_api_key/2 returned a TRUNCATED total"
+    end
+
+    test "Logs.retention_cutoff/0 pide todo lo retenido sin recortar ni avisar" do
+      user = user_fixture()
+      group = group_fixture()
+      member = member_fixture(user, group)
+      {k1, _} = create_key_for(user, "retenido")
+
+      log_spend(member, k1, "1.00", DateTime.add(DateTime.utc_now(), -2 * 24 * 3600, :second))
+      log_spend(member, k1, "9.00", days_ago(PartitionWorker.retention_days() + 10))
+
+      log_output =
+        capture_log(fn ->
+          # Igual que antes del cambio: todo lo que la tabla conserva.
+          assert %{requests: 1} =
+                   Map.fetch!(Accounts.spend_by_api_key([k1.id], Logs.retention_cutoff()), k1.id)
+        end)
+
+      refute log_output =~ "TRUNCATED total"
+    end
+
+    defp days_ago(days), do: DateTime.add(DateTime.utc_now(), -days * 24 * 3600, :second)
   end
 
   # ---------------------------------------------------------------------------

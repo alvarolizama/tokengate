@@ -11,6 +11,37 @@ defmodule TokengateWeb.MonitoringLiveTest do
 
   defp unique, do: System.unique_integer([:positive])
 
+  # Server-side renders of `view` while `fun` runs. A render emits
+  # `[:phoenix, :live_view, :render, :start]` with the LiveView's socket, which
+  # is the only way to see a render whose diff is empty: the client never hears
+  # of it, but the server still paid for the whole template.
+  defp renders_while(view, fun) do
+    test_pid = self()
+    handler_id = "monitoring-render-#{unique()}"
+
+    :telemetry.attach(
+      handler_id,
+      [:phoenix, :live_view, :render, :start],
+      fn _event, _measurements, meta, _config ->
+        if meta.socket.id == view.id, do: send(test_pid, {:rendered, handler_id})
+      end,
+      nil
+    )
+
+    fun.()
+    count = drain_renders(handler_id, 0)
+    :telemetry.detach(handler_id)
+    count
+  end
+
+  defp drain_renders(handler_id, count) do
+    receive do
+      {:rendered, ^handler_id} -> drain_renders(handler_id, count + 1)
+    after
+      100 -> count
+    end
+  end
+
   defp register(role) do
     u = unique()
 
@@ -679,8 +710,11 @@ defmodule TokengateWeb.MonitoringLiveTest do
     initial_rows = :sys.get_state(view.pid).socket.assigns.stream_rows
 
     # Unrelated inflight_done must not decrement stream_rows.
-    send(view.pid, {:inflight_done, "missing-id"})
-    _ = :sys.get_state(view.pid)
+    assert renders_while(view, fn ->
+             send(view.pid, {:inflight_done, "missing-id"})
+             _ = :sys.get_state(view.pid)
+           end) == 0
+
     assert :sys.get_state(view.pid).socket.assigns.stream_rows == initial_rows
 
     entry =
@@ -697,7 +731,12 @@ defmodule TokengateWeb.MonitoringLiveTest do
     _ = render(view)
     assert :sys.get_state(view.pid).socket.assigns.stream_rows == initial_rows + 1
 
-    Inflight.finish_request(entry.id)
+    # A visible entry still re-renders on completion: its pending row has to go.
+    assert renders_while(view, fn ->
+             Inflight.finish_request(entry.id)
+             _ = :sys.get_state(view.pid)
+           end) >= 1
+
     _ = render(view)
     assert :sys.get_state(view.pid).socket.assigns.stream_rows == initial_rows
 
