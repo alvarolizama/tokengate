@@ -5600,7 +5600,7 @@ msgstr "Logo (URL, opcional)"
 #: lib/tokengate_web/live/dashboard_live.html.heex:177
 #, elixir-autogen, elixir-format
 msgid "Manage keys"
-msgstr "Gestionar llaves"
+msgstr "Gestionar claves"
 
 #: lib/tokengate_web/live/group_members_live.ex:601
 #: lib/tokengate_web/live/groups_live.ex:486

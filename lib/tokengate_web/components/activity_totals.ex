@@ -38,6 +38,15 @@ defmodule TokengateWeb.ActivityTotals do
 
   attr :window_label, :string, default: nil, doc: "range text of the period, in period mode"
 
+  attr :show_split, :boolean,
+    default: true,
+    doc:
+      "false hides the users/services split under each figure — a single subject is all one kind"
+
+  attr :show_breaker_opens, :boolean,
+    default: true,
+    doc: "false hides the breaker tile — a single subject has no providers of its own"
+
   def activity_totals(assigns) do
     assigns =
       assign(assigns,
@@ -83,7 +92,7 @@ defmodule TokengateWeb.ActivityTotals do
             value={Stats.money(@totals.cost_usd)}
             previous={Stats.money(@previous.cost_usd)}
             delta={@deltas[:cost_usd]}
-            by_subject={@totals.by_subject}
+            by_subject={if(@show_split, do: @totals.by_subject)}
             metric={:cost_usd}
             total={@totals.cost_usd}
           />
@@ -94,7 +103,7 @@ defmodule TokengateWeb.ActivityTotals do
             value={Stats.format_compact(@tokens)}
             previous={Stats.format_compact(tokens(@previous))}
             delta={@deltas[:tokens]}
-            by_subject={@totals.by_subject}
+            by_subject={if(@show_split, do: @totals.by_subject)}
             metric={:tokens}
             total={@tokens}
           />
@@ -105,7 +114,7 @@ defmodule TokengateWeb.ActivityTotals do
             value={Stats.format_number(@totals.requests)}
             previous={Stats.format_number(@previous.requests)}
             delta={@deltas[:requests]}
-            by_subject={@totals.by_subject}
+            by_subject={if(@show_split, do: @totals.by_subject)}
             metric={:requests}
             total={@totals.requests}
           />
@@ -130,6 +139,7 @@ defmodule TokengateWeb.ActivityTotals do
               {@period_latency}
             </.stat>
             <.stat
+              :if={@show_breaker_opens}
               id={"#{@id}-breaker-opens"}
               icon="hero-shield-exclamation"
               label={gettext("Breaker opens")}
@@ -169,15 +179,15 @@ defmodule TokengateWeb.ActivityTotals do
   attr :value, :string, required: true
   attr :previous, :string, required: true
   attr :delta, :any, required: true
-  attr :by_subject, :map, required: true
+  attr :by_subject, :map, default: nil
   attr :metric, :atom, required: true, values: [:requests, :tokens, :cost_usd]
   attr :total, :any, required: true
 
   defp total(assigns) do
     assigns =
       assign(assigns,
-        user_share: share(assigns.by_subject, :user, assigns.metric, assigns.total),
-        service_share: share(assigns.by_subject, :service, assigns.metric, assigns.total)
+        user_share: share_subject(assigns, :user),
+        service_share: share_subject(assigns, :service)
       )
 
     ~H"""
@@ -197,6 +207,7 @@ defmodule TokengateWeb.ActivityTotals do
         </span>
       </div>
       <div
+        :if={@by_subject}
         class="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-base-content/50"
         id={"#{@id}-split"}
       >
@@ -210,6 +221,11 @@ defmodule TokengateWeb.ActivityTotals do
     </div>
     """
   end
+
+  defp share_subject(%{by_subject: nil}, _kind), do: nil
+
+  defp share_subject(assigns, kind),
+    do: share(assigns.by_subject, kind, assigns.metric, assigns.total)
 
   ## One live counter -------------------------------------------------------
 

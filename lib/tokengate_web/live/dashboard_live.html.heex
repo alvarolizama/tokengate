@@ -193,6 +193,8 @@
               previous={bundle.previous}
               deltas={bundle.deltas}
               providers={[]}
+              show_split={false}
+              show_breaker_opens={false}
             />
 
             <ActivityChart.activity_chart
@@ -210,6 +212,7 @@
                 mode={:period}
                 show_tabs={false}
                 tab={:models}
+                title={gettext("By model")}
                 window_label={window_label(bundle, @timezone)}
                 users={[]}
                 services={[]}

@@ -47,6 +47,8 @@ defmodule TokengateWeb.ActivityConsumers do
       "false renders the active tab only — the personal dashboard shows a single dimension " <>
         "and must not offer buttons it does not handle"
 
+  attr :title, :string, default: nil, doc: "replaces the card heading for a single dimension"
+
   def activity_consumers(assigns) do
     assigns =
       assigns
@@ -59,7 +61,11 @@ defmodule TokengateWeb.ActivityConsumers do
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 class="card-title text-base">
             <.icon name="hero-users" class="w-5 h-5 text-base-content/60" />
-            {gettext("Who is consuming")}
+            <%= if @title do %>
+              {@title}
+            <% else %>
+              {gettext("Who is consuming")}
+            <% end %>
           </h2>
           <span class="text-[10px] text-base-content/40" id={"#{@id}-hint"}>
             <%= if @mode == :period do %>
