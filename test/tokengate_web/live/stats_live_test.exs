@@ -318,8 +318,6 @@ defmodule TokengateWeb.StatsLiveTest do
     |> Enum.count()
   end
 
-  defp pad_hour(hour), do: String.pad_leading(Integer.to_string(hour), 2, "0") <> ":00"
-
   defp group_with_log(opts) do
     u = unique()
 
@@ -518,7 +516,7 @@ defmodule TokengateWeb.StatsLiveTest do
     assert {:error, {:redirect, %{to: "/dashboard"}}} = live(conn, ~p"/stats/overview")
   end
 
-  test "admin sees usage patterns section on index", %{conn: conn} do
+  test "admin sees the activity dashboard on index", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     group_with_log(%{cost: "0.005"})
 
@@ -526,45 +524,43 @@ defmodule TokengateWeb.StatsLiveTest do
     {:ok, view, _html} = live(conn, ~p"/stats/overview")
     wait_stats_loaded(view)
 
-    assert has_element?(view, "#usage-patterns")
-    assert has_element?(view, "#busiest-hours")
-    assert has_element?(view, "#busiest-minutes")
+    # El Resumen monta el MISMO tablero que En vivo, sobre el período: banda,
+    # lo que más cambió, gráfica, pestañas de consumidores, proveedores y la
+    # tabla de requests. Los bloques sueltos de antes ya no están.
+    assert has_element?(view, "#overview-totals")
+    assert has_element?(view, "#overview-changes")
+    assert has_element?(view, "#overview-chart")
+    assert has_element?(view, "#overview-consumers")
+    assert has_element?(view, "#overview-providers")
+    assert has_element?(view, "#overview-requests")
     assert has_element?(view, "#peak-concurrency")
 
-    # El reparto del período: proveedor y modelo, los DOS del mismo agregado.
-    assert has_element?(view, "#provider-breakdown")
-    assert has_element?(view, "#model-breakdown")
+    refute has_element?(view, "#usage-patterns")
+    refute has_element?(view, "#provider-breakdown")
+    refute has_element?(view, "#model-breakdown")
+    refute has_element?(view, "#busiest-hours")
+    refute has_element?(view, "#busiest-minutes")
+    refute has_element?(view, "#hour-distribution")
+    refute has_element?(view, "#overview-daily-chart")
 
-    # Un solo log en el fixture → una fila por vista y el 100% del reparto:
-    # pincha que la fila se deriva del agregado ya cargado (no de una query
-    # nueva) y que el reparto se calcula sobre el total del período.
-    assert has_element?(view, "#provider-breakdown-row-1")
-    assert has_element?(view, "#provider-breakdown-row-1", "100.0%")
-    assert has_element?(view, "#model-breakdown-row-1")
-    assert has_element?(view, "#model-breakdown-row-1", "100.0%")
-    assert has_element?(view, "#model-breakdown-row-1", "$0.005")
+    # La banda reparte usuarios/servicios del período y la serie se dibuja por
+    # hora en "Hoy" (una barra por hora transcurrida del día UTC).
+    assert has_element?(view, "#overview-totals-cost-share-user")
+    assert has_element?(view, "#overview-totals-cost-share-service")
+    assert has_element?(view, "#overview-totals-requests-value")
+    assert has_element?(view, "#overview-chart-bars #overview-chart-bar-0")
 
-    # Con "Hoy" el perfil horario mide el día UTC en curso — la misma ventana
-    # que los KPI —, con la hora actual marcada: las horas ya
-    # completadas son las que traen tráfico y las que faltan quedan atenuadas.
-    assert has_element?(view, "#hour-distribution")
-    hour = DateTime.utc_now().hour
-    assert has_element?(view, "#hour-distribution", "ahora #{pad_hour(hour)} UTC")
-    assert has_element?(view, "#hour-distribution-hour-#{hour} div[class*='ring-primary']")
-    assert has_element?(view, "#hour-distribution-hint", "1 barra = 1 hora del día UTC")
-
-    # Con una ventana más larga es el perfil del período, en la hora local y
-    # sin marca de "ahora": un agregado de muchos días no tiene hora en curso.
+    # Con una ventana más larga que una semana la serie cambia a un punto por
+    # día (Q1 del diseño), y el periodo anterior va encima.
     {:ok, long, _html} = live(conn, ~p"/stats/overview?period=30d")
     wait_stats_loaded(long)
 
-    # Y es la MISMA tarjeta que En vivo — barras apiladas por proveedor con su
-    # leyenda — no el desglose sin costo / con costo que dibujaba el Resumen.
-    assert has_element?(long, "#hour-distribution")
-    assert has_element?(long, "#hour-distribution-legend")
-    assert has_element?(long, "#hour-distribution-hint", "hora en tu hora local")
-    refute has_element?(long, "#hour-distribution", "ahora ")
-    refute render(long) =~ "Sin costo"
+    assert :sys.get_state(long.pid).socket.assigns.activity.series
+           |> hd()
+           |> Map.fetch!(:interval) ==
+             :day
+
+    assert has_element?(long, "#overview-chart-legend-previous")
   end
 
   test "overview: volver a un periodo cacheado no deja el spinner colgado (HIT)", %{conn: conn} do
@@ -890,7 +886,7 @@ defmodule TokengateWeb.StatsLiveTest do
     assert redirected_to(conn, 302) =~ "/login"
   end
 
-  test "hour distribution uses the user's local timezone", %{conn: conn} do
+  test "the period series is drawn by hour for a day and by day beyond a week", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     {:ok, admin} = Accounts.update_user_timezone(admin, "America/Mexico_City")
 
@@ -906,20 +902,30 @@ defmodule TokengateWeb.StatsLiveTest do
     group_with_log(%{cost: "0.005", inserted_at: inserted_at})
 
     conn = login(conn, admin, password)
-    # El perfil horario sólo se dibuja con ventanas de más de un día: con "Hoy"
-    # ese día lo mide En vivo. La zona del usuario sigue mandando en el bucketing.
-    {:ok, view, _html} = live(conn, ~p"/stats/overview?period=30d")
-    html = render(wait_stats_loaded(view))
+    {:ok, view, _html} = live(conn, ~p"/stats/overview")
+    view = wait_stats_loaded(view)
 
-    # El log cayó en una hora local (01:00 local si candidate < now) y la
-    # distribución renderiza barras (max > 0)
-    assert html =~ "Uso por hora del día"
-    refute html =~ "Sin datos en este período."
-    # La barra de la hora local 1 (01:00) es la máxima
-    assert has_element?(view, "#kpi-requests")
+    # "Hoy" (≤ 7 días) → una barra por hora del día UTC: la serie del paquete
+    # lleva su propio paso y la gráfica lo dibuja tal cual.
+    today = :sys.get_state(view.pid).socket.assigns.activity
+
+    assert Enum.all?(today.series, &(&1.interval == :hour))
+    assert has_element?(view, "#overview-chart-hint")
+    # "Hoy" nunca pasa de 24 barras: una por hora transcurrida del día UTC.
+    refute has_element?(view, "#overview-chart-bar-24")
+
+    # 30 días (> 7 días) → un punto por día, con el periodo anterior encima.
+    {:ok, long, _html} = live(conn, ~p"/stats/overview?period=30d")
+    long = wait_stats_loaded(long)
+    series = :sys.get_state(long.pid).socket.assigns.activity.series
+
+    assert Enum.all?(series, &(&1.interval == :day))
+    assert has_element?(long, "#overview-chart-legend-previous")
+    # 30 días nunca caben en 24 barras: la serie es de un punto por día.
+    assert has_element?(long, "#overview-chart-bar-24")
   end
 
-  test "hour distribution excludes the previous UTC day", %{conn: conn} do
+  test "overview excludes the previous UTC day from today's window", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     {:ok, admin} = Accounts.update_user_timezone(admin, "America/Mexico_City")
 
@@ -933,9 +939,11 @@ defmodule TokengateWeb.StatsLiveTest do
     view = wait_stats_loaded(view) |> wait_counters_loaded()
 
     # El log de ayer UTC queda fuera de "Hoy": ni en los contadores del período
-    # ni en el reparto derivado del mismo agregado.
-    assert :sys.get_state(view.pid).socket.assigns.metrics.requests_total == 0
-    assert render(view) =~ "Sin datos en este período."
+    # ni en el paquete de actividad que dibuja la banda.
+    assigns = :sys.get_state(view.pid).socket.assigns
+    assert assigns.metrics.requests_total == 0
+    assert assigns.activity.totals.requests == 0
+    assert has_element?(view, "#overview-totals-requests-value", "0")
   end
 
   ## Live ("En vivo") tab ---------------------------------------------------
@@ -1203,12 +1211,11 @@ defmodule TokengateWeb.StatsLiveTest do
 
     refute Decimal.equal?(despues.metrics.cost_usd, antes.metrics.cost_usd)
 
-    # Y los agregados estructurales siguen siendo los mismos términos: el
-    # broadcast no re-ejecuta los scans crudos de ventana completa. Con el
+    # Y los agregados estructurales siguen siendo los mismos: el broadcast no
+    # re-ejecuta el paquete del período ni el sweep de concurrencia. Con el
     # reload completo de antes, el log nuevo aparecía en estas listas.
-    assert despues.hour_usage_by_provider == antes.hour_usage_by_provider
-    assert despues.model_provider_stacked == antes.model_provider_stacked
-    assert despues.busiest_minutes == antes.busiest_minutes
+    assert despues.activity == antes.activity
+    assert despues.previous_activity == antes.previous_activity
     assert despues.peak_concurrency == antes.peak_concurrency
   end
 

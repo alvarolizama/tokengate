@@ -1,16 +1,19 @@
 defmodule TokengateWeb.ActivityConsumers do
   @moduledoc """
-  Who is consuming right now, one tab per dimension: users, services, models
-  and providers.
+  Who is consuming, one tab per dimension: users, services, models and
+  providers.
 
   All four lists arrive already loaded, so the tab is only an assign: switching
   it never runs a query. Every row shows its requests, its cost and the change
   of that cost against the window before; a consumer that had no traffic in
   that window renders `—`, never an invented zero.
 
-  Users, services and models are `Activity.Consumer` rows (the last two
-  dimensions read through `Tokengate.Metrics.Activity.consumers/2`); providers
-  are the bundle's `Activity.Provider` rows, which carry no previous window.
+  The same card serves both time scales: Live ranks a 15 minute window, and
+  Overview the whole period (`mode: :period`), where each row carries the
+  figure of the previous period and its change. Users, services and models are
+  `Activity.Consumer` rows; providers are the package's `Activity.Provider`
+  rows in now mode — no previous window there — and `Activity.Consumer` rows in
+  period mode, where the previous period is known.
   """
 
   use Phoenix.Component
@@ -18,6 +21,7 @@ defmodule TokengateWeb.ActivityConsumers do
 
   import TokengateWeb.CoreComponents
 
+  alias Tokengate.Metrics.Activity.Consumer
   alias TokengateWeb.StatsHelpers, as: Stats
 
   @tabs [:users, :services, :models, :providers]
@@ -27,8 +31,15 @@ defmodule TokengateWeb.ActivityConsumers do
   attr :users, :list, required: true, doc: "`Activity.Consumer` rows"
   attr :services, :list, required: true, doc: "`Activity.Consumer` rows"
   attr :models, :list, required: true, doc: "`Activity.Consumer` rows"
-  attr :providers, :list, required: true, doc: "`Activity.Provider` rows"
+  attr :providers, :list, required: true, doc: "`Activity.Provider` or Consumer rows"
   attr :window_minutes, :integer, default: 15, doc: "length of the window, for the labels"
+
+  attr :mode, :atom,
+    default: :now,
+    values: [:now, :period],
+    doc: ":now ranks the live window; :period compares against the previous period"
+
+  attr :window_label, :string, default: nil, doc: "the period, for the labels"
 
   def activity_consumers(assigns) do
     assigns =
@@ -45,9 +56,15 @@ defmodule TokengateWeb.ActivityConsumers do
             {gettext("Who is consuming")}
           </h2>
           <span class="text-[10px] text-base-content/40" id={"#{@id}-hint"}>
-            {gettext("top 10 · last %{mins} min · change vs the %{mins} min before",
-              mins: @window_minutes
-            )}
+            <%= if @mode == :period do %>
+              {gettext("top 10 · %{window} · change vs the previous period",
+                window: @window_label || gettext("the period")
+              )}
+            <% else %>
+              {gettext("top 10 · last %{mins} min · change vs the %{mins} min before",
+                mins: @window_minutes
+              )}
+            <% end %>
           </span>
         </div>
 
@@ -72,7 +89,11 @@ defmodule TokengateWeb.ActivityConsumers do
         <div id={"#{@id}-panel"} data-tab={@tab}>
           <%= if @rows == [] do %>
             <p id={"#{@id}-empty"} class="text-xs text-base-content/40 py-4 text-center">
-              {gettext("No consumption in the last %{mins} min", mins: @window_minutes)}
+              <%= if @mode == :period do %>
+                {gettext("No consumption in this period")}
+              <% else %>
+                {gettext("No consumption in the last %{mins} min", mins: @window_minutes)}
+              <% end %>
             </p>
           <% else %>
             <ul class="divide-y divide-base-200/60">
@@ -169,8 +190,12 @@ defmodule TokengateWeb.ActivityConsumers do
     }
   end
 
-  # Provider rows carry the current window only: no previous figures, so the
-  # trend renders `—` instead of a made-up comparison.
+  # Period mode ranks providers through `Activity.consumers/2`, so the row is a
+  # `Consumer` and carries the previous period like every other dimension.
+  defp provider_row(%Consumer{} = consumer), do: consumer_row(consumer, "/stats/providers/")
+
+  # Provider rows of `now/1` carry the current window only: no previous
+  # figures, so the trend renders `—` instead of a made-up comparison.
   defp provider_row(provider) do
     %{
       id: provider.id,

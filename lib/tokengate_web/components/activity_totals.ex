@@ -1,13 +1,17 @@
 defmodule TokengateWeb.ActivityTotals do
   @moduledoc """
-  The band at the top of the live dashboard: what the last 5 minutes cost,
-  consumed and served — each figure split between users and services and with
-  its change against the 5 minutes before — plus what is moving right now:
-  requests in flight, providers up and down, and the breakers open.
+  The band at the top of the dashboard: what the window cost, consumed and
+  served — each figure split between users and services and with its change
+  against the window before — plus what is moving in it.
+
+  The same band serves both time scales: Live reads it over the last 5 minutes
+  (`mode: :now`, what is in flight right now) and Overview over the whole
+  period (`mode: :period`, the error rate, the average latency and the
+  breaker opens of the period).
 
   Every number is read off the package the caller passes in
-  (`Tokengate.Metrics.Activity.now/1`): the component fetches nothing. A change
-  without a baseline renders `—`, never an invented zero.
+  (`Tokengate.Metrics.Activity.now/1` or `period/1`): the component fetches
+  nothing. A change without a baseline renders `—`, never an invented zero.
   """
 
   use Phoenix.Component
@@ -18,10 +22,21 @@ defmodule TokengateWeb.ActivityTotals do
   alias TokengateWeb.StatsHelpers, as: Stats
 
   attr :id, :string, required: true, doc: "prefix of every DOM id of the band"
-  attr :totals, :map, required: true, doc: "`Activity.Totals` of the last 5 minutes"
-  attr :previous, :map, required: true, doc: "`Activity.Totals` of the 5 minutes before"
+  attr :totals, :map, required: true, doc: "`Activity.Totals` of the window"
+
+  attr :previous, :map,
+    required: true,
+    doc: "`Activity.Totals` of the window before (the delta baseline)"
+
   attr :deltas, :map, required: true, doc: "percent change against `previous`"
   attr :providers, :list, required: true, doc: "`Activity.Provider` rows"
+
+  attr :mode, :atom,
+    default: :now,
+    values: [:now, :period],
+    doc: ":now renders what is in flight; :period the figures of the window"
+
+  attr :window_label, :string, default: nil, doc: "range text of the period, in period mode"
 
   def activity_totals(assigns) do
     assigns =
@@ -30,7 +45,10 @@ defmodule TokengateWeb.ActivityTotals do
         inflight: inflight(assigns.providers),
         open_breakers: open_breakers(assigns.providers),
         providers_up: count_state(assigns.providers, :up),
-        providers_down: count_state(assigns.providers, :down)
+        providers_down: count_state(assigns.providers, :down),
+        period_error_rate: error_rate(assigns.totals),
+        period_latency: latency(assigns.totals),
+        breaker_opens: breaker_opens(assigns.providers)
       )
 
     ~H"""
@@ -39,7 +57,18 @@ defmodule TokengateWeb.ActivityTotals do
         <div class="flex items-center justify-between gap-2">
           <h2 class="card-title text-base">
             <.icon name="hero-bolt" class="w-5 h-5 text-base-content/60" />
-            {gettext("Rolling 5-minute window")}
+            <%= if @mode == :period do %>
+              {gettext("Selected period")}
+              <span
+                :if={@window_label}
+                id={"#{@id}-window"}
+                class="text-xs font-normal text-base-content/40"
+              >
+                {@window_label}
+              </span>
+            <% else %>
+              {gettext("Rolling 5-minute window")}
+            <% end %>
           </h2>
           <span class="text-[10px] text-base-content/40" id={"#{@id}-caption"}>
             {gettext("vs previous period")}
@@ -83,22 +112,49 @@ defmodule TokengateWeb.ActivityTotals do
         </div>
 
         <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-3 border-t border-base-200">
-          <.stat
-            id={"#{@id}-inflight"}
-            icon="hero-paper-airplane"
-            label={gettext("In flight")}
-            title={gettext("requests in flight right now")}
-          >
-            {Stats.format_number(@inflight)}
-          </.stat>
-          <.stat id={"#{@id}-providers"} icon="hero-server-stack" label={gettext("Providers")}>
-            <span id={"#{@id}-providers-up"}>{@providers_up} {gettext("up")}</span>
-            <span class="text-base-content/30">·</span>
-            <span id={"#{@id}-providers-down"}>{@providers_down} {gettext("down")}</span>
-          </.stat>
-          <.stat id={"#{@id}-breakers"} icon="hero-shield-exclamation" label={gettext("Breakers")}>
-            {@open_breakers} {gettext("open")}
-          </.stat>
+          <%= if @mode == :period do %>
+            <.stat
+              id={"#{@id}-error-rate"}
+              icon="hero-exclamation-triangle"
+              label={gettext("Error rate")}
+              title={gettext("errors over the requests of the period")}
+            >
+              {@period_error_rate}
+            </.stat>
+            <.stat
+              id={"#{@id}-latency"}
+              icon="hero-clock"
+              label={gettext("Avg latency")}
+              title={gettext("average latency of the period, from the hourly rollup")}
+            >
+              {@period_latency}
+            </.stat>
+            <.stat
+              id={"#{@id}-breaker-opens"}
+              icon="hero-shield-exclamation"
+              label={gettext("Breaker opens")}
+              title={gettext("times a provider breaker opened during the period")}
+            >
+              {Stats.format_number(@breaker_opens)}
+            </.stat>
+          <% else %>
+            <.stat
+              id={"#{@id}-inflight"}
+              icon="hero-paper-airplane"
+              label={gettext("In flight")}
+              title={gettext("requests in flight right now")}
+            >
+              {Stats.format_number(@inflight)}
+            </.stat>
+            <.stat id={"#{@id}-providers"} icon="hero-server-stack" label={gettext("Providers")}>
+              <span id={"#{@id}-providers-up"}>{@providers_up} {gettext("up")}</span>
+              <span class="text-base-content/30">·</span>
+              <span id={"#{@id}-providers-down"}>{@providers_down} {gettext("down")}</span>
+            </.stat>
+            <.stat id={"#{@id}-breakers"} icon="hero-shield-exclamation" label={gettext("Breakers")}>
+              {@open_breakers} {gettext("open")}
+            </.stat>
+          <% end %>
         </div>
       </div>
     </div>
@@ -212,6 +268,26 @@ defmodule TokengateWeb.ActivityTotals do
   end
 
   defp count_state(providers, state), do: Enum.count(providers, &(&1.state == state))
+
+  # The period figures of the band. The error rate travels as a 0..100 float
+  # (the package's definition), so it is formatted with one decimal — never
+  # through `Stats.format_percent/1`, which expects a 0..1 share.
+  defp error_rate(%{error_rate: rate}) when is_number(rate),
+    do: :erlang.float_to_binary(rate * 1.0, decimals: 1) <> "%"
+
+  defp error_rate(_totals), do: "—"
+
+  defp latency(%{avg_latency_ms: ms}) when is_number(ms), do: Stats.format_ms(ms)
+  defp latency(_totals), do: "—"
+
+  defp breaker_opens(providers) do
+    Enum.reduce(providers, 0, fn provider, acc ->
+      case provider.outages do
+        %{opens: opens} when is_integer(opens) -> acc + opens
+        _ -> acc
+      end
+    end)
+  end
 
   defp delta_label(nil), do: "—"
   defp delta_label(delta) when delta > 0, do: "+" <> percent(delta)

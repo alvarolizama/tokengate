@@ -71,8 +71,8 @@ defmodule Tokengate.Metrics.Activity do
           consumers: %{users: [Activity.Consumer.t()], services: [Activity.Consumer.t()]},
           providers: [Activity.Provider.t()],
           attention: [Activity.Alert.t()],
-          series: [Activity.Series.bucket()],
-          source: :raw | nil
+          series: [Activity.Series.bucket() | Activity.Series.period_bucket()],
+          source: :raw | :rollup | nil
         }
 
   @doc """
@@ -134,6 +134,10 @@ defmodule Tokengate.Metrics.Activity do
         the window of the same length right before
       * `:member_ids`, `:user_ids` — scope
 
+  `series` is the period as one bucket per hour, or per day when the period
+  is longer than a week (see `Activity.Series.fetch_period/1`): the chart of
+  a closed window cannot be a chart of minutes.
+
   `source` is `:rollup` when the period's hourly rollup span was trusted and
   `:raw` when the whole period was read from the raw logs.
   """
@@ -149,7 +153,8 @@ defmodule Tokengate.Metrics.Activity do
         {:totals, fn -> Period.totals(opts) end},
         {:users, fn -> Consumers.fetch(:users, consumers_opts) end},
         {:services, fn -> Consumers.fetch(:services, consumers_opts) end},
-        {:providers, fn -> Providers.period(from: from, to: to) end}
+        {:providers, fn -> Providers.period(from: from, to: to) end},
+        {:series, fn -> Series.fetch_period(from: from, to: to || now) end}
       ]
       |> run_parallel()
 
@@ -163,9 +168,7 @@ defmodule Tokengate.Metrics.Activity do
       consumers: %{users: parts.users, services: parts.services},
       providers: parts.providers,
       attention: Attention.build(parts.providers, users: parts.users, services: parts.services),
-      # A chart of minutes has no meaning over a whole period: the period
-      # bundle carries the series empty instead of inventing buckets.
-      series: [],
+      series: parts.series,
       source: parts.totals.source
     }
   end

@@ -11324,3 +11324,144 @@ msgstr "top 10 · últimos %{mins} min · cambio vs los %{mins} min anteriores"
 #, elixir-autogen, elixir-format
 msgid "up"
 msgstr "en línea"
+
+## --- Resumen en modo período: banda, "lo que más cambió", gráfica con el
+## período anterior encima, proveedores y tabla de requests. Añadidas a mano
+## porque `mix gettext.extract --merge` borra las traducciones vivas.
+
+#: lib/tokengate_web/components/activity_providers.ex:66
+#: lib/tokengate_web/components/activity_totals.ex:131
+#, elixir-autogen, elixir-format
+msgid "Breaker opens"
+msgstr "Aperturas del breaker"
+
+#: lib/tokengate_web/components/activity_requests.ex:100
+#, elixir-autogen, elixir-format
+msgid "Filter model, subject or provider"
+msgstr "Filtra modelo, sujeto o proveedor"
+
+#: lib/tokengate_web/components/activity_requests.ex:73
+#, elixir-autogen, elixir-format
+msgid "Most expensive"
+msgstr "Más caras"
+
+#: lib/tokengate_web/components/activity_requests.ex:54
+#, elixir-autogen, elixir-format
+msgid "Most expensive or failed requests"
+msgstr "Requests más caras o fallidas"
+
+#: lib/tokengate_web/components/activity_consumers.ex:93
+#, elixir-autogen, elixir-format
+msgid "No consumption in this period"
+msgstr "Sin consumo en este período"
+
+#: lib/tokengate_web/components/activity_requests.ex:145
+#, elixir-autogen, elixir-format
+msgid "No requests match"
+msgstr "Ningún request coincide"
+
+#: lib/tokengate_web/components/activity_providers.ex:73
+#, elixir-autogen, elixir-format
+msgid "No traffic in this period"
+msgstr "Sin tráfico en este período"
+
+#: lib/tokengate_web/components/activity_chart.ex:142
+#, elixir-autogen, elixir-format
+msgid "Previous period"
+msgstr "Período anterior"
+
+#: lib/tokengate_web/components/activity_providers.ex:40
+#, elixir-autogen, elixir-format
+msgid "Providers · period"
+msgstr "Proveedores · período"
+
+#: lib/tokengate_web/components/activity_totals.ex:61
+#, elixir-autogen, elixir-format
+msgid "Selected period"
+msgstr "Período seleccionado"
+
+#: lib/tokengate_web/components/activity_chart.ex:102
+#, elixir-autogen, elixir-format
+msgid "The period"
+msgstr "El período"
+
+#: lib/tokengate_web/components/activity_changes.ex:65
+#, elixir-autogen, elixir-format
+msgid "What changed the most"
+msgstr "Lo que más cambió"
+
+#: lib/tokengate_web/components/activity_requests.ex:86
+#, elixir-autogen, elixir-format
+msgid "With errors"
+msgstr "Con errores"
+
+#: lib/tokengate_web/components/activity_totals.ex:124
+#, elixir-autogen, elixir-format
+msgid "average latency of the period, from the hourly rollup"
+msgstr "latencia promedio del período, del rollup horario"
+
+#: lib/tokengate_web/components/activity_chart.ex:129
+#, elixir-autogen, elixir-format
+msgid "bars · 1 bar = 1 %{step} · previous period over it"
+msgstr "barras · 1 barra = 1 %{step} · período anterior encima"
+
+#: lib/tokengate_web/components/activity_changes.ex:68
+#, elixir-autogen, elixir-format
+msgid "biggest movements vs the previous period · %{window}"
+msgstr "mayores movimientos vs el período anterior · %{window}"
+
+#: lib/tokengate_web/components/activity_providers.ex:47
+#, elixir-autogen, elixir-format
+msgid "error rate, average latency, fallbacks and breaker opens · %{window}"
+msgstr "tasa de error, latencia promedio, fallbacks y aperturas del breaker · %{window}"
+
+#: lib/tokengate_web/components/activity_totals.ex:116
+#, elixir-autogen, elixir-format
+msgid "errors over the requests of the period"
+msgstr "errores sobre los requests del período"
+
+#: lib/tokengate_web/components/activity_chart.ex:268
+#, elixir-autogen, elixir-format
+msgid "min"
+msgstr "min"
+
+#: lib/tokengate_web/components/activity_changes.ex:117
+#, elixir-autogen, elixir-format
+msgid "no change"
+msgstr "sin cambios"
+
+#: lib/tokengate_web/components/activity_chart.ex:271
+#, elixir-autogen, elixir-format
+msgid "no traffic in this period"
+msgstr "sin tráfico en este período"
+
+#: lib/tokengate_web/components/activity_requests.ex:57
+#, elixir-autogen, elixir-format
+msgid "requests of the period · %{window}"
+msgstr "requests del período · %{window}"
+
+msgid "the most expensive among the latest %{count} requests of the period · %{window}"
+msgstr "los más caros entre los últimos %{count} requests del período · %{window}"
+
+msgid "the latest %{count} requests with errors of the period · %{window}"
+msgstr "los últimos %{count} requests con error del período · %{window}"
+
+#: lib/tokengate_web/components/activity_requests.ex:206
+#, elixir-autogen, elixir-format
+msgid "svc · %{name}"
+msgstr "svc · %{name}"
+
+#: lib/tokengate_web/components/activity_consumers.ex:61
+#, elixir-autogen, elixir-format
+msgid "the period"
+msgstr "el período"
+
+#: lib/tokengate_web/components/activity_totals.ex:132
+#, elixir-autogen, elixir-format
+msgid "times a provider breaker opened during the period"
+msgstr "veces que el breaker de un proveedor se abrió en el período"
+
+#: lib/tokengate_web/components/activity_consumers.ex:60
+#, elixir-autogen, elixir-format
+msgid "top 10 · %{window} · change vs the previous period"
+msgstr "top 10 · %{window} · cambio vs el período anterior"

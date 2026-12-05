@@ -216,18 +216,20 @@
         <% @live_action == :index -> %>
           <.index
             metrics={@metrics}
+            activity={@activity}
+            previous_activity={@previous_activity}
+            activity_models={@activity_models}
+            activity_provider_consumers={@activity_provider_consumers}
+            previous_consumers={@previous_consumers}
+            activity_consumer_tab={@activity_consumer_tab}
+            activity_metric={@activity_metric}
+            requests_rows={@requests_rows}
+            requests_failed_rows={@requests_failed_rows}
+            requests_mode={@requests_mode}
+            requests_search={@requests_search}
+            requests_form={@requests_form}
+            sorts={@sorts}
             peak_concurrency={@peak_concurrency}
-            daily_series={@daily_series}
-            top_agents={@top_agents}
-            top_consumers={@top_consumers}
-            busiest_hours={@busiest_hours}
-            busiest_cost_hours={@busiest_cost_hours}
-            busiest_minutes={@busiest_minutes}
-            busiest_cost_minutes={@busiest_cost_minutes}
-            hour_usage_by_provider={@hour_usage_by_provider}
-            model_provider_stacked={@model_provider_stacked}
-            chart_metric={@chart_metric}
-            overview_metric={@overview_metric}
             period={@period}
             timezone={@timezone}
             current_user={@current_user}

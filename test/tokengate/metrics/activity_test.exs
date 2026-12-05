@@ -16,6 +16,7 @@ defmodule Tokengate.Metrics.ActivityTest do
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.Rollup.HourlyAggregate
   alias Tokengate.Metrics.StatsQueries
+  alias Tokengate.Periods
   alias Tokengate.Providers
   alias Tokengate.Repo
   alias Tokengate.Routing.BreakerEvent
@@ -236,6 +237,95 @@ defmodule Tokengate.Metrics.ActivityTest do
       for bucket <- series do
         assert bucket.by_subject == %{user: zero_subject(), service: zero_subject()}
       end
+    end
+  end
+
+  describe "period/1 series" do
+    test "the series of today is one bucket per hour, split by subject" do
+      {member, _group} = group_member_fixture()
+      {:ok, service} = Accounts.create_service(%{name: "activity-period-series-svc"})
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      %{from: from, to: to} = Periods.period_bounds("today", "Etc/UTC", now: now)
+
+      # One minute into the day, so no run of the clock can push it out.
+      early = DateTime.add(from, 60, :second)
+      log(member, early, cost_usd: "1.000000", prompt_tokens: 10, completion_tokens: 5)
+      service_log(service, early, cost_usd: "2.000000")
+      log(member, early, cost_usd: "0.010000", request_type: "router_decision")
+
+      series = Activity.period(from: from, to: to).series
+
+      assert Enum.all?(series, &(&1.interval == :hour))
+      assert length(series) == DateTime.diff(floor_to_hour(to), from, :hour) + 1
+
+      bucket = Enum.find(series, &(&1.at == DateTime.to_naive(from)))
+
+      assert bucket.by_subject[:user].requests == 1
+      assert bucket.by_subject[:user].tokens == 15
+      assert Decimal.equal?(bucket.by_subject[:user].cost_usd, Decimal.new("1.000000"))
+
+      assert bucket.by_subject[:service].requests == 1
+      assert Decimal.equal?(bucket.by_subject[:service].cost_usd, Decimal.new("2.000000"))
+
+      # A minute without traffic is a bucket of zeros, never a gap.
+      quiet = DateTime.add(from, 3600, :second)
+
+      if length(series) > 1 do
+        zero = Enum.find(series, &(&1.at == DateTime.to_naive(quiet)))
+        assert zero.by_subject[:user] == zero_subject()
+        assert zero.by_subject[:service] == zero_subject()
+      end
+    end
+
+    test "a period longer than a week is one bucket per day" do
+      {member, _group} = group_member_fixture()
+      {:ok, service} = Accounts.create_service(%{name: "activity-period-days-svc"})
+
+      from =
+        Date.utc_today()
+        |> Date.add(-30)
+        |> DateTime.new!(~T[00:00:00], "Etc/UTC")
+
+      to = DateTime.add(from, 30 * 86_400, :second)
+      at = DateTime.add(from, 2 * 86_400 + 3_600, :second)
+
+      log(member, at, cost_usd: "3.000000")
+      service_log(service, at, cost_usd: "5.000000")
+
+      series = Activity.period(from: from, to: to).series
+
+      assert length(series) == 30
+      assert Enum.all?(series, &(&1.interval == :day))
+
+      assert Enum.map(series, &NaiveDateTime.to_iso8601(&1.at)) ==
+               series |> Enum.map(&NaiveDateTime.to_iso8601(&1.at)) |> Enum.sort()
+
+      bucket =
+        Enum.find(series, &(&1.at == DateTime.to_naive(DateTime.add(from, 2 * 86_400, :second))))
+
+      assert bucket.by_subject[:user].requests == 1
+      assert bucket.by_subject[:service].requests == 1
+      assert Decimal.equal?(bucket.by_subject[:user].cost_usd, Decimal.new("3.000000"))
+    end
+
+    test "the series adds up to the package totals" do
+      {member, _group} = group_member_fixture()
+      {:ok, service} = Accounts.create_service(%{name: "activity-period-parity-svc"})
+      base = floor_to_hour(DateTime.utc_now())
+
+      log(member, hours_before(base, 30), cost_usd: "1.000000", prompt_tokens: 10)
+      log(member, minutes_ago(base, 90), cost_usd: "2.000000", status_code: 500)
+      service_log(service, hours_before(base, 5), cost_usd: "4.000000", completion_tokens: 30)
+      log(member, hours_before(base, 5), cost_usd: "0.010000", request_type: "router_decision")
+
+      bundle = Activity.period(from: hours_before(base, 48), to: base)
+
+      assert series_total(bundle.series, :requests) == bundle.totals.requests
+
+      assert series_total(bundle.series, :tokens) ==
+               bundle.totals.prompt_tokens + bundle.totals.completion_tokens
+
+      assert Decimal.equal?(series_cost(bundle.series), bundle.totals.cost_usd)
     end
   end
 
