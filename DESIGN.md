@@ -722,11 +722,31 @@ compartir, con el porqué.
 
 ### T1. Tema y CSS propio
 
-TokenGate usa explícitamente el tema `dark` como default (`themes: dark --default`
-en `assets/css/app.css` y `data-theme="dark"` en `root.html.heex`), en lugar del
+TokenGate usa explícitamente el tema `forest` como default (`themes: forest --default`
+en `assets/css/app.css` y `data-theme="forest"` en `root.html.heex`), en lugar del
 `dim` base del Commons (§C2). Es una elección deliberada de producto para la
 consola del gateway; el resto de tokens semánticos de daisyUI se consumen sin
-overrides locales.
+overrides locales. `forest` es un tema oscuro (`color-scheme: dark`) con la acción
+principal en verde. Sus valores concretos (fuente: los `oklch()` que emite el
+plugin en `priv/static/assets/css/app.css`, daisyUI 5.5.20):
+
+| Token | oklch | Rol |
+|---|---|---|
+| `--color-base-100` | `oklch(20.84% 0.008 17.911)` | fondo de la app |
+| `--color-base-200` | `oklch(18.522% 0.007 17.911)` | paneles / hover de fila |
+| `--color-base-300` | `oklch(16.203% 0.007 17.911)` | chips, bordes |
+| `--color-base-content` | `oklch(83.768% 0.001 17.911)` | texto principal |
+| `--color-primary` | `oklch(68.628% 0.185 148.958)` | acción principal (botón por defecto) |
+| `--color-secondary` | `oklch(69.776% 0.135 168.327)` | acento de marca |
+| `--color-accent` | `oklch(70.628% 0.119 185.713)` | "extra" / activo pero no principal |
+| `--color-neutral` | `oklch(30.698% 0.039 171.364)` | paneles / chips neutros |
+| `--color-info` | `oklch(72.06% 0.191 231.6)` | informativo |
+| `--color-success` | `oklch(64.8% 0.15 160)` | ok / activo |
+| `--color-warning` | `oklch(84.71% 0.199 83.87)` | aviso |
+| `--color-error` | `oklch(71.76% 0.221 22.18)` | destructivo |
+
+Forma del tema: `color-scheme: dark` · radios `box 1rem` / `field 2rem` /
+`selector 1rem` · `--border 1px` · `--depth 0` · `--noise 0`.
 
 Inventario del CSS propio (todo lo que hay, además de las reglas globales del
 Commons):
@@ -736,7 +756,7 @@ Commons):
 | `@import "tailwindcss" source(none)` + `@source` ×3 | escaneo explícito de clases (v4 no autodescubre) |
 | `@import "phoenix-colocated/…"` + `@source` de `_build/dev/phoenix-colocated` | CSS de hooks colocados en LiveView (dev) |
 | `@plugin "../vendor/heroicons"` | `<.icon name="hero-…">` |
-| `@plugin "../vendor/daisyui" { themes: dark --default }` | el tema activo de TokenGate |
+| `@plugin "../vendor/daisyui" { themes: forest --default }` | el tema activo de TokenGate |
 | `@custom-variant phx-click-loading` / `phx-submit-loading` / `phx-change-loading` | estados de carga de LiveView |
 | `[data-phx-session], [data-phx-teleported-src] { display: contents }` | que los wrappers de LiveView no rompan el layout |
 | `@media (min-width: 64rem)` sobre `html.sidebar-collapsed .shell-sidebar …` | el **rail** de §C12.1: `.shell-hide` se esconde, los enlaces centran su icono, el `.drawer-side` pierde el recorte y el menú de usuario abre hacia la derecha. El CSS del rail lo pone cada app: el Commons lo describe, no lo entrega |
