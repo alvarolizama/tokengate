@@ -1016,6 +1016,24 @@ defmodule Tokengate.Metrics.StatsQueriesTest do
       assert Decimal.compare(cost, Decimal.new("2.000000")) == :eq
     end
 
+    test "a router_decision row is not counted as a user request on either path" do
+      {member, _group} = group_member_fixture()
+      log_request(member.id, hours_ago(48), cost_usd: Decimal.new("2.000000"))
+
+      # The classifier's own call, billed to the same member.
+      log_request(member.id, hours_ago(48),
+        request_type: "router_decision",
+        cost_usd: Decimal.new("0.010000")
+      )
+
+      # No rollup bucket: the hybrid answers raw (fallback), the non-hybrid
+      # path is raw — both count served traffic only, like the rollup half.
+      opts = [from: hours_ago(72), to: DateTime.utc_now() |> DateTime.truncate(:second)]
+      assert [%{request_count: 1, cost_usd: cost}] = StatsQueries.breakdown_by_user(opts)
+      assert Decimal.compare(cost, Decimal.new("2.000000")) == :eq
+      assert [%{request_count: 1}] = Rollup.breakdown_by_user(opts)
+    end
+
     test "a bucket without subject in the window sends the ranking to the raw logs" do
       {member, _group} = group_member_fixture()
       log_request(member.id, hours_ago(48), cost_usd: Decimal.new("2.000000"))

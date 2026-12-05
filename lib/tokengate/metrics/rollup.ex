@@ -406,7 +406,10 @@ defmodule Tokengate.Metrics.Rollup do
       |> maybe_user_ids(Keyword.get(opts, :user_ids))
       # Sólo logs de usuario: los de servicio (user_id nil) no son "miembros"
       # — sin esto aparecerían como fila "—" en rankings que enlazan user_id.
+      # Tráfico servido solamente (misma regla que el resto de desgloses): una
+      # fila `router_decision` es la llamada propia del clasificador.
       |> where([rl], rl.subject_type == "user")
+      |> where([rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
       |> group_by([rl, member: tm, group: t, user: u], [u.id, tm.id, t.id])
       |> order_by([rl], desc: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd))
       |> select([rl, member: tm, group: t, user: u], %{
@@ -485,9 +488,16 @@ defmodule Tokengate.Metrics.Rollup do
     # `user_id` (top-ups y atribución heredada lo pueblan), y sin el filtro el
     # ranking de usuarios sumaba tráfico de servicio en las filas mixtas y
     # contradecía a `breakdown_by_service/1`.
+    #
+    # Served traffic only, like every other breakdown: a `router_decision`
+    # row is the classifier's own call. Without this the raw path counted it
+    # while the rollup half (built on the served-only `request_count`) did
+    # not, so a user's requests and cost dropped once the rollup covered the
+    # window.
     query =
       RequestLog
       |> where([rl], rl.subject_type == "user")
+      |> where([rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
       |> join(:left, [rl], tm in GroupMember, on: rl.group_member_id == tm.id, as: :member)
       |> join(:left, [rl], u in Tokengate.Accounts.User, on: rl.user_id == u.id, as: :user)
       |> where([user: u], not is_nil(u.id))

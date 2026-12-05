@@ -244,8 +244,14 @@ defmodule Tokengate.Metrics.StatsQueries do
       else
         # Rollup without coverage for the closed part: the WHOLE window raw,
         # never just the ≤3h tail (that is the "figures collapse to almost
-        # nothing" failure the guard exists for).
-        raw_by_user_rows(opts, Keyword.fetch!(opts, :from), Keyword.get(opts, :to))
+        # nothing" failure the guard exists for). Still merged, so the rows
+        # carry `memberships`/`groups` like the trusted path: the Users table
+        # renders `row.groups`, and a bare raw row (only `group_ids`) crashed
+        # the LiveView on every period the rollup does not cover (today).
+        merge_user_rows(
+          [],
+          raw_by_user_rows(opts, Keyword.fetch!(opts, :from), Keyword.get(opts, :to))
+        )
       end
     else
       Rollup.breakdown_by_user(opts)
@@ -660,9 +666,13 @@ defmodule Tokengate.Metrics.StatsQueries do
   # can carry `user_id` (attribution/top-ups populate it), and without the
   # filter the user ranking summed service traffic — and drifted from
   # `breakdown_by_service/1` by exactly the rows that carry both ids.
+  # Served traffic only, like the rollup half: a `router_decision` row is the
+  # classifier's own call, and counting it here but not there made a user's
+  # figures change the moment the rollup covered the window.
   defp raw_by_user_rows(opts, from, to) do
     RequestLog
     |> where([rl], rl.subject_type == "user")
+    |> where([rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
     |> where([rl], rl.inserted_at >= ^from)
     |> maybe_to(to)
     |> maybe_member_ids(opts[:member_ids])
