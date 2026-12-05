@@ -13,10 +13,13 @@ defmodule TokengateWeb.StatsLiveRedesignTest do
   import Phoenix.LiveViewTest
 
   alias Tokengate.Metrics.Activity.Alert
+  alias Tokengate.Metrics.Activity.Consumer
   alias Tokengate.Metrics.Activity.Provider
   alias Tokengate.Metrics.Activity.Totals
   alias TokengateWeb.ActivityAttention
   alias TokengateWeb.ActivityChart
+  alias TokengateWeb.ActivityConsumers
+  alias TokengateWeb.ActivityProviders
   alias TokengateWeb.ActivityTotals
   alias TokengateWeb.StatsHelpers, as: Stats
 
@@ -173,6 +176,101 @@ defmodule TokengateWeb.StatsLiveRedesignTest do
     end
   end
 
+  describe "activity_consumers/1" do
+    test "offers the four dimensions and renders only the active tab" do
+      html = render_consumers(:users)
+
+      for tab <- ~w(users services models providers) do
+        assert html =~ ~s{id="live-consumers-tab-#{tab}"}
+        assert html =~ ~s{phx-value-tab="#{tab}"}
+      end
+
+      assert html =~ ~r/id="live-consumers-tab-users"[^>]*btn-primary/
+      assert html =~ ~r/id="live-consumers-tab-models"[^>]*btn-ghost/
+
+      # Only the active list is painted; the others are already loaded but not
+      # rendered until their tab is the active assign.
+      assert text(html, "#live-consumers-panel") =~ "ana@example.com"
+      refute html =~ "svc-batch"
+      refute html =~ "gpt-x"
+    end
+
+    test "each row shows its requests, its cost and the change against the previous window" do
+      html = render_consumers(:users)
+
+      assert text(html, "#live-consumers-row-0-requests") == "12 req"
+      assert text(html, "#live-consumers-row-0-cost") == Stats.money(Decimal.new("2.5"))
+      assert text(html, "#live-consumers-row-0-trend") == "+25.0%"
+
+      # A consumer that had no traffic in the window before renders an em dash,
+      # never an invented zero.
+      assert text(html, "#live-consumers-row-1-trend") == "—"
+    end
+
+    test "services, models and providers read their own list" do
+      services = render_consumers(:services)
+      assert text(services, "#live-consumers-row-0") =~ "Batch"
+      assert text(services, "#live-consumers-row-0-trend") == "-50.0%"
+
+      models = render_consumers(:models)
+      assert text(models, "#live-consumers-row-0") =~ "gpt-x"
+
+      # Provider rows come from the package's provider rows: no previous window,
+      # so their trend is an em dash.
+      providers = render_consumers(:providers)
+      assert text(providers, "#live-consumers-row-0") =~ "Alpha"
+      assert text(providers, "#live-consumers-row-0-trend") == "—"
+    end
+
+    test "says there is no consumption when the active list is empty" do
+      html =
+        render_component(&ActivityConsumers.activity_consumers/1, %{
+          id: "live-consumers",
+          tab: :models,
+          users: consumers(),
+          services: [],
+          models: [],
+          providers: []
+        })
+
+      assert text(html, "#live-consumers-empty") =~ "No consumption"
+      refute html =~ "live-consumers-row-0"
+    end
+  end
+
+  describe "activity_providers/1" do
+    test "one row per provider with its state, requests and error rate" do
+      html = render_providers(providers())
+
+      assert text(html, "#live-providers-provider-0") =~ "Alpha"
+      assert text(html, "#live-providers-provider-0-state") == "up"
+      assert text(html, "#live-providers-provider-0-requests") == "4"
+      assert text(html, "#live-providers-provider-0-error-rate") == "0.0%"
+      assert text(html, "#live-providers-provider-0-inflight") == "2"
+
+      assert text(html, "#live-providers-provider-1-state") == "down"
+      assert text(html, "#live-providers-provider-1-error-rate") == "100.0%"
+    end
+
+    test "one row per credential with its breaker state and requests in flight" do
+      html = render_providers(providers())
+
+      assert text(html, "#live-providers-provider-0-credential-0") =~ "k1"
+      assert text(html, "#live-providers-provider-0-credential-0-breaker") == "closed"
+      assert text(html, "#live-providers-provider-0-credential-0-inflight") == "2"
+
+      assert text(html, "#live-providers-provider-1-credential-0-breaker") == "open"
+      assert text(html, "#live-providers-provider-1-credential-0-inflight") == "1"
+    end
+
+    test "says there are no active providers with an empty list" do
+      html = render_providers([])
+
+      assert text(html, "#live-providers-empty") =~ "No active providers"
+      refute html =~ "live-providers-provider-0"
+    end
+  end
+
   ## Fixtures ---------------------------------------------------------------
 
   defp render_totals(deltas) do
@@ -190,6 +288,24 @@ defmodule TokengateWeb.StatsLiveRedesignTest do
       id: "live-chart",
       series: series,
       metric: :requests
+    })
+  end
+
+  defp render_consumers(tab) do
+    render_component(&ActivityConsumers.activity_consumers/1, %{
+      id: "live-consumers",
+      tab: tab,
+      users: consumers(),
+      services: service_consumers(),
+      models: model_consumers(),
+      providers: providers()
+    })
+  end
+
+  defp render_providers(rows) do
+    render_component(&ActivityProviders.activity_providers/1, %{
+      id: "live-providers",
+      providers: rows
     })
   end
 
@@ -261,6 +377,67 @@ defmodule TokengateWeb.StatsLiveRedesignTest do
         errors: 1,
         error_rate: 100.0,
         cost_usd: Decimal.new("1.000000")
+      }
+    ]
+  end
+
+  # Two users: one with a previous window (and its change) and one without
+  # traffic in the window before — the em dash case.
+  defp consumers do
+    [
+      %Consumer{
+        dimension: :users,
+        id: "u1",
+        label: "Ana",
+        sublabel: "ana@example.com",
+        subject_type: :user,
+        requests: 12,
+        errors: 0,
+        error_rate: 0.0,
+        cost_usd: Decimal.new("2.500000"),
+        previous: %{requests: 10, cost_usd: Decimal.new("2.000000")},
+        deltas: %{requests: 20.0, cost_usd: 25.0}
+      },
+      %Consumer{
+        dimension: :users,
+        id: "u2",
+        label: "Beto",
+        subject_type: :user,
+        requests: 3,
+        errors: 0,
+        error_rate: 0.0,
+        cost_usd: Decimal.new("0.500000")
+      }
+    ]
+  end
+
+  defp service_consumers do
+    [
+      %Consumer{
+        dimension: :services,
+        id: "s1",
+        label: "Batch",
+        subject_type: :service,
+        requests: 6,
+        errors: 0,
+        error_rate: 0.0,
+        cost_usd: Decimal.new("1.000000"),
+        previous: %{requests: 12, cost_usd: Decimal.new("2.000000")},
+        deltas: %{requests: -50.0, cost_usd: -50.0}
+      }
+    ]
+  end
+
+  defp model_consumers do
+    [
+      %Consumer{
+        dimension: :models,
+        id: "m1",
+        label: "gpt-x",
+        requests: 9,
+        errors: 0,
+        error_rate: 0.0,
+        cost_usd: Decimal.new("3.000000")
       }
     ]
   end

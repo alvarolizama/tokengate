@@ -34,6 +34,8 @@ defmodule TokengateWeb.StatsLive do
   alias Tokengate.Budgets
   alias Tokengate.Logs
   alias Tokengate.Logs.Inflight
+  alias Tokengate.Metrics.Activity
+  alias Tokengate.Metrics.Activity.Totals
   alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.StatsQueries
@@ -82,6 +84,22 @@ defmodule TokengateWeb.StatsLive do
 
   # "En vivo" feed: how many recent requests to show.
   @live_feed_size 20
+
+  # The Live tab reads ONE activity package per refresh; the models ranking is
+  # the only dimension the package does not carry, so it is fetched through the
+  # same public API over the same 15 minute window the package uses.
+  @live_consumers_window_seconds 900
+
+  # Consumer tabs and chart metrics accepted from the client. A forged value is
+  # ignored, never turned into an atom.
+  @activity_tabs %{
+    "users" => :users,
+    "services" => :services,
+    "models" => :models,
+    "providers" => :providers
+  }
+
+  @activity_metrics %{"requests" => :requests, "tokens" => :tokens, "cost" => :cost}
 
   @allowed_sort_fields %{
     "request_count" => :request_count,
@@ -146,6 +164,10 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:shadow_config_id, nil)
       |> assign(:sorts, %{})
       |> assign(:chart_metric, "requests")
+      |> assign(:activity_metric, :requests)
+      |> assign(:activity_consumer_tab, :users)
+      |> assign(:log_paused, false)
+      |> assign(:paused_logs, [])
       |> assign(:overview_metric, "cost")
       |> assign(:finops_metric, "cost")
       |> assign(:finops_scatter_y, "cpr")
@@ -166,6 +188,8 @@ defmodule TokengateWeb.StatsLive do
         top_agents: []
       })
       |> assign(:yesterday_pace, nil)
+      |> assign(:activity, empty_activity())
+      |> assign(:activity_models, [])
       |> assign(empty_data_assigns())
 
     socket =
@@ -467,6 +491,39 @@ defmodule TokengateWeb.StatsLive do
   end
 
   def handle_event("set_chart_metric", _params, socket), do: {:noreply, socket}
+
+  # The single chart of the live dashboard: the selector only changes which
+  # metric the bars are drawn with — the series is already in the socket.
+  def handle_event("chart_metric", %{"metric" => metric}, socket) do
+    case Map.fetch(@activity_metrics, metric) do
+      {:ok, metric} -> {:noreply, assign(socket, :activity_metric, metric)}
+      :error -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("chart_metric", _params, socket), do: {:noreply, socket}
+
+  # Consumer tabs: all four lists are loaded with the activity package, so a
+  # switch is an assign — it never runs a query.
+  def handle_event("activity_consumers_tab", %{"tab" => tab}, socket) do
+    case Map.fetch(@activity_tabs, tab) do
+      {:ok, dimension} -> {:noreply, assign(socket, :activity_consumer_tab, dimension)}
+      :error -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("activity_consumers_tab", _params, socket), do: {:noreply, socket}
+
+  # Pause/resume of the live log: while paused the incoming rows are counted
+  # and kept aside; resuming inserts them into the stream (newest first) and
+  # never reloads the list.
+  def handle_event("toggle_live_log_pause", _params, socket) do
+    if socket.assigns[:log_paused] do
+      {:noreply, resume_live_log(socket)}
+    else
+      {:noreply, assign(socket, :log_paused, true)}
+    end
+  end
 
   def handle_event("set_overview_metric", %{"metric" => metric}, socket)
       when metric in ~w(cost requests) do
@@ -888,10 +945,18 @@ defmodule TokengateWeb.StatsLive do
         # marca sucio y se programa UN :reload_pulse por intervalo; el valor
         # sale del DashboardCache (clave global, TTL 3.5s), así que N visores
         # comparten un solo cálculo.
+        #
+        # With the log paused the new row does not enter the stream: it is
+        # counted and kept aside to be inserted on resume. The loaded list is
+        # never reloaded.
         socket =
-          socket
-          |> stream_insert(:live_feed, log, at: 0, limit: @live_feed_size)
-          |> assign(:last_sync_at, DateTime.utc_now())
+          if socket.assigns[:log_paused] do
+            buffer_paused_log(socket, log)
+          else
+            socket
+            |> stream_insert(:live_feed, log, at: 0, limit: @live_feed_size)
+            |> assign(:last_sync_at, DateTime.utc_now())
+          end
 
         {:noreply, schedule_pulse_refresh(socket)}
 
@@ -1888,6 +1953,45 @@ defmodule TokengateWeb.StatsLive do
 
   ## "En vivo" data ---------------------------------------------------------
 
+  # Shape of the activity package with nothing in it: the first render (and
+  # every render before the load lands) reads the same keys as a real package
+  # instead of guarding every block.
+  defp empty_activity do
+    %{
+      mode: :now,
+      window: %{from: nil, to: nil, seconds: 300},
+      generated_at: nil,
+      totals: Totals.empty(),
+      previous: Totals.empty(),
+      deltas: %{requests: nil, tokens: nil, errors: nil, cost_usd: nil},
+      consumers: %{users: [], services: []},
+      providers: [],
+      attention: [],
+      series: [],
+      source: :raw
+    }
+  end
+
+  # A row that arrives while the log is paused is counted and kept aside (never
+  # inserted), bounded by the feed size: resuming inserts them newest first.
+  defp buffer_paused_log(socket, log) do
+    paused = socket.assigns[:paused_logs] || []
+    assign(socket, :paused_logs, Enum.take([log | paused], @live_feed_size))
+  end
+
+  defp resume_live_log(socket) do
+    paused = socket.assigns[:paused_logs] || []
+
+    socket =
+      paused
+      |> Enum.reverse()
+      |> Enum.reduce(assign(socket, :log_paused, false), fn log, acc ->
+        stream_insert(acc, :live_feed, log, at: 0, limit: @live_feed_size)
+      end)
+
+    assign(socket, :paused_logs, [])
+  end
+
   # Coalesce: un :reload_pulse pendiente absorbe todos los `logs:new` que
   # lleguen mientras tanto (flag por visor, cadencia la del tab).
   defp schedule_pulse_refresh(socket) do
@@ -1932,6 +2036,11 @@ defmodule TokengateWeb.StatsLive do
   # all come out of `Logs.today_live_bundle/0`; it used to be three scans)
   # and shared across connected live tabs via the DashboardCache TTL so a
   # busy proxy doesn't multiply Postgres load.
+  #
+  # The dashboard itself is ONE `Activity.now/1` per refresh: the band, the
+  # attention list, the chart series and the provider rows all come out of it.
+  # The models ranking is the only dimension the package does not carry, and
+  # `Activity.consumers/2` answers it over the same 15 minute window.
   defp load_live_data(socket) do
     # El p95 del día ordena TODA la partición del día (y crece con ella):
     # fuera del camino de 5s, con TTL propio de 60s.
@@ -1958,7 +2067,6 @@ defmodule TokengateWeb.StatsLive do
 
         %{
           today_metrics: live.today,
-          minute_series: Logs.requests_per_minute(60),
           day_by_hour: live.day_by_hour,
           org_budget: org_budget
         }
@@ -1979,7 +2087,9 @@ defmodule TokengateWeb.StatsLive do
         |> assign(:live_feed_loaded, true)
       end
 
-    minute_series = bundle.minute_series
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    activity = Activity.now(now: now)
+    activity_models = Activity.consumers(:models, consumers_window(now))
 
     socket
     |> assign(:stats_loading, false)
@@ -1989,34 +2099,23 @@ defmodule TokengateWeb.StatsLive do
     # El p95 va aparte del bundle: vive en su propio cache de 60s y no se
     # congela dentro del bundle de 5s.
     |> assign(:today_metrics, Map.put(bundle.today_metrics, :p95_latency_ms, p95_latency_ms))
-    |> assign(:minute_series, minute_series)
-    |> assign(:minute_series_max, minute_requests_max(minute_series))
-    |> assign(:minute_tokens_max, minute_tokens_max(minute_series))
-    |> assign(:minute_cost_max, minute_cost_max(minute_series))
+    |> assign(:activity, activity)
+    |> assign(:activity_models, activity_models)
     |> assign(:org_budget, bundle.org_budget)
     |> assign(:inflight_count, Inflight.count())
     |> assign(:day_by_hour, bundle.day_by_hour)
     |> assign(:last_sync_at, DateTime.utc_now())
   end
 
-  # Per-series maxima for the three "En vivo" bar charts. All three read the
-  # same 60-bucket series already in hand — no extra query.
-  defp minute_requests_max(series), do: series |> Enum.map(& &1.request_count) |> max_or_zero()
-
-  defp minute_tokens_max(series) do
-    series
-    |> Enum.map(&(&1.prompt_tokens + &1.completion_tokens))
-    |> max_or_zero()
+  # The 15 minute window the package ranks its consumers over: the models
+  # ranking has to rank the same stretch of time, so both calls share `now`.
+  defp consumers_window(now) do
+    [
+      from: DateTime.add(now, -@live_consumers_window_seconds, :second),
+      to: now,
+      limit: 10
+    ]
   end
-
-  defp minute_cost_max(series) do
-    series
-    |> Enum.map(&Decimal.to_float(&1.cost_usd))
-    |> Enum.max(fn -> 0.0 end)
-  end
-
-  defp max_or_zero([]), do: 0
-  defp max_or_zero(list), do: Enum.max(list)
 
   ## Helpers --------------------------------------------------------------
 

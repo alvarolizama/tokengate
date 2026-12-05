@@ -103,17 +103,53 @@ defmodule TokengateWeb.StatsChartsTest do
     end
   end
 
-  # Bar heights as rendered in a chart card, in DOM order.
-  defp bar_heights(view, id) do
-    view
-    |> element("##{id}")
-    |> render()
-    |> then(&Regex.scan(~r/height:\s*(\d+)%/, &1))
-    |> Enum.map(fn [_, h] -> String.to_integer(h) end)
+  # Bar heights as rendered in the single chart, in DOM order.
+  defp chart_bars(view) do
+    view |> element("#live-chart-bars") |> render()
   end
 
-  describe "gráficas por minuto" do
-    test "dibujan una barra por minuto con altura proporcional al tráfico", %{conn: conn} do
+  defp bar_count(html), do: length(Regex.scan(~r/id="live-chart-bar-\d+"/, html))
+
+  # Heights of the stacked segments (one per subject with traffic), as floats.
+  defp segment_heights(html) do
+    ~r/height:\s*([\d.]+)%/
+    |> Regex.scan(html)
+    |> Enum.map(fn [_, height] -> String.to_float(height) end)
+  end
+
+  # A served request of a service: the other subject the chart stacks.
+  defp service_log(opts) do
+    u = System.unique_integer([:positive])
+    {:ok, service} = Accounts.create_service(%{name: "Chart Svc #{u}"})
+
+    {:ok, provider} =
+      Providers.create_provider(%{name: "Chart SvcProv #{u}", base_url: "http://localhost:1"})
+
+    {:ok, model} = Providers.create_model(%{name: "chart-svc-#{u}", context_window: 128_000})
+
+    {:ok, _log} =
+      Logs.log_request(%{
+        subject_type: "service",
+        service_id: service.id,
+        provider_id: provider.id,
+        model_id: model.id,
+        model_requested: model.name,
+        model_responded: model.name,
+        agent_type: "api",
+        status_code: 200,
+        prompt_tokens: 100,
+        completion_tokens: 50,
+        provider_cost_usd: Decimal.new("0.001"),
+        latency_ms: 42,
+        streaming: false,
+        inserted_at: Map.fetch!(opts, :inserted_at)
+      })
+
+    :ok
+  end
+
+  describe "gráfica única de la última hora" do
+    test "dibuja una barra por minuto con altura proporcional al tráfico", %{conn: conn} do
       %{user: admin, password: password} = register("admin")
       conn = login(conn, admin, password)
 
@@ -131,16 +167,15 @@ defmodule TokengateWeb.StatsChartsTest do
 
       {:ok, view, _html} = live(conn, ~p"/stats")
 
-      for id <- ~w(live-minute-chart live-tokens-minute-chart live-cost-minute-chart) do
-        heights = bar_heights(view, id)
+      html = chart_bars(view)
 
-        # Una barra por minuto de la ventana, y exactamente dos pobladas.
-        assert length(heights) == 60
-        assert Enum.sort(Enum.reject(heights, &(&1 == 0)), :desc) == [100, 25]
-      end
+      # Una barra por minuto de la ventana, y exactamente dos pobladas: la del
+      # pico al 100% y la del minuto suelto al 25%.
+      assert bar_count(html) == 60
+      assert Enum.sort(segment_heights(html), :desc) == [100.0, 25.0]
 
       # Con datos, el pie de "sin tráfico" desaparece.
-      refute has_element?(view, "#live-minute-chart span", "sin tráfico en la última hora")
+      refute has_element?(view, "#live-chart-empty")
     end
 
     test "un minuto con tráfico nunca se dibuja a 0% (barra invisible)", %{conn: conn} do
@@ -159,13 +194,13 @@ defmodule TokengateWeb.StatsChartsTest do
 
       {:ok, view, _html} = live(conn, ~p"/stats")
 
-      heights = bar_heights(view, "live-minute-chart")
-      populated = Enum.reject(heights, &(&1 == 0))
+      heights = view |> chart_bars() |> segment_heights()
+      populated = Enum.reject(heights, &(&1 == 0.0))
 
       # Pico al 100% y el minuto de 1 request con altura visible (no 0).
-      assert 100 in populated
+      assert 100.0 in populated
       assert length(populated) == 2
-      assert Enum.min(populated) >= 2
+      assert Enum.min(populated) >= 2.0
     end
 
     test "la barra del minuto vacío sí queda en 0% (relleno de la ventana)", %{conn: conn} do
@@ -178,64 +213,38 @@ defmodule TokengateWeb.StatsChartsTest do
 
       {:ok, view, _html} = live(conn, ~p"/stats")
 
-      heights = bar_heights(view, "live-minute-chart")
+      html = chart_bars(view)
 
-      assert length(heights) == 60
-      # 59 buckets vacíos intactos en 0; el poblado al 100.
-      assert Enum.count(heights, &(&1 == 0)) == 59
-      assert Enum.max(heights) == 100
+      # 59 buckets vacíos intactos (sin segmento, sólo su ranura) y el poblado
+      # al 100.
+      assert bar_count(html) == 60
+      assert segment_heights(html) == [100.0]
     end
 
-    test "la cabecera muestra promedio y pico, no solo el pico", %{conn: conn} do
+    test "apila usuarios y servicios dentro de la misma barra", %{conn: conn} do
       %{user: admin, password: password} = register("admin")
       conn = login(conn, admin, password)
 
-      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      # El minuto anterior completo, así las dos filas caen siempre en la misma
+      # cubeta (índice 58: la serie termina en el minuto en curso).
+      minute =
+        DateTime.utc_now()
+        |> DateTime.truncate(:second)
+        |> Map.put(:second, 0)
+        |> DateTime.add(-60, :second)
 
-      # 4 requests en un minuto y 1 en otro: pico 4 req/min y media 5/60 = 0.1.
-      # Los 58 minutos vacíos cuentan en el denominador, así que el promedio
-      # describe la ventana completa y no sólo los minutos con tráfico.
-      for _ <- 1..4 do
-        group_with_log(%{
-          cost: Decimal.new("0.001"),
-          inserted_at: DateTime.add(now, -10, :second)
-        })
-      end
-
-      group_with_log(%{cost: Decimal.new("0.001"), inserted_at: DateTime.add(now, -70, :second)})
+      group_with_log(%{cost: Decimal.new("0.001"), inserted_at: minute})
+      service_log(%{inserted_at: DateTime.add(minute, 5, :second)})
 
       {:ok, view, _html} = live(conn, ~p"/stats")
 
-      # 5 requests × (100 in + 50 out) = 750 tokens → 12.5/min, y $0.005 →
-      # $0.000083/min (a cuatro decimales, como el pico, sería $0.0).
-      assert has_element?(
-               view,
-               "#live-minute-chart-header-stats",
-               "avg 0.1 req/min · peak 4 req/min"
-             )
+      # Un usuario y un servicio en el mismo minuto: la barra se parte 50/50.
+      assert has_element?(view, "#live-chart-bar-58-users[style*='height: 50.0%']")
+      assert has_element?(view, "#live-chart-bar-58-services[style*='height: 50.0%']")
 
-      assert has_element?(
-               view,
-               "#live-tokens-minute-chart-header-stats",
-               "avg 13 tok/min · peak 600 tok/min"
-             )
-
-      assert has_element?(
-               view,
-               "#live-cost-minute-chart-header-stats",
-               "avg $0.000083/min · peak $0.004/min"
-             )
-    end
-
-    test "sin tráfico la cabecera no inventa un promedio de cero", %{conn: conn} do
-      %{user: admin, password: password} = register("admin")
-      conn = login(conn, admin, password)
-
-      {:ok, view, _html} = live(conn, ~p"/stats")
-
-      for id <- ~w(live-minute-chart live-tokens-minute-chart live-cost-minute-chart) do
-        refute has_element?(view, "##{id}-header-stats")
-      end
+      # La leyenda declara el reparto.
+      assert has_element?(view, "#live-chart-legend", "Users")
+      assert has_element?(view, "#live-chart-legend", "Services")
     end
   end
 

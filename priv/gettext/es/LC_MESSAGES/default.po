@@ -11229,3 +11229,98 @@ msgstr "Entrada + salida + escrituras de caché del periodo. Las lecturas de cac
 #, elixir-autogen, elixir-format
 msgid "Tokens total"
 msgstr "Tokens total"
+
+#: lib/tokengate_web/live/stats/live.ex:410
+#, elixir-autogen, elixir-format
+msgid "%{count} new"
+msgstr "%{count} nuevos"
+
+#: lib/tokengate_web/components/activity_chart.ex:190
+#, elixir-autogen, elixir-format
+msgid "%{dt} · %{count} tok"
+msgstr "%{dt} · %{count} tok"
+
+#: lib/tokengate_web/components/activity_attention.ex:40
+#, elixir-autogen, elixir-format
+msgid "Everything is in order."
+msgstr "Todo en orden."
+
+#: lib/tokengate_web/live/stats/live.ex:339
+#, elixir-autogen, elixir-format
+msgid "Filter user, service or provider"
+msgstr "Filtrar usuario, servicio o proveedor"
+
+#: lib/tokengate_web/components/activity_chart.ex:56
+#, elixir-autogen, elixir-format
+msgid "Last 60 minutes"
+msgstr "Últimos 60 minutos"
+
+#: lib/tokengate_web/components/activity_attention.ex:30
+#, elixir-autogen, elixir-format
+msgid "Needs attention"
+msgstr "Requiere atención"
+
+#: lib/tokengate_web/components/activity_providers.ex:50
+#, elixir-autogen, elixir-format
+msgid "No active providers"
+msgstr "Sin proveedores activos"
+
+#: lib/tokengate_web/components/activity_consumers.ex:75
+#, elixir-autogen, elixir-format
+msgid "No consumption in the last %{mins} min"
+msgstr "Sin consumo en los últimos %{mins} min"
+
+#: lib/tokengate_web/live/stats/live.ex:373
+#, elixir-autogen, elixir-format
+msgid "Pause"
+msgstr "Pausar"
+
+#: lib/tokengate_web/components/activity_providers.ex:28
+#, elixir-autogen, elixir-format
+msgid "Providers right now"
+msgstr "Proveedores ahora"
+
+#: lib/tokengate_web/components/activity_consumers.ex:47
+#, elixir-autogen, elixir-format
+msgid "Who is consuming"
+msgstr "Quién está consumiendo"
+
+#: lib/tokengate_web/components/activity_providers.ex:33
+#, elixir-autogen, elixir-format
+msgid "breaker and in flight are live · error rate of the window"
+msgstr "breaker y en vuelo son en vivo · tasa de error de la ventana"
+
+#: lib/tokengate_web/components/activity_providers.ex:146
+#, elixir-autogen, elixir-format
+msgid "closed"
+msgstr "cerrado"
+
+#: lib/tokengate_web/components/activity_providers.ex:143
+#, elixir-autogen, elixir-format
+msgid "degraded"
+msgstr "degradado"
+
+#: lib/tokengate_web/components/activity_providers.ex:144
+#, elixir-autogen, elixir-format
+msgid "down"
+msgstr "caídos"
+
+#: lib/tokengate_web/components/activity_providers.ex:147
+#, elixir-autogen, elixir-format
+msgid "half-open"
+msgstr "semiabierto"
+
+#: lib/tokengate_web/components/activity_providers.ex:145
+#, elixir-autogen, elixir-format
+msgid "open"
+msgstr "abierto"
+
+#: lib/tokengate_web/components/activity_consumers.ex:50
+#, elixir-autogen, elixir-format
+msgid "top 10 · last %{mins} min · change vs the %{mins} min before"
+msgstr "top 10 · últimos %{mins} min · cambio vs los %{mins} min anteriores"
+
+#: lib/tokengate_web/components/activity_providers.ex:142
+#, elixir-autogen, elixir-format
+msgid "up"
+msgstr "en línea"

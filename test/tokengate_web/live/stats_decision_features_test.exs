@@ -132,9 +132,16 @@ defmodule TokengateWeb.StatsDecisionFeaturesTest do
     conn = login(conn, admin, password)
     {:ok, view, _html} = live(conn, ~p"/stats")
 
-    assert has_element?(view, "#live-cost-drivers")
-    assert has_element?(view, "#live-drivers-models", model_exp.name)
-    assert has_element?(view, "#live-drivers-consumers", service.name)
+    # Las pestañas de consumidores reemplazan a las tarjetas de "cost drivers":
+    # modelos y servicios viven ahí, y los agentes conservan su tarjeta.
+    assert has_element?(view, "#live-consumers")
+
+    view |> element("#live-consumers-tab-models") |> render_click()
+    assert has_element?(view, "#live-consumers-panel", model_exp.name)
+
+    view |> element("#live-consumers-tab-services") |> render_click()
+    assert has_element?(view, "#live-consumers-panel", service.name)
+
     assert has_element?(view, "#live-drivers-agents", "Claude Code")
 
     # Toggle de métrica en la gráfica por hora (Requests -> Cost)
