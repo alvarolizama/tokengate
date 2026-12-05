@@ -5,6 +5,11 @@ defmodule Tokengate.Metrics.Activity.Consumer do
 
   `previous` and `deltas` compare the row with the window before it; both are
   `nil` for a consumer that had no traffic in that window.
+
+  `subject?` marks the row of the subject the bundle was asked for (the
+  personal dashboard's own row inside the `top` ranking). It defaults to
+  `false`, so every consumer built by the existing rankings keeps its
+  meaning.
   """
 
   defstruct [
@@ -22,7 +27,8 @@ defmodule Tokengate.Metrics.Activity.Consumer do
     :cost_usd,
     :avg_latency_ms,
     :previous,
-    :deltas
+    :deltas,
+    subject?: false
   ]
 
   @type dimension :: :users | :services | :models | :providers
@@ -47,6 +53,7 @@ defmodule Tokengate.Metrics.Activity.Consumer do
           cost_usd: Decimal.t(),
           avg_latency_ms: float() | nil,
           previous: previous() | nil,
-          deltas: deltas() | nil
+          deltas: deltas() | nil,
+          subject?: boolean()
         }
 end
