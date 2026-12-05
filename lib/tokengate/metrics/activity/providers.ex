@@ -1,0 +1,183 @@
+defmodule Tokengate.Metrics.Activity.Providers do
+  @moduledoc """
+  Provider rows of the activity bundle.
+
+  The breaker state and the in-flight requests only exist in memory, so they
+  are always the current ones. The traffic comes from the raw logs of the
+  window, read in one aggregate per provider.
+  """
+
+  import Ecto.Query
+
+  alias Tokengate.Logs.Inflight
+  alias Tokengate.Metrics.Activity.Now
+
+  alias Tokengate.Metrics.Activity.Provider,
+    as: ActivityProvider
+
+  alias Tokengate.Metrics.Activity.Totals
+  alias Tokengate.Metrics.Rollup
+  alias Tokengate.Providers.Provider
+  alias Tokengate.Providers.ProviderApiKey
+  alias Tokengate.Repo
+  alias Tokengate.Routing.CircuitBreakerManager
+
+  @doc """
+  Every active provider with the state of its credentials and its served
+  traffic of the last `window_seconds` (default 5 minutes).
+  """
+  @spec now(keyword()) :: [ActivityProvider.t()]
+  def now(opts \\ []) do
+    now = Keyword.get(opts, :now) || default_now()
+    window_seconds = Keyword.get(opts, :window_seconds, 300)
+    from = DateTime.add(now, -window_seconds, :second)
+
+    traffic = Now.provider_totals(from, now) |> Map.new(&{&1.provider_id, &1})
+    {breakers, inflight} = live_state()
+
+    Enum.map(catalog(), fn provider ->
+      build(provider, Map.get(traffic, provider.id, %{}), breakers, inflight)
+    end)
+  end
+
+  @doc """
+  Providers with served traffic in `[from, to)`: the figures of the provider
+  ranking plus the recovered fallbacks of the window.
+  """
+  @spec period(keyword()) :: [ActivityProvider.t()]
+  def period(opts) do
+    from = Keyword.fetch!(opts, :from)
+    to = Keyword.get(opts, :to)
+
+    ranked =
+      [from: from, to: to]
+      |> then(&Rollup.provider_ranking(nil, &1))
+      |> Map.new(&{&1.provider_id, &1})
+
+    fallbacks = Now.provider_totals(from, to) |> Map.new(&{&1.provider_id, &1})
+    by_id = Map.new(catalog(), &{&1.id, &1})
+    {breakers, inflight} = live_state()
+
+    for {provider_id, row} <- ranked do
+      traffic = %{
+        request_count: row.request_count,
+        error_count: row.error_count,
+        cost_usd: row.cost_usd,
+        avg_latency_ms: row.avg_latency_ms,
+        fallback_count: Map.get(fallbacks[provider_id] || %{}, :fallback_count, 0)
+      }
+
+      provider =
+        Map.get_lazy(by_id, provider_id, fn ->
+          %{
+            id: provider_id,
+            name: row.provider_name,
+            key: row.provider_key,
+            logo_url: row.provider_logo_url,
+            credentials: []
+          }
+        end)
+
+      build(provider, traffic, breakers, inflight)
+    end
+  end
+
+  defp catalog do
+    providers =
+      Repo.all(
+        from p in Provider,
+          where: p.status == "active",
+          order_by: p.name,
+          select: %{
+            id: p.id,
+            name: p.name,
+            key: p.key,
+            logo_url: p.logo_url,
+            credentials: []
+          }
+      )
+
+    ids = Enum.map(providers, & &1.id)
+
+    keys =
+      Repo.all(
+        from k in ProviderApiKey,
+          where: k.provider_id in ^ids and k.status != "disabled",
+          order_by: k.name,
+          select: %{
+            id: k.id,
+            name: k.name,
+            provider_id: k.provider_id,
+            status: k.status
+          }
+      )
+
+    keys_by_provider = Enum.group_by(keys, & &1.provider_id)
+
+    Enum.map(providers, fn provider ->
+      Map.put(provider, :credentials, Map.get(keys_by_provider, provider.id, []))
+    end)
+  end
+
+  defp live_state do
+    breakers = CircuitBreakerManager.status_all()
+    inflight = Map.new(Inflight.count_by_credential(nil), &{&1.credential_id, &1.count})
+    {breakers, inflight}
+  end
+
+  defp build(provider, traffic, breakers, inflight) do
+    credentials =
+      Enum.map(provider.credentials, fn key ->
+        %{
+          id: key.id,
+          name: key.name,
+          status: key.status,
+          breaker: Map.get(breakers, key.id, :closed),
+          inflight: Map.get(inflight, key.id, 0)
+        }
+      end)
+
+    requests = Map.get(traffic, :request_count, 0)
+    errors = Map.get(traffic, :error_count, 0)
+
+    %ActivityProvider{
+      id: provider.id,
+      name: provider.name,
+      key: provider.key,
+      logo_url: provider.logo_url,
+      state: state(credentials),
+      credentials: credentials,
+      requests: requests,
+      errors: errors,
+      error_rate: Totals.error_rate(errors, requests),
+      cost_usd: Map.get(traffic, :cost_usd, Decimal.new(0)),
+      avg_latency_ms: Map.get(traffic, :avg_latency_ms),
+      fallbacks: Map.get(traffic, :fallback_count, 0),
+      outages: nil
+    }
+  end
+
+  # No active credential left means the provider cannot serve traffic; one
+  # credential open or in error means it still can, but not with everything.
+  defp state([]), do: :down
+
+  defp state(credentials) do
+    active = Enum.filter(credentials, &(&1.status == "active"))
+
+    cond do
+      active == [] ->
+        :down
+
+      Enum.all?(active, &(&1.breaker == :open)) ->
+        :down
+
+      Enum.any?(credentials, &(&1.breaker in [:open, :half_open] or &1.status == "error")) ->
+        :degraded
+
+      true ->
+        :up
+    end
+  end
+
+  defp default_now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+end

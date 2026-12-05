@@ -1,0 +1,160 @@
+defmodule Tokengate.Metrics.Activity.Consumers do
+  @moduledoc """
+  Who is consuming, one dimension at a time.
+
+  Each dimension is answered by the ranking Stats already has for it
+  (`StatsQueries.breakdown_by_user/1`, `Rollup.breakdown_by_service/1`,
+  `StatsQueries.breakdown_by_model/2` and `Rollup.provider_ranking/2`), and
+  every row is normalized into `Activity.Consumer`, so Live (a 15 minute
+  window) and Overview (a whole period) render the same shape.
+  """
+
+  alias Tokengate.Metrics.Activity.Consumer
+  alias Tokengate.Metrics.Activity.Delta
+  alias Tokengate.Metrics.Activity.Period
+  alias Tokengate.Metrics.Activity.Totals
+  alias Tokengate.Metrics.Rollup
+  alias Tokengate.Metrics.StatsQueries
+
+  @dimensions [:users, :services, :models, :providers]
+  @default_limit 10
+  @scope_keys [:member_ids, :user_ids, :group_member_ids]
+
+  @doc """
+  Top consumers of `[from, to)` for `dimension`, sorted by cost, each one with
+  its figures for the window before it.
+
+  Options:
+
+      * `:from` (required) and `:to` — the window
+      * `:limit` — rows kept (default 10)
+      * `:previous_from` / `:previous_to` — the comparison window; by default
+        the window of the same length right before
+      * `:compare` — `false` skips the comparison window
+  """
+  @spec fetch(Consumer.dimension(), keyword()) :: [Consumer.t()]
+  def fetch(dimension, opts) when dimension in @dimensions do
+    from = Keyword.fetch!(opts, :from)
+    to = Keyword.get(opts, :to)
+    limit = Keyword.get(opts, :limit, @default_limit)
+
+    rows =
+      dimension
+      |> ranking(from, to, opts)
+      |> normalize(dimension)
+      |> sort_by_cost()
+      |> Enum.take(limit)
+
+    if Keyword.get(opts, :compare, true) do
+      attach_previous(rows, dimension, Period.previous_window(opts, from, to), opts)
+    else
+      rows
+    end
+  end
+
+  defp ranking(:users, from, to, opts),
+    do: StatsQueries.breakdown_by_user(window(opts, from, to))
+
+  defp ranking(:services, from, to, opts),
+    do: Rollup.breakdown_by_service(window(opts, from, to))
+
+  defp ranking(:models, from, to, opts),
+    do: StatsQueries.breakdown_by_model(nil, window(opts, from, to))
+
+  defp ranking(:providers, from, to, opts),
+    do: Rollup.provider_ranking(nil, window(opts, from, to))
+
+  defp window(opts, from, to) do
+    opts
+    |> Keyword.take(@scope_keys)
+    |> Keyword.merge(from: from, to: to)
+  end
+
+  defp normalize(rows, :users) do
+    Enum.map(rows, fn row ->
+      build(
+        :users,
+        row,
+        row.user_id,
+        row.user_name || row.user_email,
+        if(row.user_name, do: row.user_email),
+        :user
+      )
+    end)
+  end
+
+  defp normalize(rows, :services) do
+    Enum.map(rows, fn row ->
+      build(:services, row, row.service_id, row.service_name, nil, :service)
+    end)
+  end
+
+  defp normalize(rows, :models) do
+    Enum.map(rows, fn row ->
+      build(:models, row, row.model_id, row.model_name, nil, nil)
+    end)
+  end
+
+  defp normalize(rows, :providers) do
+    Enum.map(rows, fn row ->
+      build(:providers, row, row.provider_id, row.provider_name, row.provider_key, nil)
+    end)
+  end
+
+  defp build(dimension, row, id, label, sublabel, subject_type) do
+    requests = row.request_count
+    errors = row.error_count
+
+    %Consumer{
+      dimension: dimension,
+      id: id,
+      label: label,
+      sublabel: sublabel,
+      subject_type: subject_type,
+      requests: requests,
+      errors: errors,
+      error_rate: Totals.error_rate(errors, requests),
+      prompt_tokens: row.prompt_tokens,
+      completion_tokens: row.completion_tokens,
+      cache_read_tokens: row.cache_read_tokens,
+      cost_usd: row.cost_usd,
+      avg_latency_ms: Map.get(row, :avg_latency_ms),
+      previous: nil,
+      deltas: nil
+    }
+  end
+
+  defp sort_by_cost(rows) do
+    Enum.sort(rows, fn a, b ->
+      case Decimal.compare(a.cost_usd, b.cost_usd) do
+        :eq -> a.requests >= b.requests
+        :gt -> true
+        :lt -> false
+      end
+    end)
+  end
+
+  defp attach_previous(rows, dimension, previous, opts) do
+    by_id =
+      previous
+      |> then(&ranking(dimension, &1.from, &1.to, opts))
+      |> normalize(dimension)
+      |> Map.new(fn row -> {row.id, row} end)
+
+    Enum.map(rows, fn row ->
+      case Map.get(by_id, row.id) do
+        nil -> row
+        before -> %{row | previous: previous_figures(before), deltas: deltas(row, before)}
+      end
+    end)
+  end
+
+  defp previous_figures(before), do: %{requests: before.requests, cost_usd: before.cost_usd}
+
+  defp deltas(row, before) do
+    %{
+      requests: Delta.pct(row.requests, before.requests),
+      cost_usd: Delta.pct(row.cost_usd, before.cost_usd)
+    }
+  end
+end

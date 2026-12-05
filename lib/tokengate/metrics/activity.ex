@@ -1,0 +1,211 @@
+defmodule Tokengate.Metrics.Activity do
+  @moduledoc """
+  One activity bundle for the two Stats time scales.
+
+  Live ("what is happening now") and Overview ("what happened in this period
+  against the previous one") read the same shape from here, so the two screens
+  cannot drift apart:
+
+      * `now/1` — short raw windows (minutes): the served totals of the last
+        5 minutes split between users and services, the previous window and
+        the change.
+      * `period/1` — a whole period and its previous one, read from the hourly
+        rollup when it can be trusted and from the raw logs otherwise.
+
+  Both carry the same parts: `totals` with their split and change, the top
+  `consumers` of each subject, the provider rows with their breakers, and the
+  list of what deserves `attention`.
+
+  Every read counts served traffic only: a `router_decision` row is the
+  classifier's own call and is never a user's or a service's request. Every
+  window is half-open, `[from, to)`: a request logged exactly at `to` belongs
+  to the next window, so two adjacent periods never share a request. (The
+  Stats summary closes its raw windows at `to`, inclusive, so it can differ
+  from the bundle by the requests logged exactly on that second.)
+  """
+
+  alias Tokengate.Metrics.Activity.Attention
+  alias Tokengate.Metrics.Activity.Consumers
+  alias Tokengate.Metrics.Activity.Delta
+  alias Tokengate.Metrics.Activity.Now
+  alias Tokengate.Metrics.Activity.Period
+  alias Tokengate.Metrics.Activity.Providers
+
+  @now_window_seconds 300
+  @consumers_limit 10
+
+  # The pool has 10 connections: three queries at a time leaves room for the
+  # rest of the app while the bundle is being built.
+  @max_concurrency 3
+
+  @type deltas :: %{
+          requests: float() | nil,
+          tokens: float() | nil,
+          errors: float() | nil,
+          cost_usd: float() | nil
+        }
+
+  @type window :: %{from: DateTime.t(), to: DateTime.t(), seconds: pos_integer() | nil}
+
+  @type t :: %{
+          mode: :now | :period,
+          window: window(),
+          generated_at: DateTime.t(),
+          totals: Activity.Totals.t(),
+          previous: Activity.Totals.t(),
+          deltas: deltas(),
+          consumers: %{users: [Activity.Consumer.t()], services: [Activity.Consumer.t()]},
+          providers: [Activity.Provider.t()],
+          attention: [Activity.Alert.t()],
+          source: :raw | nil
+        }
+
+  @doc """
+  What is happening right now: the served totals of the last 5 minutes,
+  split between users and services, with the previous 5 minutes and the
+  change; who is consuming in the last 15 minutes against the 15 before;
+  the providers with their breakers; and what deserves attention.
+
+  Options:
+
+      * `:window_seconds` — window length of the totals (default 300)
+      * `:now` — right edge of the window (default the current UTC time)
+
+  `source` is always `:raw`: a window of minutes never reaches the hourly
+  rollup.
+  """
+  @spec now(keyword()) :: t()
+  def now(opts \\ []) do
+    now = Keyword.get(opts, :now, default_now())
+    window_seconds = Keyword.get(opts, :window_seconds, @now_window_seconds)
+    from = DateTime.add(now, -window_seconds, :second)
+    consumers_opts = consumer_window(opts, from, now)
+
+    parts =
+      [
+        {:totals, fn -> Now.totals(window_seconds: window_seconds, now: now) end},
+        {:users, fn -> Consumers.fetch(:users, consumers_opts) end},
+        {:services, fn -> Consumers.fetch(:services, consumers_opts) end},
+        {:providers, fn -> Providers.now(window_seconds: window_seconds, now: now) end}
+      ]
+      |> run_parallel()
+
+    %{
+      mode: :now,
+      window: %{from: from, to: now, seconds: window_seconds},
+      generated_at: now,
+      totals: parts.totals.totals,
+      previous: parts.totals.previous,
+      deltas: Delta.between(parts.totals.totals, parts.totals.previous),
+      consumers: %{users: parts.users, services: parts.services},
+      providers: parts.providers,
+      attention: Attention.build(parts.providers, users: parts.users, services: parts.services),
+      source: :raw
+    }
+  end
+
+  @doc """
+  What happened in a period and in the one right before it: the same parts
+  as `now/1`, over the whole period.
+
+  Options:
+
+      * `:from` (required) and `:to` — the period (`to` may be `nil` for an
+        open-ended one)
+      * `:previous_from` / `:previous_to` — the comparison window; by default
+        the window of the same length right before
+      * `:member_ids`, `:user_ids` — scope
+
+  `source` is `:rollup` when the period's hourly rollup span was trusted and
+  `:raw` when the whole period was read from the raw logs.
+  """
+  @spec period(keyword()) :: t()
+  def period(opts \\ []) do
+    from = Keyword.fetch!(opts, :from)
+    to = Keyword.get(opts, :to)
+    now = default_now()
+    consumers_opts = consumer_window(opts, from, to)
+
+    parts =
+      [
+        {:totals, fn -> Period.totals(opts) end},
+        {:users, fn -> Consumers.fetch(:users, consumers_opts) end},
+        {:services, fn -> Consumers.fetch(:services, consumers_opts) end},
+        {:providers, fn -> Providers.period(from: from, to: to) end}
+      ]
+      |> run_parallel()
+
+    %{
+      mode: :period,
+      window: %{from: from, to: to || now, seconds: nil},
+      generated_at: now,
+      totals: parts.totals.totals,
+      previous: parts.totals.previous,
+      deltas: Delta.between(parts.totals.totals, parts.totals.previous),
+      consumers: %{users: parts.users, services: parts.services},
+      providers: parts.providers,
+      attention: Attention.build(parts.providers, users: parts.users, services: parts.services),
+      source: parts.totals.source
+    }
+  end
+
+  @doc """
+  Top consumers of a window for one dimension (`:users`, `:services`,
+  `:models` or `:providers`), sorted by cost, each row with its figures for
+  the window before it. The same call serves Live (a 15 minute window) and
+  Overview (a whole period). See `Activity.Consumers.fetch/2`.
+  """
+  @spec consumers(Activity.Consumer.dimension(), keyword()) :: [Activity.Consumer.t()]
+  def consumers(dimension, opts \\ []), do: Consumers.fetch(dimension, opts)
+
+  @doc """
+  The window of the same length right before `[from, to)`, unless
+  `:previous_from` and `:previous_to` are given.
+  """
+  @spec previous_window(keyword(), DateTime.t(), DateTime.t() | nil) :: %{
+          from: DateTime.t(),
+          to: DateTime.t()
+        }
+  defdelegate previous_window(opts, from, to), to: Period
+
+  @doc """
+  Percent change of `current` against `previous`, or `nil` when there is
+  nothing to compare against.
+  """
+  @spec delta_pct(number() | Decimal.t(), number() | Decimal.t() | nil) :: float() | nil
+  defdelegate delta_pct(current, previous), to: Delta, as: :pct
+
+  # The consumers of the live scale are a 15 minute window: long enough to
+  # rank, short enough to still be "now".
+  @consumers_window_seconds 900
+
+  defp consumer_window(opts, from, to) do
+    if DateTime.diff(to || default_now(), from) > @consumers_window_seconds do
+      Keyword.merge(opts, from: from, to: to, limit: @consumers_limit)
+    else
+      live_from = DateTime.add(to, -@consumers_window_seconds, :second)
+
+      Keyword.merge(opts,
+        from: max_dt(live_from, from),
+        to: to,
+        limit: @consumers_limit
+      )
+    end
+  end
+
+  defp max_dt(%DateTime{} = a, %DateTime{} = b) do
+    if DateTime.compare(a, b) == :gt, do: a, else: b
+  end
+
+  defp run_parallel(jobs) do
+    jobs
+    |> Task.async_stream(fn {key, job} -> {key, job.()} end,
+      max_concurrency: @max_concurrency,
+      timeout: :infinity,
+      on_timeout: :kill_task
+    )
+    |> Map.new(fn {:ok, {key, value}} -> {key, value} end)
+  end
+
+  defp default_now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+end

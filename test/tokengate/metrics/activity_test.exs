@@ -1,0 +1,648 @@
+defmodule Tokengate.Metrics.ActivityTest do
+  @moduledoc """
+  The activity bundle must equal a direct aggregation over the raw logs.
+  """
+
+  # async: false — the period reads flip the global :stats_rollup hybrid flag.
+  use Tokengate.DataCase, async: false
+
+  alias Tokengate.Accounts
+  alias Tokengate.Logs
+  alias Tokengate.Logs.Inflight
+  alias Tokengate.Logs.RequestLog
+  alias Tokengate.Metrics.Activity
+  alias Tokengate.Metrics.Activity.Alert
+  alias Tokengate.Metrics.Activity.Consumer
+  alias Tokengate.Metrics.Rollup
+  alias Tokengate.Metrics.Rollup.HourlyAggregate
+  alias Tokengate.Metrics.StatsQueries
+  alias Tokengate.Providers
+  alias Tokengate.Repo
+  alias Tokengate.Routing.CircuitBreakerManager
+
+  import Ecto.Query
+
+  @minute 60
+
+  setup do
+    _ =
+      Process.whereis(Tokengate.Routing.CircuitBreakerRegistry) ||
+        start_supervised!(
+          {Registry, keys: :unique, name: Tokengate.Routing.CircuitBreakerRegistry}
+        )
+
+    _ = Process.whereis(CircuitBreakerManager) || start_supervised!(CircuitBreakerManager)
+    :ok
+  end
+
+  describe "now/1" do
+    test "totals of the window split by subject equal a direct aggregation" do
+      {member, _group} = group_member_fixture()
+      {:ok, service} = Accounts.create_service(%{name: "activity-svc"})
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      log(member, minutes_ago(now, 1), cost_usd: "1.500000")
+
+      log(member, minutes_ago(now, 2),
+        cost_usd: "0.500000",
+        status_code: 500,
+        prompt_tokens: 7,
+        completion_tokens: 3
+      )
+
+      service_log(service, minutes_ago(now, 3), cost_usd: "2.000000")
+
+      # The window right before, and one request outside both windows.
+      log(member, minutes_ago(now, 8), cost_usd: "1.000000")
+      log(member, minutes_ago(now, 20), cost_usd: "9.000000")
+
+      # The classifier's own call: not served traffic.
+      log(member, minutes_ago(now, 1), cost_usd: "0.010000", request_type: "router_decision")
+
+      bundle = Activity.now(now: now)
+      totals = bundle.totals
+
+      assert totals.requests == 3
+      assert totals.by_subject[:user].requests == 2
+      assert totals.by_subject[:service].requests == 1
+      assert Decimal.equal?(totals.cost_usd, Decimal.new("4.000000"))
+      assert Decimal.equal?(totals.by_subject[:user].cost_usd, Decimal.new("2.000000"))
+      assert Decimal.equal?(totals.by_subject[:service].cost_usd, Decimal.new("2.000000"))
+      assert totals.shares[:user] == 0.5
+      assert totals.shares[:service] == 0.5
+      assert totals.errors == 1
+      assert totals.error_rate == 33.3
+      assert totals.prompt_tokens == 207
+      assert totals.completion_tokens == 103
+      assert totals.avg_latency_ms == 500.0
+
+      assert bundle.previous.requests == 1
+      assert bundle.deltas.requests == 200.0
+      assert bundle.deltas.cost_usd == 300.0
+
+      # The same window summed row by row, without SQL aggregates.
+      from = DateTime.add(now, -5 * @minute, :second)
+
+      raw =
+        Repo.all(
+          from rl in RequestLog,
+            where: rl.inserted_at >= ^from and rl.inserted_at < ^now,
+            select: %{
+              subject_type: rl.subject_type,
+              request_type: rl.request_type,
+              status_code: rl.status_code,
+              prompt_tokens: rl.prompt_tokens,
+              completion_tokens: rl.completion_tokens,
+              provider_cost_usd: rl.provider_cost_usd
+            }
+        )
+        |> Enum.filter(fn row -> row.request_type != "router_decision" end)
+
+      assert length(raw) == totals.requests
+
+      raw_cost =
+        Enum.reduce(raw, Decimal.new(0), fn row, acc ->
+          Decimal.add(acc, row.provider_cost_usd)
+        end)
+
+      assert Decimal.equal?(raw_cost, totals.cost_usd)
+
+      assert Enum.count(raw, &(&1.status_code >= 400)) == totals.errors
+      assert Enum.sum(Enum.map(raw, & &1.prompt_tokens)) == totals.prompt_tokens
+    end
+
+    test "an empty window reports zeros and nothing to compare against" do
+      bundle = Activity.now(now: DateTime.add(DateTime.utc_now(), 86_400, :second))
+
+      assert bundle.totals.requests == 0
+      assert Decimal.equal?(bundle.totals.cost_usd, Decimal.new(0))
+      assert bundle.totals.by_subject == %{}
+      assert bundle.totals.shares == %{}
+      assert bundle.previous.requests == 0
+      assert bundle.deltas == %{requests: nil, tokens: nil, errors: nil, cost_usd: nil}
+    end
+  end
+
+  describe "period/1" do
+    setup do
+      original = Application.get_env(:tokengate, :stats_rollup)
+      Application.put_env(:tokengate, :stats_rollup, hybrid: true)
+      on_exit(fn -> Application.put_env(:tokengate, :stats_rollup, original) end)
+    end
+
+    test "totals of the period and of the one before match the Stats summary" do
+      {member, _group} = group_member_fixture()
+      {:ok, service} = Accounts.create_service(%{name: "activity-period-svc"})
+      base = floor_to_hour(DateTime.utc_now())
+
+      # Previous period: between 72 and 48 hours ago.
+      log(member, hours_before(base, 70), cost_usd: "1.000000")
+      service_log(service, hours_before(base, 60), cost_usd: "2.000000")
+
+      # Current period: between 48 hours ago and now.
+      log(member, hours_before(base, 40), cost_usd: "3.000000", status_code: 502)
+      log(member, hours_before(base, 30), cost_usd: "0.010000", request_type: "router_decision")
+      service_log(service, hours_before(base, 20), cost_usd: "4.000000")
+
+      {:ok, _} = HourlyAggregate.aggregate_hours(hours_before(base, 72), hours_before(base, 3))
+
+      opts = [from: hours_before(base, 48), to: base]
+      bundle = Activity.period(opts)
+      summary = StatsQueries.summary(opts)
+
+      assert bundle.source == :rollup
+      assert bundle.totals.requests == 2
+      assert bundle.totals.by_subject[:user].requests == 1
+      assert bundle.totals.by_subject[:service].requests == 1
+      assert Decimal.equal?(bundle.totals.cost_usd, Decimal.new("7.000000"))
+
+      # Served traffic only, on every measure: the same numbers as the summary.
+      assert bundle.totals.requests == summary.request_count
+      assert Decimal.equal?(bundle.totals.cost_usd, summary.total_cost_usd)
+      assert bundle.totals.prompt_tokens == summary.total_prompt_tokens
+      assert bundle.totals.completion_tokens == summary.total_completion_tokens
+      assert bundle.totals.errors == summary.error_count
+
+      assert bundle.previous.requests == 2
+      assert Decimal.equal?(bundle.previous.cost_usd, Decimal.new("3.000000"))
+      assert bundle.deltas.requests == 0.0
+      assert bundle.deltas.cost_usd == 133.3
+    end
+
+    test "the period is half-open: a request logged exactly at its end belongs to the next one" do
+      {member, _group} = group_member_fixture()
+      base = floor_to_hour(DateTime.utc_now())
+
+      log(member, hours_before(base, 40), cost_usd: "3.000000")
+      log(member, base, cost_usd: "7.000000")
+
+      opts = [from: hours_before(base, 48), to: base]
+      bundle = Activity.period(opts)
+
+      assert bundle.totals.requests == 1
+      assert Decimal.equal?(bundle.totals.cost_usd, Decimal.new("3.000000"))
+
+      # Stats closes its raw windows at `to`, inclusive: there the same request
+      # counts both in this period and in the next one.
+      assert StatsQueries.summary(opts).request_count == 2
+    end
+
+    test "falls back to the raw logs when the rollup does not cover the period" do
+      {member, _group} = group_member_fixture()
+      base = floor_to_hour(DateTime.utc_now())
+
+      log(member, hours_before(base, 40), cost_usd: "3.000000")
+      # No rollup bucket behind it.
+
+      opts = [from: hours_before(base, 48), to: base]
+      bundle = Activity.period(opts)
+
+      assert bundle.source == :raw
+      assert bundle.totals.requests == 1
+      assert Decimal.equal?(bundle.totals.cost_usd, Decimal.new("3.000000"))
+      assert bundle.totals.requests == StatsQueries.summary(opts).request_count
+    end
+  end
+
+  describe "consumers/2" do
+    test "period rows match the Stats rankings request for request" do
+      {member, _group} = group_member_fixture()
+      {:ok, service} = Accounts.create_service(%{name: "activity-consumers-svc"})
+      base = floor_to_hour(DateTime.utc_now())
+
+      log(member, hours_before(base, 40), cost_usd: "3.000000")
+      log(member, hours_before(base, 30), cost_usd: "1.000000")
+      service_log(service, hours_before(base, 20), cost_usd: "4.000000")
+
+      {:ok, _} = HourlyAggregate.aggregate_hours(hours_before(base, 72), hours_before(base, 3))
+
+      opts = [from: hours_before(base, 48), to: base]
+
+      users = Activity.consumers(:users, opts)
+      services = Activity.consumers(:services, opts)
+      models = Activity.consumers(:models, opts)
+
+      assert [
+               %Consumer{
+                 dimension: :users,
+                 id: user_id,
+                 subject_type: :user,
+                 label: "Activity User",
+                 requests: 2
+               }
+             ] = users
+
+      assert user_id == member.user_id
+
+      assert Map.new(users, &{&1.id, &1.requests}) ==
+               Map.new(StatsQueries.breakdown_by_user(opts), &{&1.user_id, &1.request_count})
+
+      assert Map.new(services, &{&1.id, &1.requests}) ==
+               Map.new(Rollup.breakdown_by_service(opts), &{&1.service_id, &1.request_count})
+
+      # Model rows sum both subjects: the service's request ran on a model too.
+      assert [%Consumer{dimension: :models, subject_type: nil, requests: 3}] = models
+
+      assert Map.new(models, &{&1.id, &1.requests}) ==
+               Map.new(
+                 StatsQueries.breakdown_by_model(nil, opts),
+                 &{&1.model_id, &1.request_count}
+               )
+    end
+
+    test "the live window returns the same row shape with the previous window attached" do
+      {member, _group} = group_member_fixture()
+      {late_member, _late_group} = group_member_fixture()
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      from = DateTime.add(now, -900, :second)
+
+      log(member, DateTime.add(now, -60, :second), cost_usd: "2.000000")
+      log(member, DateTime.add(now, -120, :second), cost_usd: "1.000000")
+
+      # The window before: between 30 and 15 minutes ago.
+      log(member, DateTime.add(now, -1200, :second), cost_usd: "1.000000")
+
+      # A consumer with no traffic in the previous window.
+      log(late_member, DateTime.add(now, -30, :second), cost_usd: "5.000000")
+
+      rows = Activity.consumers(:users, from: from, to: now)
+      [late, current] = rows
+      assert late.id == late_member.user_id
+      assert late.requests == 1
+      assert late.previous == nil
+      assert late.deltas == nil
+
+      assert current.id == member.user_id
+      assert current.requests == 2
+      assert current.previous == %{requests: 1, cost_usd: Decimal.new("1.000000")}
+      assert current.deltas == %{requests: 100.0, cost_usd: 200.0}
+
+      assert [%Consumer{dimension: :models}] = Activity.consumers(:models, from: from, to: now)
+    end
+  end
+
+  describe "now/1 with providers" do
+    test "provider rows carry the breaker state and the in-flight requests from memory" do
+      {member, _group} = group_member_fixture()
+
+      {:ok, provider} =
+        Providers.create_provider(%{
+          name: "Activity Prov",
+          base_url: "https://activity.example.com/v1"
+        })
+
+      {:ok, open_key} =
+        Providers.create_api_key(%{
+          provider_id: provider.id,
+          name: "B open",
+          api_key_encrypted: "***",
+          status: "active"
+        })
+
+      {:ok, busy_key} =
+        Providers.create_api_key(%{
+          provider_id: provider.id,
+          name: "A busy",
+          api_key_encrypted: "***",
+          status: "active"
+        })
+
+      open_breaker(open_key.id)
+      entry = Inflight.start_request(inflight_attrs(busy_key.id))
+      on_exit(fn -> Inflight.finish_request(entry.id) end)
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      log(member, minutes_ago(now, 1),
+        cost_usd: "2.000000",
+        provider_id: provider.id,
+        status_code: 502
+      )
+
+      log(member, DateTime.add(now, -30, :second),
+        cost_usd: "1.000000",
+        provider_id: provider.id
+      )
+
+      bundle = Activity.now(now: now)
+      [row] = Enum.filter(bundle.providers, &(&1.id == provider.id))
+
+      assert row.state == :degraded
+
+      assert [
+               %{id: busy_id, breaker: :closed, inflight: 1},
+               %{id: open_id, breaker: :open, inflight: 0}
+             ] = row.credentials
+
+      assert busy_id == busy_key.id
+      assert open_id == open_key.id
+      assert row.requests == 2
+      assert row.errors == 1
+      assert row.error_rate == 50.0
+      assert Decimal.equal?(row.cost_usd, Decimal.new("3.000000"))
+
+      assert [
+               %Alert{
+                 kind: :breaker_open,
+                 severity: :high,
+                 id: provider_id,
+                 details: %{credential_id: credential_id}
+               }
+             ] = Enum.filter(bundle.attention, &(&1.kind == :breaker_open))
+
+      assert provider_id == provider.id
+      assert credential_id == open_key.id
+      assert bundle.source == :raw
+      assert bundle.window.seconds == 300
+    end
+
+    test "a provider with no active credential is down" do
+      {:ok, provider} =
+        Providers.create_provider(%{
+          name: "Activity Empty Prov",
+          base_url: "https://activity-empty.example.com/v1"
+        })
+
+      {:ok, _disabled_key} =
+        Providers.create_api_key(%{
+          provider_id: provider.id,
+          name: "Old",
+          api_key_encrypted: "***",
+          status: "disabled"
+        })
+
+      bundle = Activity.now()
+      [row] = Enum.filter(bundle.providers, &(&1.id == provider.id))
+
+      assert row.state == :down
+      assert row.credentials == []
+      assert row.requests == 0
+      assert row.outages == nil
+    end
+  end
+
+  describe "period/1 with providers" do
+    test "provider rows match the provider ranking and count the rescued fallbacks" do
+      {member, _group} = group_member_fixture()
+
+      {:ok, provider} =
+        Providers.create_provider(%{
+          name: "Activity Period Prov",
+          base_url: "https://activity-period.example.com/v1"
+        })
+
+      base = floor_to_hour(DateTime.utc_now())
+
+      log(member, hours_before(base, 40),
+        cost_usd: "3.000000",
+        provider_id: provider.id,
+        status_code: 500
+      )
+
+      log(member, hours_before(base, 30),
+        cost_usd: "1.000000",
+        provider_id: provider.id,
+        router_decision_source: "fallback_error"
+      )
+
+      opts = [from: hours_before(base, 48), to: base]
+      bundle = Activity.period(opts)
+      [row] = bundle.providers
+
+      assert row.id == provider.id
+      assert row.requests == 2
+      assert row.errors == 1
+      assert row.fallbacks == 1
+      # Traffic but no credential to serve it with.
+      assert row.state == :down
+
+      ranked = List.first(Rollup.provider_ranking(nil, opts))
+
+      assert row.requests == ranked.request_count
+      assert row.errors == ranked.error_count
+      assert Decimal.equal?(row.cost_usd, ranked.cost_usd)
+
+      # Two requests are not enough traffic to call the provider failing.
+      refute Enum.any?(bundle.attention, &(&1.kind == :provider_failing))
+      assert bundle.window.seconds == nil
+    end
+  end
+
+  describe "Attention.build/2" do
+    alias Tokengate.Metrics.Activity.Attention
+    alias Tokengate.Metrics.Activity.Provider, as: ActivityProvider
+
+    test "flags a provider failing over the threshold with enough requests behind it" do
+      provider = %ActivityProvider{
+        id: "p1",
+        name: "Prov",
+        credentials: [],
+        requests: 10,
+        errors: 1,
+        error_rate: 10.0
+      }
+
+      assert [
+               %Alert{
+                 kind: :provider_failing,
+                 severity: :high,
+                 dimension: :providers,
+                 id: "p1",
+                 details: %{error_rate: 10.0, errors: 1, requests: 10}
+               }
+             ] = Attention.build([provider], [])
+    end
+
+    test "stays quiet without enough requests behind the numbers" do
+      provider = %ActivityProvider{
+        id: "p1",
+        credentials: [],
+        requests: 4,
+        errors: 4,
+        error_rate: 100.0
+      }
+
+      assert Attention.build([provider], []) == []
+    end
+
+    test "flags a consumer spending several times what it spent before" do
+      jumping = %Consumer{
+        dimension: :users,
+        id: "u1",
+        label: "Jumping",
+        subject_type: :user,
+        cost_usd: Decimal.new("9"),
+        previous: %{requests: 1, cost_usd: Decimal.new("2")}
+      }
+
+      # Under the minimum spend: a jump, but of pocket change.
+      small = %Consumer{
+        dimension: :users,
+        id: "u2",
+        label: "Small",
+        cost_usd: Decimal.new("0.50"),
+        previous: %{requests: 1, cost_usd: Decimal.new("0.10")}
+      }
+
+      # Nothing to compare against: no alert, never an invented baseline.
+      fresh = %Consumer{dimension: :users, id: "u3", label: "Fresh", previous: nil}
+
+      # Spending where there was none is the biggest jump there is.
+      started = %Consumer{
+        dimension: :services,
+        id: "s1",
+        label: "Started",
+        subject_type: :service,
+        cost_usd: Decimal.new("5"),
+        previous: %{requests: 0, cost_usd: Decimal.new(0)}
+      }
+
+      alerts = Attention.build([], users: [fresh, small, jumping], services: [started])
+
+      assert [
+               %Alert{
+                 kind: :consumer_spending,
+                 id: "u1",
+                 subject_type: :user,
+                 details: %{factor: 4.5}
+               },
+               %Alert{
+                 kind: :consumer_spending,
+                 id: "s1",
+                 subject_type: :service,
+                 details: %{factor: :infinity}
+               }
+             ] = alerts
+    end
+
+    test "sorts high severity first" do
+      provider = %ActivityProvider{
+        id: "p1",
+        name: "Prov",
+        credentials: [],
+        requests: 10,
+        errors: 5,
+        error_rate: 50.0
+      }
+
+      spender = %Consumer{
+        dimension: :users,
+        id: "u1",
+        label: "Spender",
+        cost_usd: Decimal.new("9"),
+        previous: %{requests: 1, cost_usd: Decimal.new("1")}
+      }
+
+      assert [%Alert{severity: :high}, %Alert{severity: :warning}] =
+               Attention.build([provider], users: [spender])
+    end
+  end
+
+  describe "delta_pct/2" do
+    test "is nil without a baseline" do
+      assert Activity.delta_pct(5, nil) == nil
+      assert Activity.delta_pct(5, 0) == nil
+      assert Activity.delta_pct(Decimal.new(5), Decimal.new(0)) == nil
+    end
+
+    test "is the percent change against the absolute baseline" do
+      assert Activity.delta_pct(3, 1) == 200.0
+      assert Activity.delta_pct(1, 4) == -75.0
+      assert Activity.delta_pct(Decimal.new("4.0"), Decimal.new("1.0")) == 300.0
+    end
+  end
+
+  defp minutes_ago(now, minutes), do: DateTime.add(now, -minutes * @minute, :second)
+
+  defp hours_before(base, hours), do: DateTime.add(base, -hours * 3600, :second)
+
+  defp floor_to_hour(%DateTime{} = dt),
+    do: %{dt | minute: 0, second: 0, microsecond: {0, 0}}
+
+  # Failures until the breaker opens: the threshold is configuration.
+  defp open_breaker(credential_id) do
+    Enum.reduce_while(1..50, :closed, fn _, _state ->
+      CircuitBreakerManager.record_failure(credential_id, :server_error)
+
+      case CircuitBreakerManager.status(credential_id) do
+        :open -> {:halt, :open}
+        other -> {:cont, other}
+      end
+    end)
+    |> then(fn state ->
+      assert state == :open
+      state
+    end)
+  end
+
+  defp inflight_attrs(credential_id) do
+    %{
+      credential_id: credential_id,
+      group_member_id: Ecto.UUID.generate(),
+      user_email: "user@example.com",
+      group_name: "Platform",
+      model_requested: "gpt-4o",
+      agent_type: "api",
+      streaming: true,
+      think: false,
+      effort: nil,
+      provider_name: "Activity Prov",
+      api_key_prefix: "sk-test-",
+      credential_name: "A busy"
+    }
+  end
+
+  defp log(member, inserted_at, overrides) do
+    attrs =
+      %{
+        group_member_id: member.id,
+        model_requested: "gpt-4",
+        status_code: 200,
+        prompt_tokens: 100,
+        completion_tokens: 50,
+        cost_usd: Decimal.new("0.800000"),
+        latency_ms: 500
+      }
+      |> Map.merge(Map.new(overrides, fn {key, value} -> {key, cast(key, value)} end))
+      |> Map.put(:inserted_at, inserted_at)
+
+    {:ok, _log} = Logs.log_request(attrs)
+  end
+
+  defp service_log(service, inserted_at, overrides) do
+    attrs =
+      %{
+        subject_type: "service",
+        service_id: service.id,
+        model_requested: "gpt-4",
+        status_code: 200,
+        prompt_tokens: 100,
+        completion_tokens: 50,
+        cost_usd: Decimal.new("0.500000"),
+        latency_ms: 500
+      }
+      |> Map.merge(Map.new(overrides, fn {key, value} -> {key, cast(key, value)} end))
+      |> Map.put(:inserted_at, inserted_at)
+
+    {:ok, _log} = Logs.log_request(attrs)
+  end
+
+  # Costs are written as strings in the tests and stored as `Decimal`.
+  defp cast(:cost_usd, value) when is_binary(value), do: Decimal.new(value)
+  defp cast(_key, value), do: value
+
+  defp group_member_fixture do
+    {:ok, group} =
+      Accounts.create_group(%{name: "Activity Group #{System.unique_integer([:positive])}"})
+
+    {:ok, user} =
+      Accounts.register_user(%{
+        email: "activity-#{System.unique_integer([:positive])}@example.com",
+        name: "Activity User",
+        password: "ValidPassword123"
+      })
+
+    {:ok, member} = Accounts.create_group_member(%{group_id: group.id, user_id: user.id})
+    {member, group}
+  end
+end
