@@ -292,6 +292,9 @@ defmodule TokengateWeb.StatsHelpers do
         Enum.reduce(rows, 0, &(Map.get(&1, :zero_cost_request_count, 0) + &2)),
       unpriced_request_count:
         Enum.reduce(rows, 0, &(Map.get(&1, :unpriced_request_count, 0) + &2)),
+      paid_tokens: Enum.reduce(rows, 0, &(model_token_breakdown(&1).paid + &2)),
+      free_tokens: Enum.reduce(rows, 0, &(model_token_breakdown(&1).free + &2)),
+      unpriced_tokens: Enum.reduce(rows, 0, &(model_token_breakdown(&1).unpriced + &2)),
       total_tokens: Enum.reduce(rows, 0, &(total_tokens(&1) + &2))
     }
   end
@@ -694,12 +697,101 @@ defmodule TokengateWeb.StatsHelpers do
   """
   def total_tokens(row), do: UsageNormalizer.total_tokens(row)
 
+  def model_token_breakdown(row) when is_map(row) do
+    total =
+      Map.get(row, :total_tokens) ||
+        (Map.get(row, :prompt_tokens, 0) || 0) + (Map.get(row, :completion_tokens, 0) || 0)
+
+    paid =
+      (Map.get(row, :billable_prompt_tokens, 0) || 0) +
+        (Map.get(row, :billable_completion_tokens, 0) || 0)
+
+    unpriced =
+      (Map.get(row, :unpriced_prompt_tokens, 0) || 0) +
+        (Map.get(row, :unpriced_completion_tokens, 0) || 0)
+
+    free = max(total - paid - unpriced, 0)
+
+    %{total: total, paid: paid, free: free, unpriced: unpriced}
+  end
+
+  def model_token_breakdown(_), do: %{total: 0, paid: 0, free: 0, unpriced: 0}
+
+  @doc """
+  Filtra filas de modelos por `provider_id` cuando el usuario selecciona un
+  proveedor en `/stats/models`. En vista `:model`, conserva modelos cuyo
+  resumen `:providers` incluye al proveedor (o la fila misma si es plana).
+  """
+  def filter_models_by_provider(rows, nil) when is_list(rows), do: rows
+  def filter_models_by_provider(rows, "") when is_list(rows), do: rows
+
+  def filter_models_by_provider(rows, provider_id)
+      when is_list(rows) and is_binary(provider_id) do
+    Enum.filter(rows, fn row ->
+      cond do
+        Map.has_key?(row, :provider_id) ->
+          row.provider_id == provider_id
+
+        is_list(Map.get(row, :providers)) ->
+          Enum.any?(row.providers, &(&1.provider_id == provider_id))
+
+        true ->
+          false
+      end
+    end)
+  end
+
+  @doc """
+  Devuelve la lista ordenada de opciones `{provider_id, provider_name}`
+  presentes en las filas cargadas de `/stats/models`.
+  """
+  def model_provider_options(rows) when is_list(rows) do
+    rows
+    |> Enum.flat_map(fn row ->
+      cond do
+        is_list(Map.get(row, :providers)) -> row.providers
+        Map.get(row, :provider_id) -> [row]
+        true -> []
+      end
+    end)
+    |> Enum.reject(&is_nil(&1.provider_id))
+    |> Enum.uniq_by(& &1.provider_id)
+    |> Enum.sort_by(& &1.provider_name)
+    |> Enum.map(&{&1.provider_id, &1.provider_name})
+  end
+
+  def model_provider_options(_), do: []
+
+  @doc """
+  Formatea un porcentaje sobre un total entero (e.g. `"80%"` o `"0%"`).
+  """
+  def token_pct(_part, 0), do: "0%"
+
+  def token_pct(part, total) when is_integer(total) and total > 0 do
+    "#{round(part / total * 100)}%"
+  end
+
   @doc """
   Adds `total_tokens` to every row of a list so tables, sorting and CSV
   exports all read the same key.
   """
-  def with_total_tokens(rows) when is_list(rows),
-    do: Enum.map(rows, &Map.put(&1, :total_tokens, total_tokens(&1)))
+  def with_total_tokens(rows) when is_list(rows) do
+    Enum.map(rows, fn row ->
+      total = total_tokens(row)
+      updated = Map.put(row, :total_tokens, total)
+
+      if Map.has_key?(row, :billable_prompt_tokens) do
+        breakdown = model_token_breakdown(updated)
+
+        updated
+        |> Map.put(:paid_tokens, breakdown.paid)
+        |> Map.put(:free_tokens, breakdown.free)
+        |> Map.put(:unpriced_tokens, breakdown.unpriced)
+      else
+        updated
+      end
+    end)
+  end
 
   @doc "The user-facing definition of the total, shown on the column headers."
   def total_tokens_hint,

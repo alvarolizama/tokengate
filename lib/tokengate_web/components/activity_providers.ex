@@ -28,8 +28,18 @@ defmodule TokengateWeb.ActivityProviders do
     doc: ":now shows breaker and in flight; :period the figures of the period"
 
   attr :window_label, :string, default: nil, doc: "the period, for the hint"
+  attr :period, :string, default: nil, doc: "optional period for provider drill-down links"
 
   def activity_providers(assigns) do
+    sorted = sort_by_spend(assigns.providers)
+    total_cost = sum_provider_cost(sorted)
+
+    assigns =
+      assign(assigns,
+        sorted_providers: sorted,
+        total_cost: total_cost
+      )
+
     ~H"""
     <div id={@id} class="card bg-base-100 border border-base-300 shadow-sm">
       <div class="card-body p-4 gap-3">
@@ -59,6 +69,8 @@ defmodule TokengateWeb.ActivityProviders do
               <tr class="text-[10px] uppercase tracking-wide text-base-content/40">
                 <th class="text-left font-normal py-1">{gettext("Provider")}</th>
                 <th class="text-left font-normal">{gettext("State")}</th>
+                <th class="text-right font-normal">{gettext("Cost")}</th>
+                <th class="text-right font-normal">{gettext("Share")}</th>
                 <th class="text-right font-normal">{gettext("Requests")}</th>
                 <th class="text-right font-normal">{gettext("Error rate")}</th>
                 <th class="text-right font-normal">{gettext("Avg latency")}</th>
@@ -67,14 +79,14 @@ defmodule TokengateWeb.ActivityProviders do
               </tr>
             </thead>
             <tbody>
-              <%= if @providers == [] do %>
+              <%= if @sorted_providers == [] do %>
                 <tr>
-                  <td colspan="7" id={"#{@id}-empty"} class="py-4 text-center text-base-content/40">
+                  <td colspan="9" id={"#{@id}-empty"} class="py-4 text-center text-base-content/40">
                     {gettext("No traffic in this period")}
                   </td>
                 </tr>
               <% end %>
-              <%= for {provider, index} <- Enum.with_index(@providers) do %>
+              <%= for {provider, index} <- Enum.with_index(@sorted_providers) do %>
                 <tr
                   id={"#{@id}-provider-#{index}"}
                   class="border-t border-base-200/60 align-top [&>td]:py-2.5"
@@ -83,9 +95,7 @@ defmodule TokengateWeb.ActivityProviders do
                     <div class="flex items-center gap-2 min-w-0">
                       <Stats.provider_logo logo_url={provider.logo_url} />
                       <div class="min-w-0">
-                        <span class="font-medium truncate block" title={provider.name}>
-                          {provider.name || provider.key || "—"}
-                        </span>
+                        <.provider_title provider={provider} period={@period} />
                         <span class="block text-[10px] text-base-content/40">{provider.key}</span>
                       </div>
                     </div>
@@ -97,6 +107,21 @@ defmodule TokengateWeb.ActivityProviders do
                     >
                       {state_label(provider.state)}
                     </span>
+                  </td>
+                  <td
+                    class={[
+                      "text-right font-mono tabular-nums",
+                      positive_cost?(provider.cost_usd) && "font-semibold text-warning"
+                    ]}
+                    id={"#{@id}-provider-#{index}-cost"}
+                  >
+                    {Stats.money(provider.cost_usd)}
+                  </td>
+                  <td
+                    class="text-right font-mono tabular-nums text-base-content/70"
+                    id={"#{@id}-provider-#{index}-share"}
+                  >
+                    {share_label(provider.cost_usd, @total_cost)}
                   </td>
                   <td
                     class="text-right font-mono tabular-nums"
@@ -138,20 +163,22 @@ defmodule TokengateWeb.ActivityProviders do
               <tr class="text-[10px] uppercase tracking-wide text-base-content/40">
                 <th class="text-left font-normal py-1">{gettext("Provider")}</th>
                 <th class="text-left font-normal">{gettext("State")}</th>
+                <th class="text-right font-normal">{gettext("Cost")}</th>
+                <th class="text-right font-normal">{gettext("Share")}</th>
                 <th class="text-right font-normal">{gettext("Requests")}</th>
                 <th class="text-right font-normal">{gettext("Error rate")}</th>
                 <th class="text-right font-normal">{gettext("In flight")}</th>
               </tr>
             </thead>
             <tbody>
-              <%= if @providers == [] do %>
+              <%= if @sorted_providers == [] do %>
                 <tr>
-                  <td colspan="5" id={"#{@id}-empty"} class="py-4 text-center text-base-content/40">
+                  <td colspan="7" id={"#{@id}-empty"} class="py-4 text-center text-base-content/40">
                     {gettext("No active providers")}
                   </td>
                 </tr>
               <% end %>
-              <%= for {provider, index} <- Enum.with_index(@providers) do %>
+              <%= for {provider, index} <- Enum.with_index(@sorted_providers) do %>
                 <tr
                   id={"#{@id}-provider-#{index}"}
                   class="border-t border-base-200/60 align-top [&>td]:py-2.5"
@@ -160,9 +187,7 @@ defmodule TokengateWeb.ActivityProviders do
                     <div class="flex items-center gap-2 min-w-0">
                       <Stats.provider_logo logo_url={provider.logo_url} />
                       <div class="min-w-0">
-                        <span class="font-medium truncate block" title={provider.name}>
-                          {provider.name || provider.key || "—"}
-                        </span>
+                        <.provider_title provider={provider} period={@period} />
                         <span class="block text-[10px] text-base-content/40">{provider.key}</span>
                       </div>
                     </div>
@@ -174,6 +199,21 @@ defmodule TokengateWeb.ActivityProviders do
                     >
                       {state_label(provider.state)}
                     </span>
+                  </td>
+                  <td
+                    class={[
+                      "text-right font-mono tabular-nums",
+                      positive_cost?(provider.cost_usd) && "font-semibold text-warning"
+                    ]}
+                    id={"#{@id}-provider-#{index}-cost"}
+                  >
+                    {Stats.money(provider.cost_usd)}
+                  </td>
+                  <td
+                    class="text-right font-mono tabular-nums text-base-content/70"
+                    id={"#{@id}-provider-#{index}-share"}
+                  >
+                    {share_label(provider.cost_usd, @total_cost)}
                   </td>
                   <td
                     class="text-right font-mono tabular-nums"
@@ -212,6 +252,8 @@ defmodule TokengateWeb.ActivityProviders do
                   </td>
                   <td class="text-right text-base-content/30">—</td>
                   <td class="text-right text-base-content/30">—</td>
+                  <td class="text-right text-base-content/30">—</td>
+                  <td class="text-right text-base-content/30">—</td>
                   <td
                     class="text-right font-mono tabular-nums"
                     id={"#{@id}-provider-#{index}-credential-#{key_index}-inflight"}
@@ -228,7 +270,55 @@ defmodule TokengateWeb.ActivityProviders do
     """
   end
 
+  attr :provider, :map, required: true
+  attr :period, :string, default: nil
+
+  defp provider_title(assigns) do
+    ~H"""
+    <%= if @provider.id && @period do %>
+      <.link
+        patch={"/stats/providers/#{@provider.id}?period=#{@period}"}
+        class="link link-hover font-medium truncate block"
+        title={@provider.name}
+      >
+        {@provider.name || @provider.key || "—"}
+      </.link>
+    <% else %>
+      <span class="font-medium truncate block" title={@provider.name}>
+        {@provider.name || @provider.key || "—"}
+      </span>
+    <% end %>
+    """
+  end
+
   ## Figures ----------------------------------------------------------------
+
+  defp sort_by_spend(providers) when is_list(providers) do
+    Enum.sort_by(
+      providers,
+      fn p ->
+        cost = p.cost_usd || Decimal.new(0)
+        {-Decimal.to_float(cost), -(p.requests || 0), p.name || p.key || ""}
+      end
+    )
+  end
+
+  defp sum_provider_cost(providers) do
+    Enum.reduce(providers, Decimal.new(0), fn p, acc ->
+      Decimal.add(acc, p.cost_usd || Decimal.new(0))
+    end)
+  end
+
+  defp positive_cost?(%Decimal{} = cost), do: Decimal.compare(cost, Decimal.new(0)) == :gt
+  defp positive_cost?(_), do: false
+
+  defp share_label(cost, total) do
+    if positive_cost?(total) do
+      "#{Stats.cost_share_pct(cost, total)}%"
+    else
+      "—"
+    end
+  end
 
   defp inflight(provider) do
     Enum.reduce(provider.credentials, 0, &(&1.inflight + &2))

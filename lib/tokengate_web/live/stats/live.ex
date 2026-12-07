@@ -46,7 +46,7 @@ defmodule TokengateWeb.StatsLive.LiveSection do
   attr :org_budget, :any, default: nil
   attr :live_drivers, :any, default: nil
   attr :yesterday_pace, :any, default: nil
-  attr :chart_metric, :string, default: "requests"
+  attr :chart_metric, :string, default: "cost"
   attr :inflight_count, :any, required: true
   attr :day_by_hour, :any, required: true
   attr :last_sync_at, :any, required: true
@@ -217,6 +217,7 @@ defmodule TokengateWeb.StatsLive.LiveSection do
         <ActivityProviders.activity_providers
           id="live-providers"
           providers={@activity.providers}
+          period="today"
         />
 
         <% drivers =

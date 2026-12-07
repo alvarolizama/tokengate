@@ -44,9 +44,9 @@ msgstr ""
 #: lib/tokengate_web/live/supervised_service_stats_live.ex:549
 #: lib/tokengate_web/live/supervised_services_live.ex:249
 #: lib/tokengate_web/live/users_live.ex:1371
-#: lib/tokengate_web/stats_helpers.ex:1301
-#: lib/tokengate_web/stats_helpers.ex:1341
-#: lib/tokengate_web/stats_helpers.ex:1435
+#: lib/tokengate_web/stats_helpers.ex:1393
+#: lib/tokengate_web/stats_helpers.ex:1433
+#: lib/tokengate_web/stats_helpers.ex:1527
 #, elixir-autogen, elixir-format
 msgid "No budget"
 msgstr ""
@@ -82,7 +82,7 @@ msgstr ""
 #: lib/tokengate_web/live/stats/groups.ex:54
 #: lib/tokengate_web/live/stats/provider.ex:304
 #: lib/tokengate_web/live/stats/users.ex:104
-#: lib/tokengate_web/live/stats_live.ex:458
+#: lib/tokengate_web/live/stats_live.ex:497
 #: lib/tokengate_web/live/stats_live.html.heex:148
 #: lib/tokengate_web/live/users_live.ex:1637
 #: lib/tokengate_web/live/users_live.ex:1849
@@ -171,8 +171,8 @@ msgstr ""
 #: lib/tokengate_web/live/stats/finops_charts.ex:789
 #: lib/tokengate_web/live/stats/finops_charts.ex:1618
 #: lib/tokengate_web/live/stats/model.ex:45
-#: lib/tokengate_web/live/stats/models.ex:58
-#: lib/tokengate_web/live/stats_live.ex:453
+#: lib/tokengate_web/live/stats/models.ex:228
+#: lib/tokengate_web/live/stats_live.ex:492
 #: lib/tokengate_web/live/stats_live.html.heex:118
 #: lib/tokengate_web/live/supervised_services_live.ex:408
 #, elixir-autogen, elixir-format
@@ -200,7 +200,7 @@ msgstr ""
 
 #: lib/tokengate_web/components/activity_changes.ex:222
 #: lib/tokengate_web/components/activity_consumers.ex:239
-#: lib/tokengate_web/components/activity_totals.ex:159
+#: lib/tokengate_web/components/activity_totals.ex:162
 #: lib/tokengate_web/components/layouts.ex:380
 #: lib/tokengate_web/live/models_live.ex:1318
 #: lib/tokengate_web/live/provider_detail_live.ex:46
@@ -209,9 +209,10 @@ msgstr ""
 #: lib/tokengate_web/live/providers_live.ex:1018
 #: lib/tokengate_web/live/stats/finops_charts.ex:790
 #: lib/tokengate_web/live/stats/finops_charts.ex:1619
+#: lib/tokengate_web/live/stats/models.ex:348
 #: lib/tokengate_web/live/stats/provider.ex:45
 #: lib/tokengate_web/live/stats/providers.ex:67
-#: lib/tokengate_web/live/stats_live.ex:451
+#: lib/tokengate_web/live/stats_live.ex:490
 #: lib/tokengate_web/live/stats_live.html.heex:108
 #, elixir-autogen, elixir-format
 msgid "Providers"
@@ -220,7 +221,7 @@ msgstr ""
 #: lib/tokengate_web/components/activity_changes.ex:220
 #: lib/tokengate_web/components/activity_chart.ex:145
 #: lib/tokengate_web/components/activity_consumers.ex:237
-#: lib/tokengate_web/components/activity_totals.ex:218
+#: lib/tokengate_web/components/activity_totals.ex:247
 #: lib/tokengate_web/components/layouts.ex:399
 #: lib/tokengate_web/live/router_live.html.heex:1095
 #: lib/tokengate_web/live/service_stats_live.ex:336
@@ -234,7 +235,7 @@ msgstr ""
 #: lib/tokengate_web/live/stats/finops_charts.ex:637
 #: lib/tokengate_web/live/stats/finops_charts.ex:1620
 #: lib/tokengate_web/live/stats/services.ex:37
-#: lib/tokengate_web/live/stats_live.ex:461
+#: lib/tokengate_web/live/stats_live.ex:500
 #: lib/tokengate_web/live/stats_live.html.heex:168
 #: lib/tokengate_web/live/supervised_services_live.ex:315
 #: lib/tokengate_web/live/supervised_services_live.ex:518
@@ -282,7 +283,7 @@ msgstr ""
 #: lib/tokengate_web/live/router_live.ex:2441
 #: lib/tokengate_web/live/stats/finops.ex:237
 #: lib/tokengate_web/live/stats/group.ex:328
-#: lib/tokengate_web/live/stats/model.ex:403
+#: lib/tokengate_web/live/stats/model.ex:464
 #: lib/tokengate_web/live/stats/provider.ex:293
 #: lib/tokengate_web/live/stats/users.ex:95
 #: lib/tokengate_web/live/topups_live.html.heex:176
@@ -298,7 +299,7 @@ msgstr ""
 #: lib/tokengate_web/components/activity_changes.ex:219
 #: lib/tokengate_web/components/activity_chart.ex:142
 #: lib/tokengate_web/components/activity_consumers.ex:236
-#: lib/tokengate_web/components/activity_totals.ex:215
+#: lib/tokengate_web/components/activity_totals.ex:244
 #: lib/tokengate_web/components/layouts.ex:405
 #: lib/tokengate_web/live/router_live.html.heex:1156
 #: lib/tokengate_web/live/stats/finops.ex:382
@@ -308,7 +309,7 @@ msgstr ""
 #: lib/tokengate_web/live/stats/finops_charts.ex:633
 #: lib/tokengate_web/live/stats/finops_charts.ex:1621
 #: lib/tokengate_web/live/stats/users.ex:44
-#: lib/tokengate_web/live/stats_live.ex:460
+#: lib/tokengate_web/live/stats_live.ex:499
 #: lib/tokengate_web/live/stats_live.html.heex:158
 #: lib/tokengate_web/live/topups_live.html.heex:105
 #: lib/tokengate_web/live/user_stats_live.ex:520
@@ -616,8 +617,8 @@ msgstr ""
 msgid "Enable"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:143
-#: lib/tokengate_web/components/activity_totals.ex:154
+#: lib/tokengate_web/components/activity_providers.ex:170
+#: lib/tokengate_web/components/activity_totals.ex:157
 #: lib/tokengate_web/components/provider_keys_section.ex:737
 #: lib/tokengate_web/live/monitoring_live.ex:1734
 #: lib/tokengate_web/live/provider_detail_live.ex:793
@@ -1233,7 +1234,7 @@ msgstr ""
 #: lib/tokengate_web/live/providers_live.ex:1414
 #: lib/tokengate_web/live/router_live.html.heex:2134
 #: lib/tokengate_web/live/router_live.html.heex:2188
-#: lib/tokengate_web/live/stats/live.ex:366
+#: lib/tokengate_web/live/stats/live.ex:367
 #: lib/tokengate_web/live/topups_live.html.heex:122
 #: lib/tokengate_web/live/topups_live.html.heex:380
 #: lib/tokengate_web/live/user_stats_live.ex:1063
@@ -1519,7 +1520,7 @@ msgstr ""
 #: lib/tokengate_web/live/services_live.ex:1539
 #: lib/tokengate_web/live/stats/agents.ex:213
 #: lib/tokengate_web/live/topups_live.html.heex:228
-#: lib/tokengate_web/stats_helpers.ex:1091
+#: lib/tokengate_web/stats_helpers.ex:1183
 #, elixir-autogen, elixir-format
 msgid "No matches."
 msgstr ""
@@ -1558,7 +1559,7 @@ msgstr ""
 #: lib/tokengate_web/live/services_live.ex:1608
 #: lib/tokengate_web/live/stats/agent.ex:292
 #: lib/tokengate_web/live/stats/finops.ex:245
-#: lib/tokengate_web/live/stats/model.ex:473
+#: lib/tokengate_web/live/stats/model.ex:534
 #: lib/tokengate_web/live/stats/provider.ex:396
 #: lib/tokengate_web/live/stats/services.ex:97
 #: lib/tokengate_web/live/supervised_services_live.ex:361
@@ -1734,9 +1735,11 @@ msgstr ""
 #: lib/tokengate_web/components/activity_chart.ex:274
 #: lib/tokengate_web/components/activity_position.ex:71
 #: lib/tokengate_web/components/activity_position.ex:131
+#: lib/tokengate_web/components/activity_providers.ex:72
+#: lib/tokengate_web/components/activity_providers.ex:166
 #: lib/tokengate_web/components/activity_requests.ex:163
 #: lib/tokengate_web/components/activity_top.ex:98
-#: lib/tokengate_web/components/activity_totals.ex:91
+#: lib/tokengate_web/components/activity_totals.ex:94
 #: lib/tokengate_web/components/service_stats_body.ex:196
 #: lib/tokengate_web/components/service_stats_body.ex:343
 #: lib/tokengate_web/components/service_stats_body.ex:385
@@ -1755,7 +1758,7 @@ msgstr ""
 #: lib/tokengate_web/live/stats/agents.ex:121
 #: lib/tokengate_web/live/stats/daily_stacked_chart.ex:81
 #: lib/tokengate_web/live/stats/day_hour_chart.ex:120
-#: lib/tokengate_web/live/stats/finops.ex:1242
+#: lib/tokengate_web/live/stats/finops.ex:1323
 #: lib/tokengate_web/live/stats/finops_charts.ex:134
 #: lib/tokengate_web/live/stats/group.ex:121
 #: lib/tokengate_web/live/stats/group.ex:217
@@ -1764,18 +1767,20 @@ msgstr ""
 #: lib/tokengate_web/live/stats/group.ex:391
 #: lib/tokengate_web/live/stats/groups.ex:79
 #: lib/tokengate_web/live/stats/groups.ex:131
-#: lib/tokengate_web/live/stats/live.ex:369
+#: lib/tokengate_web/live/stats/live.ex:370
 #: lib/tokengate_web/live/stats/model.ex:99
-#: lib/tokengate_web/live/stats/model.ex:204
-#: lib/tokengate_web/live/stats/model.ex:269
-#: lib/tokengate_web/live/stats/model.ex:335
-#: lib/tokengate_web/live/stats/model.ex:356
-#: lib/tokengate_web/live/stats/model.ex:414
-#: lib/tokengate_web/live/stats/model.ex:435
-#: lib/tokengate_web/live/stats/model.ex:484
-#: lib/tokengate_web/live/stats/model.ex:540
-#: lib/tokengate_web/live/stats/models.ex:104
-#: lib/tokengate_web/live/stats/models.ex:178
+#: lib/tokengate_web/live/stats/model.ex:217
+#: lib/tokengate_web/live/stats/model.ex:314
+#: lib/tokengate_web/live/stats/model.ex:396
+#: lib/tokengate_web/live/stats/model.ex:417
+#: lib/tokengate_web/live/stats/model.ex:475
+#: lib/tokengate_web/live/stats/model.ex:496
+#: lib/tokengate_web/live/stats/model.ex:545
+#: lib/tokengate_web/live/stats/model.ex:601
+#: lib/tokengate_web/live/stats/models.ex:276
+#: lib/tokengate_web/live/stats/models.ex:365
+#: lib/tokengate_web/live/stats/models.ex:525
+#: lib/tokengate_web/live/stats/models.ex:610
 #: lib/tokengate_web/live/stats/provider.ex:92
 #: lib/tokengate_web/live/stats/provider.ex:230
 #: lib/tokengate_web/live/stats/provider.ex:256
@@ -1839,8 +1844,8 @@ msgstr ""
 #: lib/tokengate_web/live/monitoring_live.ex:1918
 #: lib/tokengate_web/live/stats/agent.ex:122
 #: lib/tokengate_web/live/stats/agents.ex:181
-#: lib/tokengate_web/live/stats/live.ex:367
-#: lib/tokengate_web/live/stats/model.ex:212
+#: lib/tokengate_web/live/stats/live.ex:368
+#: lib/tokengate_web/live/stats/model.ex:225
 #: lib/tokengate_web/live/stats/provider.ex:157
 #: lib/tokengate_web/live/stats/providers.ex:182
 #: lib/tokengate_web/live/user_stats_live.ex:1125
@@ -1899,8 +1904,10 @@ msgstr ""
 #: lib/tokengate_web/live/stats/agent.ex:198
 #: lib/tokengate_web/live/stats/finops.ex:221
 #: lib/tokengate_web/live/stats/group.ex:204
-#: lib/tokengate_web/live/stats/live.ex:363
-#: lib/tokengate_web/live/stats/models.ex:150
+#: lib/tokengate_web/live/stats/live.ex:364
+#: lib/tokengate_web/live/stats/models.ex:74
+#: lib/tokengate_web/live/stats/models.ex:334
+#: lib/tokengate_web/live/stats/models.ex:563
 #: lib/tokengate_web/live/stats/provider.ex:206
 #: lib/tokengate_web/live/stats/router.ex:545
 #: lib/tokengate_web/live/stats/router.ex:723
@@ -1941,10 +1948,11 @@ msgstr ""
 #: lib/tokengate_web/live/stats/group.ex:297
 #: lib/tokengate_web/live/stats/group.ex:421
 #: lib/tokengate_web/live/stats/groups.ex:60
-#: lib/tokengate_web/live/stats/model.ex:299
-#: lib/tokengate_web/live/stats/model.ex:369
-#: lib/tokengate_web/live/stats/model.ex:448
-#: lib/tokengate_web/live/stats/models.ex:64
+#: lib/tokengate_web/live/stats/model.ex:360
+#: lib/tokengate_web/live/stats/model.ex:430
+#: lib/tokengate_web/live/stats/model.ex:509
+#: lib/tokengate_web/live/stats/models.ex:234
+#: lib/tokengate_web/live/stats/models.ex:483
 #: lib/tokengate_web/live/stats/services.ex:43
 #: lib/tokengate_web/live/stats/users.ex:50
 #, elixir-autogen, elixir-format
@@ -2165,8 +2173,8 @@ msgstr ""
 #: lib/tokengate_web/live/monitoring_live.ex:1893
 #: lib/tokengate_web/live/router_live.ex:2179
 #: lib/tokengate_web/live/stats/groups.ex:118
-#: lib/tokengate_web/live/stats/model.ex:324
-#: lib/tokengate_web/live/stats/model.ex:395
+#: lib/tokengate_web/live/stats/model.ex:385
+#: lib/tokengate_web/live/stats/model.ex:456
 #: lib/tokengate_web/live/stats/provider.ex:479
 #: lib/tokengate_web/live/stats/router.ex:722
 #, elixir-autogen, elixir-format
@@ -2290,8 +2298,8 @@ msgstr ""
 msgid "Priority"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:60
-#: lib/tokengate_web/components/activity_providers.ex:139
+#: lib/tokengate_web/components/activity_providers.ex:70
+#: lib/tokengate_web/components/activity_providers.ex:164
 #: lib/tokengate_web/components/activity_requests.ex:140
 #: lib/tokengate_web/live/model_providers_live.ex:1041
 #: lib/tokengate_web/live/monitoring_live.ex:1212
@@ -2299,7 +2307,8 @@ msgstr ""
 #: lib/tokengate_web/live/providers_live.ex:819
 #: lib/tokengate_web/live/providers_live.ex:1389
 #: lib/tokengate_web/live/stats/finops.ex:229
-#: lib/tokengate_web/live/stats/live.ex:365
+#: lib/tokengate_web/live/stats/live.ex:366
+#: lib/tokengate_web/live/stats/models.ex:575
 #: lib/tokengate_web/live/stats/providers.ex:135
 #, elixir-autogen, elixir-format
 msgid "Provider"
@@ -2964,7 +2973,7 @@ msgstr ""
 msgid "%{percent} failures"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/model.ex:308
+#: lib/tokengate_web/live/stats/model.ex:369
 #: lib/tokengate_web/live/stats/provider.ex:467
 #, elixir-autogen, elixir-format
 msgid "Limit profiles that use it"
@@ -2975,8 +2984,8 @@ msgstr ""
 msgid "Models it serves"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:670
-#: lib/tokengate_web/live/stats/finops.ex:862
+#: lib/tokengate_web/live/stats/finops.ex:751
+#: lib/tokengate_web/live/stats/finops.ex:943
 #: lib/tokengate_web/live/stats/finops_charts.ex:158
 #: lib/tokengate_web/live/stats/finops_charts.ex:571
 #: lib/tokengate_web/live/stats/finops_charts.ex:832
@@ -2996,10 +3005,10 @@ msgstr ""
 
 #: lib/tokengate_web/components/activity_chart.ex:272
 #: lib/tokengate_web/components/activity_position.ex:65
-#: lib/tokengate_web/components/activity_providers.ex:62
-#: lib/tokengate_web/components/activity_providers.ex:141
+#: lib/tokengate_web/components/activity_providers.ex:74
+#: lib/tokengate_web/components/activity_providers.ex:168
 #: lib/tokengate_web/components/activity_top.ex:97
-#: lib/tokengate_web/components/activity_totals.ex:113
+#: lib/tokengate_web/components/activity_totals.ex:116
 #: lib/tokengate_web/components/service_stats_body.ex:185
 #: lib/tokengate_web/components/service_stats_body.ex:334
 #: lib/tokengate_web/components/service_stats_body.ex:384
@@ -3016,9 +3025,9 @@ msgstr ""
 #: lib/tokengate_web/live/stats/agents.ex:116
 #: lib/tokengate_web/live/stats/daily_stacked_chart.ex:73
 #: lib/tokengate_web/live/stats/day_hour_chart.ex:112
-#: lib/tokengate_web/live/stats/finops.ex:740
-#: lib/tokengate_web/live/stats/finops.ex:946
-#: lib/tokengate_web/live/stats/finops.ex:1235
+#: lib/tokengate_web/live/stats/finops.ex:821
+#: lib/tokengate_web/live/stats/finops.ex:1027
+#: lib/tokengate_web/live/stats/finops.ex:1316
 #: lib/tokengate_web/live/stats/finops_charts.ex:135
 #: lib/tokengate_web/live/stats/group.ex:112
 #: lib/tokengate_web/live/stats/group.ex:214
@@ -3029,15 +3038,17 @@ msgstr ""
 #: lib/tokengate_web/live/stats/groups.ex:128
 #: lib/tokengate_web/live/stats/model.ex:90
 #: lib/tokengate_web/live/stats/model.ex:198
-#: lib/tokengate_web/live/stats/model.ex:265
-#: lib/tokengate_web/live/stats/model.ex:332
-#: lib/tokengate_web/live/stats/model.ex:352
-#: lib/tokengate_web/live/stats/model.ex:411
-#: lib/tokengate_web/live/stats/model.ex:431
-#: lib/tokengate_web/live/stats/model.ex:481
-#: lib/tokengate_web/live/stats/model.ex:537
-#: lib/tokengate_web/live/stats/models.ex:100
-#: lib/tokengate_web/live/stats/models.ex:164
+#: lib/tokengate_web/live/stats/model.ex:310
+#: lib/tokengate_web/live/stats/model.ex:393
+#: lib/tokengate_web/live/stats/model.ex:413
+#: lib/tokengate_web/live/stats/model.ex:472
+#: lib/tokengate_web/live/stats/model.ex:492
+#: lib/tokengate_web/live/stats/model.ex:542
+#: lib/tokengate_web/live/stats/model.ex:598
+#: lib/tokengate_web/live/stats/models.ex:272
+#: lib/tokengate_web/live/stats/models.ex:351
+#: lib/tokengate_web/live/stats/models.ex:521
+#: lib/tokengate_web/live/stats/models.ex:607
 #: lib/tokengate_web/live/stats/provider.ex:113
 #: lib/tokengate_web/live/stats/provider.ex:218
 #: lib/tokengate_web/live/stats/provider.ex:244
@@ -3065,7 +3076,7 @@ msgstr ""
 msgid "Requests"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/model.ex:463
+#: lib/tokengate_web/live/stats/model.ex:524
 #: lib/tokengate_web/live/stats/provider.ex:379
 #, elixir-autogen, elixir-format
 msgid "Services that use it"
@@ -3076,10 +3087,10 @@ msgstr ""
 #: lib/tokengate_web/live/stats/group.ex:373
 #: lib/tokengate_web/live/stats/groups.ex:180
 #: lib/tokengate_web/live/stats/model.ex:144
-#: lib/tokengate_web/live/stats/model.ex:249
-#: lib/tokengate_web/live/stats/model.ex:338
-#: lib/tokengate_web/live/stats/model.ex:417
-#: lib/tokengate_web/live/stats/models.ex:237
+#: lib/tokengate_web/live/stats/model.ex:294
+#: lib/tokengate_web/live/stats/model.ex:399
+#: lib/tokengate_web/live/stats/model.ex:478
+#: lib/tokengate_web/live/stats/models.ex:433
 #: lib/tokengate_web/live/stats/provider.ex:227
 #: lib/tokengate_web/live/stats/provider.ex:325
 #: lib/tokengate_web/live/stats/provider.ex:413
@@ -3091,13 +3102,13 @@ msgid "TPS"
 msgstr ""
 
 #: lib/tokengate_web/components/activity_chart.ex:273
-#: lib/tokengate_web/components/activity_totals.ex:102
+#: lib/tokengate_web/components/activity_totals.ex:105
 #: lib/tokengate_web/live/calculator_live.html.heex:337
 #: lib/tokengate_web/live/dashboard_live.html.heex:325
 #: lib/tokengate_web/live/router_live.html.heex:1949
 #: lib/tokengate_web/live/stats/agent.ex:100
 #: lib/tokengate_web/live/stats/group.ex:139
-#: lib/tokengate_web/live/stats/live.ex:368
+#: lib/tokengate_web/live/stats/live.ex:369
 #: lib/tokengate_web/live/stats/model.ex:125
 #: lib/tokengate_web/live/stats/provider.ex:127
 #: lib/tokengate_web/live/supervised_service_stats_live.ex:813
@@ -3114,10 +3125,11 @@ msgstr ""
 #: lib/tokengate_web/live/stats/group.ex:395
 #: lib/tokengate_web/live/stats/groups.ex:83
 #: lib/tokengate_web/live/stats/groups.ex:144
-#: lib/tokengate_web/live/stats/model.ex:225
-#: lib/tokengate_web/live/stats/model.ex:273
-#: lib/tokengate_web/live/stats/models.ex:108
-#: lib/tokengate_web/live/stats/models.ex:201
+#: lib/tokengate_web/live/stats/model.ex:238
+#: lib/tokengate_web/live/stats/model.ex:318
+#: lib/tokengate_web/live/stats/models.ex:280
+#: lib/tokengate_web/live/stats/models.ex:388
+#: lib/tokengate_web/live/stats/models.ex:529
 #: lib/tokengate_web/live/stats/provider.ex:221
 #: lib/tokengate_web/live/stats/provider.ex:248
 #: lib/tokengate_web/live/stats/provider.ex:319
@@ -3146,10 +3158,11 @@ msgstr ""
 #: lib/tokengate_web/live/stats/group.ex:399
 #: lib/tokengate_web/live/stats/groups.ex:87
 #: lib/tokengate_web/live/stats/groups.ex:149
-#: lib/tokengate_web/live/stats/model.ex:233
-#: lib/tokengate_web/live/stats/model.ex:277
-#: lib/tokengate_web/live/stats/models.ex:112
-#: lib/tokengate_web/live/stats/models.ex:206
+#: lib/tokengate_web/live/stats/model.ex:246
+#: lib/tokengate_web/live/stats/model.ex:322
+#: lib/tokengate_web/live/stats/models.ex:284
+#: lib/tokengate_web/live/stats/models.ex:393
+#: lib/tokengate_web/live/stats/models.ex:533
 #: lib/tokengate_web/live/stats/provider.ex:224
 #: lib/tokengate_web/live/stats/provider.ex:252
 #: lib/tokengate_web/live/stats/provider.ex:322
@@ -3310,7 +3323,7 @@ msgstr ""
 #: lib/tokengate_web/live/monitoring_live.ex:1503
 #: lib/tokengate_web/live/monitoring_live.ex:1657
 #: lib/tokengate_web/live/stats/agents.ex:98
-#: lib/tokengate_web/live/stats/model.ex:526
+#: lib/tokengate_web/live/stats/model.ex:587
 #: lib/tokengate_web/live/user_stats_live.ex:1105
 #, elixir-autogen, elixir-format
 msgid "Agent"
@@ -3318,7 +3331,7 @@ msgstr ""
 
 #: lib/tokengate_web/live/stats/agent.ex:32
 #: lib/tokengate_web/live/stats/agents.ex:44
-#: lib/tokengate_web/live/stats_live.ex:456
+#: lib/tokengate_web/live/stats_live.ex:495
 #: lib/tokengate_web/live/stats_live.html.heex:138
 #, elixir-autogen, elixir-format
 msgid "Agents"
@@ -3335,15 +3348,17 @@ msgid "No agent traffic in this period."
 msgstr ""
 
 #: lib/tokengate_web/components/activity_position.ex:137
+#: lib/tokengate_web/components/activity_providers.ex:73
+#: lib/tokengate_web/components/activity_providers.ex:167
 #: lib/tokengate_web/live/stats/agent.ex:172
 #: lib/tokengate_web/live/stats/agent.ex:216
 #: lib/tokengate_web/live/stats/agent.ex:303
 #: lib/tokengate_web/live/stats/agents.ex:128
 #: lib/tokengate_web/live/stats/group.ex:342
 #: lib/tokengate_web/live/stats/groups.ex:134
-#: lib/tokengate_web/live/stats/model.ex:487
-#: lib/tokengate_web/live/stats/model.ex:543
-#: lib/tokengate_web/live/stats/models.ex:181
+#: lib/tokengate_web/live/stats/model.ex:548
+#: lib/tokengate_web/live/stats/model.ex:604
+#: lib/tokengate_web/live/stats/models.ex:368
 #: lib/tokengate_web/live/stats/providers.ex:160
 #: lib/tokengate_web/live/stats/router.ex:476
 #: lib/tokengate_web/live/stats/services.ex:113
@@ -3362,8 +3377,8 @@ msgstr ""
 msgid "Total · %{count} agents"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:64
-#: lib/tokengate_web/components/activity_totals.ex:136
+#: lib/tokengate_web/components/activity_providers.ex:76
+#: lib/tokengate_web/components/activity_totals.ex:139
 #: lib/tokengate_web/live/monitoring_live.ex:1406
 #, elixir-autogen, elixir-format
 msgid "Avg latency"
@@ -3401,8 +3416,8 @@ msgstr ""
 #: lib/tokengate_web/live/stats/agents.ex:189
 #: lib/tokengate_web/live/stats/group.ex:246
 #: lib/tokengate_web/live/stats/groups.ex:174
-#: lib/tokengate_web/live/stats/model.ex:217
-#: lib/tokengate_web/live/stats/models.ex:231
+#: lib/tokengate_web/live/stats/model.ex:230
+#: lib/tokengate_web/live/stats/models.ex:427
 #: lib/tokengate_web/live/stats/router.ex:553
 #: lib/tokengate_web/live/stats/services.ex:153
 #: lib/tokengate_web/live/stats/users.ex:151
@@ -3858,7 +3873,7 @@ msgstr ""
 msgid "Webhook saved."
 msgstr ""
 
-#: lib/tokengate_web/stats_helpers.ex:611
+#: lib/tokengate_web/stats_helpers.ex:614
 #, elixir-autogen, elixir-format
 msgid "no provider"
 msgstr ""
@@ -3937,14 +3952,14 @@ msgstr ""
 msgid "memberships"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_totals.ex:83
+#: lib/tokengate_web/components/activity_totals.ex:86
 #: lib/tokengate_web/components/service_stats_body.ex:705
 #: lib/tokengate_web/kpi_helpers.ex:281
 #, elixir-autogen, elixir-format
 msgid "vs previous period"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:546
+#: lib/tokengate_web/live/stats/live.ex:547
 #, elixir-autogen, elixir-format
 msgid " (recovered by fallback)"
 msgstr ""
@@ -3974,18 +3989,18 @@ msgstr ""
 msgid "Requests / min"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_totals.ex:79
+#: lib/tokengate_web/components/activity_totals.ex:82
 #: lib/tokengate_web/live/stats/live.ex:162
 #, elixir-autogen, elixir-format
 msgid "Rolling 5-minute window"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:542
+#: lib/tokengate_web/live/stats/live.ex:543
 #, elixir-autogen, elixir-format
 msgid "The provider answered %{provider}; the client received %{client}"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:284
+#: lib/tokengate_web/live/stats/live.ex:285
 #, elixir-autogen, elixir-format
 msgid "Today by hour · by provider"
 msgstr ""
@@ -4005,7 +4020,7 @@ msgstr ""
 msgid "Today · tokens"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:291
+#: lib/tokengate_web/live/stats/live.ex:292
 #, elixir-autogen, elixir-format
 msgid "no traffic in the UTC day yet"
 msgstr ""
@@ -4020,12 +4035,12 @@ msgstr ""
 msgid "now"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_totals.ex:155
+#: lib/tokengate_web/components/activity_totals.ex:158
 #, elixir-autogen, elixir-format
 msgid "requests in flight right now"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:286
+#: lib/tokengate_web/live/stats/live.ex:287
 #, elixir-autogen, elixir-format
 msgid "stacked bars · 1 bar = 1 hour of the UTC day · color = provider · current hour marked"
 msgstr ""
@@ -4061,12 +4076,12 @@ msgstr ""
 #: lib/tokengate_web/live/stats/group.ex:403
 #: lib/tokengate_web/live/stats/groups.ex:95
 #: lib/tokengate_web/live/stats/groups.ex:157
-#: lib/tokengate_web/live/stats/model.ex:241
-#: lib/tokengate_web/live/stats/model.ex:281
-#: lib/tokengate_web/live/stats/model.ex:492
-#: lib/tokengate_web/live/stats/model.ex:548
-#: lib/tokengate_web/live/stats/models.ex:120
-#: lib/tokengate_web/live/stats/models.ex:214
+#: lib/tokengate_web/live/stats/model.ex:286
+#: lib/tokengate_web/live/stats/model.ex:342
+#: lib/tokengate_web/live/stats/model.ex:553
+#: lib/tokengate_web/live/stats/model.ex:609
+#: lib/tokengate_web/live/stats/models.ex:304
+#: lib/tokengate_web/live/stats/models.ex:401
 #: lib/tokengate_web/live/stats/providers.ex:203
 #: lib/tokengate_web/live/stats/services.ex:78
 #: lib/tokengate_web/live/stats/services.ex:136
@@ -4090,8 +4105,8 @@ msgstr ""
 #: lib/tokengate_web/live/stats/group.ex:220
 #: lib/tokengate_web/live/stats/group.ex:347
 #: lib/tokengate_web/live/stats/groups.ex:139
-#: lib/tokengate_web/live/stats/model.ex:207
-#: lib/tokengate_web/live/stats/models.ex:186
+#: lib/tokengate_web/live/stats/model.ex:220
+#: lib/tokengate_web/live/stats/models.ex:373
 #: lib/tokengate_web/live/stats/providers.ex:165
 #: lib/tokengate_web/live/stats/services.ex:118
 #: lib/tokengate_web/live/stats/users.ex:160
@@ -4114,7 +4129,7 @@ msgstr ""
 msgid "Estimated cost with the custom prices on the left"
 msgstr ""
 
-#: lib/tokengate_web/stats_helpers.ex:1337
+#: lib/tokengate_web/stats_helpers.ex:1429
 #: lib/tokengate_web/topup_helpers.ex:55
 #, elixir-autogen, elixir-format
 msgid "Exhausted"
@@ -4130,7 +4145,7 @@ msgstr ""
 msgid "Filter by limit profile…"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/models.ex:61
+#: lib/tokengate_web/live/stats/models.ex:231
 #, elixir-autogen, elixir-format
 msgid "Filter by model…"
 msgstr ""
@@ -4156,23 +4171,23 @@ msgstr ""
 msgid "Models used"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/index.ex:170
-#: lib/tokengate_web/live/stats/index.ex:260
+#: lib/tokengate_web/live/stats/index.ex:259
+#: lib/tokengate_web/live/stats/index.ex:438
 #, elixir-autogen, elixir-format
 msgid "No data"
 msgstr ""
 
-#: lib/tokengate_web/stats_helpers.ex:1430
+#: lib/tokengate_web/stats_helpers.ex:1522
 #, elixir-autogen, elixir-format
 msgid "No monthly budget and no top-ups: it cannot spend until a budget or a top-up is assigned"
 msgstr ""
 
-#: lib/tokengate_web/stats_helpers.ex:1421
+#: lib/tokengate_web/stats_helpers.ex:1513
 #, elixir-autogen, elixir-format
 msgid "No monthly budget: it only spends against its top-ups (single-use credit)"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/index.ex:153
+#: lib/tokengate_web/live/stats/index.ex:242
 #, elixir-autogen, elixir-format
 msgid "Peak concurrency"
 msgstr ""
@@ -4181,8 +4196,8 @@ msgstr ""
 #: lib/tokengate_web/live/stats/group.ex:240
 #: lib/tokengate_web/live/stats/group.ex:367
 #: lib/tokengate_web/live/stats/groups.ex:159
-#: lib/tokengate_web/live/stats/model.ex:243
-#: lib/tokengate_web/live/stats/models.ex:216
+#: lib/tokengate_web/live/stats/model.ex:288
+#: lib/tokengate_web/live/stats/models.ex:403
 #: lib/tokengate_web/live/stats/providers.ex:205
 #: lib/tokengate_web/live/stats/services.ex:138
 #, elixir-autogen, elixir-format
@@ -4202,7 +4217,7 @@ msgstr ""
 #: lib/tokengate_web/components/activity_position.ex:134
 #: lib/tokengate_web/live/stats/agents.ex:91
 #: lib/tokengate_web/live/stats/groups.ex:111
-#: lib/tokengate_web/live/stats/models.ex:143
+#: lib/tokengate_web/live/stats/models.ex:327
 #: lib/tokengate_web/live/stats/providers.ex:128
 #, elixir-autogen, elixir-format
 msgid "Rank"
@@ -4231,7 +4246,7 @@ msgstr ""
 #: lib/tokengate_web/live/services_live.ex:1181
 #: lib/tokengate_web/live/services_live.ex:1224
 #: lib/tokengate_web/live/services_live.ex:1279
-#: lib/tokengate_web/stats_helpers.ex:1410
+#: lib/tokengate_web/stats_helpers.ex:1502
 #, elixir-autogen, elixir-format
 msgid "Unlimited"
 msgstr ""
@@ -5056,7 +5071,7 @@ msgstr ""
 
 #: lib/tokengate_web/live/groups_live.ex:882
 #: lib/tokengate_web/live/groups_live.ex:909
-#: lib/tokengate_web/stats_helpers.ex:1408
+#: lib/tokengate_web/stats_helpers.ex:1500
 #, elixir-autogen, elixir-format
 msgid "Marked unlimited: no monthly ceiling"
 msgstr ""
@@ -5181,7 +5196,8 @@ msgstr ""
 #: lib/tokengate_web/live/monitoring_live.ex:1509
 #: lib/tokengate_web/live/providers_live.ex:1039
 #: lib/tokengate_web/live/services_live.ex:1222
-#: lib/tokengate_web/live/stats/models.ex:85
+#: lib/tokengate_web/live/stats/models.ex:255
+#: lib/tokengate_web/live/stats/models.ex:504
 #: lib/tokengate_web/live/user_stats_live.ex:1061
 #: lib/tokengate_web/live/user_stats_live.ex:1068
 #: lib/tokengate_web/live/users_live.ex:1366
@@ -5201,6 +5217,7 @@ msgstr ""
 
 #: lib/tokengate_web/live/calculator_live.html.heex:62
 #: lib/tokengate_web/live/stats/finops.ex:232
+#: lib/tokengate_web/live/stats/models.ex:98
 #, elixir-autogen, elixir-format
 msgid "All providers"
 msgstr ""
@@ -5646,9 +5663,9 @@ msgstr ""
 
 #: lib/tokengate_web/components/activity_attention.ex:107
 #: lib/tokengate_web/components/activity_changes.ex:93
-#: lib/tokengate_web/components/activity_providers.ex:63
-#: lib/tokengate_web/components/activity_providers.ex:142
-#: lib/tokengate_web/components/activity_totals.ex:128
+#: lib/tokengate_web/components/activity_providers.ex:75
+#: lib/tokengate_web/components/activity_providers.ex:169
+#: lib/tokengate_web/components/activity_totals.ex:131
 #: lib/tokengate_web/live/stats/live.ex:174
 #, elixir-autogen, elixir-format
 msgid "Error rate"
@@ -5696,13 +5713,13 @@ msgstr ""
 msgid "Label (optional)"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:310
+#: lib/tokengate_web/live/stats/live.ex:311
 #, elixir-autogen, elixir-format
 msgid "Last requests"
 msgstr ""
 
 #: lib/tokengate_web/live/router_live.html.heex:181
-#: lib/tokengate_web/live/stats_live.ex:448
+#: lib/tokengate_web/live/stats_live.ex:487
 #: lib/tokengate_web/live/stats_live.html.heex:78
 #, elixir-autogen, elixir-format
 msgid "Live"
@@ -5713,7 +5730,7 @@ msgstr ""
 msgid "Live · auto-refresh"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/model.ex:377
+#: lib/tokengate_web/live/stats/model.ex:438
 #, elixir-autogen, elixir-format
 msgid "Members who use it"
 msgstr ""
@@ -5763,7 +5780,7 @@ msgstr ""
 msgid "One row per limit profile with its basic information in the period (%{period}). The name opens the detail: its metrics, its members and the models it consumes."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/models.ex:72
+#: lib/tokengate_web/live/stats/models.ex:242
 #, elixir-autogen, elixir-format
 msgid "One row per model with its consumption in the period (%{period}). The podium is marked with a medal and the name opens the detail: its metrics, the providers that serve it and who uses it."
 msgstr ""
@@ -5794,7 +5811,7 @@ msgid "Only path to unlimited; wins over the limit."
 msgstr ""
 
 #: lib/tokengate_web/components/service_stats_body.ex:2042
-#: lib/tokengate_web/live/stats_live.ex:449
+#: lib/tokengate_web/live/stats_live.ex:488
 #: lib/tokengate_web/live/stats_live.html.heex:88
 #, elixir-autogen, elixir-format
 msgid "Overview"
@@ -5838,7 +5855,7 @@ msgstr ""
 msgid "Sign in with Google"
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:462
+#: lib/tokengate_web/live/stats_live.ex:501
 #: lib/tokengate_web/live/stats_live.html.heex:11
 #, elixir-autogen, elixir-format
 msgid "Statistics"
@@ -5870,20 +5887,20 @@ msgid "Top 3 users · last minute"
 msgstr ""
 
 #: lib/tokengate_web/live/stats/groups.ex:65
-#: lib/tokengate_web/live/stats/model.ex:348
+#: lib/tokengate_web/live/stats/model.ex:409
 #: lib/tokengate_web/live/stats/provider.ex:509
 #, elixir-autogen, elixir-format
 msgid "Total · %{count} limit profiles"
 msgstr ""
 
 #: lib/tokengate_web/live/stats/group.ex:262
-#: lib/tokengate_web/live/stats/models.ex:69
+#: lib/tokengate_web/live/stats/models.ex:239
 #: lib/tokengate_web/live/stats/provider.ex:240
 #, elixir-autogen, elixir-format
 msgid "Total · %{count} models"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/model.ex:259
+#: lib/tokengate_web/live/stats/model.ex:304
 #: lib/tokengate_web/live/stats/providers.ex:80
 #, elixir-autogen, elixir-format
 msgid "Total · %{count} providers"
@@ -5896,7 +5913,7 @@ msgid "Total · %{count} services"
 msgstr ""
 
 #: lib/tokengate_web/live/stats/group.ex:383
-#: lib/tokengate_web/live/stats/model.ex:427
+#: lib/tokengate_web/live/stats/model.ex:488
 #: lib/tokengate_web/live/stats/provider.ex:338
 #: lib/tokengate_web/live/stats/users.ex:55
 #, elixir-autogen, elixir-format
@@ -5919,7 +5936,7 @@ msgstr ""
 msgid "Users who use it"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:352
+#: lib/tokengate_web/live/stats/live.ex:353
 #, elixir-autogen, elixir-format
 msgid "View all"
 msgstr ""
@@ -5939,7 +5956,7 @@ msgstr ""
 msgid "Who did what, to what, and when — 90-day retention"
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:2216
+#: lib/tokengate_web/live/stats_live.ex:2294
 #, elixir-autogen, elixir-format
 msgid "Whole organization"
 msgstr ""
@@ -5949,7 +5966,7 @@ msgstr ""
 msgid "Your name"
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:2218
+#: lib/tokengate_web/live/stats_live.ex:2296
 #, elixir-autogen, elixir-format
 msgid "Your usage"
 msgstr ""
@@ -5964,7 +5981,7 @@ msgstr ""
 msgid "bars · 1 bar = 1 min · last 60 min"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/index.ex:164
+#: lib/tokengate_web/live/stats/index.ex:253
 #, elixir-autogen, elixir-format
 msgid "concurrent requests · %{bucket}"
 msgstr ""
@@ -5996,7 +6013,7 @@ msgstr ""
 msgid "Lab badge: %{lab}."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:423
+#: lib/tokengate_web/live/stats/live.ex:424
 #, elixir-autogen, elixir-format
 msgid "Status returned to the client"
 msgstr ""
@@ -6166,7 +6183,7 @@ msgstr ""
 msgid "Profiles"
 msgstr ""
 
-#: lib/tokengate_web/stats_helpers.ex:948
+#: lib/tokengate_web/stats_helpers.ex:1040
 #, elixir-autogen, elixir-format
 msgid "Show more (%{count} remaining)"
 msgstr ""
@@ -6831,7 +6848,7 @@ msgid "Resetting…"
 msgstr ""
 
 #: lib/tokengate_web/live/monitoring_live.ex:1328
-#: lib/tokengate_web/live/stats/live.ex:345
+#: lib/tokengate_web/live/stats/live.ex:346
 #, elixir-autogen, elixir-format
 msgid "Resume"
 msgstr ""
@@ -7055,7 +7072,7 @@ msgstr ""
 msgid "%{read} read · %{write} write"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:229
+#: lib/tokengate_web/live/stats/live.ex:230
 #, elixir-autogen, elixir-format
 msgid "Active agents · %{mins} min"
 msgstr ""
@@ -7065,7 +7082,7 @@ msgstr ""
 msgid "Admins"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/model.ex:516
+#: lib/tokengate_web/live/stats/model.ex:577
 #, elixir-autogen, elixir-format
 msgid "Agents that use it"
 msgstr ""
@@ -7078,8 +7095,8 @@ msgstr ""
 #: lib/tokengate_web/components/service_stats_body.ex:747
 #: lib/tokengate_web/components/service_stats_body.ex:860
 #: lib/tokengate_web/components/service_stats_body.ex:915
-#: lib/tokengate_web/live/stats/finops.ex:774
-#: lib/tokengate_web/live/stats/finops.ex:1285
+#: lib/tokengate_web/live/stats/finops.ex:855
+#: lib/tokengate_web/live/stats/finops.ex:1366
 #: lib/tokengate_web/live/stats/finops_charts.ex:395
 #: lib/tokengate_web/live/user_stats_live.ex:758
 #, elixir-autogen, elixir-format
@@ -7096,7 +7113,7 @@ msgstr ""
 msgid "Google OAuth"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/models.ex:193
+#: lib/tokengate_web/live/stats/models.ex:380
 #, elixir-autogen, elixir-format
 msgid "Market / 1M"
 msgstr ""
@@ -7116,7 +7133,7 @@ msgstr ""
 msgid "No provider data in this period."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:269
+#: lib/tokengate_web/live/stats/live.ex:270
 #, elixir-autogen, elixir-format
 msgid "No spend in the last %{mins} min"
 msgstr ""
@@ -7126,7 +7143,7 @@ msgstr ""
 msgid "Providers used"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/models.ex:195
+#: lib/tokengate_web/live/stats/models.ex:382
 #, elixir-autogen, elixir-format
 msgid "Reference market price per 1M tokens (in / out)"
 msgstr ""
@@ -7141,7 +7158,7 @@ msgstr ""
 msgid "With budget"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:231
+#: lib/tokengate_web/live/stats/live.ex:232
 #, elixir-autogen, elixir-format
 msgid "by cost"
 msgstr ""
@@ -7241,7 +7258,7 @@ msgstr ""
 #: lib/tokengate_web/components/layouts.ex:368
 #: lib/tokengate_web/live/group_members_live.ex:1057
 #: lib/tokengate_web/live/router_live.ex:83
-#: lib/tokengate_web/live/stats_live.ex:455
+#: lib/tokengate_web/live/stats_live.ex:494
 #: lib/tokengate_web/live/stats_live.html.heex:128
 #, elixir-autogen, elixir-format
 msgid "Router"
@@ -7660,7 +7677,7 @@ msgstr ""
 msgid "Fallback rate"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:65
+#: lib/tokengate_web/components/activity_providers.ex:77
 #: lib/tokengate_web/live/router_live.html.heex:1847
 #: lib/tokengate_web/live/stats/router.ex:481
 #: lib/tokengate_web/live/stats/router.ex:552
@@ -8177,7 +8194,7 @@ msgid "Smart router"
 msgstr ""
 
 #: lib/tokengate_web/components/activity_attention.ex:113
-#: lib/tokengate_web/live/stats/finops.ex:939
+#: lib/tokengate_web/live/stats/finops.ex:1020
 #: lib/tokengate_web/live/stats/router.ex:477
 #: lib/tokengate_web/live/stats/router.ex:550
 #: lib/tokengate_web/live/stats/router.ex:678
@@ -8201,8 +8218,8 @@ msgstr ""
 msgid "Stale tool trim threshold (%)"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:61
-#: lib/tokengate_web/components/activity_providers.ex:140
+#: lib/tokengate_web/components/activity_providers.ex:71
+#: lib/tokengate_web/components/activity_providers.ex:165
 #: lib/tokengate_web/live/model_providers_live.ex:1080
 #: lib/tokengate_web/live/monitoring_live.ex:1248
 #: lib/tokengate_web/live/router_live.html.heex:428
@@ -8226,7 +8243,7 @@ msgstr ""
 
 #: lib/tokengate_web/components/activity_requests.ex:139
 #: lib/tokengate_web/live/router_live.html.heex:1946
-#: lib/tokengate_web/live/stats/live.ex:364
+#: lib/tokengate_web/live/stats/live.ex:365
 #: lib/tokengate_web/live/stats/router.ex:619
 #: lib/tokengate_web/live/stats/router.ex:721
 #, elixir-autogen, elixir-format
@@ -9339,8 +9356,8 @@ msgstr ""
 #: lib/tokengate_web/components/service_stats_body.ex:711
 #: lib/tokengate_web/components/service_stats_body.ex:846
 #: lib/tokengate_web/components/service_stats_body.ex:901
-#: lib/tokengate_web/live/stats/finops.ex:750
-#: lib/tokengate_web/live/stats/finops.ex:1256
+#: lib/tokengate_web/live/stats/finops.ex:831
+#: lib/tokengate_web/live/stats/finops.ex:1337
 #: lib/tokengate_web/live/user_stats_live.ex:692
 #, elixir-autogen, elixir-format
 msgid "$/1M tok"
@@ -9365,9 +9382,9 @@ msgstr ""
 #: lib/tokengate_web/components/service_stats_body.ex:841
 #: lib/tokengate_web/components/service_stats_body.ex:896
 #: lib/tokengate_web/live/stats/finops.ex:524
-#: lib/tokengate_web/live/stats/finops.ex:746
-#: lib/tokengate_web/live/stats/finops.ex:953
-#: lib/tokengate_web/live/stats/finops.ex:1249
+#: lib/tokengate_web/live/stats/finops.ex:827
+#: lib/tokengate_web/live/stats/finops.ex:1034
+#: lib/tokengate_web/live/stats/finops.ex:1330
 #: lib/tokengate_web/live/stats/finops_charts.ex:98
 #: lib/tokengate_web/live/stats/finops_charts.ex:136
 #: lib/tokengate_web/live/stats/finops_charts.ex:615
@@ -9387,7 +9404,7 @@ msgstr ""
 msgid "%{cost} · %{count} req"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:728
+#: lib/tokengate_web/live/stats/finops.ex:809
 #, elixir-autogen, elixir-format
 msgid "%{count} active"
 msgstr ""
@@ -9412,7 +9429,7 @@ msgstr ""
 msgid "%{count} tokens"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:786
+#: lib/tokengate_web/live/stats/finops.ex:867
 #, elixir-autogen, elixir-format
 msgid "%{errors} failed of %{total} requests · %{recovered} recovered"
 msgstr ""
@@ -9432,7 +9449,7 @@ msgstr ""
 msgid "%{share} of spend · %{count} think reqs"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:735
+#: lib/tokengate_web/live/stats/finops.ex:816
 #, elixir-autogen, elixir-format
 msgid "%{share}% of spend"
 msgstr ""
@@ -9447,25 +9464,25 @@ msgstr ""
 msgid "30-day projection"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:763
+#: lib/tokengate_web/live/stats/finops.ex:844
 #, elixir-autogen, elixir-format
 msgid "Avg in tokens/req"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:764
-#: lib/tokengate_web/live/stats/finops.ex:1271
+#: lib/tokengate_web/live/stats/finops.ex:845
+#: lib/tokengate_web/live/stats/finops.ex:1352
 #, elixir-autogen, elixir-format
 msgid "Avg out tokens/req"
 msgstr ""
 
 #: lib/tokengate_web/live/stats/finops.ex:206
-#: lib/tokengate_web/stats_helpers.ex:965
+#: lib/tokengate_web/stats_helpers.ex:1057
 #, elixir-autogen, elixir-format
 msgid "CSV"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:770
-#: lib/tokengate_web/live/stats/finops.ex:1278
+#: lib/tokengate_web/live/stats/finops.ex:851
+#: lib/tokengate_web/live/stats/finops.ex:1359
 #: lib/tokengate_web/live/stats/finops_charts.ex:1611
 #, elixir-autogen, elixir-format
 msgid "Cache hit %"
@@ -9480,7 +9497,7 @@ msgstr ""
 #: lib/tokengate_web/components/service_stats_body.ex:666
 #: lib/tokengate_web/components/service_stats_body.ex:2043
 #: lib/tokengate_web/live/stats/finops.ex:192
-#: lib/tokengate_web/live/stats_live.ex:450
+#: lib/tokengate_web/live/stats_live.ex:489
 #: lib/tokengate_web/live/stats_live.html.heex:98
 #, elixir-autogen, elixir-format
 msgid "FinOps"
@@ -9506,7 +9523,7 @@ msgstr ""
 msgid "No spend in this period."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:760
+#: lib/tokengate_web/live/stats/finops.ex:841
 #: lib/tokengate_web/live/user_stats_live.ex:713
 #, elixir-autogen, elixir-format
 msgid "Out/In"
@@ -9535,7 +9552,7 @@ msgid "Services · useful"
 msgstr ""
 
 #: lib/tokengate_web/live/stats/finops.ex:362
-#: lib/tokengate_web/live/stats/finops.ex:742
+#: lib/tokengate_web/live/stats/finops.ex:823
 #, elixir-autogen, elixir-format
 msgid "Share of requests"
 msgstr ""
@@ -9564,8 +9581,8 @@ msgstr ""
 #: lib/tokengate_web/components/service_stats_body.ex:760
 #: lib/tokengate_web/components/service_stats_body.ex:863
 #: lib/tokengate_web/components/service_stats_body.ex:918
-#: lib/tokengate_web/live/stats/finops.ex:779
-#: lib/tokengate_web/live/stats/finops.ex:1292
+#: lib/tokengate_web/live/stats/finops.ex:860
+#: lib/tokengate_web/live/stats/finops.ex:1373
 #: lib/tokengate_web/live/stats/finops_charts.ex:394
 #: lib/tokengate_web/live/user_stats_live.ex:779
 #, elixir-autogen, elixir-format
@@ -9764,6 +9781,7 @@ msgid "read"
 msgstr ""
 
 #: lib/tokengate_web/components/service_stats_body.ex:707
+#: lib/tokengate_web/live/stats/index.ex:202
 #, elixir-autogen, elixir-format
 msgid "requests"
 msgstr ""
@@ -10574,7 +10592,7 @@ msgstr ""
 msgid "This provider offers %{count} models."
 msgstr ""
 
-#: lib/tokengate_web/components/activity_totals.ex:164
+#: lib/tokengate_web/components/activity_totals.ex:167
 #: lib/tokengate_web/live/provider_detail_live.ex:782
 #, elixir-autogen, elixir-format
 msgid "Breakers"
@@ -10709,22 +10727,22 @@ msgstr ""
 msgid "Metric"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1375
+#: lib/tokengate_web/live/stats/finops.ex:1456
 #, elixir-autogen, elixir-format
 msgid "Services cost %{ratio}× more per request."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1365
+#: lib/tokengate_web/live/stats/finops.ex:1446
 #, elixir-autogen, elixir-format
 msgid "Services spend %{ratio}× what users spend."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1374
+#: lib/tokengate_web/live/stats/finops.ex:1455
 #, elixir-autogen, elixir-format
 msgid "Users cost %{ratio}× more per request."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1364
+#: lib/tokengate_web/live/stats/finops.ex:1445
 #, elixir-autogen, elixir-format
 msgid "Users spend %{ratio}× what services spend."
 msgstr ""
@@ -10740,9 +10758,9 @@ msgid "Users − services"
 msgstr ""
 
 #: lib/tokengate_web/components/activity_consumers.ex:123
-#: lib/tokengate_web/live/stats/finops.ex:1087
-#: lib/tokengate_web/live/stats/finops.ex:1104
-#: lib/tokengate_web/live/stats/finops.ex:1121
+#: lib/tokengate_web/live/stats/finops.ex:1168
+#: lib/tokengate_web/live/stats/finops.ex:1185
+#: lib/tokengate_web/live/stats/finops.ex:1202
 #, elixir-autogen, elixir-format
 msgid "%{count} req"
 msgstr ""
@@ -10752,7 +10770,7 @@ msgstr ""
 msgid "API keys of this service"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1067
+#: lib/tokengate_web/live/stats/finops.ex:1148
 #, elixir-autogen, elixir-format
 msgid "Errors and thinking cost %{amount} (%{share} of the spend)."
 msgstr ""
@@ -10762,22 +10780,24 @@ msgstr ""
 msgid "Spend by model"
 msgstr ""
 
+#: lib/tokengate_web/components/activity_totals.ex:179
 #: lib/tokengate_web/live/stats/finops.ex:480
+#: lib/tokengate_web/live/stats/index.ex:159
 #, elixir-autogen, elixir-format
 msgid "Spend by provider"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1021
+#: lib/tokengate_web/live/stats/finops.ex:1102
 #, elixir-autogen, elixir-format
 msgid "Spend was %{amount} this period."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1024
+#: lib/tokengate_web/live/stats/finops.ex:1105
 #, elixir-autogen, elixir-format
 msgid "Spend was %{amount}, %{delta} vs the previous period."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1033
+#: lib/tokengate_web/live/stats/finops.ex:1114
 #, elixir-autogen, elixir-format
 msgid "The costliest model was %{model} (%{share} of the spend)."
 msgstr ""
@@ -10802,7 +10822,7 @@ msgstr ""
 msgid "Users and services, side by side"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:960
+#: lib/tokengate_web/live/stats/finops.ex:1041
 #, elixir-autogen, elixir-format
 msgid "Users' share of spend"
 msgstr ""
@@ -10827,27 +10847,27 @@ msgstr ""
 msgid "Who spends the most?"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:838
+#: lib/tokengate_web/live/stats/finops.ex:919
 #, elixir-autogen, elixir-format
 msgid "no previous period to compare"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:836
+#: lib/tokengate_web/live/stats/finops.ex:917
 #, elixir-autogen, elixir-format
 msgid "vs the previous period"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:875
+#: lib/tokengate_web/live/stats/finops.ex:956
 #, elixir-autogen, elixir-format
 msgid "Filter the page by this name"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:884
+#: lib/tokengate_web/live/stats/finops.ex:965
 #, elixir-autogen, elixir-format
 msgid "Open detail"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1048
+#: lib/tokengate_web/live/stats/finops.ex:1129
 #, elixir-autogen, elixir-format
 msgid "The model that grew the most was %{model} (+%{amount}, %{delta})."
 msgstr ""
@@ -10857,18 +10877,18 @@ msgstr ""
 msgid "What grew the most? · models"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1152
+#: lib/tokengate_web/live/stats/finops.ex:1233
 #, elixir-autogen, elixir-format
 msgid "from %{before} to %{after}"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:1051
-#: lib/tokengate_web/live/stats/finops.ex:1173
+#: lib/tokengate_web/live/stats/finops.ex:1132
+#: lib/tokengate_web/live/stats/finops.ex:1254
 #, elixir-autogen, elixir-format
 msgid "new"
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:457
+#: lib/tokengate_web/live/stats_live.ex:496
 #, elixir-autogen, elixir-format
 msgid "Agent detail"
 msgstr ""
@@ -10880,17 +10900,17 @@ msgstr ""
 msgid "Could not load this period. What you see may be out of date."
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:459
+#: lib/tokengate_web/live/stats_live.ex:498
 #, elixir-autogen, elixir-format
 msgid "Limit profile detail"
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:454
+#: lib/tokengate_web/live/stats_live.ex:493
 #, elixir-autogen, elixir-format
 msgid "Model detail"
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:452
+#: lib/tokengate_web/live/stats_live.ex:491
 #, elixir-autogen, elixir-format
 msgid "Provider detail"
 msgstr ""
@@ -10972,7 +10992,7 @@ msgstr ""
 msgid "Tokens Out"
 msgstr ""
 
-#: lib/tokengate_web/stats_helpers.ex:707
+#: lib/tokengate_web/stats_helpers.ex:799
 #, elixir-autogen, elixir-format
 msgid "Input + output + cache writes of the period. Cache reads are already included in the input."
 msgstr ""
@@ -10980,8 +11000,10 @@ msgstr ""
 #: lib/tokengate_web/live/stats/agents.ex:172
 #: lib/tokengate_web/live/stats/groups.ex:91
 #: lib/tokengate_web/live/stats/groups.ex:167
-#: lib/tokengate_web/live/stats/models.ex:116
-#: lib/tokengate_web/live/stats/models.ex:224
+#: lib/tokengate_web/live/stats/models.ex:288
+#: lib/tokengate_web/live/stats/models.ex:411
+#: lib/tokengate_web/live/stats/models.ex:537
+#: lib/tokengate_web/live/stats/models.ex:615
 #: lib/tokengate_web/live/stats/providers.ex:106
 #: lib/tokengate_web/live/stats/providers.ex:216
 #: lib/tokengate_web/live/stats/services.ex:74
@@ -10992,7 +11014,7 @@ msgstr ""
 msgid "Tokens total"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:320
+#: lib/tokengate_web/live/stats/live.ex:321
 #, elixir-autogen, elixir-format
 msgid "%{count} new"
 msgstr ""
@@ -11017,7 +11039,7 @@ msgstr ""
 msgid "Needs attention"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:150
+#: lib/tokengate_web/components/activity_providers.ex:177
 #, elixir-autogen, elixir-format
 msgid "No active providers"
 msgstr ""
@@ -11027,12 +11049,12 @@ msgstr ""
 msgid "No consumption in the last %{mins} min"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:345
+#: lib/tokengate_web/live/stats/live.ex:346
 #, elixir-autogen, elixir-format
 msgid "Pause"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:42
+#: lib/tokengate_web/components/activity_providers.ex:52
 #, elixir-autogen, elixir-format
 msgid "Providers right now"
 msgstr ""
@@ -11042,34 +11064,34 @@ msgstr ""
 msgid "Who is consuming"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:51
+#: lib/tokengate_web/components/activity_providers.ex:61
 #, elixir-autogen, elixir-format
 msgid "breaker and in flight are live · error rate of the window"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:257
+#: lib/tokengate_web/components/activity_providers.ex:347
 #, elixir-autogen, elixir-format
 msgid "closed"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:248
+#: lib/tokengate_web/components/activity_providers.ex:338
 #, elixir-autogen, elixir-format
 msgid "degraded"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:249
-#: lib/tokengate_web/components/activity_totals.ex:162
+#: lib/tokengate_web/components/activity_providers.ex:339
+#: lib/tokengate_web/components/activity_totals.ex:165
 #, elixir-autogen, elixir-format
 msgid "down"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:259
+#: lib/tokengate_web/components/activity_providers.ex:349
 #, elixir-autogen, elixir-format
 msgid "half-open"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:258
-#: lib/tokengate_web/components/activity_totals.ex:165
+#: lib/tokengate_web/components/activity_providers.ex:348
+#: lib/tokengate_web/components/activity_totals.ex:168
 #, elixir-autogen, elixir-format
 msgid "open"
 msgstr ""
@@ -11079,14 +11101,14 @@ msgstr ""
 msgid "top 10 · last %{mins} min · change vs the %{mins} min before"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:247
-#: lib/tokengate_web/components/activity_totals.ex:160
+#: lib/tokengate_web/components/activity_providers.ex:337
+#: lib/tokengate_web/components/activity_totals.ex:163
 #, elixir-autogen, elixir-format
 msgid "up"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:66
-#: lib/tokengate_web/components/activity_totals.ex:145
+#: lib/tokengate_web/components/activity_providers.ex:78
+#: lib/tokengate_web/components/activity_totals.ex:148
 #, elixir-autogen, elixir-format
 msgid "Breaker opens"
 msgstr ""
@@ -11122,7 +11144,7 @@ msgstr ""
 msgid "No requests match"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:73
+#: lib/tokengate_web/components/activity_providers.ex:85
 #, elixir-autogen, elixir-format
 msgid "No traffic in this period"
 msgstr ""
@@ -11132,12 +11154,12 @@ msgstr ""
 msgid "Previous period"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:40
+#: lib/tokengate_web/components/activity_providers.ex:50
 #, elixir-autogen, elixir-format
 msgid "Providers · period"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_totals.ex:70
+#: lib/tokengate_web/components/activity_totals.ex:73
 #, elixir-autogen, elixir-format
 msgid "Selected period"
 msgstr ""
@@ -11157,7 +11179,7 @@ msgstr ""
 msgid "With errors"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_totals.ex:137
+#: lib/tokengate_web/components/activity_totals.ex:140
 #, elixir-autogen, elixir-format
 msgid "average latency of the period, from the hourly rollup"
 msgstr ""
@@ -11172,12 +11194,12 @@ msgstr ""
 msgid "biggest movements vs the previous period · %{window}"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_providers.ex:47
+#: lib/tokengate_web/components/activity_providers.ex:57
 #, elixir-autogen, elixir-format
 msgid "error rate, average latency, fallbacks and breaker opens · %{window}"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_totals.ex:129
+#: lib/tokengate_web/components/activity_totals.ex:132
 #, elixir-autogen, elixir-format
 msgid "errors over the requests of the period"
 msgstr ""
@@ -11204,7 +11226,7 @@ msgstr ""
 
 #: lib/tokengate_web/components/activity_changes.ex:69
 #: lib/tokengate_web/components/activity_consumers.ex:73
-#: lib/tokengate_web/components/activity_providers.ex:48
+#: lib/tokengate_web/components/activity_providers.ex:58
 #: lib/tokengate_web/components/activity_requests.ex:55
 #: lib/tokengate_web/components/activity_top.ex:148
 #: lib/tokengate_web/components/activity_top.ex:154
@@ -11212,7 +11234,7 @@ msgstr ""
 msgid "the period"
 msgstr ""
 
-#: lib/tokengate_web/components/activity_totals.ex:146
+#: lib/tokengate_web/components/activity_totals.ex:149
 #, elixir-autogen, elixir-format
 msgid "times a provider breaker opened during the period"
 msgstr ""
@@ -11415,101 +11437,93 @@ msgstr ""
 msgid "Nothing to pick here yet."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:396
+#: lib/tokengate_web/live/stats/live.ex:397
 #, elixir-autogen, elixir-format
 msgid "API key that made the request"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:327
+#: lib/tokengate_web/live/stats/live.ex:328
 #, elixir-autogen, elixir-format
 msgid "Filter user, key or provider"
 msgstr ""
 
-#: lib/tokengate_web/stats_helpers.ex:381
+#: lib/tokengate_web/stats_helpers.ex:384
 #, elixir-autogen, elixir-format
 msgid "%{billable} paid · %{zero_cost} free · %{unpriced} unpriced"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:624
+#: lib/tokengate_web/live/stats/finops.ex:652
 #, elixir-autogen, elixir-format
 msgid "%{count} of %{total} · %{priced}%"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:615
-#, elixir-autogen, elixir-format
-msgid "%{count} requests of the period"
-msgstr ""
-
-#: lib/tokengate_web/live/stats/finops.ex:660
+#: lib/tokengate_web/live/stats/finops.ex:741
 #, elixir-autogen, elixir-format
 msgid "%{share}% of this period's requests had no price to bill at all."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/index.ex:235
-#, elixir-autogen, elixir-format
-msgid "%{tokens} tokens ran free or without a known price"
-msgstr ""
-
-#: lib/tokengate_web/live/stats/finops.ex:612
-#: lib/tokengate_web/live/stats/index.ex:248
+#: lib/tokengate_web/live/stats/finops.ex:637
+#: lib/tokengate_web/live/stats/index.ex:426
 #, elixir-autogen, elixir-format
 msgid "Cost coverage"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:664
+#: lib/tokengate_web/live/stats/finops.ex:745
 #, elixir-autogen, elixir-format
 msgid "Every paid-or-free request carried a known price."
 msgstr ""
 
 #: lib/tokengate_web/live/models_live.ex:1099
-#: lib/tokengate_web/live/stats/index.ex:215
-#: lib/tokengate_web/stats_helpers.ex:359
+#: lib/tokengate_web/live/stats/index.ex:386
+#: lib/tokengate_web/stats_helpers.ex:362
 #, elixir-autogen, elixir-format
 msgid "Free"
 msgstr ""
 
 #: lib/tokengate_web/live/models_live.ex:1100
-#: lib/tokengate_web/stats_helpers.ex:361
+#: lib/tokengate_web/stats_helpers.ex:364
 #, elixir-autogen, elixir-format
 msgid "Mixed"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:644
+#: lib/tokengate_web/live/stats/finops.ex:672
 #, elixir-autogen, elixir-format
 msgid "No price known"
 msgstr ""
 
 #: lib/tokengate_web/live/models_live.ex:1098
-#: lib/tokengate_web/live/stats/index.ex:214
-#: lib/tokengate_web/stats_helpers.ex:358
+#: lib/tokengate_web/live/stats/index.ex:385
+#: lib/tokengate_web/stats_helpers.ex:361
 #, elixir-autogen, elixir-format
 msgid "Paid"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/models.ex:167
+#: lib/tokengate_web/live/stats/model.ex:204
+#: lib/tokengate_web/live/stats/models.ex:354
+#: lib/tokengate_web/live/stats/models.ex:596
 #, elixir-autogen, elixir-format
 msgid "Price status"
 msgstr ""
 
 #: lib/tokengate_web/live/models_live.ex:1101
-#: lib/tokengate_web/live/stats/index.ex:216
-#: lib/tokengate_web/live/stats/models.ex:129
-#: lib/tokengate_web/stats_helpers.ex:360
+#: lib/tokengate_web/live/stats/index.ex:387
+#: lib/tokengate_web/live/stats/models.ex:313
+#: lib/tokengate_web/stats_helpers.ex:363
 #, elixir-autogen, elixir-format
 msgid "Unpriced"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:622
+#: lib/tokengate_web/live/stats/finops.ex:650
 #, elixir-autogen, elixir-format
 msgid "With a known price (paid or free)"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:650
+#: lib/tokengate_web/live/stats/finops.ex:678
 #, elixir-autogen, elixir-format
 msgid "%{count} free"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:653
+#: lib/tokengate_web/live/stats/finops.ex:681
 #, elixir-autogen, elixir-format
 msgid "%{count} paid"
 msgstr ""
@@ -11524,12 +11538,145 @@ msgstr ""
 msgid "Whether this model charges, is free, or serves traffic without complete pricing"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/finops.ex:647
+#: lib/tokengate_web/live/stats/finops.ex:675
 #, elixir-autogen, elixir-format
 msgid "%{count} unpriced"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/index.ex:251
+#: lib/tokengate_web/live/stats/index.ex:176
 #, elixir-autogen, elixir-format
-msgid "Paid, free and unpriced requests of the period"
+msgid "No spend in this period"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/index.ex:206
+#, elixir-autogen, elixir-format
+msgid "spend vs previous period"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/finops.ex:640
+#, elixir-autogen, elixir-format
+msgid "%{count} requests · %{tokens} tokens"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/finops.ex:724
+#, elixir-autogen, elixir-format
+msgid "%{tokens} free (%{share}%)"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/finops.ex:717
+#, elixir-autogen, elixir-format
+msgid "%{tokens} paid (%{share}%)"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/finops.ex:731
+#, elixir-autogen, elixir-format
+msgid "%{tokens} unpriced (%{share}%)"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/finops.ex:694
+#, elixir-autogen, elixir-format
+msgid "%{total} total tokens"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/index.ex:429
+#, elixir-autogen, elixir-format
+msgid "Requests & tokens of the period"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/finops.ex:692
+#, elixir-autogen, elixir-format
+msgid "Tokens by billing status"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/index.ex:471
+#, elixir-autogen, elixir-format
+msgid "Total tokens: %{total} (%{paid} paid · %{free} free · %{unpriced} unpriced)"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/index.ex:413
+#, elixir-autogen, elixir-format
+msgid "%{tokens} tokens ran free or without a known price"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/models.ex:480
+#, elixir-autogen, elixir-format
+msgid "Filter by model or provider…"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/models.ex:94
+#, elixir-autogen, elixir-format
+msgid "Filter by provider"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/model.ex:272
+#: lib/tokengate_web/live/stats/model.ex:334
+#: lib/tokengate_web/live/stats/models.ex:421
+#: lib/tokengate_web/live/stats/models.ex:625
+#, elixir-autogen, elixir-format
+msgid "Free tokens"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/models.ex:87
+#, elixir-autogen, elixir-format
+msgid "Model × Provider"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/models.ex:477
+#, elixir-autogen, elixir-format
+msgid "Models × Providers"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/models.ex:491
+#, elixir-autogen, elixir-format
+msgid "One row per model and provider pair with its consumption in the period (%{period}). The model and the provider open each side's detail. The provider filter narrows both views."
+msgstr ""
+
+#: lib/tokengate_web/live/stats/model.ex:263
+#: lib/tokengate_web/live/stats/model.ex:330
+#: lib/tokengate_web/live/stats/models.ex:418
+#: lib/tokengate_web/live/stats/models.ex:622
+#, elixir-autogen, elixir-format
+msgid "Paid tokens"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/models.ex:631
+#, elixir-autogen, elixir-format
+msgid "Tokens / s"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/models.ex:296
+#: lib/tokengate_web/live/stats/models.ex:545
+#, elixir-autogen, elixir-format
+msgid "Tokens free"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/models.ex:292
+#: lib/tokengate_web/live/stats/models.ex:541
+#, elixir-autogen, elixir-format
+msgid "Tokens paid"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/models.ex:300
+#: lib/tokengate_web/live/stats/models.ex:549
+#, elixir-autogen, elixir-format
+msgid "Tokens unpriced"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/model.ex:254
+#: lib/tokengate_web/live/stats/model.ex:326
+#, elixir-autogen, elixir-format
+msgid "Total tokens"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/models.ex:488
+#, elixir-autogen, elixir-format
+msgid "Total · %{count} models × providers"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/model.ex:278
+#: lib/tokengate_web/live/stats/model.ex:338
+#: lib/tokengate_web/live/stats/models.ex:424
+#: lib/tokengate_web/live/stats/models.ex:628
+#, elixir-autogen, elixir-format
+msgid "Unpriced tokens"
 msgstr ""

@@ -121,6 +121,9 @@ defmodule TokengateWeb.StatsLive do
     "error_count" => :error_count,
     "cache_read_tokens" => :cache_read_tokens,
     "total_tokens" => :total_tokens,
+    "paid_tokens" => :paid_tokens,
+    "free_tokens" => :free_tokens,
+    "unpriced_tokens" => :unpriced_tokens,
     "share" => :share,
     "label" => :label,
     "model_name" => :model_name,
@@ -139,6 +142,7 @@ defmodule TokengateWeb.StatsLive do
   # reliability, everything else the impact in money).
   @sortable_tables %{
     "model-table" => {:breakdown_model, :cost_usd},
+    "model-provider-table" => {:breakdown_model_by_provider, :cost_usd},
     "provider-table" => {:provider_ranking, :score},
     "group-table" => {:breakdown_group, :cost_usd},
     "user-table" => {:breakdown_user, :cost_usd},
@@ -172,7 +176,9 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:agent_key, nil)
       |> assign(:shadow_config_id, nil)
       |> assign(:sorts, %{})
-      |> assign(:chart_metric, "requests")
+      # DayHourChart (Live tab) draws spend in USD by provider by default;
+      # ActivityChart keeps its own default (:requests).
+      |> assign(:chart_metric, "cost")
       |> assign(:activity_metric, :requests)
       |> assign(:activity_consumer_tab, :users)
       |> assign(:requests_mode, :cost)
@@ -186,6 +192,8 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:finops_entity_metric, "cpr")
       |> assign(:list_search, "")
       |> assign(:price_status, nil)
+      |> assign(:models_view, "model")
+      |> assign(:provider_id, nil)
       |> assign(:stats_loading, true)
       |> assign(:load_error, false)
       |> assign(:counters_error, false)
@@ -244,7 +252,17 @@ defmodule TokengateWeb.StatsLive do
       case socket.assigns.live_action do
         :provider -> cast_uuid(params["provider_id"])
         :finops -> cast_uuid(params["provider_id"])
+        :models -> cast_uuid(params["provider_id"])
         _ -> nil
+      end
+
+    models_view =
+      case socket.assigns.live_action do
+        :models ->
+          if params["view"] == "model_provider", do: "model_provider", else: "model"
+
+        _ ->
+          "model"
       end
 
     # Filtros propios de FinOps: permiten bajar del mapa de modelos/proveedores
@@ -281,6 +299,7 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:group_filter, group_filter)
       |> assign(:group_id, group_id)
       |> assign(:provider_id, provider_id)
+      |> assign(:models_view, models_view)
       |> assign(:finops_user_id, finops_user_id)
       |> assign(:finops_service_id, finops_service_id)
       |> assign(:agent_key, agent_key)
@@ -420,9 +439,11 @@ defmodule TokengateWeb.StatsLive do
   defp stats_extras_query(assigns, sorts) do
     [
       {"model_id", finops_filter(assigns.model_filter, assigns)},
-      {"provider_id", finops_filter(assigns[:provider_id], assigns)},
+      {"provider_id", provider_query_filter(assigns[:provider_id], assigns)},
       {"user_id", finops_filter(assigns[:finops_user_id], assigns)},
       {"service_id", finops_filter(assigns[:finops_service_id], assigns)},
+      {"view", models_view_param(assigns)},
+      {"price_status", models_price_status_param(assigns)},
       {"q", search_text(assigns)}
     ]
     |> Enum.reject(fn {_key, value} -> value == "" end)
@@ -435,6 +456,24 @@ defmodule TokengateWeb.StatsLive do
   defp finops_filter(nil, _assigns), do: ""
   defp finops_filter(value, %{live_action: :finops}), do: value
   defp finops_filter(_value, _assigns), do: ""
+
+  defp provider_query_filter(nil, _assigns), do: ""
+
+  defp provider_query_filter(value, %{live_action: action}) when action in [:finops, :models],
+    do: value
+
+  defp provider_query_filter(_value, _assigns), do: ""
+
+  defp models_view_param(%{live_action: :models, models_view: "model_provider"}),
+    do: "model_provider"
+
+  defp models_view_param(_assigns), do: ""
+
+  defp models_price_status_param(%{live_action: :models, price_status: status})
+       when is_binary(status) and status != "",
+       do: status
+
+  defp models_price_status_param(_assigns), do: ""
 
   # The `?q=` value is text: a non-binary (forged link) is empty text.
   defp search_text(%{list_search: q}) when is_binary(q), do: q
@@ -522,6 +561,21 @@ defmodule TokengateWeb.StatsLive do
      |> start_data_load()
      |> assign(:loaded_params, data_signature(socket.assigns))}
   end
+
+  def handle_event("set_models_view", %{"view" => view}, socket)
+      when view in ~w(model model_provider) do
+    socket = assign(socket, :models_view, view)
+    {:noreply, push_patch(socket, to: stats_url(socket.assigns))}
+  end
+
+  def handle_event("set_models_view", _params, socket), do: {:noreply, socket}
+
+  def handle_event("filter_models_provider", %{"provider_id" => provider_id}, socket) do
+    socket = assign(socket, :provider_id, cast_uuid(provider_id))
+    {:noreply, push_patch(socket, to: stats_url(socket.assigns))}
+  end
+
+  def handle_event("filter_models_provider", _params, socket), do: {:noreply, socket}
 
   def handle_event("set_chart_metric", %{"metric" => metric}, socket)
       when metric in ~w(requests cost) do
@@ -792,8 +846,11 @@ defmodule TokengateWeb.StatsLive do
   end
 
   defp structural_cache_key(params) do
+    provider_id =
+      if params.live_action in [:provider, :finops], do: params.provider_id, else: nil
+
     {:stats_structural, params.live_action, params.period, params.timezone, params.model_filter,
-     params.group_filter, params.group_id, params.provider_id, params[:agent_key],
+     params.group_filter, params.group_id, provider_id, params[:agent_key],
      params[:finops_user_id], params[:finops_service_id], cache_scope(params)}
   end
 
@@ -943,10 +1000,12 @@ defmodule TokengateWeb.StatsLive do
   end
 
   defp data_signature(assigns) do
+    provider_id =
+      if assigns.live_action in [:provider, :finops], do: assigns[:provider_id], else: nil
+
     {assigns.live_action, assigns.period, assigns.model_filter, assigns.group_filter,
-     assigns.group_id, assigns[:provider_id], assigns[:finops_user_id],
-     assigns[:finops_service_id], assigns[:agent_key], assigns[:shadow_config_id],
-     assigns[:timezone] || "Etc/UTC"}
+     assigns.group_id, provider_id, assigns[:finops_user_id], assigns[:finops_service_id],
+     assigns[:agent_key], assigns[:shadow_config_id], assigns[:timezone] || "Etc/UTC"}
   end
 
   @impl true
@@ -1107,8 +1166,18 @@ defmodule TokengateWeb.StatsLive do
     (metric_task_if_read(params, opts) ++ breakdown_tasks(params, opts))
     |> run_parallel()
     |> Map.new()
+    |> unpack_models_bundle()
     |> derive_series_labels()
   end
+
+  defp unpack_models_bundle(%{models_bundle: {models, model_providers}} = data) do
+    data
+    |> Map.delete(:models_bundle)
+    |> Map.put(:breakdown_model, models)
+    |> Map.put(:breakdown_model_by_provider, model_providers)
+  end
+
+  defp unpack_models_bundle(data), do: data
 
   # Only the views whose template renders `@metrics` ask for the period
   # summary; the rest used to compute it (behind the rollup coverage guard)
@@ -1448,7 +1517,11 @@ defmodule TokengateWeb.StatsLive do
             # y sólo la cola (≤3h) va cruda — con el guard de cobertura de
             # StatsQueries, que reconcilia conteos y cae al crudo completo de la
             # ventana si el rollup no cubre el tramo cerrado.
-            [fn -> {:breakdown_model, StatsQueries.breakdown_by_model(nil, opts)} end]
+            [
+              fn ->
+                {:models_bundle, StatsQueries.breakdown_by_model_and_providers(nil, opts)}
+              end
+            ]
 
           model_id ->
             model_detail_tasks(model_id, params.user, opts)
@@ -1817,6 +1890,7 @@ defmodule TokengateWeb.StatsLive do
     %{
       metrics: empty_metrics(),
       breakdown_model: [],
+      breakdown_model_by_provider: [],
       breakdown_member: [],
       breakdown_group: [],
       breakdown_provider: [],
@@ -1884,8 +1958,12 @@ defmodule TokengateWeb.StatsLive do
       billable_requests: 0,
       zero_cost_requests: 0,
       unpriced_requests: 0,
+      billable_prompt_tokens: 0,
+      billable_completion_tokens: 0,
       zero_cost_prompt_tokens: 0,
       zero_cost_completion_tokens: 0,
+      effective_zero_cost_prompt_tokens: 0,
+      effective_zero_cost_completion_tokens: 0,
       unpriced_prompt_tokens: 0,
       unpriced_completion_tokens: 0,
       prompt_tokens: 0,

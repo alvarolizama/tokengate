@@ -594,6 +594,24 @@ defmodule TokengateWeb.StatsLive.Finops do
     free = Map.get(coverage, :zero_cost_requests, 0)
     billable = Map.get(coverage, :billable_requests, 0)
 
+    total_tokens =
+      (Map.get(coverage, :prompt_tokens, 0) || 0) +
+        (Map.get(coverage, :completion_tokens, 0) || 0)
+
+    paid_tokens =
+      (Map.get(coverage, :billable_prompt_tokens, 0) || 0) +
+        (Map.get(coverage, :billable_completion_tokens, 0) || 0)
+
+    free_tokens =
+      (Map.get(coverage, :effective_zero_cost_prompt_tokens) ||
+         Map.get(coverage, :zero_cost_prompt_tokens, 0) || 0) +
+        (Map.get(coverage, :effective_zero_cost_completion_tokens) ||
+           Map.get(coverage, :zero_cost_completion_tokens, 0) || 0)
+
+    unpriced_tokens =
+      (Map.get(coverage, :unpriced_prompt_tokens, 0) || 0) +
+        (Map.get(coverage, :unpriced_completion_tokens, 0) || 0)
+
     assigns =
       assigns
       |> assign(:total, total)
@@ -602,6 +620,13 @@ defmodule TokengateWeb.StatsLive.Finops do
       |> assign(:billable, billable)
       |> assign(:unpriced_share, Stats.share_pct(unpriced, total))
       |> assign(:blind_share, Stats.share_pct(unpriced, total))
+      |> assign(:total_tokens, total_tokens)
+      |> assign(:paid_tokens, paid_tokens)
+      |> assign(:free_tokens, free_tokens)
+      |> assign(:unpriced_tokens, unpriced_tokens)
+      |> assign(:paid_token_share, Stats.share_pct(paid_tokens, total_tokens))
+      |> assign(:free_token_share, Stats.share_pct(free_tokens, total_tokens))
+      |> assign(:unpriced_token_share, Stats.share_pct(unpriced_tokens, total_tokens))
 
     ~H"""
     <div id={@id} class="card bg-base-100 border border-base-300 shadow-sm">
@@ -612,11 +637,14 @@ defmodule TokengateWeb.StatsLive.Finops do
             {gettext("Cost coverage")}
           </h2>
           <span class="text-xs text-base-content/50 tabular-nums whitespace-nowrap">
-            {gettext("%{count} requests of the period", count: Stats.format_number(@total))}
+            {gettext("%{count} requests · %{tokens} tokens",
+              count: Stats.format_number(@total),
+              tokens: Stats.format_number(@total_tokens)
+            )}
           </span>
         </div>
 
-        <div :if={@total > 0} class="space-y-2">
+        <div :if={@total > 0} class="space-y-3">
           <div>
             <div class="flex items-center justify-between text-[11px] text-base-content/60">
               <span>{gettext("With a known price (paid or free)")}</span>
@@ -651,6 +679,59 @@ defmodule TokengateWeb.StatsLive.Finops do
               </span>
               <span class="tabular-nums">
                 {gettext("%{count} paid", count: Stats.format_number(@billable))}
+              </span>
+            </div>
+          </div>
+
+          <div
+            :if={@total_tokens > 0}
+            id="finops-coverage-tokens"
+            class="pt-2.5 border-t border-base-200 space-y-1.5"
+          >
+            <div class="flex items-center justify-between text-[11px] text-base-content/60">
+              <span>{gettext("Tokens by billing status")}</span>
+              <span class="tabular-nums font-mono">
+                {gettext("%{total} total tokens", total: Stats.format_number(@total_tokens))}
+              </span>
+            </div>
+            <div class="flex h-2 w-full overflow-hidden rounded-full bg-base-200">
+              <div
+                id="finops-coverage-tokens-paid-bar"
+                class="h-full bg-primary"
+                style={"width: #{@paid_token_share}%"}
+              />
+              <div
+                id="finops-coverage-tokens-free-bar"
+                class="h-full bg-success"
+                style={"width: #{@free_token_share}%"}
+              />
+              <div
+                id="finops-coverage-tokens-unpriced-bar"
+                class="h-full bg-warning"
+                style={"width: #{@unpriced_token_share}%"}
+              />
+            </div>
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-base-content/60 tabular-nums">
+              <span id="finops-coverage-tokens-paid" class="flex items-center gap-1.5">
+                <span class="w-2 h-2 rounded-sm bg-primary" />
+                {gettext("%{tokens} paid (%{share}%)",
+                  tokens: Stats.format_number(@paid_tokens),
+                  share: @paid_token_share
+                )}
+              </span>
+              <span id="finops-coverage-tokens-free" class="flex items-center gap-1.5">
+                <span class="w-2 h-2 rounded-sm bg-success" />
+                {gettext("%{tokens} free (%{share}%)",
+                  tokens: Stats.format_number(@free_tokens),
+                  share: @free_token_share
+                )}
+              </span>
+              <span id="finops-coverage-tokens-unpriced" class="flex items-center gap-1.5">
+                <span class="w-2 h-2 rounded-sm bg-warning" />
+                {gettext("%{tokens} unpriced (%{share}%)",
+                  tokens: Stats.format_number(@unpriced_tokens),
+                  share: @unpriced_token_share
+                )}
               </span>
             </div>
           </div>

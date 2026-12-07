@@ -14,9 +14,12 @@ defmodule TokengateWeb.StatsExportController do
     * `model_id` — filter by model (for the `models` and `model` types; the
       detail export carries the id of the model opened in the detail)
     * `group_id`  — filter by group (for groups type only)
-    * `provider_id` — the provider detail export (`type=provider`)
+    * `provider_id` — the provider detail export (`type=provider`); also the
+      provider filter of the `models` export (invalid values just don't filter)
     * `agent_key` — the agent detail export (`type=agent`)
-    * `view`     — `use_cases` (default) or `models` (for router type only)
+    * `view`     — `use_cases` (default) or `models` (for router type only);
+      for the `models` type, `model_provider` selects the flat Model ×
+      Provider cut
     * `sort` / `direction` — optional ordering of the exported rows, with the
       same field vocabulary the tables use (`requests`, `cost`, `tokens_in`,
       `latency`, …); direction is `desc` unless `asc`. The DB-cursor exports
@@ -565,7 +568,9 @@ defmodule TokengateWeb.StatsExportController do
   defp overview_dimension(:providers), do: "proveedores"
 
   # The providers table of the period: error rate, average latency, rescued
-  # fallbacks and the breaker opens the period's outage history counted.
+  # fallbacks and the breaker opens the period's outage history counted, plus
+  # the provider spend of the period (the same column the total and the
+  # consumer rows already carry).
   defp overview_provider_rows(providers) do
     Enum.map(providers, fn provider ->
       %{
@@ -573,6 +578,7 @@ defmodule TokengateWeb.StatsExportController do
         concepto: "proveedor",
         nombre: csv_escape(provider.name || provider.key),
         requests: overview_number(provider.requests),
+        costo_usd: overview_number(provider.cost_usd),
         tasa_error_pct: overview_number(provider.error_rate),
         latencia_ms: overview_ms(provider.avg_latency_ms),
         fallbacks: overview_number(provider.fallbacks || 0),
@@ -669,16 +675,24 @@ defmodule TokengateWeb.StatsExportController do
   defp overview_ms(value) when is_number(value), do: Integer.to_string(round(value))
 
   defp build_model_detail_csv(model_id, opts, timezone, period) do
-    rows = Rollup.breakdown_by_provider_for_model(model_id, opts)
+    rows =
+      Rollup.breakdown_by_provider_for_model(model_id, opts)
+      |> StatsHelpers.with_total_tokens()
 
     header =
-      ~w(proveedor modelo_desplegado requests costo_usd tokens_in tokens_out latencia_ms errores)
+      ~w(proveedor modelo_desplegado requests costo_usd tokens_in tokens_out latencia_ms errores) ++
+        ~w(tokens_total tokens_pagados tokens_gratis tokens_sin_precio)
 
     {export_filename("estadisticas_modelo", period, timezone), header,
      {:mem, rows, &row_to_csv_model_detail/2}}
   end
 
   defp row_to_csv_model_detail(row, _labels) do
+    # La misma definición de tokens que el export de la tabla de modelos:
+    # total (in+out+cache writes), pagados, gratis y sin precio, cuadrando
+    # los cubos con `model_token_breakdown/1` — la MISMA aritmética del spine.
+    breakdown = StatsHelpers.model_token_breakdown(row)
+
     [
       csv_escape(Map.get(row, :provider_name) || "—"),
       csv_escape(Map.get(row, :provider_model) || ""),
@@ -687,7 +701,11 @@ defmodule TokengateWeb.StatsExportController do
       Map.get(row, :prompt_tokens, 0),
       Map.get(row, :completion_tokens, 0),
       csv_ms(Map.get(row, :avg_latency_ms)),
-      csv_percent(Map.get(row, :error_rate))
+      csv_percent(Map.get(row, :error_rate)),
+      breakdown.total,
+      breakdown.paid,
+      breakdown.free,
+      breakdown.unpriced
     ]
   end
 
@@ -915,35 +933,67 @@ defmodule TokengateWeb.StatsExportController do
     ]
   end
 
-  ## Models CSV -----------------------------------------------------------
+  ## Models CSV ------------------------------------------------------------
 
   defp build_models_csv(user, model_id, timezone, opts, period, params) do
     # Scoping: non-admin users only export consumption of their own scope
     # (managed groups for managers, own memberships for regular users).
     opts = Keyword.put(opts, :member_ids, Accounts.scope_member_ids(user))
 
-    rows =
-      if model_id do
-        # Drill-down: per-provider breakdown for this model
-        Rollup.breakdown_by_provider_for_model(model_id, opts)
-      else
-        # Full table: all models
-        Rollup.breakdown_by_model(nil, opts)
+    # `provider_id` viaja por la query (el filtro de proveedor de
+    # `/stats/models`); un valor forjado o inválido simplemente no filtra.
+    provider_id = csv_provider_id(params)
+
+    {rows, row_fun, header, suffix} =
+      cond do
+        model_id ->
+          # Drill-down: per-provider breakdown for this model
+          rows =
+            Rollup.breakdown_by_provider_for_model(model_id, opts)
+            |> StatsHelpers.with_total_tokens()
+            |> maybe_sort(params)
+
+          {rows, &model_row_to_csv/2,
+           ~w(proveedor_modelo requests costo tokens_in tokens_out tps tokens_total pagadas gratis sin_precio) ++
+             ~w(tokens_pagados tokens_gratis tokens_sin_precio), "_modelo"}
+
+        params["view"] == "model_provider" ->
+          # Corte plano Model × Provider (el mismo `group_by` que pinta la
+          # vista de proveedor de `/stats/models`).
+          rows =
+            StatsQueries.breakdown_by_model(nil, Keyword.put(opts, :group_by, :model_provider))
+            |> StatsHelpers.filter_models_by_provider(provider_id)
+            |> StatsHelpers.with_total_tokens()
+            |> maybe_sort(params)
+
+          {rows, &model_provider_row_to_csv/2,
+           ~w(modelo proveedor requests costo tokens_in tokens_out tps tokens_total pagadas gratis sin_precio) ++
+             ~w(tokens_pagados tokens_gratis tokens_sin_precio), ""}
+
+        true ->
+          # Full table: all models, with the per-provider summary attached so
+          # the CSV can fill the `proveedores` column the screen renders.
+          rows =
+            if provider_id do
+              {_models, model_provider_rows} =
+                StatsQueries.breakdown_by_model_and_providers(nil, opts)
+
+              model_provider_rows
+              |> StatsHelpers.filter_models_by_provider(provider_id)
+              |> StatsQueries.aggregate_models_from_provider_rows()
+            else
+              StatsQueries.breakdown_by_model(nil, Keyword.put(opts, :include_providers, true))
+            end
+            |> StatsHelpers.with_total_tokens()
+            |> maybe_sort(params)
+
+          {rows, &model_row_providers_to_csv/2,
+           ~w(modelo requests costo tokens_in tokens_out tps tokens_total pagadas gratis sin_precio) ++
+             ~w(proveedores tokens_pagados tokens_gratis tokens_sin_precio), ""}
       end
-
-    rows = rows |> StatsHelpers.with_total_tokens() |> maybe_sort(params)
-
-    header =
-      if model_id do
-        ~w(proveedor_modelo requests costo tokens_in tokens_out tps tokens_total pagadas gratis sin_precio)
-      else
-        ~w(modelo requests costo tokens_in tokens_out tps tokens_total pagadas gratis sin_precio)
-      end
-
-    suffix = if model_id, do: "_modelo", else: ""
 
     {export_filename("estadisticas_models", period, timezone, suffix), header,
-     {:mem, rows, &row_to_csv/2}}
+     {:mem, rows, row_fun}}
   end
 
   ## Groups CSV ------------------------------------------------------------
@@ -1297,27 +1347,9 @@ defmodule TokengateWeb.StatsExportController do
 
   ## Row serialization ----------------------------------------------------
 
-  defp row_to_csv(row, _labels) do
-    [
-      csv_escape(row_label(row)),
-      row.request_count,
-      decimal_to_csv(Map.get(row, :cost_usd)),
-      Map.get(row, :prompt_tokens, 0),
-      Map.get(row, :completion_tokens, 0),
-      tps_to_csv(Map.get(row, :avg_tps)),
-      Map.get(row, :total_tokens, 0),
-      # Cobertura por costo del modelo (los tres cubos del desglose): la
-      # identidad request_count = pagadas + gratis + sin_precio cuadra fila
-      # a fila con la MISMA columna `requests`. El resto $0 ('none'/NULL
-      # legada) entra en `gratis`. Como los cubos viven en Map (las filas del
-      # desglose por modelo los cargan ambas mitades del híbrido), una fila
-      # que no los lleve (otra ruta) exporta celdas vacías, no ceros que se
-      # leerían como conocidos.
-      coverage_cell(row, :billable_request_count),
-      free_cell(row),
-      coverage_cell(row, :unpriced_request_count)
-    ]
-  end
+  # Ya no hay un `row_to_csv/2` genérico: cada export de modelos usa sus
+  # helpers dedicados (`model_row_to_csv/2`, `model_row_providers_to_csv/2`,
+  # `model_provider_row_to_csv/2`); los otros tipos conservan los suyos.
 
   defp coverage_cell(row, key) do
     case Map.fetch(row, key) do
@@ -1353,6 +1385,78 @@ defmodule TokengateWeb.StatsExportController do
 
   defp row_label(row),
     do: Map.get(row, :provider_name) || Map.get(row, :model_name) || "—"
+
+  # Filas del export de modelos (`type=models`). Las tres formas comparten
+  # las celdas métricas (`model_row_metric_cells/1`) y añaden los tokens
+  # del desglose (`tokens_pagados/tokens_gratis/tokens_sin_precio`):
+  #   * `model_row_to_csv/2` — drill-down con `model_id`
+  #   * `model_row_providers_to_csv/2` — tabla completa, con la columna
+  #     `proveedores` ("OpenAI | Anthropic") después de los cubos
+  #   * `model_provider_row_to_csv/2` — corte `view=model_provider`, con
+  #     `proveedor` junto a `modelo`
+  defp model_row_to_csv(row, _labels),
+    do: [csv_escape(row_label(row)) | model_row_metric_cells(row)] ++ model_row_token_cells(row)
+
+  defp model_row_providers_to_csv(row, _labels) do
+    ([csv_escape(row_label(row)) | model_row_metric_cells(row)] ++ [model_providers_cell(row)]) ++
+      model_row_token_cells(row)
+  end
+
+  defp model_provider_row_to_csv(row, _labels) do
+    [
+      csv_escape(Map.get(row, :model_name) || "—"),
+      csv_escape(Map.get(row, :provider_name) || "")
+      | model_row_metric_cells(row)
+    ] ++ model_row_token_cells(row)
+  end
+
+  defp model_row_metric_cells(row) do
+    [
+      row.request_count,
+      decimal_to_csv(Map.get(row, :cost_usd)),
+      Map.get(row, :prompt_tokens, 0),
+      Map.get(row, :completion_tokens, 0),
+      tps_to_csv(Map.get(row, :avg_tps)),
+      Map.get(row, :total_tokens, 0),
+      # Cobertura por costo del modelo (los tres cubos del desglose): la
+      # identidad request_count = pagadas + gratis + sin_precio cuadra fila
+      # a fila con la MISMA columna `requests`. El resto $0 ('none'/NULL
+      # legada) entra en `gratis`. Como los cubos viven en Map (las filas del
+      # desglose por modelo los cargan ambas mitades del híbrido), una fila
+      # que no los lleve (otra ruta) exporta celdas vacías, no ceros que se
+      # leerían como conocidos.
+      coverage_cell(row, :billable_request_count),
+      free_cell(row),
+      coverage_cell(row, :unpriced_request_count)
+    ]
+  end
+
+  # Tokens del mismo desglose que la tabla (`model_token_breakdown/1`): los
+  # `tokens_pagados/tokens_gratis/tokens_sin_precio` anclados al `model_id`
+  # seleccionado.
+  defp model_row_token_cells(row) do
+    breakdown = StatsHelpers.model_token_breakdown(row)
+    [breakdown.paid, breakdown.free, breakdown.unpriced]
+  end
+
+  defp model_providers_cell(row) do
+    csv_escape(Enum.map_join(Map.get(row, :providers) || [], " | ", & &1.provider_name))
+  end
+
+  # El filtro de proveedor del export de modelos; un valor que no castea a
+  # UUID se ignora en vez de 500 (degrada a la tabla sin filtro).
+  defp csv_provider_id(params) do
+    case Map.get(params, "provider_id") do
+      value when is_binary(value) ->
+        case Ecto.UUID.cast(value) do
+          {:ok, uuid} -> uuid
+          :error -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
 
   defp row_to_csv_group(row, _labels) do
     # When group_id is set, rows are members (have user_email).

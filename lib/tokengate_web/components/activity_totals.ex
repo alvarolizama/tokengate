@@ -48,6 +48,8 @@ defmodule TokengateWeb.ActivityTotals do
     doc: "false hides the breaker tile — a single subject has no providers of its own"
 
   def activity_totals(assigns) do
+    top_providers = top_providers_by_spend(assigns.providers, assigns.totals.cost_usd)
+
     assigns =
       assign(assigns,
         tokens: tokens(assigns.totals),
@@ -57,7 +59,8 @@ defmodule TokengateWeb.ActivityTotals do
         providers_down: count_state(assigns.providers, :down),
         period_error_rate: error_rate(assigns.totals),
         period_latency: latency(assigns.totals),
-        breaker_opens: breaker_opens(assigns.providers)
+        breaker_opens: breaker_opens(assigns.providers),
+        top_providers: top_providers
       )
 
     ~H"""
@@ -166,6 +169,32 @@ defmodule TokengateWeb.ActivityTotals do
             </.stat>
           <% end %>
         </div>
+
+        <div
+          :if={@top_providers != []}
+          id={"#{@id}-top-providers"}
+          class="pt-2.5 border-t border-base-200 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs"
+        >
+          <span class="text-[10px] uppercase tracking-wide text-base-content/40 shrink-0">
+            {gettext("Spend by provider")}
+          </span>
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              :for={{provider, idx} <- Enum.with_index(@top_providers)}
+              id={"#{@id}-top-provider-#{idx}"}
+              class="inline-flex items-center gap-1.5 rounded-md bg-base-200/50 px-2 py-0.5"
+            >
+              <Stats.provider_logo logo_url={provider.logo_url} />
+              <span class="font-medium truncate max-w-[10rem]">{provider.label}</span>
+              <span class="font-mono tabular-nums font-semibold text-warning">
+                {Stats.money(provider.cost_usd)}
+              </span>
+              <span class="font-mono tabular-nums text-[10px] text-base-content/50">
+                {provider.share_pct}%
+              </span>
+            </span>
+          </div>
+        </div>
       </div>
     </div>
     """
@@ -270,6 +299,37 @@ defmodule TokengateWeb.ActivityTotals do
   defp number(%Decimal{} = value), do: Decimal.to_float(value)
   defp number(nil), do: 0
   defp number(value) when is_number(value), do: value
+
+  defp top_providers_by_spend(providers, total_cost) when is_list(providers) do
+    paid =
+      providers
+      |> Enum.filter(fn p ->
+        Decimal.compare(p.cost_usd || Decimal.new(0), Decimal.new(0)) == :gt
+      end)
+      |> Enum.sort_by(fn p ->
+        {-Decimal.to_float(p.cost_usd), -(p.requests || 0), p.name || p.key || ""}
+      end)
+
+    base =
+      if is_struct(total_cost, Decimal) and Decimal.compare(total_cost, Decimal.new(0)) == :gt do
+        total_cost
+      else
+        Enum.reduce(paid, Decimal.new(0), &Decimal.add(&2, &1.cost_usd))
+      end
+
+    paid
+    |> Enum.take(4)
+    |> Enum.map(fn p ->
+      %{
+        label: p.name || p.key || "—",
+        logo_url: p.logo_url,
+        cost_usd: p.cost_usd,
+        share_pct: Stats.cost_share_pct(p.cost_usd, base)
+      }
+    end)
+  end
+
+  defp top_providers_by_spend(_, _), do: []
 
   defp inflight(providers) do
     Enum.reduce(providers, 0, fn provider, acc ->

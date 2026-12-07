@@ -136,7 +136,8 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
        request_count, error_count, prompt_tokens, completion_tokens,
        cache_read_tokens, cache_creation_tokens, cost_micro,
        total_latency_ms, latency_count, error_cost_micro,
-       billable_request_count, fallback_recovered_count, think_count,
+       billable_request_count, billable_prompt_tokens,
+       billable_completion_tokens, fallback_recovered_count, think_count,
        think_cost_micro, think_cost_ok_micro, think_completion_tokens,
        local_cache_hit_count, topup_count, topup_cost_micro,
        prompt_tokens_saved_est, decision_count, decision_cost_micro,
@@ -170,6 +171,10 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
       COALESCE(SUM(ROUND(COALESCE(b.provider_cost_usd, 0) * 1000000))
         FILTER (WHERE NOT b.is_decision AND b.status_code >= 400), 0)::bigint,
       COUNT(*) FILTER (WHERE NOT b.is_decision AND COALESCE(b.provider_cost_usd, 0) > 0),
+      COALESCE(SUM(b.prompt_tokens)
+        FILTER (WHERE NOT b.is_decision AND COALESCE(b.provider_cost_usd, 0) > 0), 0)::bigint,
+      COALESCE(SUM(b.completion_tokens)
+        FILTER (WHERE NOT b.is_decision AND COALESCE(b.provider_cost_usd, 0) > 0), 0)::bigint,
       COUNT(*) FILTER (
         WHERE NOT b.is_decision AND b.status_code = 200
           AND b.provider_status_code IS NOT NULL AND b.provider_status_code <> 200
@@ -246,6 +251,8 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
       latency_count = EXCLUDED.latency_count,
       error_cost_micro = EXCLUDED.error_cost_micro,
       billable_request_count = EXCLUDED.billable_request_count,
+      billable_prompt_tokens = EXCLUDED.billable_prompt_tokens,
+      billable_completion_tokens = EXCLUDED.billable_completion_tokens,
       fallback_recovered_count = EXCLUDED.fallback_recovered_count,
       think_count = EXCLUDED.think_count,
       think_cost_micro = EXCLUDED.think_cost_micro,
@@ -510,7 +517,10 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
     cutoff = Date.add(Date.utc_today(), -Keyword.get(opts, :retention_days, retention_days()))
 
     RequestMetricsHourly
-    |> where([m], is_nil(m.subject_type) and m.day >= ^cutoff)
+    |> where(
+      [m],
+      (is_nil(m.subject_type) or is_nil(m.billable_prompt_tokens)) and m.day >= ^cutoff
+    )
     |> distinct(true)
     |> select([m], m.day)
     |> order_by([m], m.day)
@@ -535,6 +545,18 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
     RequestMetricsHourly
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
     |> where([m], is_nil(m.subject_type))
+    |> Repo.exists?(timeout: stats_timeout())
+    |> Kernel.not()
+  end
+
+  @doc """
+  True when every bucket in `[from, to)` carries the billable token breakdown.
+  """
+  @spec billable_tokens_populated?(DateTime.t(), DateTime.t()) :: boolean()
+  def billable_tokens_populated?(from, to) do
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> where([m], is_nil(m.billable_prompt_tokens))
     |> Repo.exists?(timeout: stats_timeout())
     |> Kernel.not()
   end

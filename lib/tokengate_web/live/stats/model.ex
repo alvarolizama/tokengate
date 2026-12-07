@@ -172,7 +172,11 @@ defmodule TokengateWeb.StatsLive.Model do
                 <.table
                   id="model-providers"
                   rows={Enum.with_index(provider_rows, 1)}
-                  row_id={fn {row, _idx} -> "bd-provider-#{row.model_provider_id || "unknown"}" end}
+                  row_id={
+                    fn {row, idx} ->
+                      "bd-provider-#{row.model_provider_id || "provider-#{row.provider_id || idx}"}"
+                    end
+                  }
                   sort_field={Stats.sort_field_of(@sorts, "model-providers", :cost_usd)}
                   sort_direction={Stats.sort_direction_of(@sorts, "model-providers", :desc)}
                   sort_table_id="model-providers"
@@ -200,6 +204,21 @@ defmodule TokengateWeb.StatsLive.Model do
                     align="right"
                   >
                     <span class="font-mono tabular-nums">{Stats.format_number(row.request_count)}</span>
+                  </:col>
+                  <:col :let={{row, idx}} label={gettext("Price status")} align="right">
+                    <%= if status = Stats.price_status_of(row) do %>
+                      <span
+                        title={Stats.price_status_detail(row)}
+                        id={
+                          "model-price-status-#{row.model_provider_id || "provider-#{row.provider_id || idx}"}"
+                        }
+                        class={["badge badge-sm font-normal", Stats.price_status_badge_class(status)]}
+                      >
+                        {Stats.price_status_label(status)}
+                      </span>
+                    <% else %>
+                      <span class="text-base-content/40">—</span>
+                    <% end %>
                   </:col>
                   <:col :let={{row, _idx}} label={gettext("Cost")} field={:cost_usd} align="right">
                     <span class="font-mono tabular-nums">{Stats.money(row.cost_usd)}</span>
@@ -235,6 +254,38 @@ defmodule TokengateWeb.StatsLive.Model do
                     align="right"
                   >
                     <span class="font-mono tabular-nums">{Stats.format_number(row.completion_tokens)}</span>
+                  </:col>
+                  <:col
+                    :let={{row, _idx}}
+                    label={gettext("Total tokens")}
+                    align="right"
+                    tooltip={Stats.total_tokens_hint()}
+                  >
+                    <% total_tokens = Stats.model_token_breakdown(row).total %>
+                    <span class="font-mono tabular-nums">
+                      {Stats.format_number(total_tokens)}
+                    </span>
+                  </:col>
+                  <:col :let={{row, _idx}} label={gettext("Paid tokens")} align="right">
+                    <% paid_tokens_breakdown = Stats.model_token_breakdown(row) %>
+                    <span class="font-mono tabular-nums">
+                      {Stats.format_number(paid_tokens_breakdown.paid)}
+                      <span class="text-base-content/50">
+                        ({Stats.token_pct(paid_tokens_breakdown.paid, paid_tokens_breakdown.total)})
+                      </span>
+                    </span>
+                  </:col>
+                  <:col :let={{row, _idx}} label={gettext("Free tokens")} align="right">
+                    <% free = Stats.model_token_breakdown(row).free %>
+                    <span class="font-mono tabular-nums">
+                      {Stats.format_number(free)}
+                    </span>
+                  </:col>
+                  <:col :let={{row, _idx}} label={gettext("Unpriced tokens")} align="right">
+                    <% unpriced = Stats.model_token_breakdown(row).unpriced %>
+                    <span class="font-mono tabular-nums">
+                      {Stats.format_number(unpriced)}
+                    </span>
                   </:col>
                   <:col
                     :let={{row, _idx}}
@@ -276,6 +327,22 @@ defmodule TokengateWeb.StatsLive.Model do
                   <span>
                     <span class="text-base-content/40">{gettext("Tokens out")}</span>
                     <span class="ml-1">{Stats.format_number(provider_total.completion_tokens)}</span>
+                  </span>
+                  <span>
+                    <span class="text-base-content/40">{gettext("Total tokens")}</span>
+                    <span class="ml-1">{Stats.format_number(provider_total.total_tokens)}</span>
+                  </span>
+                  <span>
+                    <span class="text-base-content/40">{gettext("Paid tokens")}</span>
+                    <span class="ml-1">{Stats.format_number(provider_total.paid_tokens)}</span>
+                  </span>
+                  <span>
+                    <span class="text-base-content/40">{gettext("Free tokens")}</span>
+                    <span class="ml-1">{Stats.format_number(provider_total.free_tokens)}</span>
+                  </span>
+                  <span>
+                    <span class="text-base-content/40">{gettext("Unpriced tokens")}</span>
+                    <span class="ml-1">{Stats.format_number(provider_total.unpriced_tokens)}</span>
                   </span>
                   <span>
                     <span class="text-base-content/40">{gettext("Cache %")}</span>

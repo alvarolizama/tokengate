@@ -59,6 +59,8 @@ defmodule Tokengate.Metrics.RequestMetricsHourly do
     # 'router_decision'`), whose `request_count` contribution is always 0.
     field :error_cost_micro, :integer
     field :billable_request_count, :integer
+    field :billable_prompt_tokens, :integer
+    field :billable_completion_tokens, :integer
     field :fallback_recovered_count, :integer
     field :think_count, :integer
     field :think_cost_micro, :integer
@@ -92,6 +94,7 @@ defmodule Tokengate.Metrics.RequestMetricsHourly do
     subject_type service_id request_type agent_type request_count error_count
     prompt_tokens completion_tokens cache_read_tokens cache_creation_tokens cost_micro
     total_latency_ms latency_count error_cost_micro billable_request_count
+    billable_prompt_tokens billable_completion_tokens
     fallback_recovered_count think_count think_cost_micro think_cost_ok_micro
     think_completion_tokens local_cache_hit_count topup_count topup_cost_micro
     prompt_tokens_saved_est decision_count decision_cost_micro

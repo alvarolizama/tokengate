@@ -1162,6 +1162,7 @@ defmodule TokengateWeb.StatsExportControllerTest do
         )
 
       assert provider_row["requests"] == "3"
+      assert provider_row["costo_usd"] == "0.004000"
       assert provider_row["tasa_error_pct"] == "33.3"
       assert provider_row["latencia_ms"] == "42"
       assert provider_row["fallbacks"] == "0"

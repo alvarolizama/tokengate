@@ -300,8 +300,9 @@ defmodule Tokengate.Metrics.Rollup do
   def breakdown_by_model(group_id, opts) do
     from = Keyword.get(opts, :from)
     to = Keyword.get(opts, :to)
+    group_by = Keyword.get(opts, :group_by, :model)
 
-    query =
+    base =
       RequestLog
       |> maybe_join_group(group_id)
       |> maybe_service_id(Keyword.get(opts, :service_id))
@@ -312,47 +313,171 @@ defmodule Tokengate.Metrics.Rollup do
       |> maybe_member_ids(Keyword.get(opts, :member_ids))
       |> maybe_user_ids(Keyword.get(opts, :user_ids))
       |> join(:left, [rl], ma in Model, on: rl.model_id == ma.id, as: :model)
-      |> group_by([model: ma], ma.id)
-      |> order_by([rl], desc: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd))
-      |> select([rl, model: ma], %{
-        model_id: ma.id,
-        model_name: ma.name,
-        market_input_price_per_1m: ma.market_input_price_per_1m,
-        market_output_price_per_1m: ma.market_output_price_per_1m,
-        market_cache_price_per_1m: ma.market_cache_price_per_1m,
-        request_count: count(rl.id),
-        # Cobertura sobre la MISMA población que `request_count`: la ruta de
-        # crudo NO filtra `router_decision` (el rollup horario sí lo excluye
-        # vía `is_decision`), así que los cubos cuentan cada fila del grupo
-        # con su propia `cost_source` — de pago (cualquier $> 0), gratis con
-        # precio conocido ($0 upstream/manual), sin precio ($0 'unpriced')—
-        # y el sin-clasificar queda como resto ($0 'none' y la NULL legada).
-        billable_request_count:
-          fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
-        zero_cost_request_count:
-          fragment(
-            "COUNT(*) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0)",
-            rl.cost_source,
-            rl.provider_cost_usd
-          ),
-        unpriced_request_count:
-          fragment(
-            "COUNT(*) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0)",
-            rl.cost_source,
-            rl.provider_cost_usd
-          ),
-        error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
-        cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
-        prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
-        completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
-        cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
-        cache_creation_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_creation_tokens),
-        total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms)
-      })
+
+    query =
+      case group_by do
+        :model_provider ->
+          base
+          |> join(:left, [rl], p in Provider, on: rl.provider_id == p.id, as: :provider)
+          |> group_by([model: ma, provider: p], [ma.id, p.id])
+          |> order_by([rl], desc: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd))
+          |> select([rl, model: ma, provider: p], %{
+            model_id: ma.id,
+            model_name: ma.name,
+            provider_id: p.id,
+            provider_name: p.name,
+            provider_logo_url: p.logo_url,
+            market_input_price_per_1m: ma.market_input_price_per_1m,
+            market_output_price_per_1m: ma.market_output_price_per_1m,
+            market_cache_price_per_1m: ma.market_cache_price_per_1m,
+            request_count: count(rl.id),
+            billable_request_count:
+              fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
+            zero_cost_request_count:
+              fragment(
+                "COUNT(*) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0)",
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            unpriced_request_count:
+              fragment(
+                "COUNT(*) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0)",
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            billable_prompt_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE COALESCE(?, 0) > 0), 0)::bigint",
+                rl.prompt_tokens,
+                rl.provider_cost_usd
+              ),
+            billable_completion_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE COALESCE(?, 0) > 0), 0)::bigint",
+                rl.completion_tokens,
+                rl.provider_cost_usd
+              ),
+            zero_cost_prompt_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0), 0)::bigint",
+                rl.prompt_tokens,
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            zero_cost_completion_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0), 0)::bigint",
+                rl.completion_tokens,
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            unpriced_prompt_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0), 0)::bigint",
+                rl.prompt_tokens,
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            unpriced_completion_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0), 0)::bigint",
+                rl.completion_tokens,
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
+            cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
+            prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
+            completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
+            cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
+            cache_creation_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_creation_tokens),
+            total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms)
+          })
+
+        _ ->
+          base
+          |> group_by([model: ma], ma.id)
+          |> order_by([rl], desc: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd))
+          |> select([rl, model: ma], %{
+            model_id: ma.id,
+            model_name: ma.name,
+            market_input_price_per_1m: ma.market_input_price_per_1m,
+            market_output_price_per_1m: ma.market_output_price_per_1m,
+            market_cache_price_per_1m: ma.market_cache_price_per_1m,
+            request_count: count(rl.id),
+            # Cobertura sobre la MISMA población que `request_count`: la ruta de
+            # crudo NO filtra `router_decision` (el rollup horario sí lo excluye
+            # vía `is_decision`), así que los cubos cuentan cada fila del grupo
+            # con su propia `cost_source` — de pago (cualquier $> 0), gratis con
+            # precio conocido ($0 upstream/manual), sin precio ($0 'unpriced')—
+            # y el sin-clasificar queda como resto ($0 'none' y la NULL legada).
+            billable_request_count:
+              fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
+            zero_cost_request_count:
+              fragment(
+                "COUNT(*) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0)",
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            unpriced_request_count:
+              fragment(
+                "COUNT(*) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0)",
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            billable_prompt_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE COALESCE(?, 0) > 0), 0)::bigint",
+                rl.prompt_tokens,
+                rl.provider_cost_usd
+              ),
+            billable_completion_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE COALESCE(?, 0) > 0), 0)::bigint",
+                rl.completion_tokens,
+                rl.provider_cost_usd
+              ),
+            zero_cost_prompt_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0), 0)::bigint",
+                rl.prompt_tokens,
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            zero_cost_completion_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0), 0)::bigint",
+                rl.completion_tokens,
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            unpriced_prompt_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0), 0)::bigint",
+                rl.prompt_tokens,
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            unpriced_completion_tokens:
+              fragment(
+                "COALESCE(SUM(?) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0), 0)::bigint",
+                rl.completion_tokens,
+                rl.cost_source,
+                rl.provider_cost_usd
+              ),
+            error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
+            cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
+            prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
+            completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
+            cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
+            cache_creation_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_creation_tokens),
+            total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms)
+          })
+      end
 
     Repo.all(query, timeout: stats_timeout())
     |> Enum.map(fn row ->
-      %{
+      base_row = %{
         model_id: row.model_id,
         model_name: row.model_name || "—",
         market_input_price_per_1m: row.market_input_price_per_1m,
@@ -362,14 +487,31 @@ defmodule Tokengate.Metrics.Rollup do
         billable_request_count: row.billable_request_count || 0,
         zero_cost_request_count: row.zero_cost_request_count || 0,
         unpriced_request_count: row.unpriced_request_count || 0,
+        billable_prompt_tokens: row.billable_prompt_tokens || 0,
+        billable_completion_tokens: row.billable_completion_tokens || 0,
+        zero_cost_prompt_tokens: row.zero_cost_prompt_tokens || 0,
+        zero_cost_completion_tokens: row.zero_cost_completion_tokens || 0,
+        unpriced_prompt_tokens: row.unpriced_prompt_tokens || 0,
+        unpriced_completion_tokens: row.unpriced_completion_tokens || 0,
         error_count: row.error_count || 0,
         cost_usd: Decimal.new(to_string(row.cost_usd)),
         prompt_tokens: row.prompt_tokens,
         completion_tokens: row.completion_tokens,
         cache_read_tokens: row.cache_read_tokens,
         cache_creation_tokens: row.cache_creation_tokens,
+        total_latency_ms: row.total_latency_ms || 0,
         avg_tps: compute_tps(row.completion_tokens, row.total_latency_ms)
       }
+
+      if group_by == :model_provider do
+        Map.merge(base_row, %{
+          provider_id: row.provider_id,
+          provider_name: row.provider_name || @no_provider,
+          provider_logo_url: row.provider_logo_url
+        })
+      else
+        base_row
+      end
     end)
   end
 
@@ -912,6 +1054,60 @@ defmodule Tokengate.Metrics.Rollup do
         provider_model: fragment("COALESCE(?, ?)", pm.upstream_model, rl.model_responded),
         credential_name: fragment("COALESCE(?, ?)", ak.name, rl.credential_name),
         request_count: count(rl.id),
+        billable_request_count:
+          fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
+        zero_cost_request_count:
+          fragment(
+            "COUNT(*) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0)",
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        unpriced_request_count:
+          fragment(
+            "COUNT(*) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0)",
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        billable_prompt_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE COALESCE(?, 0) > 0), 0)::bigint",
+            rl.prompt_tokens,
+            rl.provider_cost_usd
+          ),
+        billable_completion_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE COALESCE(?, 0) > 0), 0)::bigint",
+            rl.completion_tokens,
+            rl.provider_cost_usd
+          ),
+        zero_cost_prompt_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0), 0)::bigint",
+            rl.prompt_tokens,
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        zero_cost_completion_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0), 0)::bigint",
+            rl.completion_tokens,
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        unpriced_prompt_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0), 0)::bigint",
+            rl.prompt_tokens,
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        unpriced_completion_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0), 0)::bigint",
+            rl.completion_tokens,
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
         error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
         cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
         prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
@@ -934,6 +1130,15 @@ defmodule Tokengate.Metrics.Rollup do
         provider_model: row.provider_model,
         credential_name: row.credential_name,
         request_count: row.request_count,
+        billable_request_count: row.billable_request_count || 0,
+        zero_cost_request_count: row.zero_cost_request_count || 0,
+        unpriced_request_count: row.unpriced_request_count || 0,
+        billable_prompt_tokens: row.billable_prompt_tokens || 0,
+        billable_completion_tokens: row.billable_completion_tokens || 0,
+        zero_cost_prompt_tokens: row.zero_cost_prompt_tokens || 0,
+        zero_cost_completion_tokens: row.zero_cost_completion_tokens || 0,
+        unpriced_prompt_tokens: row.unpriced_prompt_tokens || 0,
+        unpriced_completion_tokens: row.unpriced_completion_tokens || 0,
         error_count: row.error_count || 0,
         error_rate:
           if(row.request_count > 0,
@@ -2639,7 +2844,9 @@ defmodule Tokengate.Metrics.Rollup do
   """
   @spec breakdown_by_model_from_rollup(keyword()) :: [map()]
   def breakdown_by_model_from_rollup(opts \\ []) do
-    query =
+    group_by = Keyword.get(opts, :group_by, :model)
+
+    base =
       RequestMetricsHourly
       |> maybe_rollup_from(Keyword.fetch!(opts, :from))
       |> maybe_rollup_to(Keyword.get(opts, :to))
@@ -2648,35 +2855,99 @@ defmodule Tokengate.Metrics.Rollup do
       |> maybe_rollup_model_id(Keyword.get(opts, :model_id))
       |> maybe_rollup_provider_id(Keyword.get(opts, :provider_id))
       |> join(:left, [m], ma in Model, on: m.model_id == ma.id, as: :model)
-      |> group_by([model: ma], ma.id)
-      |> order_by([m], desc: fragment("COALESCE(SUM(?), 0)", m.cost_micro))
-      |> select([m, model: ma], %{
-        model_id: ma.id,
-        model_name: ma.name,
-        market_input_price_per_1m: ma.market_input_price_per_1m,
-        market_output_price_per_1m: ma.market_output_price_per_1m,
-        market_cache_price_per_1m: ma.market_cache_price_per_1m,
-        request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
-        error_count: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
-        cost_usd_raw: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
-        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
-        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
-        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
-        cache_creation_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_creation_tokens),
-        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms),
-        # Medidas de cobertura ya calculadas por `HourlyAggregate` (cobertura
-        # de fila: see the schema docs). El crudo del merge aplica los mismos
-        # predicados sobre `request_logs.cost_source`.
-        billable_request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.billable_request_count),
-        zero_cost_request_count:
-          fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_request_count),
-        unpriced_request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_request_count)
-      })
+
+    query =
+      case group_by do
+        :model_provider ->
+          base
+          |> join(:left, [m], p in Provider, on: m.provider_id == p.id, as: :provider)
+          |> group_by([model: ma, provider: p], [ma.id, p.id])
+          |> order_by([m], desc: fragment("COALESCE(SUM(?), 0)", m.cost_micro))
+          |> select([m, model: ma, provider: p], %{
+            model_id: ma.id,
+            model_name: ma.name,
+            provider_id: p.id,
+            provider_name: p.name,
+            provider_logo_url: p.logo_url,
+            market_input_price_per_1m: ma.market_input_price_per_1m,
+            market_output_price_per_1m: ma.market_output_price_per_1m,
+            market_cache_price_per_1m: ma.market_cache_price_per_1m,
+            request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+            error_count: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
+            cost_usd_raw: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+            prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+            completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+            cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
+            cache_creation_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.cache_creation_tokens),
+            total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms),
+            billable_request_count:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.billable_request_count),
+            zero_cost_request_count:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_request_count),
+            unpriced_request_count:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_request_count),
+            billable_prompt_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.billable_prompt_tokens),
+            billable_completion_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.billable_completion_tokens),
+            zero_cost_prompt_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_prompt_tokens),
+            zero_cost_completion_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_completion_tokens),
+            unpriced_prompt_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_prompt_tokens),
+            unpriced_completion_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_completion_tokens)
+          })
+
+        _ ->
+          base
+          |> group_by([model: ma], ma.id)
+          |> order_by([m], desc: fragment("COALESCE(SUM(?), 0)", m.cost_micro))
+          |> select([m, model: ma], %{
+            model_id: ma.id,
+            model_name: ma.name,
+            market_input_price_per_1m: ma.market_input_price_per_1m,
+            market_output_price_per_1m: ma.market_output_price_per_1m,
+            market_cache_price_per_1m: ma.market_cache_price_per_1m,
+            request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+            error_count: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
+            cost_usd_raw: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+            prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+            completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+            cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
+            cache_creation_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.cache_creation_tokens),
+            total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms),
+            # Medidas de cobertura ya calculadas por `HourlyAggregate` (cobertura
+            # de fila: see the schema docs). El crudo del merge aplica los mismos
+            # predicados sobre `request_logs.cost_source`.
+            billable_request_count:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.billable_request_count),
+            zero_cost_request_count:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_request_count),
+            unpriced_request_count:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_request_count),
+            billable_prompt_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.billable_prompt_tokens),
+            billable_completion_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.billable_completion_tokens),
+            zero_cost_prompt_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_prompt_tokens),
+            zero_cost_completion_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_completion_tokens),
+            unpriced_prompt_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_prompt_tokens),
+            unpriced_completion_tokens:
+              fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_completion_tokens)
+          })
+      end
 
     query
     |> Repo.all(timeout: stats_timeout())
     |> Enum.map(fn row ->
-      %{
+      base_row = %{
         model_id: row.model_id,
         model_name: row.model_name || "—",
         market_input_price_per_1m: row.market_input_price_per_1m,
@@ -2689,11 +2960,28 @@ defmodule Tokengate.Metrics.Rollup do
         completion_tokens: row.completion_tokens,
         cache_read_tokens: row.cache_read_tokens,
         cache_creation_tokens: row.cache_creation_tokens,
+        total_latency_ms: row.total_latency_ms || 0,
         billable_request_count: row.billable_request_count || 0,
         zero_cost_request_count: row.zero_cost_request_count || 0,
         unpriced_request_count: row.unpriced_request_count || 0,
+        billable_prompt_tokens: row.billable_prompt_tokens || 0,
+        billable_completion_tokens: row.billable_completion_tokens || 0,
+        zero_cost_prompt_tokens: row.zero_cost_prompt_tokens || 0,
+        zero_cost_completion_tokens: row.zero_cost_completion_tokens || 0,
+        unpriced_prompt_tokens: row.unpriced_prompt_tokens || 0,
+        unpriced_completion_tokens: row.unpriced_completion_tokens || 0,
         avg_tps: compute_tps(row.completion_tokens, row.total_latency_ms)
       }
+
+      if group_by == :model_provider do
+        Map.merge(base_row, %{
+          provider_id: row.provider_id,
+          provider_name: row.provider_name || @no_provider,
+          provider_logo_url: row.provider_logo_url
+        })
+      else
+        base_row
+      end
     end)
   end
 
@@ -2771,6 +3059,7 @@ defmodule Tokengate.Metrics.Rollup do
 
   # Contadores primarios de cada mitad, todos aditivos sobre la suya.
   @coverage_measures ~w(request_count billable zero_cost unpriced
+    billable_prompt_tokens billable_completion_tokens
     zero_cost_prompt_tokens zero_cost_completion_tokens
     unpriced_prompt_tokens unpriced_completion_tokens
     prompt_tokens completion_tokens)a
@@ -2780,6 +3069,19 @@ defmodule Tokengate.Metrics.Rollup do
       Map.new(@coverage_measures, fn key ->
         {key, legs |> Enum.map(&(Map.get(&1, key) || 0)) |> Enum.sum()}
       end)
+
+    effective_zero_prompt =
+      max(
+        summed.prompt_tokens - summed.billable_prompt_tokens - summed.unpriced_prompt_tokens,
+        0
+      )
+
+    effective_zero_completion =
+      max(
+        summed.completion_tokens - summed.billable_completion_tokens -
+          summed.unpriced_completion_tokens,
+        0
+      )
 
     %{
       request_count: summed.request_count,
@@ -2791,8 +3093,12 @@ defmodule Tokengate.Metrics.Rollup do
       # no un redondeo.
       zero_cost_requests: summed.request_count - summed.billable - summed.unpriced,
       unpriced_requests: summed.unpriced,
+      billable_prompt_tokens: summed.billable_prompt_tokens,
+      billable_completion_tokens: summed.billable_completion_tokens,
       zero_cost_prompt_tokens: summed.zero_cost_prompt_tokens,
       zero_cost_completion_tokens: summed.zero_cost_completion_tokens,
+      effective_zero_cost_prompt_tokens: effective_zero_prompt,
+      effective_zero_cost_completion_tokens: effective_zero_completion,
       unpriced_prompt_tokens: summed.unpriced_prompt_tokens,
       unpriced_completion_tokens: summed.unpriced_completion_tokens,
       prompt_tokens: summed.prompt_tokens,
@@ -2819,6 +3125,18 @@ defmodule Tokengate.Metrics.Rollup do
       %{
         request_count: count(rl.id),
         billable: fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
+        billable_prompt_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE COALESCE(?, 0) > 0), 0)::bigint",
+            rl.prompt_tokens,
+            rl.provider_cost_usd
+          ),
+        billable_completion_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE COALESCE(?, 0) > 0), 0)::bigint",
+            rl.completion_tokens,
+            rl.provider_cost_usd
+          ),
         zero_cost:
           fragment(
             "COUNT(*) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0)",
@@ -2887,6 +3205,9 @@ defmodule Tokengate.Metrics.Rollup do
       %{
         request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
         billable: fragment("COALESCE(SUM(?), 0)::bigint", m.billable_request_count),
+        billable_prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.billable_prompt_tokens),
+        billable_completion_tokens:
+          fragment("COALESCE(SUM(?), 0)::bigint", m.billable_completion_tokens),
         zero_cost: fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_request_count),
         unpriced: fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_request_count),
         zero_cost_prompt_tokens:
@@ -4144,7 +4465,7 @@ defmodule Tokengate.Metrics.Rollup do
   defp rollup_stale_dimension_count(opts, from, to) do
     RequestMetricsHourly
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
-    |> where([m], is_nil(m.subject_type))
+    |> where([m], is_nil(m.subject_type) or is_nil(m.billable_prompt_tokens))
     |> finops_rollup_scope(opts)
     |> Repo.aggregate(:count, :id, timeout: stats_timeout())
   end

@@ -207,11 +207,87 @@ defmodule Tokengate.Metrics.StatsQueries do
 
   @doc "Per-model breakdown. Same row shape as `Rollup.breakdown_by_model/2`."
   def breakdown_by_model(group_id \\ nil, opts \\ []) do
-    if hybrid?(opts) and is_nil(group_id) do
-      hybrid_breakdown(:model, group_id, opts)
+    if Keyword.get(opts, :include_providers, false) and
+         Keyword.get(opts, :group_by, :model) == :model do
+      {models, _model_providers} = breakdown_by_model_and_providers(group_id, opts)
+      models
     else
-      Rollup.breakdown_by_model(group_id, opts)
+      if hybrid?(opts) and is_nil(group_id) do
+        hybrid_breakdown(:model, group_id, opts)
+      else
+        Rollup.breakdown_by_model(group_id, opts)
+      end
     end
+  end
+
+  @doc """
+  Returns `{model_rows, model_provider_rows}` from a single `:model_provider`
+  grouped query so callers such as `/stats/models` get both the per-model list
+  (with `:providers` attached) and the flat `Model × Provider` cut without
+  querying twice.
+  """
+  def breakdown_by_model_and_providers(group_id \\ nil, opts \\ []) do
+    provider_opts =
+      opts
+      |> Keyword.delete(:include_providers)
+      |> Keyword.put(:group_by, :model_provider)
+
+    model_provider_rows =
+      if hybrid?(provider_opts) and is_nil(group_id) do
+        hybrid_breakdown(:model, group_id, provider_opts)
+      else
+        Rollup.breakdown_by_model(group_id, provider_opts)
+      end
+
+    model_rows = aggregate_models_from_provider_rows(model_provider_rows)
+
+    {model_rows, model_provider_rows}
+  end
+
+  @doc """
+  Aggregates `:model_provider` breakdown rows into per-model rows with a sorted
+  `:providers` list attached. Pure in-memory aggregation; used both by
+  `breakdown_by_model_and_providers/2` and by `/stats/models` when filtering by
+  `provider_id`.
+  """
+  def aggregate_models_from_provider_rows(model_provider_rows)
+      when is_list(model_provider_rows) do
+    model_provider_rows
+    |> Enum.group_by(& &1.model_id)
+    |> Enum.map(fn {_model_id, rows} ->
+      [first | rest] = sort_by_cost(rows)
+      merged = Enum.reduce(rest, first, &sum_row(&2, &1))
+
+      providers =
+        rows
+        |> sort_by_cost()
+        |> Enum.map(fn r ->
+          total_tokens = (r.prompt_tokens || 0) + (r.completion_tokens || 0)
+          paid_tokens = (r.billable_prompt_tokens || 0) + (r.billable_completion_tokens || 0)
+
+          unpriced_tokens =
+            (r.unpriced_prompt_tokens || 0) + (r.unpriced_completion_tokens || 0)
+
+          free_tokens = max(total_tokens - paid_tokens - unpriced_tokens, 0)
+
+          %{
+            provider_id: r.provider_id,
+            provider_name: r.provider_name,
+            provider_logo_url: r.provider_logo_url,
+            request_count: r.request_count,
+            cost_usd: r.cost_usd,
+            total_tokens: total_tokens,
+            paid_tokens: paid_tokens,
+            free_tokens: free_tokens,
+            unpriced_tokens: unpriced_tokens
+          }
+        end)
+
+      merged
+      |> Map.drop([:provider_id, :provider_name, :provider_logo_url])
+      |> Map.put(:providers, providers)
+    end)
+    |> sort_by_cost()
   end
 
   @doc "Per-member breakdown. Same row shape as `Rollup.breakdown_by_member/2`."
@@ -582,7 +658,8 @@ defmodule Tokengate.Metrics.StatsQueries do
       member_ids: opts[:member_ids],
       user_ids: opts[:user_ids],
       model_id: opts[:model_id],
-      provider_id: opts[:provider_id]
+      provider_id: opts[:provider_id],
+      group_by: Keyword.get(opts, :group_by, :model)
     )
   end
 
@@ -1141,7 +1218,8 @@ defmodule Tokengate.Metrics.StatsQueries do
     # `Rollup.breakdown_by_member_from_rollup/1`), so it also needs every
     # bucket in the span to carry the subject.
     if rollup_trusted?(opts, from, to) and
-         (kind != :member or subject_dimensions_ready?(from, to)) do
+         (kind != :member or subject_dimensions_ready?(from, to)) and
+         (kind != :model or HourlyAggregate.billable_tokens_populated?(from, to)) do
       merge_rows(rollup_breakdown(kind, opts), raw_breakdown(kind, group_id, opts))
     else
       # Full raw over the requested window — INCLUDING the tail — never just
@@ -1773,7 +1851,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   # are the same row only when all four ids match (nil == nil counts). The
   # old `Enum.any?` collapsed a model row with an unrelated user row whenever
   # one id happened to coincide.
-  @row_identity_keys [:model_id, :user_id, :group_member_id, :group_id]
+  @row_identity_keys [:model_id, :provider_id, :user_id, :group_member_id, :group_id]
 
   defp same_row?(a, b),
     do: Enum.all?(@row_identity_keys, fn key -> a[key] == b[key] end)
@@ -1807,6 +1885,31 @@ defmodule Tokengate.Metrics.StatsQueries do
       :unpriced_request_count,
       Map.get(a, :unpriced_request_count, 0) + Map.get(b, :unpriced_request_count, 0)
     )
+    |> Map.put(
+      :billable_prompt_tokens,
+      Map.get(a, :billable_prompt_tokens, 0) + Map.get(b, :billable_prompt_tokens, 0)
+    )
+    |> Map.put(
+      :billable_completion_tokens,
+      Map.get(a, :billable_completion_tokens, 0) + Map.get(b, :billable_completion_tokens, 0)
+    )
+    |> Map.put(
+      :zero_cost_prompt_tokens,
+      Map.get(a, :zero_cost_prompt_tokens, 0) + Map.get(b, :zero_cost_prompt_tokens, 0)
+    )
+    |> Map.put(
+      :zero_cost_completion_tokens,
+      Map.get(a, :zero_cost_completion_tokens, 0) + Map.get(b, :zero_cost_completion_tokens, 0)
+    )
+    |> Map.put(
+      :unpriced_prompt_tokens,
+      Map.get(a, :unpriced_prompt_tokens, 0) + Map.get(b, :unpriced_prompt_tokens, 0)
+    )
+    |> Map.put(
+      :unpriced_completion_tokens,
+      Map.get(a, :unpriced_completion_tokens, 0) + Map.get(b, :unpriced_completion_tokens, 0)
+    )
+    |> Map.put(:total_latency_ms, latency)
     |> Map.put(:prompt_tokens, (a.prompt_tokens || 0) + (b.prompt_tokens || 0))
     |> Map.put(:completion_tokens, tokens)
     |> Map.put(

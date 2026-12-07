@@ -532,6 +532,11 @@ defmodule TokengateWeb.StatsFinopsLiveTest do
                "#finops-cost-exposure",
                "40.0% de los requests del período corrió sin precio para facturar."
              )
+
+      assert has_element?(view, "#finops-coverage-tokens", "75 tokens totales")
+      assert has_element?(view, "#finops-coverage-tokens-paid", "15 de pago (20.0%)")
+      assert has_element?(view, "#finops-coverage-tokens-free", "30 gratis (40.0%)")
+      assert has_element?(view, "#finops-coverage-tokens-unpriced", "30 sin precio (40.0%)")
     end
 
     test "sin exposición muestra que todo tiene precio conocido", %{conn: conn} do

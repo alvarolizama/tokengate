@@ -67,7 +67,8 @@ defmodule TokengateWeb.StatsLive.Index do
         interval: interval,
         window_label: window_label,
         range_label: range_label(assigns.activity, interval),
-        end_label: end_label(assigns.activity, interval)
+        end_label: end_label(assigns.activity, interval),
+        provider_spend: provider_spend(assigns)
       )
 
     ~H"""
@@ -140,39 +141,128 @@ defmodule TokengateWeb.StatsLive.Index do
             mode={:period}
             window_label={@window_label}
             providers={@activity.providers}
+            period={@period}
           />
         </div>
 
-        <%!-- Concurrency peak: its own raw sweep and its own cache, outside
-             the activity package. Admin-only, like on Live. --%>
-        <%= if @current_user && @current_user.global_role == "admin" do %>
-          <div id="peak-concurrency" class="card bg-base-100 border border-base-300 shadow-sm">
-            <div class="card-body p-5">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-medium text-base-content/60 uppercase tracking-wide">
-                  {gettext("Peak concurrency")}
-                </span>
+        <div class="space-y-4">
+          <%!-- Spend by provider of the period: a ranking built from the rows
+             ALREADY in the package (`@activity_provider_consumers`, falling
+             back to the package's providers when the consumer read returns
+             nothing). Pure render math over assigns — one more read, no new
+             query. --%>
+          <div id="overview-provider-spend" class="card bg-base-100 border border-base-300 shadow-sm">
+            <div class="card-body p-5 gap-3">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <span class="text-xs font-medium text-base-content/60 uppercase tracking-wide">
+                    {gettext("Spend by provider")}
+                  </span>
+                  <p class="text-xs text-base-content/40 mt-0.5">
+                    {Stats.period_label(@period)}
+                  </p>
+                </div>
                 <span class="flex items-center justify-center w-9 h-9 rounded-lg bg-primary/10">
-                  <.icon name="hero-arrow-trending-up" class="w-5 h-5 text-primary" />
+                  <.icon name="hero-banknotes" class="w-5 h-5 text-primary" />
                 </span>
               </div>
-              <%= if @peak_concurrency && @peak_concurrency.max_concurrent > 0 do %>
-                <p class="mt-2 text-2xl font-bold text-base-content">
-                  {Stats.format_number(@peak_concurrency.max_concurrent)}
-                </p>
-                <p class="text-xs text-base-content/40 mt-1">
-                  {gettext("concurrent requests · %{bucket}",
-                    bucket: format_bucket(@peak_concurrency.at, @timezone)
-                  )}
+
+              <p class="text-2xl font-bold text-base-content tabular-nums font-mono">
+                {Stats.money(@provider_spend.total_cost)}
+              </p>
+
+              <%= if @provider_spend.top == [] do %>
+                <p class="text-sm text-base-content/40 mt-2">
+                  {gettext("No spend in this period")}
                 </p>
               <% else %>
-                <p class="text-sm text-base-content/40 mt-2">
-                  {gettext("No data")}
-                </p>
+                <ul class="divide-y divide-base-200/60">
+                  <li
+                    :for={{row, ix} <- Enum.with_index(@provider_spend.top)}
+                    id={"overview-provider-spend-#{ix}"}
+                    class="py-2 first:pt-0 last:pb-0"
+                  >
+                    <div class="flex items-center justify-between gap-3 text-sm">
+                      <div class="min-w-0 flex-1">
+                        <%= if row.id do %>
+                          <.link
+                            href={"/stats/providers/#{row.id}?period=#{@period}"}
+                            class="link link-hover font-medium truncate block"
+                            title={row.name}
+                          >
+                            {row.name}
+                          </.link>
+                        <% else %>
+                          <span class="font-medium truncate block" title={row.name}>
+                            {row.name}
+                          </span>
+                        <% end %>
+                        <span class="text-[10px] text-base-content/50 tabular-nums">
+                          {Stats.format_number(row.requests)}
+                          {gettext("requests")}
+                          <span
+                            :if={not is_nil(row.delta_pct)}
+                            class={if(row.delta_pct >= 0, do: "text-warning", else: "text-success")}
+                            title={gettext("spend vs previous period")}
+                          >
+                            · {if(row.delta_pct >= 0, do: "+", else: "")}{row.delta_pct}%
+                          </span>
+                        </span>
+                      </div>
+                      <div class="text-right shrink-0 font-mono tabular-nums">
+                        <div class="font-semibold">
+                          {Stats.money(row.cost)}
+                        </div>
+                        <div class="text-[10px] text-base-content/40">{row.share}%</div>
+                      </div>
+                    </div>
+                    <div
+                      class="h-1 mt-1 rounded-full bg-base-200 overflow-hidden"
+                      role="presentation"
+                    >
+                      <div
+                        class="h-full rounded-full bg-primary/70 transition-all duration-300"
+                        style={"width: #{row.share}%"}
+                      >
+                      </div>
+                    </div>
+                  </li>
+                </ul>
               <% end %>
             </div>
           </div>
-        <% end %>
+
+          <%!-- Concurrency peak: its own raw sweep and its own cache, outside
+             the activity package. Admin-only, like on Live. --%>
+          <%= if @current_user && @current_user.global_role == "admin" do %>
+            <div id="peak-concurrency" class="card bg-base-100 border border-base-300 shadow-sm">
+              <div class="card-body p-5">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-medium text-base-content/60 uppercase tracking-wide">
+                    {gettext("Peak concurrency")}
+                  </span>
+                  <span class="flex items-center justify-center w-9 h-9 rounded-lg bg-primary/10">
+                    <.icon name="hero-arrow-trending-up" class="w-5 h-5 text-primary" />
+                  </span>
+                </div>
+                <%= if @peak_concurrency && @peak_concurrency.max_concurrent > 0 do %>
+                  <p class="mt-2 text-2xl font-bold text-base-content">
+                    {Stats.format_number(@peak_concurrency.max_concurrent)}
+                  </p>
+                  <p class="text-xs text-base-content/40 mt-1">
+                    {gettext("concurrent requests · %{bucket}",
+                      bucket: format_bucket(@peak_concurrency.at, @timezone)
+                    )}
+                  </p>
+                <% else %>
+                  <p class="text-sm text-base-content/40 mt-2">
+                    {gettext("No data")}
+                  </p>
+                <% end %>
+              </div>
+            </div>
+          <% end %>
+        </div>
       </div>
 
       <ActivityRequests.activity_requests
@@ -190,6 +280,73 @@ defmodule TokengateWeb.StatsLive.Index do
     """
   end
 
+  # ── Spend by provider card ──────────────────────────────────────────────
+
+  # How many providers `#overview-provider-spend` lists (the rest of the
+  # window is the total on top).
+  @provider_spend_top 8
+
+  # Ranking of spend by provider for the card: built EXCLUSIVELY from the
+  # rows the package already carried — the provider consumers read
+  # (`@activity_provider_consumers`) when it returned rows, the package's
+  # own providers otherwise. Pure render math over assigns: no new query.
+  defp provider_spend(assigns) do
+    rows =
+      if assigns.activity_provider_consumers == [],
+        do: assigns.activity.providers,
+        else: assigns.activity_provider_consumers
+
+    total =
+      Enum.reduce(rows, Decimal.new(0), fn row, acc ->
+        Decimal.add(acc, decimal_of(Map.get(row, :cost_usd)))
+      end)
+
+    top =
+      rows
+      |> Enum.map(&spend_row(&1, total))
+      |> Enum.sort(fn left, right ->
+        Decimal.compare(left.cost, right.cost) != :lt
+      end)
+      |> Enum.take(@provider_spend_top)
+
+    %{total_cost: total, top: top}
+  end
+
+  # One display row of the card: `Stats.money/1` wants a Decimal, the share
+  # is a percentage of the period's total provider spend and the delta is the
+  # consumer's own change against the previous period (nil without base).
+  defp spend_row(row, total) do
+    cost = decimal_of(Map.get(row, :cost_usd))
+
+    %{
+      id: Map.get(row, :id),
+      name: display_name(row),
+      cost: cost,
+      share: Stats.cost_share_pct(cost, total),
+      requests: Map.get(row, :requests) || 0,
+      delta_pct: delta_pct(row)
+    }
+  end
+
+  # The consumers rank by label; the package's providers (the fallback when
+  # the consumers read came back empty) name and key.
+  defp display_name(row) do
+    Map.get(row, :label) || Map.get(row, :name) || Map.get(row, :key) || "—"
+  end
+
+  defp delta_pct(%{deltas: %{} = deltas}), do: rounded_pct(Map.get(deltas, :cost_usd))
+  defp delta_pct(_row), do: nil
+
+  defp rounded_pct(nil), do: nil
+  defp rounded_pct(%Decimal{} = value), do: rounded_pct(Decimal.to_float(value))
+  defp rounded_pct(value) when is_number(value), do: (value * 1.0) |> Float.round(1)
+  defp rounded_pct(_other), do: nil
+
+  defp decimal_of(%Decimal{} = value), do: value
+  defp decimal_of(value) when is_integer(value), do: Decimal.new(value)
+  defp decimal_of(value) when is_float(value), do: Decimal.from_float(value)
+  defp decimal_of(_other), do: Decimal.new(0)
+
   ## Period labels -----------------------------------------------------------
 
   # ── Card de cobertura de coste ───────────────────────────────────────────
@@ -201,9 +358,23 @@ defmodule TokengateWeb.StatsLive.Index do
     coverage = assigns.coverage
     total = Map.get(coverage, :request_count, 0)
 
-    free_tokens =
+    total_tokens =
+      (Map.get(coverage, :prompt_tokens, 0) || 0) +
+        (Map.get(coverage, :completion_tokens, 0) || 0)
+
+    paid_tokens =
+      (Map.get(coverage, :billable_prompt_tokens, 0) || 0) +
+        (Map.get(coverage, :billable_completion_tokens, 0) || 0)
+
+    known_free_tokens =
       (Map.get(coverage, :zero_cost_prompt_tokens, 0) || 0) +
         (Map.get(coverage, :zero_cost_completion_tokens, 0) || 0)
+
+    free_tokens =
+      (Map.get(coverage, :effective_zero_cost_prompt_tokens) ||
+         Map.get(coverage, :zero_cost_prompt_tokens, 0) || 0) +
+        (Map.get(coverage, :effective_zero_cost_completion_tokens) ||
+           Map.get(coverage, :zero_cost_completion_tokens, 0) || 0)
 
     unpriced_tokens =
       (Map.get(coverage, :unpriced_prompt_tokens, 0) || 0) +
@@ -211,29 +382,36 @@ defmodule TokengateWeb.StatsLive.Index do
 
     lines =
       [
-        {"paid", gettext("Paid"), Map.get(coverage, :billable_requests, 0)},
-        {"free", gettext("Free"), Map.get(coverage, :zero_cost_requests, 0)},
-        {"unpriced", gettext("Unpriced"), Map.get(coverage, :unpriced_requests, 0)}
+        {"paid", gettext("Paid"), Map.get(coverage, :billable_requests, 0), paid_tokens},
+        {"free", gettext("Free"), Map.get(coverage, :zero_cost_requests, 0), free_tokens},
+        {"unpriced", gettext("Unpriced"), Map.get(coverage, :unpriced_requests, 0),
+         unpriced_tokens}
       ]
-      |> Enum.map(fn {key, label, count} ->
+      |> Enum.map(fn {key, label, count, tokens} ->
         %{
           key: key,
           label: label,
           count: count,
-          share: Stats.share_pct(count, total)
+          share: Stats.share_pct(count, total),
+          tokens: tokens,
+          token_share: Stats.share_pct(tokens, total_tokens)
         }
       end)
 
     assigns =
       assigns
       |> assign(:total, total)
+      |> assign(:total_tokens, total_tokens)
+      |> assign(:paid_tokens, paid_tokens)
+      |> assign(:free_tokens, free_tokens)
+      |> assign(:unpriced_tokens, unpriced_tokens)
       |> assign(:lines, lines)
       |> assign(
         :tokens_line,
-        if(free_tokens + unpriced_tokens > 0,
+        if(known_free_tokens + unpriced_tokens > 0,
           do:
             gettext("%{tokens} tokens ran free or without a known price",
-              tokens: Stats.format_number(free_tokens + unpriced_tokens)
+              tokens: Stats.format_number(known_free_tokens + unpriced_tokens)
             ),
           else: nil
         )
@@ -248,7 +426,7 @@ defmodule TokengateWeb.StatsLive.Index do
               {gettext("Cost coverage")}
             </span>
             <p class="text-xs text-base-content/40 mt-0.5">
-              {gettext("Paid, free and unpriced requests of the period")}
+              {gettext("Requests & tokens of the period")}
             </p>
           </div>
           <span class="flex items-center justify-center w-9 h-9 rounded-lg bg-primary/10">
@@ -274,12 +452,31 @@ defmodule TokengateWeb.StatsLive.Index do
               ]}>
                 {Stats.format_number(line.count)}
               </span>
-              <span class="text-xs text-base-content/40">{line.share}%</span>
+              <span class="text-xs text-base-content/40">{line.share}% req</span>
+              <span
+                id={"cost-coverage-#{line.key}-tokens"}
+                class="text-xs text-base-content/70 border-l border-base-300 pl-2"
+              >
+                {Stats.format_number(line.tokens)} tok · {line.token_share}%
+              </span>
             </span>
           </li>
         </ul>
 
-        <p :if={@tokens_line} class="text-[10px] text-base-content/40 mt-2 tabular-nums">
+        <p
+          :if={@total > 0}
+          id="overview-cost-coverage-tokens"
+          class="text-[11px] text-base-content/50 mt-2.5 pt-2 border-t border-base-200 tabular-nums font-mono"
+        >
+          {gettext("Total tokens: %{total} (%{paid} paid · %{free} free · %{unpriced} unpriced)",
+            total: Stats.format_number(@total_tokens),
+            paid: Stats.format_number(@paid_tokens),
+            free: Stats.format_number(@free_tokens),
+            unpriced: Stats.format_number(@unpriced_tokens)
+          )}
+        </p>
+
+        <p :if={@tokens_line} class="text-[10px] text-base-content/40 mt-1 tabular-nums">
           {@tokens_line}
         </p>
       </div>

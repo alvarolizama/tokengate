@@ -80,6 +80,21 @@ defmodule Tokengate.Metrics.CostCoverageTest do
 
       assert coverage.zero_cost_prompt_tokens == @free_prompt
       assert coverage.zero_cost_completion_tokens == @free_completion
+      assert coverage.billable_prompt_tokens == @paid_prompt + @tail_paid_prompt
+      assert coverage.billable_completion_tokens == @paid_completion + @tail_paid_completion
+
+      assert coverage.effective_zero_cost_prompt_tokens ==
+               @free_prompt + @none_prompt + @legacy_prompt
+
+      assert coverage.effective_zero_cost_completion_tokens ==
+               @free_completion + @none_completion + @legacy_completion
+
+      assert coverage.billable_prompt_tokens + coverage.effective_zero_cost_prompt_tokens +
+               coverage.unpriced_prompt_tokens == coverage.prompt_tokens
+
+      assert coverage.billable_completion_tokens + coverage.effective_zero_cost_completion_tokens +
+               coverage.unpriced_completion_tokens == coverage.completion_tokens
+
       # gratis + sin precio, cerrado y fresco suman por cubo:
       assert coverage.unpriced_prompt_tokens == @unpriced_prompt + @tail_unpriced_prompt
 
@@ -104,6 +119,26 @@ defmodule Tokengate.Metrics.CostCoverageTest do
       assert fallback.unpriced_requests == 2
       assert fallback.unpriced_prompt_tokens == @unpriced_prompt + @tail_unpriced_prompt
       assert fallback.zero_cost_prompt_tokens == @free_prompt
+      assert fallback.billable_prompt_tokens == @paid_prompt + @tail_paid_prompt
+      assert fallback.billable_completion_tokens == @paid_completion + @tail_paid_completion
+
+      assert fallback.effective_zero_cost_prompt_tokens ==
+               @free_prompt + @none_prompt + @legacy_prompt
+    end
+
+    test "buckets históricos con billable_prompt_tokens NULL caen a crudo", %{} do
+      %{member: member} = seed_four_sources()
+
+      Tokengate.Repo.update_all(Tokengate.Metrics.RequestMetricsHourly,
+        set: [billable_prompt_tokens: nil, billable_completion_tokens: nil]
+      )
+
+      stale_fallback = Rollup.cost_coverage(coverage_opts([member.id]))
+
+      assert stale_fallback.billable_prompt_tokens == @paid_prompt + @tail_paid_prompt
+      assert stale_fallback.billable_completion_tokens == @paid_completion + @tail_paid_completion
+      assert stale_fallback.prompt_tokens == 265
+      assert stale_fallback.completion_tokens == 140
     end
 
     test "el scoping por miembro excluye el tráfico ajeno" do

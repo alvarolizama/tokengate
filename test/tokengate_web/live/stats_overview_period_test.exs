@@ -297,4 +297,62 @@ defmodule TokengateWeb.StatsOverviewPeriodTest do
     assert has_element?(second, "#kpi-cost")
     assert has_element?(second, "#overview-totals")
   end
+
+  test "Overview cost coverage card shows total, paid, free, and unpriced tokens", %{
+    conn: conn
+  } do
+    %{user: admin, password: password} = register("admin")
+    %{owner: owner, model_cheap: cheap, provider: provider} = seed_fixture()
+    member = Tokengate.Repo.get_by!(Tokengate.Accounts.GroupMember, user_id: owner.id)
+
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    # Add a free manual request (200 tokens) and an unpriced request (100 tokens)
+    {:ok, _} =
+      Logs.log_request(%{
+        subject_type: "user",
+        user_id: owner.id,
+        group_member_id: member.id,
+        provider_id: provider.id,
+        model_id: cheap.id,
+        model_requested: cheap.name,
+        model_responded: cheap.name,
+        status_code: 200,
+        prompt_tokens: 150,
+        completion_tokens: 50,
+        provider_cost_usd: Decimal.new("0"),
+        cost_source: "manual",
+        latency_ms: 40,
+        streaming: false,
+        inserted_at: DateTime.add(now, -20, :second)
+      })
+
+    {:ok, _} =
+      Logs.log_request(%{
+        subject_type: "user",
+        user_id: owner.id,
+        group_member_id: member.id,
+        provider_id: provider.id,
+        model_id: cheap.id,
+        model_requested: cheap.name,
+        model_responded: cheap.name,
+        status_code: 200,
+        prompt_tokens: 80,
+        completion_tokens: 20,
+        provider_cost_usd: Decimal.new("0"),
+        cost_source: "unpriced",
+        latency_ms: 40,
+        streaming: false,
+        inserted_at: DateTime.add(now, -10, :second)
+      })
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/stats/overview?period=today")
+    view = wait_stats_loaded(view)
+
+    assert has_element?(view, "#cost-coverage-paid-tokens")
+    assert has_element?(view, "#cost-coverage-free-tokens", "200")
+    assert has_element?(view, "#cost-coverage-unpriced-tokens", "100")
+    assert has_element?(view, "#overview-cost-coverage-tokens")
+  end
 end
