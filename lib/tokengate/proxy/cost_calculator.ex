@@ -62,11 +62,54 @@ defmodule Tokengate.Proxy.CostCalculator do
 
   All returned values are `Decimal.t()`. The proxy/controller path forwards
   the result to the `request_logs.provider_cost_usd` column (`numeric(12,6)`).
+
+  ## Cost provenance — `resolve/2`
+
+  The amount on its own collapses three different explanations of `$0`, so
+  `resolve/2` walks the SAME chain and also returns WHERE the amount came
+  from: `{Decimal.t(), :upstream | :manual | :unpriced}`. The provenance is
+  stamped into `request_logs.cost_source` at INSERT time; it is never
+  recomputed (a later join against today's pricing would rewrite history).
+
+      | situation                                        | amount            | provenance |
+      |--------------------------------------------------|-------------------|------------|
+      | upstream reported a parseable cost (0 included)  | the report        | `:upstream` |
+      | reported value present but unparseable           | `$0`              | `:unpriced` |
+      | silent upstream + usable manual tariff           | computed (even 0) | `:manual`   |
+      | non-token unit with `unit_cost`, quantity == 0   | `$0`              | `:manual`   |
+      | silent upstream + incomplete tariff              | `$0`              | `:unpriced` |
+
+  The frontier between `:manual` and `:unpriced` is the TARIFF, not the
+  amount: an explicit zero tariff or a zero quantity is still priced (at
+  $0), so it stays `:manual`. Only a missing full tariff — input+output for
+  token units, `unit_cost` for other units — or a reported cost in an
+  unparseable type is `:unpriced`. When the upstream speaks, it WINS: an
+  explicit `0` is `:upstream`, not `:unpriced`.
+
+  `provider_cost/2` stays the single-`Decimal` contract on top of `resolve/2`
+  (same amount, provenance discarded) so its counterfactual callers —
+  `router_baseline_cost/2` and `SmartRouter.ShadowEvaluator` — behave
+  exactly as before.
   """
 
   alias Tokengate.Providers.Pricing
 
   @zero Decimal.new(0)
+
+  @doc """
+  Returns the billed amount AND its provenance for a single request:
+  `{Decimal.t(), :upstream | :manual | :unpriced}`.
+
+  Same arguments as `provider_cost/2`; see the moduledoc's provenance table
+  for how each chain branch maps to a source. The saturation (never
+  negative, capped at the `numeric(12,6)` maximum) applies to the AMOUNT
+  only — the provenance describes how it was obtained.
+  """
+  @spec resolve(term(), keyword()) :: {Decimal.t(), :upstream | :manual | :unpriced}
+  def resolve(reported, opts \\ []) do
+    {amount, source} = base_cost(reported, opts)
+    {non_negative(amount), source}
+  end
 
   @doc """
   Computes the real provider cost for a single request.
@@ -84,17 +127,16 @@ defmodule Tokengate.Proxy.CostCalculator do
       `:cache_read_tokens` and `:cache_creation_tokens` (integers).
 
   Returns a `Decimal.t()` — always a valid Decimal. An unparseable reported
-  cost degrades to $0 (never trust unreviewed input).
+  cost degrades to $0 (never trust unreviewed input). The provenance of the
+  same numbers lives one level deeper: `resolve/2`.
   """
   @spec provider_cost(term(), keyword()) :: Decimal.t()
   def provider_cost(reported, opts \\ []) do
-    # Un costo negativo (upstream que reporta un "refund", bug del proveedor, o
-    # una tarifa forjada) RESTARÍA del presupuesto y del contador durable,
-    # regalando crédito por encima del monto otorgado. No inventamos costos:
-    # tampoco inventamos crédito.
-    reported
-    |> do_provider_cost(opts)
-    |> non_negative()
+    # Wrapper that keeps the single-Decimal contract of the counterfactual
+    # callers (`router_baseline_cost/2`, `SmartRouter.ShadowEvaluator`):
+    # same amount as `resolve/2`, provenance thrown away exactly as before.
+    {amount, _source} = resolve(reported, opts)
+    amount
   end
 
   # Ambos extremos importan y por razones distintas:
@@ -116,7 +158,12 @@ defmodule Tokengate.Proxy.CostCalculator do
     end
   end
 
-  defp do_provider_cost(nil, opts) do
+  # La cadena de decisión que antes devolvía sólo el monto: ahora la misma
+  # cadena etiqueta también DE DÓNDE salió. `nil` significa "el upstream no
+  # habló" y baja a la tarifa manual; un valor PRESENTE pero involable
+  # (tipo/valor no parseable) no baja a la manual — se cobra $0 y se declara
+  # `:unpriced`, exactamente el monto que `provider_cost/2` siempre pagó.
+  defp base_cost(nil, opts) do
     unit = Keyword.get(opts, :pricing_unit) || Pricing.default_unit()
 
     if Pricing.token_unit?(unit) do
@@ -126,26 +173,25 @@ defmodule Tokengate.Proxy.CostCalculator do
     end
   end
 
-  defp do_provider_cost(%Decimal{} = reported, _opts) do
-    Decimal.round(reported, 6)
-  end
+  defp base_cost(%Decimal{} = reported, _opts), do: {Decimal.round(reported, 6), :upstream}
 
-  defp do_provider_cost(reported, _opts) when is_number(reported) do
+  defp base_cost(reported, _opts) when is_number(reported) do
     reported
     |> to_string()
     |> Decimal.new()
     |> Decimal.round(6)
+    |> then(fn amount -> {amount, :upstream} end)
   end
 
-  defp do_provider_cost(reported, _opts) when is_binary(reported) do
+  defp base_cost(reported, _opts) when is_binary(reported) do
     case Decimal.parse(reported) do
-      {decimal, ""} -> Decimal.round(decimal, 6)
-      _ -> @zero
+      {decimal, ""} -> {Decimal.round(decimal, 6), :upstream}
+      _ -> {@zero, :unpriced}
     end
   end
 
-  # Anything else (a map, a list, a bad atom) → $0.
-  defp do_provider_cost(_reported, _opts), do: @zero
+  # Anything else (a map, a list, a bad atom) → $0, sin precio.
+  defp base_cost(_reported, _opts), do: {@zero, :unpriced}
 
   # Token pricing: the `*_cost_per_million` columns are the PARAMETERS of the
   # token unit, so the rates are read verbatim and scaled by the unit's own
@@ -165,31 +211,42 @@ defmodule Tokengate.Proxy.CostCalculator do
     }
 
     token_cost(usage, rates, Decimal.new(Pricing.divisor(unit)))
+    |> then(fn amount -> {amount, :manual} end)
   end
 
-  defp token_pricing(_pricing, _usage, _unit), do: @zero
+  # Falta la tarifa COMPLETA (input+output son los mínimos cobrables): $0 y
+  # sin precio. Con tarifa completa pero cero tokens el monto da 0 y la
+  # procedencia SIGUE siendo `:manual` — la tarifa existe, el costo es la
+  # tarifa aplicada, no la ausencia de una.
+  defp token_pricing(_pricing, _usage, _unit), do: {@zero, :unpriced}
 
   # Unit pricing: the lane is priced per image/second/character/…, so the cost
   # is `quantity × rate / divisor`. The quantity comes from the call itself
   # (`ServiceUsage.quantities/3`) and the unit from the lane's `pricing_unit`;
   # `per_1k_characters` is the same formula with a divisor of 1000.
   #
-  # A missing rate is `$0` — we never invent a price.
+  # A missing rate is `$0` — we never invent a price. With a rate but a zero
+  # quantity the amount is $0 and the provenance STAYS `:manual`: an explicit
+  # tariff exists, so the $0 is a priced zero, not a missing price.
   defp unit_pricing(unit, %Decimal{} = rate, quantities) do
     quantity = Map.get(quantities, unit, 0)
 
-    if quantity == 0 do
-      @zero
-    else
-      "#{quantity}"
-      |> Decimal.new()
-      |> Decimal.mult(rate)
-      |> Decimal.div(Decimal.new(Pricing.divisor(unit)))
-      |> Decimal.round(6)
-    end
+    amount =
+      if quantity == 0 do
+        @zero
+      else
+        "#{quantity}"
+        |> Decimal.new()
+        |> Decimal.mult(rate)
+        |> Decimal.div(Decimal.new(Pricing.divisor(unit)))
+        |> Decimal.round(6)
+      end
+
+    {amount, :manual}
   end
 
-  defp unit_pricing(_unit, _rate, _quantities), do: @zero
+  # Sin `unit_cost` no hay tarifa utilizable: $0 y sin precio.
+  defp unit_pricing(_unit, _rate, _quantities), do: {@zero, :unpriced}
 
   # The manual token formula. `cache_read` nil → 2-term (all prompt at the
   # input rate); present → prompt is split so the cached subset bills at the

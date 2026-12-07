@@ -539,4 +539,181 @@ defmodule Tokengate.Proxy.CostCalculatorTest do
              )
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # `resolve/2` — la procedencia del costo. La cadena de decisión es la MISMA
+  # que `provider_cost/2` cobra; resolve también dice de dónde salió el monto,
+  # y `provider_cost/2` conserva su contrato de un solo Decimal encima.
+  # ---------------------------------------------------------------------------
+  describe "resolve/2 — procedencia" do
+    # `==` sobre Decimal compara exponente ("0.003000" ≠ "0.003"); el monto se
+    # compara por valor y la procedencia por átomo.
+    defp assert_resolve(result, expected_amount, expected_source) do
+      assert {amount, source} = result
+      assert source == expected_source
+      assert Decimal.equal?(amount, expected_amount)
+    end
+
+    test "costo reportado, incluso 0 explícito, es :upstream" do
+      opts = [
+        manual_pricing: %{
+          input_cost_per_million: Decimal.new("2.50"),
+          output_cost_per_million: Decimal.new("10.00")
+        },
+        usage: %{prompt_tokens: 1000, completion_tokens: 500}
+      ]
+
+      assert_resolve(
+        CostCalculator.resolve(Decimal.new("0.003"), opts),
+        Decimal.new("0.003"),
+        :upstream
+      )
+
+      # El 0 explícito del upstream es un hecho reportado, no una falta de
+      # precio: gana el upstream siempre.
+      assert_resolve(CostCalculator.resolve(Decimal.new(0), opts), Decimal.new(0), :upstream)
+    end
+
+    test "valor reportado no parseable es :unpriced (mismo $0 de siempre)" do
+      assert_resolve(CostCalculator.resolve("not a number"), Decimal.new(0), :unpriced)
+      assert_resolve(CostCalculator.resolve(%{cost: 1}), Decimal.new(0), :unpriced)
+      assert_resolve(CostCalculator.resolve([1, 2]), Decimal.new(0), :unpriced)
+    end
+
+    test "tarifa manual aplicada es :manual — y también cuando el cálculo da 0 (tarifa en cero)" do
+      opts = [
+        manual_pricing: %{
+          input_cost_per_million: Decimal.new("2.50"),
+          output_cost_per_million: Decimal.new("10.00")
+        },
+        usage: %{prompt_tokens: 1000, completion_tokens: 500}
+      ]
+
+      # 1000×2.50 + 500×10.00 = 7500 / 1M = 0.0075
+      assert_resolve(CostCalculator.resolve(nil, opts), Decimal.new("0.0075"), :manual)
+
+      zero_tariff = [
+        manual_pricing: %{
+          input_cost_per_million: Decimal.new("0"),
+          output_cost_per_million: Decimal.new("0")
+        },
+        usage: %{prompt_tokens: 1000, completion_tokens: 500}
+      ]
+
+      # La tarifa existe; el $0 es la tarifa aplicada, no la ausencia de una.
+      assert_resolve(CostCalculator.resolve(nil, zero_tariff), Decimal.new(0), :manual)
+    end
+
+    test "cero tokens con tarifa completa también es :manual" do
+      opts = [
+        manual_pricing: %{
+          input_cost_per_million: Decimal.new("2.50"),
+          output_cost_per_million: Decimal.new("10.00")
+        },
+        usage: %{prompt_tokens: 0, completion_tokens: 0}
+      ]
+
+      assert_resolve(CostCalculator.resolve(nil, opts), Decimal.new(0), :manual)
+    end
+
+    test "unidad no-token con unit_cost explícito es :manual, incluso con cantidad 0" do
+      # La tarifa existe; la llamada no consumió nada (o el upstream la
+      # contó en 0): $0 es un precio calculado en cero, no un sin-precio.
+      zero_qty = [
+        pricing_unit: "per_second",
+        unit_cost: Decimal.new("0.09"),
+        quantities: %{"per_second" => 0}
+      ]
+
+      assert_resolve(CostCalculator.resolve(nil, zero_qty), Decimal.new(0), :manual)
+
+      priced = [
+        pricing_unit: "per_image",
+        unit_cost: Decimal.new("0.04"),
+        quantities: %{"per_image" => 3}
+      ]
+
+      assert_resolve(CostCalculator.resolve(nil, priced), Decimal.new("0.12"), :manual)
+    end
+
+    test "unidad no-token que no está en las cantidades de la llamada es :manual" do
+      # El unit_cost existe: la unidad simplemente no facturó cantidad. Es un
+      # hueco de LECTURA de la llamada, no de la tarifa.
+      opts = [
+        pricing_unit: "per_minute",
+        unit_cost: Decimal.new("0.006"),
+        quantities: %{"per_image" => 3}
+      ]
+
+      assert_resolve(CostCalculator.resolve(nil, opts), Decimal.new(0), :manual)
+    end
+
+    test "sin unidad en las cantidades y SIN unit_cost sería :unpriced (tarifa ausente)" do
+      opts = [pricing_unit: "per_image", quantities: %{"per_image" => 3}]
+      assert_resolve(CostCalculator.resolve(nil, opts), Decimal.new(0), :unpriced)
+    end
+
+    test "sin tarifa completa es :unpriced" do
+      # Input sin output: el mínimo cobrable no está completo.
+      incomplete = [
+        manual_pricing: %{
+          input_cost_per_million: Decimal.new("2.50"),
+          output_cost_per_million: nil,
+          cache_cost_per_million: Decimal.new("0.50")
+        },
+        usage: %{prompt_tokens: 1000, completion_tokens: 500}
+      ]
+
+      assert_resolve(CostCalculator.resolve(nil, incomplete), Decimal.new(0), :unpriced)
+
+      # Sin manual_pricing en absoluto.
+      assert_resolve(CostCalculator.resolve(nil, []), Decimal.new(0), :unpriced)
+
+      # Mapa vacío.
+      assert_resolve(
+        CostCalculator.resolve(nil, manual_pricing: %{}, usage: %{prompt_tokens: 1}),
+        Decimal.new(0),
+        :unpriced
+      )
+    end
+
+    test "la saturación conserva los dos extremos y NO cambia la procedencia" do
+      # Un monto negativo de una tarifa forjada se clampa a $0, y su $0 lleva
+      # la procedencia de la rama que lo calculó (manual).
+      negative = [
+        manual_pricing: %{
+          input_cost_per_million: Decimal.new("-1.00"),
+          output_cost_per_million: Decimal.new("-1.00")
+        },
+        usage: %{prompt_tokens: 1000, completion_tokens: 1000}
+      ]
+
+      assert_resolve(CostCalculator.resolve(nil, negative), Decimal.new(0), :manual)
+
+      # Un reportado absurdo se satura al máximo de numeric(12,6): sigue
+      # siendo un monto REPORTADO por el upstream.
+      assert_resolve(
+        CostCalculator.resolve(Decimal.new("1000000")),
+        Decimal.new("999999.999999"),
+        :upstream
+      )
+    end
+
+    test "provider_cost/2 sigue devolviendo SÓLO el Decimal (contrato intacto)" do
+      assert match?(%Decimal{}, CostCalculator.provider_cost(Decimal.new("0.003")))
+      assert match?(%Decimal{}, CostCalculator.provider_cost(nil))
+
+      # Y el monto es el MISMO que resolve calculó.
+      opts = [
+        manual_pricing: %{
+          input_cost_per_million: Decimal.new("2.50"),
+          output_cost_per_million: Decimal.new("10.00")
+        },
+        usage: %{prompt_tokens: 1000, completion_tokens: 500}
+      ]
+
+      {amount, _} = CostCalculator.resolve(nil, opts)
+      assert Decimal.equal?(CostCalculator.provider_cost(nil, opts), amount)
+    end
+  end
 end

@@ -4824,4 +4824,228 @@ defmodule TokengateWeb.ProxyControllerTest do
       assert hd(fallback_logs).error_reason == "provider_rate_limited"
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # `cost_source` — la procedencia del costo. La misma suite end-to-end ahora
+  # lee la columna que nace con la fila: un `$0` de un modelo gratis ('upstream'
+  # con costo 0 y un pago reportado), un `$0` sin precio ('unpriced'), un `$0`
+  # por tarifa manual en cero ('manual') y los `$0` de un caché o un error que
+  # no facturaron nada ('none') dejan de significar lo mismo.
+  # ---------------------------------------------------------------------------
+  describe "cost_source — la procedencia del costo en request_logs" do
+    test "un costo reportado por el upstream es 'upstream'", %{conn: conn} do
+      %{token: token, model: model, member: member} = proxy_fixture(%{credit_units: 100})
+
+      conn |> authed_conn(token) |> post(~p"/v1/chat/completions", chat_body(model.name))
+      assert_receive {:provider_request, _}
+
+      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
+
+      # El mock chat lleva `usage.cost` = 0.00015: lo cobrado es el reporte.
+      assert Decimal.equal?(log.provider_cost_usd, Decimal.new("0.000150"))
+      assert log.cost_source == "upstream"
+    end
+
+    test "un pago por tarifa manual (upstream mudo) es 'manual'", %{conn: conn} do
+      %{token: token, model: model, member: member, model_provider: model_provider} =
+        proxy_fixture(%{credit_units: 100, path_overrides: %{"chat" => "/nocost"}})
+
+      {:ok, _} =
+        update_model_provider(model_provider, %{
+          input_cost_per_million: "2.50",
+          output_cost_per_million: "10.00"
+        })
+
+      conn |> authed_conn(token) |> post(~p"/v1/chat/completions", chat_body(model.name))
+      assert_receive {:provider_request, _}
+
+      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
+
+      # 20×2.50/1M + 10×10.00/1M = 0.000150 — el mismo monto de siempre, ahora
+      # con su procedencia declarada.
+      assert Decimal.equal?(log.provider_cost_usd, Decimal.new("0.000150"))
+      assert log.cost_source == "manual"
+    end
+
+    test "un éxito sin tarifas ni costo reportado es 'unpriced'", %{conn: conn} do
+      # La oferta del fixture no lleva tarifas y el upstream (/nocost) no
+      # reporta: el monto es $0 y NO es lo mismo que un modelo gratis.
+      %{token: token, model: model, member: member} =
+        proxy_fixture(%{credit_units: 100, path_overrides: %{"chat" => "/nocost"}})
+
+      conn |> authed_conn(token) |> post(~p"/v1/chat/completions", chat_body(model.name))
+      assert_receive {:provider_request, _}
+
+      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
+
+      assert Decimal.equal?(log.provider_cost_usd, Decimal.new(0))
+      assert log.cost_source == "unpriced"
+    end
+
+    test "un stream con costo reportado es 'upstream' y uno por tarifa manual es 'manual'", %{
+      conn: conn
+    } do
+      # Stream reportado: el frame de usage del mock trae `cost` = 0.00007.
+      %{token: token, model: model, member: member} = proxy_fixture(%{credit_units: 100})
+
+      conn
+      |> authed_conn(token)
+      |> post(~p"/v1/chat/completions", Map.put(chat_body(model.name), "stream", true))
+
+      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
+      assert Decimal.equal?(log.provider_cost_usd, Decimal.new("0.000070"))
+      assert log.cost_source == "upstream"
+
+      # Stream manual: upstream que ignora include_usage y NO reporta; el
+      # costo sale de la tarifa manual del lane.
+      %{token: token2, model: model2, member: member2, model_provider: model_provider2} =
+        proxy_fixture(%{
+          credit_units: 100,
+          path_overrides: %{"chat" => "/nousagestream"}
+        })
+
+      {:ok, _} =
+        update_model_provider(model_provider2, %{
+          input_cost_per_million: "2.50",
+          output_cost_per_million: "10.00"
+        })
+
+      conn
+      |> authed_conn(token2)
+      |> post(~p"/v1/chat/completions", Map.put(chat_body(model2.name), "stream", true))
+
+      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      manual_log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member2.id)
+
+      # El upstream no trae usage: el costo sale del estimador sobre el stream
+      # y de la tarifa manual (monto > 0, la precisión exacta la prueban los
+      # tests de `finalize`).
+      assert Decimal.gt?(manual_log.provider_cost_usd, Decimal.new(0))
+      assert manual_log.cost_source == "manual"
+    end
+
+    test "un cache hit es 'none' — sin llamada que cobrar", %{conn: conn} do
+      %{token: token, model: model, member: member} = proxy_fixture(%{credit_units: 100})
+      body = chat_body(model.name)
+
+      first = conn |> authed_conn(token) |> post(~p"/v1/chat/completions", body)
+      assert json_response(first, 200)
+      assert_receive {:provider_request, _}
+
+      _ = :sys.get_state(ResponseCache)
+
+      second = conn |> recycle() |> authed_conn(token) |> post(~p"/v1/chat/completions", body)
+      assert get_resp_header(second, "x-tokengate-cache") == ["hit"]
+      refute_receive {:provider_request, _}, 300
+
+      assert %{success: 2} = Oban.drain_queue(queue: :logs)
+
+      rows =
+        Repo.all(from l in RequestLog, where: l.group_member_id == ^member.id)
+
+      miss = Enum.find(rows, &(&1.cache_hit == false))
+      hit = Enum.find(rows, &(&1.cache_hit == true))
+
+      # Lo que llenó el cache lo pagó el upstream ('upstream'); el hit no
+      # llamó a nadie: su $0 es 'none', ni gratis ni sin precio.
+      assert miss.cost_source == "upstream"
+      assert hit.cost_source == "none"
+      assert Decimal.equal?(hit.provider_cost_usd, Decimal.new(0))
+    end
+
+    test "un error final tras agotar las lanes es 'none'", %{conn: conn} do
+      %{token: token, model: model, member: member} = proxy_fixture(%{down: true})
+
+      conn =
+        conn
+        |> authed_conn(token)
+        |> post(~p"/v1/chat/completions", chat_body(model.name))
+
+      assert json_response(conn, 503)
+
+      assert %{success: _} = Oban.drain_queue(queue: :logs)
+      rows = Repo.all(from l in RequestLog, where: l.group_member_id == ^member.id)
+
+      assert length(rows) >= 1
+      assert Enum.all?(rows, &(&1.cost_source == "none"))
+      assert Enum.all?(rows, fn row -> Decimal.equal?(row.provider_cost_usd, Decimal.new(0)) end)
+    end
+
+    test "un rechazo de gate es 'none'", %{conn: conn} do
+      %{token: token, model: model, member: member} = proxy_fixture(%{})
+
+      [mp] = list_model_providers(model.id)
+
+      {:ok, _provider} = Providers.update_provider(mp.provider, %{max_concurrent: 1})
+      :ok = Limits.acquire({:pm, mp.provider_model_id}, %{rpm_limit: nil, concurrency_limit: 1})
+
+      conn =
+        conn
+        |> authed_conn(token)
+        |> post(~p"/v1/chat/completions", chat_body(model.name))
+
+      assert %{"error" => %{"code" => "rate_limited"}} = json_response(conn, 429)
+
+      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
+
+      assert log.error_reason == "provider_concurrency_exceeded"
+      assert Decimal.equal?(log.provider_cost_usd, Decimal.new(0))
+      assert log.cost_source == "none"
+
+      Limits.release({:pm, mp.provider_model_id})
+    end
+
+    test "los reintentos diferidos del fallback viajan 'none' (y el éxito de la cascada lleva su fuente)",
+         %{
+           conn: conn
+         } do
+      u = unique()
+
+      %{token: token, model: model, member: member, credential: primary_cred} =
+        proxy_fixture(%{path_overrides: %{"chat" => "/ratelimited-cs-#{u}"}})
+
+      {:ok, prov2} =
+        Providers.create_provider(%{
+          name: "Healthy CS #{u}",
+          base_url: upstream_url()
+        })
+
+      {:ok, cred2} =
+        Providers.create_api_key(%{
+          provider_id: prov2.id,
+          api_key_encrypted: "sk-cs-#{u}"
+        })
+
+      {:ok, _mp2} =
+        mount_model(model, cred2, %{upstream_model: "gpt-4o-cs-#{u}", priority: 2})
+
+      conn =
+        conn
+        |> authed_conn(token)
+        |> post(~p"/v1/chat/completions", chat_body(model.name))
+
+      assert json_response(conn, 200)
+
+      assert %{success: 2} = Oban.drain_queue(queue: :logs)
+
+      logs =
+        Repo.all(from l in RequestLog, where: l.group_member_id == ^member.id)
+
+      fallback = Enum.find(logs, &(&1.credential_id == primary_cred.id))
+      served = Enum.find(logs, &(&1.credential_id != primary_cred.id))
+
+      # La fila del intento fallido (reintento diferido) no cobró nada: 'none'.
+      assert fallback.error_reason == "provider_rate_limited"
+      assert fallback.cost_source == "none"
+
+      # La fila servida leyó el costo que el upstream reportó: 'upstream'.
+      assert served.cost_source == "upstream"
+      assert Decimal.equal?(served.provider_cost_usd, Decimal.new("0.000150"))
+    end
+  end
 end

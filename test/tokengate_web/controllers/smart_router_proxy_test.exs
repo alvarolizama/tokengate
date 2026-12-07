@@ -614,11 +614,17 @@ defmodule TokengateWeb.SmartRouterProxyTest do
     assert served.model_requested == "router"
     assert served.router_decision_source == "fallback_error"
 
+    # La fila servida registró el costo que el mock de upstream reportó
+    # ('upstream') y el intento caído no cobró nada: estos dos `$0` ya no
+    # significan lo mismo.
+    assert served.cost_source == "upstream"
+
     # The failed attempt is booked as its own row, still a router request.
     failed = Enum.find(logs, &(&1.model_resolved == primary.model.name))
     assert failed.provider_status_code == 500
     assert failed.model_requested == "router"
     assert failed.model_resolved == primary.model.name
+    assert failed.cost_source == "none"
     # A failed attempt never re-books the classifier: the decision cost lives on
     # the served row (and on the `router_decision` row), exactly once.
     assert failed.router_decision_cost_usd == nil
@@ -938,6 +944,12 @@ defmodule TokengateWeb.SmartRouterProxyTest do
     assert decision_row.session_id == nil
     assert decision_row.credit_topup_id == topup.id
     assert decision_row.credit_topup_id == chat.credit_topup_id
+
+    # Y la procedencia: la decisión SÍ es una llamada real, facturada con la
+    # tarifa manual del lane del clasificador ('manual'), mientras la fila
+    # servida lleva el costo que el upstream reportó ('upstream').
+    assert decision_row.cost_source == "manual"
+    assert chat.cost_source == "upstream"
 
     # Both debits land on the SAME top-up (main 150 micro + decision 5000 micro),
     # and each row names it.

@@ -431,8 +431,8 @@ defmodule TokengateWeb.ProxyController do
       completion = Map.get(usage, "completion_tokens") || Map.get(usage, "output_tokens") || 0
       mp = lane.model_provider
 
-      cost =
-        CostCalculator.provider_cost(nil,
+      {cost, _cost_source} =
+        CostCalculator.resolve(nil,
           manual_pricing: %{
             input_cost_per_million: mp.input_cost_per_million,
             output_cost_per_million: mp.output_cost_per_million,
@@ -714,6 +714,10 @@ defmodule TokengateWeb.ProxyController do
       "prompt_tokens" => lane_cost.prompt_tokens,
       "completion_tokens" => lane_cost.completion_tokens,
       "provider_cost_usd" => Decimal.to_string(lane_cost.cost, :normal),
+      # La decisión SÍ es una llamada real, facturada con la tarifa manual del
+      # lane (`router_decision_lane_cost/1` sólo se encola con `cost > 0`): su
+      # procedencia nace `manual`.
+      "cost_source" => "manual",
       "latency_ms" => 0,
       "streaming" => false,
       # The row the durable reconciliation reads: the router's own spend,
@@ -1487,7 +1491,7 @@ defmodule TokengateWeb.ProxyController do
     # de por tokens. Barato y sin efectos: sólo lee request y respuesta.
     quantities = ServiceUsage.quantities(billable_type(route, kind), conn.body_params, reportable)
 
-    cost = cost_with_fallback(route, provider_reported, usage, quantities)
+    {cost, cost_source} = cost_with_fallback(route, provider_reported, usage, quantities)
 
     # Budget is settled in the caller's `after` (it owns the hold); stash the
     # real cost for it here.
@@ -1521,6 +1525,7 @@ defmodule TokengateWeb.ProxyController do
     enqueue_log(route, member, conn.assigns.agent_type, usage, cost, latency_ms, 200, false,
       client_agent: conn.assigns.client_agent,
       session_id: conn.assigns[:session_key],
+      cost_source: cost_source_extra(cost_source),
       request_type: to_string(kind)
     )
 
@@ -2465,6 +2470,9 @@ defmodule TokengateWeb.ProxyController do
       request_type: request_type,
       credit_topup_id: nil,
       cache_hit: true,
+      # Cache hit: no hubo llamada facturable, el $0 no es ni gratis ni sin
+      # precio — es "sin llamada" (`none`).
+      cost_source: "none",
       # $0 served by the gateway: no counterfactual baseline (F9).
       router_baseline: false
     )
@@ -2909,6 +2917,10 @@ defmodule TokengateWeb.ProxyController do
 
                 stream_loop(conn, pid, ref, first_chunk, route, member, attempt_payload, %{
                   usage: nil,
+                  # La procedencia del costo que la frame de usage reportó
+                  # (`:upstream`) o que el fallback manual resolvió: el
+                  # `enqueue_log` del cierre la estampa en la fila.
+                  cost_source: nil,
                   completion: [],
                   prompt_estimate:
                     TokenEstimator.estimate_messages(attempt_payload["messages"] || []),
@@ -3732,9 +3744,9 @@ defmodule TokengateWeb.ProxyController do
             end
 
           usage ->
-            cost = stream_cost(route, usage, decoded, acc.resp_headers)
+            {cost, cost_source} = stream_cost(route, usage, decoded, acc.resp_headers)
             injected = inject_usage_costs(decoded, usage, cost)
-            {Jason.encode!(injected), %{acc | usage: {usage, cost}}}
+            {Jason.encode!(injected), %{acc | usage: {usage, cost}, cost_source: cost_source}}
         end
 
       {:error, _} ->
@@ -3754,10 +3766,12 @@ defmodule TokengateWeb.ProxyController do
     # del upstream, no lo que escribimos después de que terminó.
     latency_ms = System.monotonic_time(:millisecond) - acc.latency_start
 
-    {usage, cost} =
+    {usage, cost, cost_source} =
       case acc.usage do
         {usage, cost} ->
-          {usage, cost}
+          # La frame de usage ya resolvió el costo (y su procedencia queda en
+          # el acc): nada que re-precio.
+          {usage, cost, Map.fetch!(acc, :cost_source)}
 
         nil ->
           # Provider sent no usage — fall back to the chars/4 heuristic over
@@ -3771,8 +3785,8 @@ defmodule TokengateWeb.ProxyController do
             cache_creation_tokens: 0
           }
 
-          cost = stream_cost(route, usage, nil, acc.resp_headers)
-          {usage, cost}
+          {cost, cost_source} = stream_cost(route, usage, nil, acc.resp_headers)
+          {usage, cost, cost_source}
       end
 
     # El costo SIEMPRE llega al cliente en un stream, igual que en el
@@ -3811,6 +3825,10 @@ defmodule TokengateWeb.ProxyController do
       effort_applied: conn.assigns[:effort_applied],
       session_id: conn.assigns[:session_key],
       client_agent: conn.assigns.client_agent,
+      # Lo que la frame de usage reportó o la tarifa manual resolvió: la
+      # fuente del cobro viaja a la fila même cuando el stream se cortó con
+      # error — el upstream cobró lo que emitió.
+      cost_source: cost_source_extra(cost_source),
       # `nil` on a clean stream; "client_gone" / "stream_error" /
       # "stream_timeout" when the stream was cut. The provider charged what it
       # emitted — the row books that real cost under the closure reason.
@@ -3856,19 +3874,23 @@ defmodule TokengateWeb.ProxyController do
     end
   end
 
+  # El costo del stream y su procedencia: el reportado por el upstream gana
+  # (`:upstream`, incluso un 0 explícito); cuando ni cuerpo ni headers lo
+  # traen, la tarifa manual decide el monto Y la procedencia (`:manual` con
+  # tarifa utilizable aunque dé 0, `:unpriced` si falta la tarifa completa).
   defp stream_cost(route, usage, body, resp_headers) do
     provider_reported =
       if body, do: UsageNormalizer.extract_reported_cost(:openai, body, resp_headers), else: nil
 
     if provider_reported do
-      CostCalculator.provider_cost(provider_reported)
+      CostCalculator.resolve(provider_reported)
     else
       # Body had no cost — try headers alone (LiteLLM proxies report cost only
       # in headers, not in the streaming body).
       header_cost = UsageNormalizer.extract_reported_cost(:openai, %{}, resp_headers)
 
       if header_cost do
-        CostCalculator.provider_cost(header_cost)
+        CostCalculator.resolve(header_cost)
       else
         # Neither body nor headers reported a cost — try manual pricing fallback.
         manual_cost(route, usage)
@@ -3877,7 +3899,7 @@ defmodule TokengateWeb.ProxyController do
   end
 
   # Computes cost using the full fallback chain: reported cost first, then
-  # manual pricing, then $0.
+  # manual pricing, then $0 — and the provenance of whichever branch won.
   #
   # Manual pricing has two shapes: token units read input/output plus the
   # optional cache-read/cache-write rates; other units use `unit_cost` against
@@ -3888,7 +3910,7 @@ defmodule TokengateWeb.ProxyController do
   defp cost_with_fallback(route, provider_reported, usage, quantities) do
     mp = route.provider_model
 
-    CostCalculator.provider_cost(provider_reported,
+    CostCalculator.resolve(provider_reported,
       manual_pricing: %{
         input_cost_per_million: mp.input_cost_per_million,
         output_cost_per_million: mp.output_cost_per_million,
@@ -3909,6 +3931,14 @@ defmodule TokengateWeb.ProxyController do
   defp manual_cost(route, usage) do
     cost_with_fallback(route, nil, usage, ServiceUsage.quantities("llm", %{}, %{}))
   end
+
+  # La procedencia que los caminos de éxito ya tienen en la mano viaja en
+  # `extra`, en STRING (los args de la job son JSON). Los caminos que no
+  # llamaron a nadie se la pasan directamente ("none"), los constructores de
+  # error la estampan ellos mismos. Los success nunca llegan aquí con nil:
+  # `resolve/2` devuelve siempre fórmula + procedencia.
+  defp cost_source_extra(source) when is_atom(source), do: Atom.to_string(source)
+  defp cost_source_extra(source) when is_binary(source), do: source
 
   # El tipo con el que se factura la llamada: el del modelo registrado, y si
   # ese quedó en `"llm"` (rows creados antes de que existieran los tipos de
@@ -3934,7 +3964,7 @@ defmodule TokengateWeb.ProxyController do
     # (la cantidad de "per_request" es la llamada misma, 1). El mapa que
     # devuelve ya trae `"per_request" => 1` SIEMPRE, así que el camino de
     # tokens no cambia.
-    cost =
+    {cost, cost_source} =
       cost_with_fallback(
         route,
         provider_reported,
@@ -3976,7 +4006,8 @@ defmodule TokengateWeb.ProxyController do
       effort: conn.assigns[:effort],
       effort_applied: conn.assigns[:effort_applied],
       session_id: conn.assigns[:session_key],
-      client_agent: conn.assigns.client_agent
+      client_agent: conn.assigns.client_agent,
+      cost_source: cost_source_extra(cost_source)
     )
 
     conn
@@ -4159,6 +4190,11 @@ defmodule TokengateWeb.ProxyController do
         "cache_read_tokens" => Map.get(usage, :cache_read_tokens, 0),
         "cache_creation_tokens" => Map.get(usage, :cache_creation_tokens, 0),
         "provider_cost_usd" => Decimal.to_string(cost, :normal),
+        # La procedencia del cobro, resuelta por `CostCalculator.resolve/2` en
+        # el camino de éxito que llama (upstream/manual/unpriced) o estampada
+        # por quien no llamó a nadie ("none" del cache hit). Quita la
+        # ambigüedad del `$0` sin tocar el monto.
+        "cost_source" => Keyword.get(extra, :cost_source),
         # `credit_topup_id: nil` is passed by cache hits: their hold is RELEASED
         # (nothing was charged), so the reservation id would name a debit that
         # never happened.
@@ -4397,6 +4433,10 @@ defmodule TokengateWeb.ProxyController do
       "cache_read_tokens" => 0,
       "cache_creation_tokens" => 0,
       "provider_cost_usd" => "0",
+      # Sin llamada facturable que cobrar: el `$0` de un intento que no llegó
+      # (error final o reintento diferido del fallback, via
+      # `flush_deferred_fallback_logs/2`) es `none`.
+      "cost_source" => "none",
       "latency_ms" => Keyword.get(opts, :latency_ms, 0),
       "streaming" => Keyword.get(opts, :streaming, false),
       "think" => conn.assigns[:think] || false,
@@ -4455,6 +4495,8 @@ defmodule TokengateWeb.ProxyController do
       "prompt_tokens" => 0,
       "completion_tokens" => 0,
       "provider_cost_usd" => "0",
+      # Rechazo ANTES del upstream: no hubo llamada facturable (`none`).
+      "cost_source" => "none",
       "latency_ms" => Keyword.get(opts, :latency_ms, 0),
       "streaming" => Keyword.get(opts, :streaming, false),
       "api_key_prefix" => member.api_key && member.api_key.key_prefix,

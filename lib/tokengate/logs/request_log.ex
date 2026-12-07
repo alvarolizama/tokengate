@@ -16,6 +16,27 @@ defmodule Tokengate.Logs.RequestLog do
   no manual pricing is configured, the value is `0` — honest fallback, no
   phantom costs derived from stale manual pricing tables.
 
+  ### Cost provenance — `cost_source`
+
+  A `$0` on its own is ambiguous, so every new row declares how its cost was
+  obtained at INSERT time (append-only: the fact of the moment is written
+  once and never corrected later). Four closed values, mirrored by
+  `CostCalculator.resolve/2` and stamped by the proxy's write constructors:
+
+    * `upstream`  — the upstream REPORTED the amount (an explicit `0`
+      included). The upstream is the source of truth.
+    * `manual`    — computed with the manual tariff, even when the amount
+      comes out `0` (a zero tariff, or a non-token unit whose quantity is 0).
+    * `unpriced`  — the full tariff is missing (or the reported cost arrived
+      unparseable): amount `0` with no known price.
+    * `none`      — no billable call happened (gateway cache hit, error,
+      gate rejection, failed fallback): amount `0` because nothing was
+      charged.
+
+  Rows written before the column existed stay `NULL` and are NOT relabelled —
+  the honest value for history is not knowing; the NULLs vanish with the
+  90-day retention.
+
   ## Privacy
 
   This table **never** stores prompt or completion content — only metadata
@@ -65,6 +86,10 @@ defmodule Tokengate.Logs.RequestLog do
     field :cache_read_tokens, :integer, default: 0
     field :cache_creation_tokens, :integer, default: 0
     field :provider_cost_usd, :decimal
+    # La procedencia del costo, declarada en la fila por quien la escribe
+    # (`upstream`, `manual`, `unpriced`, `none`): separa un `$0` gratis de un
+    # `$0` sin precio, un `$0` sin llamada facturable y la NULL histórica.
+    field :cost_source, :string
     field :latency_ms, :integer
     field :ttft_ms, :integer
     field :streaming, :boolean, default: false
@@ -174,7 +199,7 @@ defmodule Tokengate.Logs.RequestLog do
   @permitted ~w(id group_member_id user_id service_id subject_type provider_id model_provider_id provider_model_id credential_id model_id
     model_requested model_responded agent_type status_code provider_status_code
     error_reason error_message prompt_tokens completion_tokens cache_read_tokens
-    cache_creation_tokens provider_cost_usd credit_subscription_id credit_topup_id
+    cache_creation_tokens provider_cost_usd cost_source credit_subscription_id credit_topup_id
     latency_ms ttft_ms streaming cache_hit request_type think effort effort_applied api_key_prefix
     credential_name client_agent provider_key_prefix api_key_id session_id inserted_at oban_job_id
     routed_via_router model_resolved router_config_id router_use_case_id router_use_case_key
@@ -207,6 +232,10 @@ defmodule Tokengate.Logs.RequestLog do
     |> clamp_error_message()
     |> validate_required(@required)
     |> validate_inclusion(:subject_type, ["user", "service"])
+    # El vocabulario cerrado de la procedencia (la DB lo refuerza con un
+    # CHECK): nil pasa — es el valor honesto del histórico que no se
+    # re-etiqueta.
+    |> validate_inclusion(:cost_source, ~w(upstream manual unpriced none))
     |> validate_subject_id()
   end
 

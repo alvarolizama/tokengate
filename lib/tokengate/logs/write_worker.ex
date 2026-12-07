@@ -216,6 +216,10 @@ defmodule Tokengate.Logs.WriteWorker do
       cache_read_tokens: args["cache_read_tokens"] || 0,
       cache_creation_tokens: args["cache_creation_tokens"] || 0,
       provider_cost_usd: args["provider_cost_usd"],
+      # La procedencia del costo viaja en los args del job (JSON) y el fallback
+      # síncrono lee el MISMO mapa: si falta aquí, se descarta en silencio
+      # antes del changeset y la fila nace sin su `$0` explicado.
+      cost_source: args["cost_source"],
       # Qué se debitó: el top-up (nuevo modelo) y, en filas viejas, la
       # suscripción (evidencia histórica). El proxy los pone en los args.
       credit_topup_id: args["credit_topup_id"],
