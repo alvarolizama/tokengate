@@ -213,6 +213,7 @@ defmodule Tokengate.Routing.RouterTest do
         provider_model_id: provider_model.id,
         priority: Map.get(attrs, :priority, 1),
         enabled: Map.get(attrs, :enabled, true),
+        scope: Map.get(attrs, :scope),
         exclusive_to_group_id: Map.get(attrs, :exclusive_to_group_id),
         exclusive_to_group_member_id: Map.get(attrs, :exclusive_to_group_member_id),
         exclusive_to_service_id: Map.get(attrs, :exclusive_to_service_id)
@@ -787,6 +788,81 @@ defmodule Tokengate.Routing.RouterTest do
   # ---------------------------------------------------------------------------
   # Exclusive scope
   # ---------------------------------------------------------------------------
+
+  describe "router scope" do
+    test "a router route serves only requests the SmartRouter decided" do
+      group = group_fixture(%{name: "Group A"})
+      member = Repo.preload(group_member_fixture(group), [:group])
+
+      model = model_fixture(%{name: "gpt-4"})
+      {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
+
+      global_provider = provider_fixture()
+      global_key = api_key_fixture(global_provider)
+
+      global =
+        route_fixture(model, global_provider, [global_key], %{
+          upstream_model: "gpt-4-global",
+          priority: 1
+        })
+
+      router_provider = provider_fixture()
+      router_key = api_key_fixture(router_provider)
+
+      routed =
+        route_fixture(model, router_provider, [router_key], %{
+          upstream_model: "gpt-4-router",
+          priority: 1,
+          scope: "router"
+        })
+
+      # Petición directa: la ruta del ruteador no aplica.
+      assert {:ok, direct} = Router.route(model.name, member)
+      assert direct.model_route.id == global.route.id
+      assert direct.model_responded == "gpt-4-global"
+
+      # Petición que decidió el SmartRouter: sale por la oferta que el operador
+      # amarró al modelo.
+      assert {:ok, via_router} = Router.route(model.name, member, %{from_router: true})
+      assert via_router.model_route.id == routed.route.id
+      assert via_router.api_key.id == router_key.id
+      assert via_router.model_responded == "gpt-4-router"
+    end
+
+    test "the router route wins over the consumer's exclusive route" do
+      group = group_fixture(%{name: "Group A"})
+      member = Repo.preload(group_member_fixture(group), [:group])
+
+      model = model_fixture(%{name: "gpt-4"})
+      {:ok, _} = Providers.grant_model_to_group(group.id, model.id)
+
+      group_provider = provider_fixture()
+      group_key = api_key_fixture(group_provider)
+
+      exclusive =
+        route_fixture(model, group_provider, [group_key], %{
+          upstream_model: "gpt-4-group",
+          priority: 1,
+          exclusive_to_group_id: group.id
+        })
+
+      router_provider = provider_fixture()
+      router_key = api_key_fixture(router_provider)
+
+      routed =
+        route_fixture(model, router_provider, [router_key], %{
+          upstream_model: "gpt-4-router",
+          priority: 1,
+          scope: "router"
+        })
+
+      assert {:ok, direct} = Router.route(model.name, member)
+      assert direct.model_route.id == exclusive.route.id
+
+      assert {:ok, via_router} = Router.route(model.name, member, %{from_router: true})
+      assert via_router.model_route.id == routed.route.id
+    end
+  end
 
   describe "exclusive scope" do
     test "a group-exclusive route is never selected for a member of another group" do

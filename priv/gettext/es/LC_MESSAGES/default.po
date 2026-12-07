@@ -8532,6 +8532,16 @@ msgstr "Único caso de uso viable (determinista)"
 msgid "Smart router"
 msgstr "Router inteligente"
 
+#: lib/tokengate_web/live/model_providers_live.ex:769
+#, elixir-autogen, elixir-format
+msgid "Smart router only"
+msgstr "Sólo el router inteligente"
+
+#: lib/tokengate_web/live/model_providers_live.ex:761
+#, elixir-autogen, elixir-format
+msgid "Only when the SmartRouter picks this model: the request leaves through this offer."
+msgstr "Sólo cuando el router inteligente elige este modelo: la petición sale por esta oferta."
+
 #: lib/tokengate_web/live/stats/finops.ex:834
 #: lib/tokengate_web/live/stats/router.ex:477
 #: lib/tokengate_web/live/stats/router.ex:550

@@ -156,7 +156,7 @@ defmodule Tokengate.Routing.Router do
 
     * the model's `model_type` is checked against `:capability` (an LLM-only
       alias never lands on an embedding model);
-    * `visible_to_member?/2` still runs, so a route exclusive to another
+    * `visible_to_member?/3` still runs, so a route exclusive to another
       member, group or service is NEVER leaked — the ACL bypass stops at the
       model, not at the key.
 
@@ -406,7 +406,7 @@ defmodule Tokengate.Routing.Router do
     visible =
       routes
       |> Enum.filter(&Candidates.servable?/1)
-      |> Enum.filter(&visible_to_member?(&1, group_member))
+      |> Enum.filter(&visible_to_member?(&1, group_member, from_router?(request_context, opts)))
 
     cond do
       routes == [] or visible == [] ->
@@ -429,7 +429,7 @@ defmodule Tokengate.Routing.Router do
   # The route list of `model` as `group_member` may see it, cached per scope.
   # Exclusive rows of ANOTHER consumer may still arrive in a shared cache entry
   # (a group entry carries every member's exclusive row), so
-  # `visible_to_member?/2` filters them per request.
+  # `visible_to_member?/3` filters them per request.
   #
   # The scope is `{:service, service_id}` for a service, the group id for a
   # group member and `:global` only when neither applies. A service MUST NOT
@@ -464,12 +464,13 @@ defmodule Tokengate.Routing.Router do
           Providers.list_routes_for_member(model_id, group_member.id, group_id)
 
         true ->
-          # No group, no service: only the GLOBAL routes belong in this entry.
-          # An unfiltered list would cache another group's/service's exclusive
-          # route into `:global` and leak it to whoever reads that key.
+          # No group, no service: here belong the GLOBAL routes and the ROUTER
+          # ones (a router request may arrive without a group). An unfiltered
+          # list would cache another group's/service's exclusive route into
+          # `:global` and leak it to whoever reads that key.
           model_id
           |> Providers.list_routes()
-          |> Enum.filter(&ModelRoute.global_scope?/1)
+          |> Enum.filter(&(ModelRoute.global_scope?(&1) or ModelRoute.router_scope?(&1)))
       end
 
     Tokengate.Repo.preload(routes, route_preloads())
@@ -548,7 +549,7 @@ defmodule Tokengate.Routing.Router do
     |> routes_for(group_member)
     |> Enum.filter(&Candidates.servable?/1)
     |> Enum.filter(&(Candidates.eligible_keys(&1, %{}) != []))
-    |> Enum.filter(&visible_to_member?(&1, group_member))
+    |> Enum.filter(&visible_to_member?(&1, group_member, false))
     |> Enum.min_by(&Candidates.sort_key(&1, Candidates.eligible_keys(&1, %{})), fn -> nil end)
   end
 
@@ -567,10 +568,16 @@ defmodule Tokengate.Routing.Router do
   # exclusive to any group or service. Global rows and group-exclusive rows of
   # the SAME group are visible to everyone in that group; member-exclusive rows
   # only to their owner; service-exclusive rows only to their service.
-  defp visible_to_member?(%ModelRoute{} = route, group_member) do
+  defp visible_to_member?(%ModelRoute{} = route, group_member, from_router?) do
     case ModelRoute.scope(route) do
       :global ->
         true
+
+      # La ruta del ruteador sólo existe para las peticiones que el SmartRouter
+      # decidió: en una petición directa no aplica, y el consumidor sigue
+      # cayendo en su exclusiva o en la global.
+      :router ->
+        from_router?
 
       :service ->
         serves_target?(route, "service", service_id_of(group_member))
@@ -603,6 +610,12 @@ defmodule Tokengate.Routing.Router do
   end
 
   defp serves_target?(_route, _type, _id), do: false
+
+  # El SmartRouter marca sus peticiones (contexto u opción): una ruta `router`
+  # sólo aplica ahí, nunca a una petición directa.
+  defp from_router?(request_context, opts) do
+    Map.get(request_context, :from_router, false) || Keyword.get(opts, :from_router, false)
+  end
 
   # Service virtual members carry the service's id as their group_member id.
   defp service_id_of(%{service_name: name} = group_member) when is_binary(name),

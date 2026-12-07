@@ -878,6 +878,85 @@ defmodule Tokengate.ProvidersTest do
              )
     end
 
+    test "the same offer can be global and the router's route at once" do
+      model = model_fixture()
+      offer = provider_model_fixture()
+
+      assert {:ok, global} =
+               Providers.create_route(%{
+                 model_id: model.id,
+                 provider_model_id: offer.id,
+                 scope: "global"
+               })
+
+      assert {:ok, router_route} =
+               Providers.create_route(%{
+                 model_id: model.id,
+                 provider_model_id: offer.id,
+                 scope: "router"
+               })
+
+      assert ModelRoute.scope(global) == :global
+      assert ModelRoute.scope(router_route) == :router
+      assert length(Providers.list_all_routes(model.id)) == 2
+    end
+
+    test "a router route takes no target and reads as its own scope" do
+      model = model_fixture()
+      offer = provider_model_fixture()
+
+      assert {:ok, route} =
+               Providers.create_route(%{
+                 model_id: model.id,
+                 provider_model_id: offer.id,
+                 priority: 1,
+                 scope: "router"
+               })
+
+      assert ModelRoute.scope(route) == :router
+      assert ModelRoute.router_scope?(route)
+      refute ModelRoute.global_scope?(route)
+
+      assert [stored] = Providers.list_all_routes(model.id)
+      assert stored.targets == []
+    end
+
+    test "a router route rejects a target" do
+      model = model_fixture()
+      group = group_fixture()
+
+      assert {:error, changeset} =
+               Providers.create_route(%{
+                 model_id: model.id,
+                 provider_model_id: provider_model_fixture().id,
+                 scope: "router",
+                 target_ids: [group.id]
+               })
+
+      assert %{target_ids: [message]} = errors_on(changeset)
+      assert message =~ "takes no target"
+    end
+
+    test "list_available_provider_models_for_scope/3 leaves out the offers mounted on the router" do
+      model = model_fixture()
+      taken = provider_model_fixture(nil, %{model_type: "llm"})
+      other = provider_model_fixture(nil, %{model_type: "llm"})
+
+      {:ok, _} =
+        Providers.create_route(%{
+          model_id: model.id,
+          provider_model_id: taken.id,
+          scope: "router"
+        })
+
+      ids =
+        Providers.list_available_provider_models_for_scope(model.id, "router")
+        |> Enum.map(& &1.id)
+
+      refute taken.id in ids
+      assert other.id in ids
+    end
+
     test "a target mounts a fallback chain: a second offer is allowed" do
       model = model_fixture()
       group = group_fixture()

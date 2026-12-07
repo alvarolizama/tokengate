@@ -523,13 +523,16 @@ defmodule TokengateWeb.ProxyController do
   # table, so the router can look it up in both slots without ambiguity. A key
   # id retries the same offer with its next key; an offer id (pushed by
   # `limit_exclusion_id/1`) drops that upstream entirely.
+  # `:from_router` es lo que hace aplicables las rutas de scope `router`: la
+  # oferta que el operador amarró al modelo para cuando el ruteador lo elige.
   defp router_request_context(conn, payload, exclude) do
     %{
       "messages" => payload["messages"] || [],
       :api_key_hash => conn.assigns[:affinity_key] || conn.assigns.api_key_hash,
       :exclude_api_key_ids => exclude,
       :exclude_provider_model_ids => exclude,
-      :capability => @router_capabilities
+      :capability => @router_capabilities,
+      :from_router => true
     }
   end
 
@@ -2126,7 +2129,8 @@ defmodule TokengateWeb.ProxyController do
       :api_key_hash => affinity_key,
       :exclude_api_key_ids => exclude,
       :exclude_provider_model_ids => exclude,
-      :capability => capability
+      :capability => capability,
+      :from_router => true
     }
 
     with {:ok, new_route} <- Router.route(model_name, member, request_context) do

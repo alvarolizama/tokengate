@@ -1979,8 +1979,7 @@ defmodule Tokengate.Providers do
       as: :route,
       where: r.model_id == ^model_id and r.enabled == true,
       where:
-        (is_nil(r.exclusive_to_group_member_id) and is_nil(r.exclusive_to_group_id) and
-           is_nil(r.exclusive_to_service_id)) or
+        r.exclusive_scope in ["global", "router"] or
           exists(
             from(t in ModelRouteTarget,
               where: t.model_route_id == parent_as(:route).id,
@@ -2032,9 +2031,9 @@ defmodule Tokengate.Providers do
 
   # Las ofertas ya montadas en ESE scope+target: la misma oferta no se repite,
   # pero el target sí admite varias (su cadena de fallback).
-  defp blocked_offers(model_id, "global", opts) do
+  defp blocked_offers(model_id, scope, opts) when scope in ["global", "router"] do
     from(r in ModelRoute, where: r.model_id == ^model_id, select: r.provider_model_id)
-    |> scope_filter("global")
+    |> scope_filter(scope)
     |> maybe_exclude_route(Keyword.get(opts, :exclude_route_id))
     |> Repo.all()
   end
@@ -2074,22 +2073,11 @@ defmodule Tokengate.Providers do
   # New-model helpers
   # ---------------------------------------------------------------------------
 
-  defp scope_filter(query, "member"),
-    do: from(r in query, where: not is_nil(r.exclusive_to_group_member_id))
-
-  defp scope_filter(query, "group"),
-    do: from(r in query, where: not is_nil(r.exclusive_to_group_id))
-
-  defp scope_filter(query, "service"),
-    do: from(r in query, where: not is_nil(r.exclusive_to_service_id))
+  defp scope_filter(query, kind) when kind in ["member", "group", "service", "router"],
+    do: from(r in query, where: r.exclusive_scope == ^kind)
 
   defp scope_filter(query, _global),
-    do:
-      from(r in query,
-        where:
-          is_nil(r.exclusive_to_group_member_id) and is_nil(r.exclusive_to_group_id) and
-            is_nil(r.exclusive_to_service_id)
-      )
+    do: from(r in query, where: r.exclusive_scope == "global")
 
   defp maybe_filter_model_type(query, type) when is_binary(type),
     do: from(pm in query, where: pm.model_type == ^type)

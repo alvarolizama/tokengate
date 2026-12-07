@@ -266,6 +266,34 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
       assert Providers.list_all_routes(model.id) == []
     end
 
+    test "creates a router-only route", %{conn: conn} do
+      model = create_model()
+      offer = create_offer()
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models/#{model.id}")
+      view |> element("#new-route-btn") |> render_click()
+
+      view
+      |> form("#model-provider-form",
+        route: %{provider_model_id: offer.id, priority: "1", scope: "router"}
+      )
+      |> render_change()
+
+      # El ruteador no lleva destino: el select del target desaparece.
+      refute has_element?(view, "#route-scope-target")
+
+      view
+      |> form("#model-provider-form",
+        route: %{provider_model_id: offer.id, priority: "1", scope: "router"}
+      )
+      |> render_submit()
+
+      assert [route] = Providers.list_all_routes(model.id)
+      assert Tokengate.Providers.ModelRoute.scope(route) == :router
+      assert has_element?(view, "#routes-block-router", "Smart router")
+      assert has_element?(view, "#routes-#{model.id}-router #route-#{route.id}")
+    end
+
     test "creates a group-exclusive route", %{conn: conn} do
       model = create_model()
       offer = create_offer()

@@ -31,7 +31,7 @@ defmodule Tokengate.Providers.ModelRoute do
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
 
-  @scopes ~w(global member group service)
+  @scopes ~w(global member group service router)
 
   schema "model_routes" do
     field :priority, :integer, default: 1
@@ -40,6 +40,9 @@ defmodule Tokengate.Providers.ModelRoute do
     # Mirror in seconds for the form.
     field :sticky_ttl_seconds, :integer, virtual: true
     field :scope, :string, virtual: true, default: "global"
+    # Tipo de scope persistido (`global | group | member | service | router`).
+    # `scope` es el espejo del form; éste es el que manda.
+    field :exclusive_scope, :string, default: "global"
 
     # Destinos que manda el form (multi-select). Se guardan en
     # `model_route_targets`; este campo sólo transporta el params.
@@ -98,6 +101,10 @@ defmodule Tokengate.Providers.ModelRoute do
       name: :model_routes_global_unique_index,
       message: "this provider model is already a global route for the model"
     )
+    |> unique_constraint([:model_id, :provider_model_id],
+      name: :model_routes_router_unique_index,
+      message: "this provider model is already the SmartRouter route for the model"
+    )
     |> unique_constraint([:exclusive_to_group_id, :model_id, :provider_model_id],
       name: :model_routes_group_exclusive_offer_unique_index,
       message: "this offer is already routed to this profile"
@@ -119,8 +126,22 @@ defmodule Tokengate.Providers.ModelRoute do
   El scope de una ruta, en una sola lectura: `:member`, `:group`, `:service` o
   `:global`.
   """
-  @spec scope(map()) :: :global | :member | :group | :service
+  @spec scope(map()) :: :global | :member | :group | :service | :router
   def scope(route) when is_map(route) do
+    case Map.get(route, :exclusive_scope) do
+      kind when is_binary(kind) -> safe_scope(kind)
+      _ -> legacy_scope(route)
+    end
+  end
+
+  defp safe_scope("member"), do: :member
+  defp safe_scope("group"), do: :group
+  defp safe_scope("service"), do: :service
+  defp safe_scope("router"), do: :router
+  defp safe_scope(_kind), do: :global
+
+  # Filas leídas antes de existir la columna (o structs armados a mano).
+  defp legacy_scope(route) do
     cond do
       not is_nil(Map.get(route, :exclusive_to_group_member_id)) -> :member
       not is_nil(Map.get(route, :exclusive_to_group_id)) -> :group
@@ -128,6 +149,13 @@ defmodule Tokengate.Providers.ModelRoute do
       true -> :global
     end
   end
+
+  @doc """
+  True cuando la ruta sólo aplica a peticiones que decidió el SmartRouter: la
+  oferta que el operador amarró al modelo para cuando el ruteador lo elige.
+  """
+  @spec router_scope?(map()) :: boolean()
+  def router_scope?(route) when is_map(route), do: scope(route) == :router
 
   @doc "True cuando la ruta sirve a cualquier consumidor con acceso al modelo."
   @spec global_scope?(map()) :: boolean()
@@ -227,10 +255,33 @@ defmodule Tokengate.Providers.ModelRoute do
     ids = submitted_target_ids(changeset) |> Enum.uniq()
 
     changeset
+    |> validate_single_scope_choice()
     |> put_change(:scope, type)
+    |> put_change(:exclusive_scope, type)
     |> put_change(:target_ids, ids)
     |> put_target_mirror(type, ids)
     |> validate_targets(type, ids)
+  end
+
+  # Un caller viejo puede mandar dos columnas de exclusividad a la vez (el form
+  # ya no las usa): sólo cabe un tipo por ruta, así que se avisa en vez de dejar
+  # que una gane en silencio.
+  defp validate_single_scope_choice(changeset) do
+    picked =
+      Enum.count(
+        [:exclusive_to_group_member_id, :exclusive_to_group_id, :exclusive_to_service_id],
+        &(not is_nil(get_change(changeset, &1)))
+      )
+
+    if picked > 1 do
+      add_error(
+        changeset,
+        :exclusive_to_group_member_id,
+        "only one exclusive scope can be assigned at a time"
+      )
+    else
+      changeset
+    end
   end
 
   # El tipo lo manda el form (`scope`). Al editar sin mandarlo, se deduce de las
@@ -244,10 +295,20 @@ defmodule Tokengate.Providers.ModelRoute do
 
   defp legacy_type(changeset) do
     cond do
-      get_field(changeset, :exclusive_to_group_member_id) != nil -> "member"
-      get_field(changeset, :exclusive_to_group_id) != nil -> "group"
-      get_field(changeset, :exclusive_to_service_id) != nil -> "service"
-      true -> "global"
+      get_field(changeset, :exclusive_to_group_member_id) != nil ->
+        "member"
+
+      get_field(changeset, :exclusive_to_group_id) != nil ->
+        "group"
+
+      get_field(changeset, :exclusive_to_service_id) != nil ->
+        "service"
+
+      true ->
+        case get_field(changeset, :exclusive_scope) do
+          kind when kind in @scopes -> kind
+          _ -> "global"
+        end
     end
   end
 
@@ -279,15 +340,15 @@ defmodule Tokengate.Providers.ModelRoute do
   end
 
   defp validate_targets(changeset, type, [] = _ids) do
-    if type == "global" do
+    if type in ["global", "router"] do
       changeset
     else
       add_error(changeset, :target_ids, "pick at least one target for this scope")
     end
   end
 
-  defp validate_targets(changeset, "global", ids) when ids != [] do
-    add_error(changeset, :target_ids, "a global route takes no target")
+  defp validate_targets(changeset, type, _ids) when type in ["global", "router"] do
+    add_error(changeset, :target_ids, "a %{scope} route takes no target", scope: type)
   end
 
   defp validate_targets(changeset, _type, ids) do

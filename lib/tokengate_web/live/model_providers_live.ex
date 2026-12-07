@@ -42,7 +42,7 @@ defmodule TokengateWeb.ModelProvidersLive do
     provider_model: [provider: :default_api_key, api_key_links: :api_key]
   ]
 
-  @scopes ~w(global group member service)
+  @scopes ~w(router global group member service)
 
   # Orden en el que se apilan los bloques de la tabla: de lo más general a lo
   # más específico. Es el mismo orden en el que el router resuelve visibilidad.
@@ -148,12 +148,13 @@ defmodule TokengateWeb.ModelProvidersLive do
   # el mismo conjunto caiga siempre en la misma tabla).
   defp block_key(route) do
     case ModelRoute.scope(route) do
-      :global -> {:global, []}
+      kind when kind in [:global, :router] -> {kind, []}
       scope -> {scope, route |> ModelRoute.target_ids() |> Enum.sort()}
     end
   end
 
   defp block_id({:global, _target_ids}), do: "global"
+  defp block_id({:router, _target_ids}), do: "router"
   defp block_id({scope, target_ids}), do: "#{scope}-#{Enum.join(target_ids, "-")}"
 
   defp target_label(_scope, [], _assigns), do: nil
@@ -199,7 +200,7 @@ defmodule TokengateWeb.ModelProvidersLive do
   end
 
   # Los destinos elegidos en el form ([] en global o antes de elegir alguno).
-  defp form_target_ids(_socket, "global"), do: []
+  defp form_target_ids(_socket, scope) when scope in ["global", "router"], do: []
 
   defp form_target_ids(socket, _scope) do
     case socket.assigns[:route_form] do
@@ -511,7 +512,7 @@ defmodule TokengateWeb.ModelProvidersLive do
       ])
 
     cond do
-      scope == "global" -> Map.put(params, "target_ids", [])
+      scope in ["global", "router"] -> Map.put(params, "target_ids", [])
       previous_scope not in [nil, scope] -> Map.put(params, "target_ids", [])
       true -> params
     end
@@ -728,12 +729,14 @@ defmodule TokengateWeb.ModelProvidersLive do
   def scope_target(_route, _assigns), do: nil
 
   @doc "Rótulo del scope (`Global`, `Profile exclusive`, …)."
+  def scope_label(:router), do: gettext("Smart router")
   def scope_label(:global), do: gettext("Global")
   def scope_label(:group), do: gettext("Profile exclusive")
   def scope_label(:member), do: gettext("User exclusive")
   def scope_label(:service), do: gettext("Service exclusive")
   def scope_label(_), do: gettext("Global")
 
+  def scope_badge(:router), do: "badge-success"
   def scope_badge(:global), do: "badge-ghost"
   def scope_badge(:group), do: "badge-info"
   def scope_badge(:member), do: "badge-warning"
@@ -752,10 +755,18 @@ defmodule TokengateWeb.ModelProvidersLive do
   def scope_hint(:group), do: gettext("Wins over global routes for the chosen profile.")
   def scope_hint(:member), do: gettext("Wins over global routes for the chosen user.")
   def scope_hint(:service), do: gettext("Wins over global routes for the chosen service.")
+
+  def scope_hint(:router),
+    do:
+      gettext(
+        "Only when the SmartRouter picks this model: the request leaves through this offer."
+      )
+
   def scope_hint(_), do: nil
 
   def scope_options do
     [
+      {gettext("Smart router only"), "router"},
       {gettext("Global — every consumer with access"), "global"},
       {gettext("Profile exclusive"), "group"},
       {gettext("User exclusive"), "member"},
@@ -786,7 +797,7 @@ defmodule TokengateWeb.ModelProvidersLive do
   def scope_target_options(_scope, _assigns), do: []
 
   @doc "Nombre del multi-select de destinos (el tipo lo lleva `route[scope]`)."
-  def scope_target_field("global"), do: nil
+  def scope_target_field(scope) when scope in ["global", "router"], do: nil
   def scope_target_field(_scope), do: "route[target_ids][]"
 
   @doc "Destinos ya elegidos en el form, como lista."
@@ -1200,7 +1211,7 @@ defmodule TokengateWeb.ModelProvidersLive do
               />
 
               <.input
-                :if={@route_scope != "global"}
+                :if={@route_scope not in ["global", "router"]}
                 name={scope_target_field(@route_scope)}
                 value={scope_target_value(@route_form)}
                 type="select"
