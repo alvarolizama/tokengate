@@ -11421,6 +11421,16 @@ msgstr "Todo en orden."
 msgid "Filter user, service or provider"
 msgstr "Filtrar usuario, servicio o proveedor"
 
+#: lib/tokengate_web/live/stats/live.ex:390
+#, elixir-autogen, elixir-format
+msgid "API key that made the request"
+msgstr "API key que hizo la request"
+
+#: lib/tokengate_web/live/stats/live.ex:349
+#, elixir-autogen, elixir-format
+msgid "Filter user, key or provider"
+msgstr "Filtrar usuario, key o proveedor"
+
 #: lib/tokengate_web/components/activity_chart.ex:56
 #, elixir-autogen, elixir-format
 msgid "Last 60 minutes"

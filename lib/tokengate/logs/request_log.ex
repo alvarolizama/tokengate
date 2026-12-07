@@ -135,6 +135,19 @@ defmodule Tokengate.Logs.RequestLog do
       foreign_key: :service_id,
       type: :binary_id
 
+    # La key del cliente que hizo la request. `define_field: false` porque la
+    # columna (`api_key_id`) ya está declarada arriba y NO tiene FK: una key
+    # borrada deja la fila histórica apuntando a la nada.
+    belongs_to :api_key, Tokengate.Accounts.ApiKey,
+      references: :id,
+      foreign_key: :api_key_id,
+      type: :binary_id,
+      define_field: false
+
+    # Nombre de esa key en el momento de la request, para pintarlo junto al
+    # sujeto sin un preload por fila (las filas en vivo lo traen del payload).
+    field :api_key_label, :string, virtual: true
+
     # `credit_subscription_id` se conserva como evidencia histórica del modelo
     # viejo (su tabla se dropeó), así que la columna se lee como binario crudo:
     # referenciarla como asociación apuntaría a un schema que ya no existe.

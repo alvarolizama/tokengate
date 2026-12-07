@@ -342,34 +342,62 @@ defmodule TokengateWeb.StatsLiveTest do
         context_window: 128_000
       })
 
-    if cost = Map.get(opts, :cost) do
-      inserted_at =
-        Map.get(opts, :inserted_at) || DateTime.utc_now() |> DateTime.truncate(:second)
+    # Key del cliente que hizo la request (para el chip junto al sujeto). Con
+    # `key_label: nil` imita una key creada sin nombre.
+    key =
+      if Map.get(opts, :with_api_key) do
+        {:ok, key} =
+          Accounts.create_api_key(%{
+            group_member_id: member.id,
+            key_hash: Accounts.hash_api_key("tg-#{u}-secret"),
+            key_prefix: Map.get(opts, :key_prefix) || "tg-#{u}",
+            label: Map.get(opts, :key_label)
+          })
 
-      {:ok, _log} =
-        Logs.log_request(%{
-          group_member_id: member.id,
-          provider_id: provider.id,
-          model_id: ma.id,
-          model_requested: "model-#{u}",
-          model_responded: "model-#{u}",
-          agent_type: "api",
-          status_code: Map.get(opts, :status_code, 200),
-          provider_status_code: Map.get(opts, :provider_status_code),
-          error_reason: Map.get(opts, :error_reason),
-          error_message: Map.get(opts, :error_message),
-          prompt_tokens: Map.get(opts, :prompt_tokens, 100),
-          completion_tokens: Map.get(opts, :completion_tokens, 50),
-          cache_read_tokens: Map.get(opts, :cache_read_tokens, 0),
-          cache_creation_tokens: Map.get(opts, :cache_creation_tokens, 0),
-          provider_cost_usd: cost,
-          latency_ms: Map.get(opts, :latency_ms, 42),
-          streaming: false,
-          inserted_at: inserted_at
-        })
-    end
+        key
+      end
 
-    %{group: group, owner: owner, member: member, model: ma, provider: provider}
+    log =
+      if cost = Map.get(opts, :cost) do
+        inserted_at =
+          Map.get(opts, :inserted_at) || DateTime.utc_now() |> DateTime.truncate(:second)
+
+        {:ok, log} =
+          Logs.log_request(%{
+            group_member_id: member.id,
+            provider_id: provider.id,
+            model_id: ma.id,
+            model_requested: "model-#{u}",
+            model_responded: "model-#{u}",
+            agent_type: "api",
+            status_code: Map.get(opts, :status_code, 200),
+            provider_status_code: Map.get(opts, :provider_status_code),
+            error_reason: Map.get(opts, :error_reason),
+            error_message: Map.get(opts, :error_message),
+            prompt_tokens: Map.get(opts, :prompt_tokens, 100),
+            completion_tokens: Map.get(opts, :completion_tokens, 50),
+            cache_read_tokens: Map.get(opts, :cache_read_tokens, 0),
+            cache_creation_tokens: Map.get(opts, :cache_creation_tokens, 0),
+            provider_cost_usd: cost,
+            latency_ms: Map.get(opts, :latency_ms, 42),
+            streaming: false,
+            api_key_id: key && key.id,
+            api_key_prefix: key && key.key_prefix,
+            inserted_at: inserted_at
+          })
+
+        log
+      end
+
+    %{
+      group: group,
+      owner: owner,
+      member: member,
+      model: ma,
+      provider: provider,
+      api_key: key,
+      log: log
+    }
   end
 
   ## Auth -------------------------------------------------------------------
@@ -1675,6 +1703,44 @@ defmodule TokengateWeb.StatsLiveTest do
     {:ok, view, _html} = live(conn, ~p"/stats")
 
     refute has_element?(view, "#live-feed-card .badge-error")
+  end
+
+  test "En vivo: el feed dice qué key del sujeto consumió", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+
+    %{log: log} =
+      group_with_log(%{cost: "0.002", with_api_key: true, key_label: "Laptop de Mario"})
+
+    {:ok, view, _html} = live(conn, ~p"/stats")
+
+    # El sujeto sigue ahí y, a un lado, el nombre de la key que consumió.
+    assert has_element?(view, "#live-feed-key-#{log.id}", "Laptop de Mario")
+  end
+
+  test "En vivo: sin nombre de key el chip cae al prefijo guardado", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+
+    %{log: log} =
+      group_with_log(%{cost: "0.002", with_api_key: true, key_prefix: "tg-ab12cd34"})
+
+    {:ok, view, _html} = live(conn, ~p"/stats")
+
+    # El token sólo existe hasheado: lo que la base guarda es el prefijo.
+    assert has_element?(view, "#live-feed-key-#{log.id}", "tg-ab12cd34")
+  end
+
+  test "En vivo: una request sin key no inventa chip", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+
+    group_with_log(%{cost: "0.002"})
+
+    {:ok, view, _html} = live(conn, ~p"/stats")
+
+    assert has_element?(view, "#live-feed-card", "200")
+    refute has_element?(view, "#live-feed-card [id^='live-feed-key-']")
   end
 
   test "En vivo: el log trae columna de sujeto, pausa y filtro", %{conn: conn} do

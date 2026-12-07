@@ -232,6 +232,12 @@ defmodule Tokengate.Logs do
     |> join(:left, [rl, gm, u], g in assoc(gm, :group))
     |> join(:left, [rl, gm, u, g], s in assoc(rl, :service))
     |> join(:left, [rl, gm, u, g, s], p in assoc(rl, :provider))
+    # La key que hizo la request, en el MISMO statement: el feed pinta su
+    # nombre junto al sujeto. `api_key_id` no tiene FK (una key borrada deja
+    # la fila histórica), así que el join puede no encontrar nada y la fila cae
+    # al prefijo guardado.
+    |> join(:left, [rl, gm, u, g, s, p], ak in assoc(rl, :api_key), as: :api_key)
+    |> select_merge([api_key: ak], %{api_key_label: ak.label})
     |> preload(
       [rl, gm, u, g, s, p],
       group_member: {gm, [user: u, group: g]},

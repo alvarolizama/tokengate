@@ -324,9 +324,9 @@ defmodule TokengateWeb.StatsLive.LiveSection do
                   id="live-feed-filter"
                   phx-hook=".LiveLogFilter"
                   data-filter-target="live-feed"
-                  placeholder={gettext("Filter user, service or provider")}
+                  placeholder={gettext("Filter user, key or provider")}
                   autocomplete="off"
-                  class="input input-xs input-bordered w-44"
+                  class="input input-xs input-bordered w-48"
                 />
                 <button
                   type="button"
@@ -382,11 +382,21 @@ defmodule TokengateWeb.StatsLive.LiveSection do
                 <span class="font-mono truncate w-[140px] shrink-0" title={log.model_requested}>
                   {log.model_requested || "—"}
                 </span>
-                <span
-                  class="live-feed-subject text-base-content/50 truncate flex-1"
-                  title={feed_subject(log)}
-                >
-                  {feed_subject(log)}
+                <span class="live-feed-subject flex items-center gap-1.5 min-w-0 flex-1">
+                  <span class="truncate text-base-content/50" title={feed_subject(log)}>
+                    {feed_subject(log)}
+                  </span>
+                  <%!-- Qué key del sujeto consumió: la misma persona puede tener
+                       varias, y el nombre es lo que dice cuál. Sin nombre, el
+                       prefijo que la base guardó al crearla. --%>
+                  <span
+                    :if={feed_key(log)}
+                    class="shrink-0 max-w-[9rem] truncate rounded-full bg-base-200/70 px-1.5 py-0.5 font-mono text-[10px] text-base-content/60"
+                    id={"live-feed-key-#{log.id}"}
+                    title={gettext("API key that made the request")}
+                  >
+                    {feed_key(log)}
+                  </span>
                 </span>
                 <%!-- Logo del proveedor del catálogo (models.dev): junto al
                      status, el upstream que atendió la request — sólo si la
@@ -475,6 +485,24 @@ defmodule TokengateWeb.StatsLive.LiveSection do
     case Map.get(log, :group_member) do
       %{user: %{email: email}} when is_binary(email) -> email
       _member -> "—"
+    end
+  end
+
+  # Qué key del sujeto hizo la request. En vivo llega el nombre desde el
+  # payload (`api_key_label`); en histórico se resuelve el join con `api_keys`.
+  # Sin nombre cargado — key sin label, o fila vieja sin `api_key_id` — se cae al
+  # prefijo que la base sí guarda (`api_key_prefix`: los primeros 8 caracteres
+  # del token). El token completo no existe en la base: sólo su hash.
+  defp feed_key(log) do
+    cond do
+      is_binary(Map.get(log, :api_key_label)) and Map.get(log, :api_key_label) != "" ->
+        Map.get(log, :api_key_label)
+
+      is_binary(Map.get(log, :api_key_prefix)) and Map.get(log, :api_key_prefix) != "" ->
+        Map.get(log, :api_key_prefix)
+
+      true ->
+        nil
     end
   end
 

@@ -3943,7 +3943,7 @@ msgstr ""
 msgid "vs previous period"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:518
+#: lib/tokengate_web/live/stats/live.ex:546
 #, elixir-autogen, elixir-format
 msgid " (recovered by fallback)"
 msgstr ""
@@ -3979,7 +3979,7 @@ msgstr ""
 msgid "Rolling 5-minute window"
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:514
+#: lib/tokengate_web/live/stats/live.ex:542
 #, elixir-autogen, elixir-format
 msgid "The provider answered %{provider}; the client received %{client}"
 msgstr ""
@@ -5993,7 +5993,7 @@ msgstr ""
 msgid "Lab badge: %{lab}."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:413
+#: lib/tokengate_web/live/stats/live.ex:423
 #, elixir-autogen, elixir-format
 msgid "Status returned to the client"
 msgstr ""
@@ -11004,11 +11004,6 @@ msgstr ""
 msgid "Everything is in order."
 msgstr ""
 
-#: lib/tokengate_web/live/stats/live.ex:327
-#, elixir-autogen, elixir-format
-msgid "Filter user, service or provider"
-msgstr ""
-
 #: lib/tokengate_web/components/activity_chart.ex:106
 #, elixir-autogen, elixir-format
 msgid "Last 60 minutes"
@@ -11415,4 +11410,14 @@ msgstr ""
 #: lib/tokengate_web/live/model_providers_live.ex:1236
 #, elixir-autogen, elixir-format
 msgid "Nothing to pick here yet."
+msgstr ""
+
+#: lib/tokengate_web/live/stats/live.ex:396
+#, elixir-autogen, elixir-format
+msgid "API key that made the request"
+msgstr ""
+
+#: lib/tokengate_web/live/stats/live.ex:327
+#, elixir-autogen, elixir-format
+msgid "Filter user, key or provider"
 msgstr ""

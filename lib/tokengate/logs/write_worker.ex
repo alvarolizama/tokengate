@@ -233,6 +233,9 @@ defmodule Tokengate.Logs.WriteWorker do
       effort_applied: args["effort_applied"],
       api_key_prefix: args["api_key_prefix"],
       api_key_id: args["api_key_id"],
+      # Nombre de la key del cliente al momento de la request: viaja en el
+      # payload de `logs:new` para que el feed en vivo lo pinte sin una query.
+      api_key_label: args["api_key_label"],
       session_id: args["session_id"],
       credential_name: args["credential_name"],
       credential_id: args["credential_id"],
@@ -315,6 +318,11 @@ defmodule Tokengate.Logs.WriteWorker do
       left_join: gm in assoc(rl, :group_member),
       left_join: u in assoc(gm, :user),
       left_join: g in assoc(gm, :group),
+      # El nombre de la key viaja en el mismo statement: el feed en vivo pinta
+      # junto al sujeto quién consume, y así el payload no arrastra una query
+      # extra ni depende de lo que traía el job.
+      left_join: ak in assoc(rl, :api_key),
+      select_merge: %{api_key_label: ak.label},
       preload: [provider: p, service: s, group_member: {gm, user: u, group: g}]
     )
   end
