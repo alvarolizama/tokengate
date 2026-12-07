@@ -7,16 +7,20 @@ defmodule Tokengate.Providers.ModelRoute do
 
   ## Scope exclusivo
 
-    * `nil` / `nil` / `nil` — **global**: visible para todo consumidor con
-      acceso al modelo.
-    * `exclusive_to_group_member_id` — sólo ese miembro.
-    * `exclusive_to_group_id` — sólo los miembros de ese grupo.
-    * `exclusive_to_service_id` — sólo ese servicio.
+    * sin destinos — **global**: visible para todo consumidor con acceso al
+      modelo.
+    * destinos de tipo `member` — sólo esos usuarios.
+    * destinos de tipo `group` — sólo los miembros de esos perfiles.
+    * destinos de tipo `service` — sólo esos servicios.
 
-  Las exclusividades son mutuamente excluyentes (la DB lo repite con
-  `model_routes_exclusive_scope_check`). Hay a lo sumo UNA ruta exclusiva por
-  (modelo, target), y una sola global por (modelo, oferta), garantizado por
-  índices únicos parciales.
+  Los destinos de una ruta son todos del MISMO tipo y viven en
+  `model_route_targets` (una ruta puede servir a varios perfiles). Las tres
+  columnas `exclusive_to_*_id` son el espejo del PRIMER destino: lo único que
+  necesita `scope/1`, que es puro y no preloadea.
+
+  Un destino puede montar VARIAS ofertas — su cadena de fallback, ordenada por
+  `priority` — pero una misma oferta no se repite en el mismo destino; en
+  global tampoco se repite la oferta.
   """
 
   use Ecto.Schema
@@ -37,11 +41,17 @@ defmodule Tokengate.Providers.ModelRoute do
     field :sticky_ttl_seconds, :integer, virtual: true
     field :scope, :string, virtual: true, default: "global"
 
+    # Destinos que manda el form (multi-select). Se guardan en
+    # `model_route_targets`; este campo sólo transporta el params.
+    field :target_ids, {:array, :string}, virtual: true, default: []
+
     belongs_to :model, Model
     belongs_to :provider_model, ProviderModel
     belongs_to :exclusive_to_group, Tokengate.Accounts.Group
     belongs_to :exclusive_to_group_member, Tokengate.Accounts.GroupMember
     belongs_to :exclusive_to_service, Tokengate.Accounts.Service
+
+    has_many :targets, Tokengate.Providers.ModelRouteTarget, on_replace: :delete
 
     timestamps(type: :utc_datetime)
   end
@@ -58,13 +68,15 @@ defmodule Tokengate.Providers.ModelRoute do
       :enabled,
       :sticky_ttl_ms,
       :sticky_ttl_seconds,
+      :scope,
+      :target_ids,
       :exclusive_to_group_id,
       :exclusive_to_group_member_id,
       :exclusive_to_service_id
     ])
     |> validate_required([:model_id, :provider_model_id, :priority, :enabled])
-    # 0 is the floor: -1 is reserved at runtime for exclusive routes, so a
-    # configured negative priority on a global row would outrank an exclusive.
+    # 0 is the floor: a negative priority on a global row would jump the scope
+    # tier and outrank an exclusive route.
     |> validate_number(:priority, greater_than_or_equal_to: 0)
     |> validate_number(:sticky_ttl_ms,
       greater_than_or_equal_to: 1_000,
@@ -74,10 +86,9 @@ defmodule Tokengate.Providers.ModelRoute do
       greater_than_or_equal_to: 1,
       less_than_or_equal_to: 24 * 60 * 60
     )
-    |> validate_exclusive_scope()
+    |> normalize_targets()
     |> validate_model_type_match(model_ref, provider_model_ref)
     |> sync_sticky_ttl_fields()
-    |> sync_scope_field()
     |> foreign_key_constraint(:model_id)
     |> foreign_key_constraint(:provider_model_id)
     |> foreign_key_constraint(:exclusive_to_group_id)
@@ -87,17 +98,17 @@ defmodule Tokengate.Providers.ModelRoute do
       name: :model_routes_global_unique_index,
       message: "this provider model is already a global route for the model"
     )
-    |> unique_constraint(:exclusive_to_group_id,
-      name: :model_routes_group_exclusive_target_unique_index,
-      message: "this model already has an exclusive route for this group (only one is allowed)"
+    |> unique_constraint([:exclusive_to_group_id, :model_id, :provider_model_id],
+      name: :model_routes_group_exclusive_offer_unique_index,
+      message: "this offer is already routed to this profile"
     )
-    |> unique_constraint(:exclusive_to_group_member_id,
-      name: :model_routes_member_exclusive_target_unique_index,
-      message: "this model already has an exclusive route for this user (only one is allowed)"
+    |> unique_constraint([:exclusive_to_group_member_id, :model_id, :provider_model_id],
+      name: :model_routes_member_exclusive_offer_unique_index,
+      message: "this offer is already routed to this user"
     )
-    |> unique_constraint(:exclusive_to_service_id,
-      name: :model_routes_service_exclusive_target_unique_index,
-      message: "this model already has an exclusive route for this service (only one is allowed)"
+    |> unique_constraint([:exclusive_to_service_id, :model_id, :provider_model_id],
+      name: :model_routes_service_exclusive_offer_unique_index,
+      message: "this offer is already routed to this service"
     )
   end
 
@@ -121,6 +132,27 @@ defmodule Tokengate.Providers.ModelRoute do
   @doc "True cuando la ruta sirve a cualquier consumidor con acceso al modelo."
   @spec global_scope?(map()) :: boolean()
   def global_scope?(route) when is_map(route), do: scope(route) == :global
+
+  @doc """
+  Todos los destinos de la ruta, como ids. Es la lista autoritativa cuando la
+  asociación viene preloadeada; si no, cae al espejo de un solo destino.
+  """
+  @spec target_ids(map()) :: [binary()]
+  def target_ids(route) when is_map(route) do
+    case Map.get(route, :targets) do
+      targets when is_list(targets) -> Enum.map(targets, & &1.target_id)
+      _ -> mirrored_target_ids(route)
+    end
+  end
+
+  defp mirrored_target_ids(route) do
+    [
+      Map.get(route, :exclusive_to_group_member_id),
+      Map.get(route, :exclusive_to_group_id),
+      Map.get(route, :exclusive_to_service_id)
+    ]
+    |> Enum.reject(&is_nil/1)
+  end
 
   # Un modelo sólo puede rutear hacia ofertas de SU tipo: un alias `llm` no
   # puede montar un `upstream_model` de imagen. La comparación corre cuando el
@@ -187,37 +219,83 @@ defmodule Tokengate.Providers.ModelRoute do
     end
   end
 
-  defp validate_exclusive_scope(changeset) do
-    member_id = get_field(changeset, :exclusive_to_group_member_id)
-    group_id = get_field(changeset, :exclusive_to_group_id)
-    service_id = get_field(changeset, :exclusive_to_service_id)
-    set = Enum.count([member_id, group_id, service_id], &(&1 != nil))
+  # Normaliza los destinos y deja las tres columnas de la ruta como espejo del
+  # PRIMER destino: `scope/1` es puro y las lee sin preload, mientras el
+  # conjunto completo vive en `model_route_targets`.
+  defp normalize_targets(changeset) do
+    type = target_type(changeset)
+    ids = submitted_target_ids(changeset) |> Enum.uniq()
 
-    if set > 1 do
-      add_error(
-        changeset,
-        :exclusive_to_group_member_id,
-        "only one exclusive scope can be assigned at a time"
-      )
-    else
-      changeset
+    changeset
+    |> put_change(:scope, type)
+    |> put_change(:target_ids, ids)
+    |> put_target_mirror(type, ids)
+    |> validate_targets(type, ids)
+  end
+
+  # El tipo lo manda el form (`scope`). Al editar sin mandarlo, se deduce de las
+  # columnas que ya tenía la fila.
+  defp target_type(changeset) do
+    case get_change(changeset, :scope) do
+      type when type in @scopes -> type
+      _ -> legacy_type(changeset)
     end
   end
 
-  defp sync_scope_field(changeset) do
-    member_id = get_field(changeset, :exclusive_to_group_member_id)
-    group_id = get_field(changeset, :exclusive_to_group_id)
-    service_id = get_field(changeset, :exclusive_to_service_id)
+  defp legacy_type(changeset) do
+    cond do
+      get_field(changeset, :exclusive_to_group_member_id) != nil -> "member"
+      get_field(changeset, :exclusive_to_group_id) != nil -> "group"
+      get_field(changeset, :exclusive_to_service_id) != nil -> "service"
+      true -> "global"
+    end
+  end
 
-    scope =
-      cond do
-        member_id != nil -> "member"
-        group_id != nil -> "group"
-        service_id != nil -> "service"
-        true -> "global"
-      end
+  # El multi-select llega como lista; los callers viejos (y las pruebas) siguen
+  # mandando un solo id en la columna de su tipo.
+  defp submitted_target_ids(changeset) do
+    case get_field(changeset, :target_ids) do
+      ids when is_list(ids) and ids != [] ->
+        Enum.reject(ids, &(&1 in [nil, ""]))
 
-    put_change(changeset, :scope, scope)
+      _ ->
+        case legacy_type(changeset) do
+          "member" -> [get_field(changeset, :exclusive_to_group_member_id)]
+          "group" -> [get_field(changeset, :exclusive_to_group_id)]
+          "service" -> [get_field(changeset, :exclusive_to_service_id)]
+          _ -> []
+        end
+        |> Enum.reject(&is_nil/1)
+    end
+  end
+
+  defp put_target_mirror(changeset, type, ids) do
+    first = List.first(ids)
+
+    changeset
+    |> put_change(:exclusive_to_group_id, if(type == "group", do: first))
+    |> put_change(:exclusive_to_group_member_id, if(type == "member", do: first))
+    |> put_change(:exclusive_to_service_id, if(type == "service", do: first))
+  end
+
+  defp validate_targets(changeset, type, [] = _ids) do
+    if type == "global" do
+      changeset
+    else
+      add_error(changeset, :target_ids, "pick at least one target for this scope")
+    end
+  end
+
+  defp validate_targets(changeset, "global", ids) when ids != [] do
+    add_error(changeset, :target_ids, "a global route takes no target")
+  end
+
+  defp validate_targets(changeset, _type, ids) do
+    if Enum.all?(ids, &match?({:ok, _}, Ecto.UUID.cast(&1))) do
+      changeset
+    else
+      add_error(changeset, :target_ids, "contains an invalid id")
+    end
   end
 
   # The form submits seconds; the stored column is ms. A submitted (even

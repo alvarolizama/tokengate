@@ -878,21 +878,46 @@ defmodule Tokengate.ProvidersTest do
              )
     end
 
-    test "only one exclusive route per target is allowed" do
+    test "a target mounts a fallback chain: a second offer is allowed" do
       model = model_fixture()
       group = group_fixture()
+      first_offer = provider_model_fixture()
+      second_offer = provider_model_fixture()
 
-      _first = route_fixture(model, provider_model_fixture(), %{exclusive_to_group_id: group.id})
+      first =
+        route_fixture(model, first_offer, %{exclusive_to_group_id: group.id, priority: 1})
+
+      assert {:ok, second} =
+               Providers.create_route(%{
+                 model_id: model.id,
+                 provider_model_id: second_offer.id,
+                 exclusive_to_group_id: group.id,
+                 priority: 2
+               })
+
+      assert second.exclusive_to_group_id == group.id
+
+      # El bloque del perfil trae las dos, en el orden de priority.
+      assert Enum.map(Providers.list_all_routes(model.id), & &1.id) == [first.id, second.id]
+    end
+
+    test "the same offer cannot repeat in the same target" do
+      model = model_fixture()
+      group = group_fixture()
+      offer = provider_model_fixture()
+
+      _first = route_fixture(model, offer, %{exclusive_to_group_id: group.id})
 
       assert {:error, changeset} =
                Providers.create_route(%{
                  model_id: model.id,
-                 provider_model_id: provider_model_fixture().id,
-                 exclusive_to_group_id: group.id
+                 provider_model_id: offer.id,
+                 exclusive_to_group_id: group.id,
+                 priority: 2
                })
 
-      assert %{exclusive_to_group_id: [message]} = errors_on(changeset)
-      assert message =~ "only one is allowed"
+      assert %{target_ids: [message]} = errors_on(changeset)
+      assert message =~ "already routed to profile"
     end
 
     test "the same offer cannot be mounted twice as a global route" do
@@ -938,6 +963,51 @@ defmodule Tokengate.ProvidersTest do
       assert mounted.id in ids
       refute other_mounted.id in ids
       assert available.id in ids
+    end
+
+    test "list_available_provider_models_for_scope/3 keeps an offer mounted on another target" do
+      model = model_fixture()
+      shared = provider_model_fixture(nil, %{model_type: "llm"})
+      svc_a = service_fixture()
+      svc_b = service_fixture()
+
+      _route = route_fixture(model, shared, %{exclusive_to_service_id: svc_a.id})
+
+      ids =
+        Providers.list_available_provider_models_for_scope(model.id, "service",
+          target_id: svc_b.id
+        )
+        |> Enum.map(& &1.id)
+
+      assert shared.id in ids
+    end
+
+    test "list_available_provider_models_for_scope/3 leaves out only the offers of that target" do
+      model = model_fixture()
+      taken = provider_model_fixture(nil, %{model_type: "llm"})
+      other = provider_model_fixture(nil, %{model_type: "llm"})
+      svc = service_fixture()
+
+      route = route_fixture(model, taken, %{exclusive_to_service_id: svc.id})
+
+      # Un target arma su cadena: la oferta ya montada no se repite, las demás sí.
+      ids =
+        Providers.list_available_provider_models_for_scope(model.id, "service", target_id: svc.id)
+        |> Enum.map(& &1.id)
+
+      refute taken.id in ids
+      assert other.id in ids
+
+      # Editando ESA ruta, su propia oferta vuelve a la lista (si no, el select
+      # no podría representar el valor actual).
+      ids =
+        Providers.list_available_provider_models_for_scope(model.id, "service",
+          target_id: svc.id,
+          exclude_route_id: route.id
+        )
+        |> Enum.map(& &1.id)
+
+      assert taken.id in ids
     end
 
     test "list_available_provider_models_for_scope/3 filters by the model's type" do

@@ -85,14 +85,24 @@ defmodule Tokengate.Routing.Candidates do
   end
 
   @doc """
-  Ranking key of a candidate: healthy routes first, then `priority` ASC, then
-  the route id so two equally ranked routes never flip between refreshes
-  (prompt-cache affinity survives a cache reset).
+  Ranking key of a candidate: exclusive routes before global ones, healthy
+  routes before degraded, then `priority` ASC, then the route id so two equally
+  ranked routes never flip between refreshes (prompt-cache affinity survives a
+  cache reset).
+
+  The scope tier is a rank of its own instead of a rewritten `priority`: an
+  exclusive target can mount several offers (its fallback chain), and those
+  must still be tried in `priority` order before the global pool.
   """
   @spec sort_key(ModelRoute.t(), [ProviderApiKey.t()]) ::
-          {0 | 1, non_neg_integer(), String.t()}
+          {0 | 1, 0 | 1, non_neg_integer(), String.t()}
   def sort_key(%ModelRoute{} = route, keys) do
-    {health_level(health(keys)), priority(route), route.id}
+    {scope_tier(route), health_level(health(keys)), priority(route), route.id}
+  end
+
+  # 0 = ruta exclusiva (gana), 1 = global.
+  defp scope_tier(%ModelRoute{} = route) do
+    if ModelRoute.global_scope?(route), do: 1, else: 0
   end
 
   defp health_level(:healthy), do: 0

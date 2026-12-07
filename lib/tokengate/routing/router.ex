@@ -50,9 +50,11 @@ defmodule Tokengate.Routing.Router do
     * Group-exclusive — only members of the specified group see it.
     * Service-exclusive — only the specified service sees it.
 
-  A model can carry a global route plus several exclusive ones. Exclusive
-  routes are injected with priority -1 (always first) for the matching scope;
-  if they fail, the normal fallback pool takes over.
+  A model can carry a global route plus several exclusive ones, and an
+  exclusive target can mount SEVERAL offers: its own fallback chain. Exclusive
+  routes rank ahead of the global ones (`Candidates.sort_key/2` puts the scope
+  tier first) and, inside the tier, by `priority` ASC — so a service tries its
+  first offer, then its second, before the global pool takes over.
 
   ## Fallback / retry
 
@@ -479,6 +481,7 @@ defmodule Tokengate.Routing.Router do
   # pricing or limits.
   defp route_preloads do
     [
+      targets: [],
       provider_model: [
         provider: [:default_api_key, :api_keys],
         api_key_links: :api_key
@@ -519,7 +522,7 @@ defmodule Tokengate.Routing.Router do
       exclude_api_key_ids: exclude_api_key_ids(request_context, opts)
     }
 
-    case Priority.select(inject_exclusive_priority(candidates), strategy_opts) do
+    case Priority.select(candidates, strategy_opts) do
       {:ok, model_route, api_key} ->
         provider_model = model_route.provider_model
 
@@ -539,7 +542,7 @@ defmodule Tokengate.Routing.Router do
   end
 
   # The primary route for a member: the same list and cache entry `route/3`
-  # reads, ranked the way selection ranks (health first, then priority).
+  # reads, ranked the way selection ranks (scope tier, health, then priority).
   defp primary_route(model, group_member) do
     model
     |> routes_for(group_member)
@@ -547,14 +550,6 @@ defmodule Tokengate.Routing.Router do
     |> Enum.filter(&(Candidates.eligible_keys(&1, %{}) != []))
     |> Enum.filter(&visible_to_member?(&1, group_member))
     |> Enum.min_by(&Candidates.sort_key(&1, Candidates.eligible_keys(&1, %{})), fn -> nil end)
-  end
-
-  # Inject exclusive routes with priority -1 so they are always selected first
-  # by the priority strategy. Global routes keep their configured priority.
-  defp inject_exclusive_priority(candidates) do
-    Enum.map(candidates, fn route ->
-      if ModelRoute.global_scope?(route), do: route, else: %{route | priority: -1}
-    end)
   end
 
   # ---------------------------------------------------------------------------
@@ -578,17 +573,36 @@ defmodule Tokengate.Routing.Router do
         true
 
       :service ->
-        service_id_of(group_member) == route.exclusive_to_service_id
+        serves_target?(route, "service", service_id_of(group_member))
 
       # Same rule `service_id` and `group_member_id` already follow: a route
       # scoped to a group is invisible outside it, whatever list it arrived in.
       :group ->
-        group_id_of(group_member) == route.exclusive_to_group_id
+        serves_target?(route, "group", group_id_of(group_member))
 
       :member ->
-        group_member != nil and group_member.id == route.exclusive_to_group_member_id
+        group_member != nil and serves_target?(route, "member", group_member.id)
     end
   end
+
+  # Una ruta puede servir a VARIOS destinos del mismo tipo, así que la
+  # pregunta se contesta contra el conjunto (`model_route_targets`). Si la
+  # asociación no vino preloadeada — o la fila no tiene destinos en la puente
+  # todavía — se cae al espejo de un solo destino.
+  defp serves_target?(%ModelRoute{} = route, type, id) when is_binary(id) do
+    case Map.get(route, :targets) do
+      [] ->
+        id in ModelRoute.target_ids(route)
+
+      targets when is_list(targets) ->
+        Enum.any?(targets, &(&1.target_type == type and &1.target_id == id))
+
+      _ ->
+        id in ModelRoute.target_ids(route)
+    end
+  end
+
+  defp serves_target?(_route, _type, _id), do: false
 
   # Service virtual members carry the service's id as their group_member id.
   defp service_id_of(%{service_name: name} = group_member) when is_binary(name),

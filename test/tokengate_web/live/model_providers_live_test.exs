@@ -288,7 +288,7 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
           provider_model_id: offer.id,
           priority: "1",
           scope: "group",
-          exclusive_to_group_id: group.id
+          target_ids: [group.id]
         }
       )
       |> render_submit()
@@ -319,7 +319,7 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
           provider_model_id: offer.id,
           priority: "1",
           scope: "member",
-          exclusive_to_group_member_id: member.id
+          target_ids: [member.id]
         }
       )
       |> render_submit()
@@ -349,7 +349,7 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
           provider_model_id: offer.id,
           priority: "1",
           scope: "service",
-          exclusive_to_service_id: service.id
+          target_ids: [service.id]
         }
       )
       |> render_submit()
@@ -369,6 +369,95 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
 
       refute has_element?(view, "#route_provider_model_id option[value='#{offer.id}']")
       assert has_element?(view, "#route-no-offers")
+    end
+
+    test "the offer mounted on another service is still offered for a different service",
+         %{conn: conn} do
+      model = create_model()
+      shared = create_offer()
+      svc_a = create_service()
+      svc_b = create_service()
+      _route = create_route(model, shared, %{exclusive_to_service_id: svc_a.id})
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models/#{model.id}")
+      view |> element("#new-route-btn") |> render_click()
+
+      view
+      |> form("#model-provider-form",
+        route: %{provider_model_id: shared.id, priority: "1", scope: "service"}
+      )
+      |> render_change()
+
+      view
+      |> form("#model-provider-form",
+        route: %{
+          provider_model_id: shared.id,
+          priority: "1",
+          scope: "service",
+          target_ids: [svc_b.id]
+        }
+      )
+      |> render_change()
+
+      # La misma oferta sirve a otro servicio: el único lo prohíbe por target,
+      # no por oferta.
+      assert has_element?(view, "#route_provider_model_id option[value='#{shared.id}']")
+    end
+
+    test "a second offer can be added to the same service's chain", %{conn: conn} do
+      model = create_model()
+      first_offer = create_offer()
+      second_offer = create_offer()
+      service = create_service()
+
+      first =
+        create_route(model, first_offer, %{exclusive_to_service_id: service.id, priority: 1})
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models/#{model.id}")
+      view |> element("#new-route-btn") |> render_click()
+
+      view
+      |> form("#model-provider-form",
+        route: %{provider_model_id: second_offer.id, priority: "2", scope: "service"}
+      )
+      |> render_change()
+
+      # Sin target elegido todavía no hay colisión: las dos ofertas están.
+      assert has_element?(view, "#route_provider_model_id option[value='#{second_offer.id}']")
+      assert has_element?(view, "#route_provider_model_id option[value='#{first_offer.id}']")
+
+      view
+      |> form("#model-provider-form",
+        route: %{
+          provider_model_id: second_offer.id,
+          priority: "2",
+          scope: "service",
+          target_ids: [service.id]
+        }
+      )
+      |> render_change()
+
+      # Con el servicio elegido, la oferta que ya está en su cadena sale del select.
+      refute has_element?(view, "#route_provider_model_id option[value='#{first_offer.id}']")
+      assert has_element?(view, "#route_provider_model_id option[value='#{second_offer.id}']")
+
+      view
+      |> form("#model-provider-form",
+        route: %{
+          provider_model_id: second_offer.id,
+          priority: "2",
+          scope: "service",
+          target_ids: [service.id]
+        }
+      )
+      |> render_submit()
+
+      # La cadena del servicio quedó con las dos ofertas, en orden de prioridad.
+      assert [kept, added] = Providers.list_all_routes(model.id)
+      assert kept.id == first.id
+      assert added.provider_model_id == second_offer.id
+      assert added.exclusive_to_service_id == service.id
+      assert has_element?(view, "#routes-#{model.id}-service-#{service.id} #route-#{first.id}")
     end
 
     test "cancelling closes the modal without saving", %{conn: conn} do

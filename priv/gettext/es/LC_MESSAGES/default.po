@@ -10903,6 +10903,11 @@ msgstr "ilimitado"
 msgid "— Pick a target —"
 msgstr "— Elige un destino —"
 
+#: lib/tokengate_web/live/model_providers_live.ex:1177
+#, elixir-autogen, elixir-format
+msgid "Pick one or more: the route serves all of them."
+msgstr "Elige uno o varios: la ruta sirve a todos."
+
 #: lib/tokengate_web/live/model_providers_live.ex:992
 #, elixir-autogen, elixir-format
 msgid "— Pick an offer —"

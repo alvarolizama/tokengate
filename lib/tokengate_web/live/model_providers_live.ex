@@ -120,22 +120,22 @@ defmodule TokengateWeb.ModelProvidersLive do
     |> assign(:route_blocks, build_route_blocks(routes, socket.assigns))
   end
 
-  # Un bloque por DESTINO, no por tipo de scope: dos perfiles distintos (o dos
-  # servicios) no comparten prioridad, así que no comparten tabla. Global es un
-  # solo bloque sin target. Sólo se listan los bloques que tienen filas.
+  # Un bloque por CONJUNTO de destinos: global (sin destinos) y uno por cada
+  # combinación de perfiles/usuarios/servicios que comparten tabla. Una ruta que
+  # sirve a los perfiles Alpha y Beta arma el bloque "Alpha, Beta", distinto del
+  # de Alpha solo — cada conjunto ordena sus prioridades por separado.
   #
-  # Un target admite UNA sola ruta (índices únicos `model_routes_*_exclusive_
-  # target_unique_index`), así que los bloques exclusivos traen una fila y el
-  # único bloque que de verdad ordena varias es el global.
+  # Un destino monta su propia cadena de fallback (varias ofertas), así que
+  # cualquier bloque puede traer varias filas y ordenarlas con las flechas.
   defp build_route_blocks(routes, assigns) do
     routes
     |> Enum.group_by(&block_key/1)
-    |> Enum.map(fn {key = {scope, target_id}, block_routes} ->
+    |> Enum.map(fn {key = {scope, target_ids}, block_routes} ->
       %{
         id: block_id(key),
         key: key,
         scope: scope,
-        target: target_id && scope_target(hd(block_routes), assigns),
+        target: target_label(scope, target_ids, assigns),
         routes: block_routes
       }
     end)
@@ -144,34 +144,42 @@ defmodule TokengateWeb.ModelProvidersLive do
     end)
   end
 
-  # Identidad del bloque: el scope y, si es exclusivo, su target. Es también la
-  # llave con la que se busca el vecino al subir/bajar una fila.
+  # Identidad del bloque: el scope y el conjunto de destinos (ordenado, para que
+  # el mismo conjunto caiga siempre en la misma tabla).
   defp block_key(route) do
     case ModelRoute.scope(route) do
-      :global -> {:global, nil}
-      :group -> {:group, route.exclusive_to_group_id}
-      :member -> {:member, route.exclusive_to_group_member_id}
-      :service -> {:service, route.exclusive_to_service_id}
+      :global -> {:global, []}
+      scope -> {scope, route |> ModelRoute.target_ids() |> Enum.sort()}
     end
   end
 
-  defp block_id({:global, _target_id}), do: "global"
-  defp block_id({scope, target_id}), do: "#{scope}-#{target_id}"
+  defp block_id({:global, _target_ids}), do: "global"
+  defp block_id({scope, target_ids}), do: "#{scope}-#{Enum.join(target_ids, "-")}"
+
+  defp target_label(_scope, [], _assigns), do: nil
+
+  defp target_label(scope, target_ids, assigns) do
+    Enum.map_join(target_ids, ", ", &target_name(scope, &1, assigns))
+  end
 
   defp scope_rank(scope), do: Enum.find_index(@scope_order, &(&1 == scope))
 
   # Las ofertas que el form puede montar para el scope elegido: mismo tipo que
-  # el modelo, con keys efectivas, y sin duplicar una oferta ya montada en ese
-  # scope. Al EDITAR, la oferta de la ruta en edición vuelve a la lista (si no,
-  # el select no podría representar el valor actual y guardar lo cambiaría).
+  # el modelo, con keys efectivas, y sin repetir una oferta en el mismo destino
+  # — el destino monta su propia cadena, así que una oferta ya montada en uno de
+  # los destinos elegidos no vuelve a ofrecerse; en otro destino sí. Al EDITAR,
+  # la oferta de la ruta en edición vuelve a la lista (si no, el select no podría
+  # representar el valor actual y guardar lo cambiaría).
   defp load_offers(socket) do
     model = socket.assigns.model
     scope = socket.assigns.route_scope
     editing = socket.assigns.editing_route_id
+    target_ids = form_target_ids(socket, scope)
 
     available =
       Providers.list_available_provider_models_for_scope(model.id, scope,
-        exclude_route_id: editing
+        exclude_route_id: editing,
+        target_ids: target_ids
       )
 
     current =
@@ -190,6 +198,16 @@ defmodule TokengateWeb.ModelProvidersLive do
     assign(socket, :offers, offers)
   end
 
+  # Los destinos elegidos en el form ([] en global o antes de elegir alguno).
+  defp form_target_ids(_socket, "global"), do: []
+
+  defp form_target_ids(socket, _scope) do
+    case socket.assigns[:route_form] do
+      nil -> []
+      form -> scope_target_value(form)
+    end
+  end
+
   ## Events — form --------------------------------------------------------
 
   @impl true
@@ -202,12 +220,12 @@ defmodule TokengateWeb.ModelProvidersLive do
         |> assign(:editing_route_id, nil)
         |> assign(:route_scope, "global")
         |> assign(:form_notice, nil)
-        |> load_offers()
         |> assign_new_route_form(%{
           "priority" => priority,
           "enabled" => "true",
           "scope" => "global"
         })
+        |> load_offers()
 
       {:noreply, socket}
     else
@@ -230,7 +248,10 @@ defmodule TokengateWeb.ModelProvidersLive do
            |> assign(:form_notice, nil)
            |> assign(
              :route_form,
-             to_form(Providers.change_route(route, %{}), as: :route)
+             to_form(
+               Providers.change_route(route, %{"target_ids" => ModelRoute.target_ids(route)}),
+               as: :route
+             )
            )
            |> load_offers()}
       end
@@ -245,7 +266,7 @@ defmodule TokengateWeb.ModelProvidersLive do
   def handle_event("validate_route", %{"route" => route_params}, socket) do
     if socket.assigns.is_admin and socket.assigns.route_form do
       scope = scope_of(route_params)
-      route_params = normalize_scope(route_params, scope)
+      route_params = normalize_scope(route_params, scope, socket.assigns.route_scope)
 
       {:noreply,
        socket
@@ -281,7 +302,7 @@ defmodule TokengateWeb.ModelProvidersLive do
 
       true ->
         scope = scope_of(route_params)
-        route_params = normalize_scope(route_params, scope)
+        route_params = normalize_scope(route_params, scope, socket.assigns.route_scope)
 
         case target_error(scope, route_params) do
           nil ->
@@ -478,39 +499,32 @@ defmodule TokengateWeb.ModelProvidersLive do
     end
   end
 
-  # Cambiar de scope DESCARTA las exclusividades del scope anterior: la DB las
-  # rechaza juntas y el operador no espera arrastrar el target de la elección
-  # previa.
-  defp normalize_scope(params, "group"),
-    do: Map.drop(params, ["exclusive_to_group_member_id", "exclusive_to_service_id"])
-
-  defp normalize_scope(params, "member"),
-    do: Map.drop(params, ["exclusive_to_group_id", "exclusive_to_service_id"])
-
-  defp normalize_scope(params, "service"),
-    do: Map.drop(params, ["exclusive_to_group_id", "exclusive_to_group_member_id"])
-
-  defp normalize_scope(params, _global),
-    do:
+  # Cambiar de scope DESCARTA los destinos del scope anterior: un id de perfil
+  # no vale como id de servicio, y el operador no espera arrastrar la elección
+  # previa. En global no hay destinos.
+  defp normalize_scope(params, scope, previous_scope) do
+    params =
       Map.drop(params, [
         "exclusive_to_group_id",
         "exclusive_to_group_member_id",
         "exclusive_to_service_id"
       ])
 
-  defp target_error("group", params) do
-    if blank?(params["exclusive_to_group_id"]),
-      do: gettext("Choose the limit profile this route is exclusive to.")
+    cond do
+      scope == "global" -> Map.put(params, "target_ids", [])
+      previous_scope not in [nil, scope] -> Map.put(params, "target_ids", [])
+      true -> params
+    end
   end
 
-  defp target_error("member", params) do
-    if blank?(params["exclusive_to_group_member_id"]),
-      do: gettext("Choose the user this route is exclusive to.")
-  end
-
-  defp target_error("service", params) do
-    if blank?(params["exclusive_to_service_id"]),
-      do: gettext("Choose the service this route is exclusive to.")
+  defp target_error(scope, params) when scope in ["group", "member", "service"] do
+    if Enum.reject(List.wrap(params["target_ids"]), &blank?/1) == [] do
+      case scope do
+        "group" -> gettext("Choose the limit profile this route is exclusive to.")
+        "member" -> gettext("Choose the user this route is exclusive to.")
+        "service" -> gettext("Choose the service this route is exclusive to.")
+      end
+    end
   end
 
   defp target_error(_scope, _params), do: nil
@@ -659,6 +673,33 @@ defmodule TokengateWeb.ModelProvidersLive do
   defp money(other), do: "$#{other}"
 
   @doc "Rótulo corto del destino de una ruta exclusiva."
+  # Nombre de un destino para mostrarlo: el email del usuario, el nombre del
+  # perfil o del servicio. Si no lo tenemos cargado, el id (mejor que nada).
+  def target_name(_scope, nil, _assigns), do: nil
+
+  def target_name(:member, id, assigns) do
+    case Map.get(assigns[:members_by_id] || %{}, id) do
+      %{user: %{email: email}} -> email
+      _ -> id
+    end
+  end
+
+  def target_name(:group, id, assigns) do
+    case Map.get(assigns[:groups_by_id] || %{}, id) do
+      %{name: name} when is_binary(name) -> name
+      _ -> id
+    end
+  end
+
+  def target_name(:service, id, assigns) do
+    case Map.get(assigns[:services_by_id] || %{}, id) do
+      %{name: name} when is_binary(name) -> name
+      _ -> id
+    end
+  end
+
+  def target_name(_scope, id, _assigns), do: id
+
   def scope_target(%ModelRoute{} = route, assigns) do
     cond do
       route.exclusive_to_group_member_id ->
@@ -744,15 +785,20 @@ defmodule TokengateWeb.ModelProvidersLive do
 
   def scope_target_options(_scope, _assigns), do: []
 
-  def scope_target_field("group"), do: "route[exclusive_to_group_id]"
-  def scope_target_field("member"), do: "route[exclusive_to_group_member_id]"
-  def scope_target_field("service"), do: "route[exclusive_to_service_id]"
-  def scope_target_field(_scope), do: nil
+  @doc "Nombre del multi-select de destinos (el tipo lo lleva `route[scope]`)."
+  def scope_target_field("global"), do: nil
+  def scope_target_field(_scope), do: "route[target_ids][]"
 
-  def scope_target_value("group", form), do: form[:exclusive_to_group_id].value
-  def scope_target_value("member", form), do: form[:exclusive_to_group_member_id].value
-  def scope_target_value("service", form), do: form[:exclusive_to_service_id].value
-  def scope_target_value(_scope, _form), do: nil
+  @doc "Destinos ya elegidos en el form, como lista."
+  def scope_target_value(nil), do: []
+
+  def scope_target_value(form) do
+    case form[:target_ids].value do
+      nil -> []
+      values when is_list(values) -> values
+      value -> [value]
+    end
+  end
 
   @doc "Opciones del select de oferta, agrupadas por proveedor."
   def offer_options(offers) do
@@ -1112,7 +1158,11 @@ defmodule TokengateWeb.ModelProvidersLive do
               }
             />
 
-            <p :if={@offers == []} id="route-no-offers" class="text-xs text-warning mt-1">
+            <p
+              :if={@offers == []}
+              id="route-no-offers"
+              class="text-xs text-warning mt-1"
+            >
               {gettext("No offers available for this type and scope.")}
               <.link navigate={~p"/catalog/providers"} class="link link-hover">
                 {gettext("Create or enable an offer in Providers")}
@@ -1152,12 +1202,13 @@ defmodule TokengateWeb.ModelProvidersLive do
               <.input
                 :if={@route_scope != "global"}
                 name={scope_target_field(@route_scope)}
-                value={scope_target_value(@route_scope, @route_form)}
+                value={scope_target_value(@route_form)}
                 type="select"
+                multiple
                 label={gettext("Exclusive to")}
                 options={scope_target_options(@route_scope, assigns)}
-                prompt={gettext("— Pick a target —")}
                 id="route-scope-target"
+                hint={gettext("Pick one or more: the route serves all of them.")}
               />
             </div>
 

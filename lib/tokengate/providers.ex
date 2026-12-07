@@ -35,6 +35,7 @@ defmodule Tokengate.Providers do
     ProviderModel,
     ProviderModelApiKey,
     ModelRoute,
+    ModelRouteTarget,
     ServiceModel,
     GroupModel,
     GroupMemberExtraModel,
@@ -1685,7 +1686,7 @@ defmodule Tokengate.Providers do
   # Model routes (model_routes)
   # ---------------------------------------------------------------------------
 
-  @route_preloads [provider_model: :provider]
+  @route_preloads [provider_model: :provider, targets: []]
 
   @doc "Enabled routes of a model, ordered by priority."
   def list_routes(model_id) when is_binary(model_id) do
@@ -1715,7 +1716,8 @@ defmodule Tokengate.Providers do
 
     %ModelRoute{}
     |> ModelRoute.changeset(attrs)
-    |> Repo.insert()
+    |> validate_targets_free()
+    |> persist_with_targets(&Repo.insert/1, attrs)
     |> invalidate_catalog()
   end
 
@@ -1724,8 +1726,149 @@ defmodule Tokengate.Providers do
 
     route
     |> ModelRoute.changeset(attrs)
-    |> Repo.update()
+    |> validate_targets_free()
+    |> persist_with_targets(&Repo.update/1, attrs)
     |> invalidate_catalog()
+  end
+
+  # Una oferta no se monta dos veces en el mismo destino. La DB lo garantiza
+  # para el destino del espejo (`model_routes_*_exclusive_offer_unique_index`);
+  # esto cubre los demás destinos de la ruta, que no caben en un índice.
+  defp validate_targets_free(changeset) do
+    type = Ecto.Changeset.get_field(changeset, :scope)
+    ids = Ecto.Changeset.get_field(changeset, :target_ids) || []
+
+    if type in ["global", nil] or ids == [] do
+      changeset
+    else
+      case taken_targets(changeset, type, ids) do
+        [] ->
+          changeset
+
+        taken ->
+          Ecto.Changeset.add_error(
+            changeset,
+            :target_ids,
+            "this offer is already routed to %{targets}",
+            targets: target_names(type, taken)
+          )
+      end
+    end
+  end
+
+  # Nombre del destino para el mensaje: el operador reconoce "Alpha" antes que
+  # un uuid.
+  defp target_names("group", ids) do
+    from(g in Tokengate.Accounts.Group, where: g.id in ^ids, select: g.name)
+    |> Repo.all()
+    |> Enum.map_join(", ", &"profile #{&1}")
+  end
+
+  defp target_names("member", ids) do
+    from(m in Tokengate.Accounts.GroupMember,
+      where: m.id in ^ids,
+      join: u in assoc(m, :user),
+      select: u.email
+    )
+    |> Repo.all()
+    |> Enum.map_join(", ", &"user #{&1}")
+  end
+
+  defp target_names("service", ids) do
+    from(s in Tokengate.Accounts.Service, where: s.id in ^ids, select: s.name)
+    |> Repo.all()
+    |> Enum.map_join(", ", &"service #{&1}")
+  end
+
+  defp target_names(_type, ids), do: Enum.join(ids, ", ")
+
+  defp taken_targets(changeset, type, ids) do
+    model_id = Ecto.Changeset.get_field(changeset, :model_id)
+    pm_id = Ecto.Changeset.get_field(changeset, :provider_model_id)
+    route_id = changeset.data.id
+
+    query =
+      from(t in ModelRouteTarget,
+        join: r in ModelRoute,
+        on: r.id == t.model_route_id,
+        where: r.model_id == ^model_id and r.provider_model_id == ^pm_id,
+        where: t.target_type == ^type and t.target_id in ^ids,
+        select: t.target_id
+      )
+
+    query =
+      if is_binary(route_id),
+        do: from([t, _r] in query, where: t.model_route_id != ^route_id),
+        else: query
+
+    Repo.all(query)
+  end
+
+  # La ruta y sus destinos entran juntos: si la puente falla, la ruta tampoco
+  # se guarda. Cuando el params NO trae destinos (editar prioridad o enabled),
+  # la puente se respeta tal cual está — el espejo de columnas sólo guarda el
+  # primero, así que reescribirla truncaría la lista.
+  defp persist_with_targets(changeset, fun, attrs) do
+    type = Ecto.Changeset.get_field(changeset, :scope)
+    target_ids = Ecto.Changeset.get_field(changeset, :target_ids) || []
+    replace? = targets_submitted?(attrs)
+
+    Repo.transaction(fn ->
+      case fun.(changeset) do
+        {:ok, route} ->
+          if replace?, do: replace_targets!(route, type, target_ids)
+          Repo.preload(route, @route_preloads, force: true)
+
+        {:error, changeset} ->
+          Repo.rollback(changeset)
+      end
+    end)
+    |> case do
+      {:ok, route} -> {:ok, route}
+      {:error, changeset} -> {:error, changeset}
+    end
+  end
+
+  defp targets_submitted?(attrs) when is_map(attrs) do
+    Enum.any?(
+      [
+        :target_ids,
+        "target_ids",
+        :scope,
+        "scope",
+        :exclusive_to_group_id,
+        "exclusive_to_group_id",
+        :exclusive_to_group_member_id,
+        "exclusive_to_group_member_id",
+        :exclusive_to_service_id,
+        "exclusive_to_service_id"
+      ],
+      &Map.has_key?(attrs, &1)
+    )
+  end
+
+  defp replace_targets!(%ModelRoute{id: route_id}, type, target_ids) do
+    Repo.delete_all(from(t in ModelRouteTarget, where: t.model_route_id == ^route_id))
+
+    if type != "global" do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      rows =
+        Enum.map(target_ids, fn target_id ->
+          %{
+            id: Ecto.UUID.generate(),
+            model_route_id: route_id,
+            target_type: type,
+            target_id: target_id,
+            inserted_at: now,
+            updated_at: now
+          }
+        end)
+
+      if rows != [], do: Repo.insert_all(ModelRouteTarget, rows)
+    end
+
+    :ok
   end
 
   defp attach_route_refs(%ModelRoute{} = route, attrs) when is_map(attrs) do
@@ -1819,64 +1962,112 @@ defmodule Tokengate.Providers do
   """
   def list_routes_for_member(model_id, group_member_id, group_id)
       when is_binary(model_id) and is_binary(group_member_id) and is_binary(group_id) do
-    from(r in ModelRoute,
-      where: r.model_id == ^model_id and r.enabled == true,
-      where:
-        (is_nil(r.exclusive_to_group_member_id) and is_nil(r.exclusive_to_group_id) and
-           is_nil(r.exclusive_to_service_id)) or
-          r.exclusive_to_group_member_id == ^group_member_id or
-          r.exclusive_to_group_id == ^group_id,
-      order_by: [asc_nulls_last: r.exclusive_to_group_member_id, asc: r.priority, asc: r.id],
-      preload: ^@route_preloads
-    )
-    |> Repo.all()
+    routes_serving(model_id, [{"member", group_member_id}, {"group", group_id}])
   end
 
   @doc "Routes visible to a service: global + service-exclusive."
   def list_routes_for_service(model_id, service_id)
       when is_binary(model_id) and is_binary(service_id) do
+    routes_serving(model_id, [{"service", service_id}])
+  end
+
+  # Globales + las exclusivas que sirven a alguno de esos destinos. El destino
+  # se busca en la puente y no en el espejo de columnas, así que una ruta con
+  # tres perfiles sirve a los tres.
+  defp routes_serving(model_id, targets) do
     from(r in ModelRoute,
+      as: :route,
       where: r.model_id == ^model_id and r.enabled == true,
       where:
         (is_nil(r.exclusive_to_group_member_id) and is_nil(r.exclusive_to_group_id) and
            is_nil(r.exclusive_to_service_id)) or
-          r.exclusive_to_service_id == ^service_id,
+          exists(
+            from(t in ModelRouteTarget,
+              where: t.model_route_id == parent_as(:route).id,
+              where: ^serves_any(targets)
+            )
+          ),
       order_by: [asc: r.priority, asc: r.id],
       preload: ^@route_preloads
     )
     |> Repo.all()
   end
 
+  # `(tipo, id)` para cada destino pedido, como OR de comparaciones de campo:
+  # así Ecto castea los uuid solo y no hace falta un fragment con arrays.
+  defp serves_any(targets) do
+    Enum.reduce(targets, dynamic(false), fn {type, id}, acc ->
+      dynamic([t], ^acc or (t.target_type == ^type and t.target_id == ^id))
+    end)
+  end
+
   @doc """
   Enabled offers that can still be routed for `model_id` in `scope`
-  (`"global" | "member" | "group" | "service"`): same model type, keyed, and
-  not already mounted in that scope for this model.
+  (`"global" | "member" | "group" | "service"`): same model type and keyed.
 
-  Options: `:exclude_route_id` ignores the route being edited.
+  Options:
+
+    * `:exclude_route_id` — ignores the route being edited.
+    * `:target_id` — the exclusive target picked in the form. A target mounts
+      its own fallback chain, so only the offers ALREADY routed to that same
+      target are left out; an offer mounted on another target stays available.
+
+  The collision unit is always (modelo, target, oferta), the same the partial
+  unique indexes enforce — `model_routes_global_unique_index` for the global
+  scope, `model_routes_*_exclusive_offer_unique_index` for each exclusive one.
   """
   def list_available_provider_models_for_scope(model_id, scope, opts \\ []) do
     model = Repo.get(Model, model_id)
-    exclude_route_id = Keyword.get(opts, :exclude_route_id)
+    blocked_ids = blocked_offers(model_id, scope, opts)
 
-    taken =
-      from(r in ModelRoute,
-        where: r.model_id == ^model_id,
-        select: r.provider_model_id
-      )
-      |> maybe_exclude_route(exclude_route_id)
-      |> scope_filter(scope)
-
-    query =
-      from(pm in ProviderModel,
-        where: pm.enabled == true,
-        order_by: [asc: pm.upstream_model],
-        preload: ^@provider_model_preloads
-      )
-      |> maybe_filter_model_type(model && model.model_type)
-
-    from(pm in query, where: pm.id not in subquery(taken))
+    from(pm in ProviderModel,
+      where: pm.enabled == true and pm.id not in ^blocked_ids,
+      order_by: [asc: pm.upstream_model],
+      preload: ^@provider_model_preloads
+    )
+    |> maybe_filter_model_type(model && model.model_type)
     |> Repo.all()
     |> Enum.filter(&(ProviderModel.effective_api_keys(&1) != []))
+  end
+
+  # Las ofertas ya montadas en ESE scope+target: la misma oferta no se repite,
+  # pero el target sí admite varias (su cadena de fallback).
+  defp blocked_offers(model_id, "global", opts) do
+    from(r in ModelRoute, where: r.model_id == ^model_id, select: r.provider_model_id)
+    |> scope_filter("global")
+    |> maybe_exclude_route(Keyword.get(opts, :exclude_route_id))
+    |> Repo.all()
+  end
+
+  defp blocked_offers(model_id, scope, opts) do
+    target_ids = target_ids_opt(opts)
+
+    if target_ids == [] do
+      # Sin destino elegido todavía no hay nada que colisione.
+      []
+    else
+      from(r in ModelRoute,
+        as: :route,
+        where: r.model_id == ^model_id,
+        where:
+          exists(
+            from(t in ModelRouteTarget,
+              where: t.model_route_id == parent_as(:route).id,
+              where: t.target_type == ^scope and t.target_id in ^target_ids
+            )
+          ),
+        select: r.provider_model_id
+      )
+      |> maybe_exclude_route(Keyword.get(opts, :exclude_route_id))
+      |> Repo.all()
+    end
+  end
+
+  defp target_ids_opt(opts) do
+    case Keyword.get(opts, :target_ids) do
+      ids when is_list(ids) -> Enum.reject(ids, &(&1 in [nil, ""]))
+      _ -> List.wrap(Keyword.get(opts, :target_id) || nil) |> Enum.reject(&is_nil/1)
+    end
   end
 
   # ---------------------------------------------------------------------------
