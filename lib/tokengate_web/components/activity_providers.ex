@@ -75,8 +75,11 @@ defmodule TokengateWeb.ActivityProviders do
                 </tr>
               <% end %>
               <%= for {provider, index} <- Enum.with_index(@providers) do %>
-                <tr id={"#{@id}-provider-#{index}"} class="border-t border-base-200/60 align-top">
-                  <td class="py-1.5">
+                <tr
+                  id={"#{@id}-provider-#{index}"}
+                  class="border-t border-base-200/60 align-top [&>td]:py-2.5"
+                >
+                  <td>
                     <div class="flex items-center gap-2 min-w-0">
                       <Stats.provider_logo logo_url={provider.logo_url} />
                       <div class="min-w-0">
@@ -151,9 +154,9 @@ defmodule TokengateWeb.ActivityProviders do
               <%= for {provider, index} <- Enum.with_index(@providers) do %>
                 <tr
                   id={"#{@id}-provider-#{index}"}
-                  class="border-t border-base-200/60 align-top"
+                  class="border-t border-base-200/60 align-top [&>td]:py-2.5"
                 >
-                  <td class="py-1.5">
+                  <td>
                     <div class="flex items-center gap-2 min-w-0">
                       <Stats.provider_logo logo_url={provider.logo_url} />
                       <div class="min-w-0">
@@ -194,9 +197,9 @@ defmodule TokengateWeb.ActivityProviders do
                 <tr
                   :for={{credential, key_index} <- Enum.with_index(provider.credentials)}
                   id={"#{@id}-provider-#{index}-credential-#{key_index}"}
-                  class="text-[11px] text-base-content/70"
+                  class="text-[11px] text-base-content/70 [&>td]:py-1"
                 >
-                  <td class="pl-6 pb-1 truncate" title={credential.name}>
+                  <td class="pl-6 truncate" title={credential.name}>
                     {credential.name || credential.id}
                   </td>
                   <td>
