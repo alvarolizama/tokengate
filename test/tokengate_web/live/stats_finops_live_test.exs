@@ -445,4 +445,130 @@ defmodule TokengateWeb.StatsFinopsLiveTest do
     refute has_element?(view, "#bd-user-#{user_a.id}")
     assert has_element?(view, "#bd-user-#{user_b.id}", "0%")
   end
+
+  # ── Exposición sin precio (cobertura de coste) ──────────────────────────
+
+  # Los mismos cuatro cubos que el hub: 1 de pago + 1 gratis + 2 sin precio
+  # + 1 legado sin clasificar = 5 requests del período.
+  defp coverage_log(member, provider, model, opts) do
+    {:ok, _} =
+      Logs.log_request(
+        Map.merge(
+          %{
+            group_member_id: member.id,
+            provider_id: provider.id,
+            model_id: model.id,
+            model_requested: model.name,
+            model_responded: model.name,
+            status_code: 200,
+            prompt_tokens: Map.get(opts, :prompt_tokens, 10),
+            completion_tokens: Map.get(opts, :completion_tokens, 5),
+            provider_cost_usd: Map.get(opts, :cost, "0"),
+            cost_source: Map.get(opts, :cost_source),
+            latency_ms: 15,
+            streaming: false,
+            inserted_at: DateTime.utc_now() |> DateTime.truncate(:second)
+          },
+          Map.drop(opts, [:prompt_tokens, :completion_tokens, :cost, :cost_source])
+        )
+      )
+
+    :ok
+  end
+
+  describe "bloque de exposición sin precio en FinOps" do
+    test "la misma cobertura que el hub, con la proporción a la vista", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+
+      {:ok, group} = Accounts.create_group(%{name: "finops-cov-#{unique()}"})
+
+      {:ok, owner} =
+        Accounts.register_user(%{
+          email: "finops-cov-#{unique()}@example.com",
+          name: "FinOps Cov #{unique()}",
+          password: "ValidPassword123"
+        })
+
+      {:ok, member} = Accounts.create_group_member(%{user_id: owner.id, group_id: group.id})
+
+      {:ok, provider} =
+        Providers.create_provider(%{
+          name: "finops-cov-prov-#{unique()}",
+          base_url: "http://localhost:1"
+        })
+
+      {:ok, model} =
+        Providers.create_model(%{name: "finops-cov-#{unique()}", context_window: 128_000})
+
+      coverage_log(member, provider, model, %{cost: "0.005", cost_source: "upstream"})
+      coverage_log(member, provider, model, %{cost: "0", cost_source: "manual"})
+      coverage_log(member, provider, model, %{cost: "0", cost_source: "unpriced"})
+      coverage_log(member, provider, model, %{cost: "0", cost_source: "unpriced"})
+      # Legado: fila $0 sin `cost_source` — sin clasificar.
+      coverage_log(member, provider, model, %{cost: "0"})
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/stats/finops?period=week")
+      _ = render_async(view)
+
+      assert has_element?(view, "#finops-cost-exposure")
+      assert has_element?(view, "#finops-cost-exposure", "Cobertura de coste")
+
+      # Con precio conocido (de pago o gratis) = 2 de 5 · 40.0%
+      assert has_element?(view, "#finops-cost-exposure", "Con precio conocido (de pago o gratis)")
+      assert has_element?(view, "#finops-cost-exposure", "2 de 5 · 40.0%")
+      assert has_element?(view, "#finops-coverage-blind")
+
+      # El desglose a mano: 2 sin precio + 1 sin clasificar, y la leyenda
+      # compra/venta: 1 de pago, 1 gratis.
+      assert has_element?(view, "#finops-cost-exposure", "2 sin precio + 1 sin clasificar")
+      assert has_element?(view, "#finops-cost-exposure", "1 de pago")
+      assert has_element?(view, "#finops-cost-exposure", "1 gratis")
+
+      # Concreta: 40.0% del período corrió sin precio.
+      assert has_element?(
+               view,
+               "#finops-cost-exposure",
+               "40.0% de los requests del período corrió sin precio para facturar."
+             )
+    end
+
+    test "sin exposición muestra que todo tiene precio conocido", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+
+      {:ok, group} = Accounts.create_group(%{name: "finops-clean-#{unique()}"})
+
+      {:ok, owner} =
+        Accounts.register_user(%{
+          email: "finops-clean-#{unique()}@example.com",
+          name: "FinOps Clean #{unique()}",
+          password: "ValidPassword123"
+        })
+
+      {:ok, member} = Accounts.create_group_member(%{user_id: owner.id, group_id: group.id})
+
+      {:ok, provider} =
+        Providers.create_provider(%{
+          name: "finops-clean-prov-#{unique()}",
+          base_url: "http://localhost:1"
+        })
+
+      {:ok, model} =
+        Providers.create_model(%{name: "finops-clean-#{unique()}", context_window: 128_000})
+
+      coverage_log(member, provider, model, %{cost: "0.005", cost_source: "upstream"})
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/stats/finops?period=week")
+      _ = render_async(view)
+
+      assert has_element?(view, "#finops-cost-exposure")
+
+      assert has_element?(
+               view,
+               "#finops-cost-exposure",
+               "Todo request de pago o gratis llevaba un precio conocido."
+             )
+    end
+  end
 end

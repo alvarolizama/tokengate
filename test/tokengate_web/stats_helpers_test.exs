@@ -382,4 +382,95 @@ defmodule TokengateWeb.StatsHelpersTest do
       refute html =~ ~r/class="hero-server-stack[^"]*\bhidden\b/
     end
   end
+
+  describe "cobertura de coste por fila (price_status_of/1 y filtro)" do
+    test "la prioritaria es la exposición: cualquier request sin precio domina" do
+      row = %{
+        request_count: 3,
+        billable_request_count: 1,
+        zero_cost_request_count: 1,
+        unpriced_request_count: 1
+      }
+
+      assert Stats.price_status_of(row) == "unpriced"
+    end
+
+    test "paid + free sin exposición es mixed" do
+      row = %{
+        request_count: 5,
+        billable_request_count: 4,
+        zero_cost_request_count: 1,
+        unpriced_request_count: 0
+      }
+
+      assert Stats.price_status_of(row) == "mixed"
+    end
+
+    test "sólo paid, sólo free y sólo sin clasificar" do
+      assert Stats.price_status_of(%{
+               request_count: 2,
+               billable_request_count: 2,
+               zero_cost_request_count: 0,
+               unpriced_request_count: 0
+             }) == "paid"
+
+      assert Stats.price_status_of(%{
+               request_count: 2,
+               billable_request_count: 0,
+               zero_cost_request_count: 2,
+               unpriced_request_count: 0
+             }) == "free"
+
+      assert Stats.price_status_of(%{
+               request_count: 2,
+               billable_request_count: 0,
+               zero_cost_request_count: 0,
+               unpriced_request_count: 0
+             }) ==
+               "unclassified"
+    end
+
+    test "una fila sin los cubos (otra ruta) no se etiqueta y pasa el filtro" do
+      assert Stats.price_status_of(%{request_count: 4}) == nil
+      assert Stats.price_status_matches?(nil, %{request_count: 4})
+      refute Stats.price_status_matches?("unpriced", %{request_count: 4})
+    end
+
+    test "el vocabulario del filtro es cerrado y sin átomos extraños" do
+      assert Stats.price_statuses() == ~w(paid free unpriced mixed unclassified)
+      assert Stats.known_price_status?("unpriced")
+      refute Stats.known_price_status?("sandbox")
+    end
+
+    test "breakdown_total/1 suma los cubos de cobertura cuando existen" do
+      rows = [
+        %{
+          request_count: 3,
+          error_count: 0,
+          cost_usd: Decimal.new("0.5000"),
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: nil,
+          billable_request_count: 2,
+          zero_cost_request_count: 0,
+          unpriced_request_count: 1
+        },
+        %{
+          request_count: 4,
+          error_count: 1,
+          cost_usd: Decimal.new("0.2500"),
+          prompt_tokens: 8,
+          completion_tokens: 3,
+          total_tokens: nil
+        }
+      ]
+
+      total = Stats.breakdown_total(rows)
+
+      assert total.request_count == 7
+      assert total.billable_request_count == 2
+      assert total.zero_cost_request_count == 0
+      assert total.unpriced_request_count == 1
+    end
+  end
 end

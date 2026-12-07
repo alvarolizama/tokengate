@@ -935,9 +935,9 @@ defmodule TokengateWeb.StatsExportController do
 
     header =
       if model_id do
-        ~w(proveedor_modelo requests costo tokens_in tokens_out tps tokens_total)
+        ~w(proveedor_modelo requests costo tokens_in tokens_out tps tokens_total pagadas gratis sin_precio sin_clasificar)
       else
-        ~w(modelo requests costo tokens_in tokens_out tps tokens_total)
+        ~w(modelo requests costo tokens_in tokens_out tps tokens_total pagadas gratis sin_precio sin_clasificar)
       end
 
     suffix = if model_id, do: "_modelo", else: ""
@@ -1305,8 +1305,44 @@ defmodule TokengateWeb.StatsExportController do
       Map.get(row, :prompt_tokens, 0),
       Map.get(row, :completion_tokens, 0),
       tps_to_csv(Map.get(row, :avg_tps)),
-      Map.get(row, :total_tokens, 0)
+      Map.get(row, :total_tokens, 0),
+      # Cobertura por costo del modelo (los tus cubos del desglose): la
+      # identidad request_count = pagadas + gratis + sin_precio +
+      # sin_clasificar cuadra fila a fila con la MISMA columna `requests`.
+      # Como los cubos viven en Map (las filas del desglose por modelo los
+      # cargan ambas mitades del híbrido), una fila que no los lleve (otra
+      # ruta) exporta celda vacía, no un cero que se leería como conocido.
+      coverage_cell(row, :billable_request_count),
+      coverage_cell(row, :zero_cost_request_count),
+      coverage_cell(row, :unpriced_request_count),
+      unclassified_cell(row)
     ]
+  end
+
+  defp coverage_cell(row, key) do
+    case Map.fetch(row, key) do
+      {:ok, value} when is_integer(value) -> value
+      _ -> ""
+    end
+  end
+
+  # La fila no publica una cubeta de "sin clasificar" (es el resto contra el
+  # `request_count` de esta misma ruta). Si la fila trae los tres cubos
+  # enteros, el resto se calcula; si no, celda vacía como los otros cubos.
+  defp unclassified_cell(row) do
+    billable = Map.get(row, :billable_request_count)
+    zero_cost = Map.get(row, :zero_cost_request_count)
+    unpriced = Map.get(row, :unpriced_request_count)
+    requests = Map.get(row, :request_count)
+
+    cond do
+      is_integer(requests) and is_integer(billable) and is_integer(zero_cost) and
+          is_integer(unpriced) ->
+        max(requests - billable - zero_cost - unpriced, 0)
+
+      true ->
+        ""
+    end
   end
 
   # Drill-down rows carry provider_name + provider_model ("OpenAI · gpt-4o");

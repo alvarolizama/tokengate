@@ -1362,4 +1362,98 @@ defmodule TokengateWeb.StatsExportControllerTest do
       columns |> Enum.zip(String.split(line, ",")) |> Map.new()
     end)
   end
+
+  # ── Cobertura de coste en el CSV de modelos ────────────────────────────
+
+  describe "models export: columnas de cobertura" do
+    test "cada fila cuadra la identidad con su columna requests", %{conn: conn} do
+      u = unique()
+
+      {:ok, group} = Accounts.create_group(%{name: "CSV Cov #{u}"})
+
+      {:ok, owner} =
+        Accounts.register_user(%{
+          email: "csv-cov-#{u}@example.com",
+          name: "CSV Cov #{u}",
+          password: "ValidPassword123"
+        })
+
+      {:ok, member} = Accounts.create_group_member(%{user_id: owner.id, group_id: group.id})
+
+      {:ok, provider} =
+        Providers.create_provider(%{name: "CSV Cov Prov #{u}", base_url: "http://localhost:1"})
+
+      {:ok, paid_model} =
+        Providers.create_model(%{name: "csv-cov-paid-#{u}", context_window: 128_000})
+
+      {:ok, unpriced_model} =
+        Providers.create_model(%{name: "csv-cov-unpriced-#{u}", context_window: 128_000})
+
+      {:ok, legacy_model} =
+        Providers.create_model(%{name: "csv-cov-legacy-#{u}", context_window: 128_000})
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      seed = fn model, attrs ->
+        {:ok, _} =
+          Logs.log_request(
+            Map.merge(
+              %{
+                group_member_id: member.id,
+                provider_id: provider.id,
+                model_id: model.id,
+                model_requested: model.name,
+                model_responded: model.name,
+                status_code: 200,
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                provider_cost_usd: "0",
+                latency_ms: 15,
+                streaming: false,
+                inserted_at: now
+              },
+              attrs
+            )
+          )
+      end
+
+      # Mixto: 1 de pago + 1 gratis.
+      seed.(paid_model, %{provider_cost_usd: "0.005", cost_source: "upstream"})
+      seed.(paid_model, %{cost_source: "manual"})
+      # Sin precio: 2 request `unpriced`.
+      seed.(unpriced_model, %{cost_source: "unpriced"})
+      seed.(unpriced_model, %{cost_source: "unpriced"})
+      # Legado: 2 filas $0 sin `cost_source` — sin clasificar.
+      seed.(legacy_model, %{})
+      seed.(legacy_model, %{})
+
+      %{user: admin, password: password} = register("admin")
+
+      body =
+        conn
+        |> login(admin, password)
+        |> get(~p"/stats/export?type=models&period=today")
+        |> response(200)
+
+      assert body =~ "tokens_total,pagadas,gratis,sin_precio,sin_clasificar"
+
+      rows = csv_rows(body)
+
+      [paid_row] = Enum.filter(rows, &String.contains?(&1["modelo"], "csv-cov-paid-#{u}"))
+
+      assert {paid_row["pagadas"], paid_row["gratis"], paid_row["sin_precio"],
+              paid_row["sin_clasificar"]} == {"1", "1", "0", "0"}
+
+      [unpriced_row] =
+        Enum.filter(rows, &String.contains?(&1["modelo"], "csv-cov-unpriced-#{u}"))
+
+      assert {unpriced_row["pagadas"], unpriced_row["gratis"], unpriced_row["sin_precio"],
+              unpriced_row["sin_clasificar"]} == {"0", "0", "2", "0"}
+
+      [legacy_row] = Enum.filter(rows, &String.contains?(&1["modelo"], "csv-cov-legacy-#{u}"))
+
+      assert {legacy_row["pagadas"], legacy_row["gratis"], legacy_row["sin_precio"],
+              legacy_row["sin_clasificar"]} == {"0", "0", "0", "2"}
+    end
+  end
 end

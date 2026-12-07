@@ -230,6 +230,7 @@
             requests_form={@requests_form}
             sorts={@sorts}
             peak_concurrency={@peak_concurrency}
+            cost_coverage={@cost_coverage}
             period={@period}
             timezone={@timezone}
             current_user={@current_user}
@@ -237,6 +238,7 @@
         <% @live_action == :finops -> %>
           <.finops
             overview={@finops_overview}
+            cost_coverage={@cost_coverage}
             series={@finops_series}
             request_types={@finops_request_types}
             scatter={@finops_scatter}
@@ -350,6 +352,7 @@
               per_page={@per_page}
               shown_counts={@shown_counts}
               list_search={@list_search}
+              price_status={@price_status}
             />
           <% end %>
         <% @live_action == :group or (@live_action == :groups and not is_nil(@group_id)) -> %>

@@ -1791,6 +1791,22 @@ defmodule Tokengate.Metrics.StatsQueries do
     |> Map.put(:request_count, a.request_count + b.request_count)
     |> Map.put(:error_count, Map.get(a, :error_count, 0) + Map.get(b, :error_count, 0))
     |> Map.put(:cost_usd, Decimal.add(a.cost_usd, b.cost_usd))
+    # Cubos de cobertura de coste (`Rollup.breakdown_by_model` y su mitad
+    # rollup los publican con la MISMA población que su request_count): sin
+    # este merge, la mitad rollup o la cola cruda descartaba el cubo cuando
+    # la otra mitad no traía la llave.
+    |> Map.put(
+      :billable_request_count,
+      Map.get(a, :billable_request_count, 0) + Map.get(b, :billable_request_count, 0)
+    )
+    |> Map.put(
+      :zero_cost_request_count,
+      Map.get(a, :zero_cost_request_count, 0) + Map.get(b, :zero_cost_request_count, 0)
+    )
+    |> Map.put(
+      :unpriced_request_count,
+      Map.get(a, :unpriced_request_count, 0) + Map.get(b, :unpriced_request_count, 0)
+    )
     |> Map.put(:prompt_tokens, (a.prompt_tokens || 0) + (b.prompt_tokens || 0))
     |> Map.put(:completion_tokens, tokens)
     |> Map.put(

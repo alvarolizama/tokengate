@@ -27,6 +27,9 @@ defmodule TokengateWeb.StatsLive.Models do
   attr :list_search, :any, default: ""
   attr :per_page, :integer, default: 10
   attr :shown_counts, :map, required: true
+  # Filtro por estado de precio (`?price_status=…`): el vocabulario lo
+  # define `Stats.price_statuses/0`; `nil` = sin filtro.
+  attr :price_status, :any, default: nil
 
   def models(assigns) do
     ~H"""
@@ -41,7 +44,12 @@ defmodule TokengateWeb.StatsLive.Models do
     <%!-- El denominador del Share es el total del PERÍODO (lista
          completa), no el del filtro; el pie suma lo visible. --%>
     <% period_total = Stats.breakdown_total(@breakdown_model) %>
-    <% rows = Enum.filter(@breakdown_model, &Stats.matches?(@list_search, &1.model_name)) %>
+    <%!-- Search text + estado de precio: sólo los dos filtran el listado;
+         el share y el puesto miran el período completo. --%>
+    <% rows =
+      @breakdown_model
+      |> Enum.filter(&Stats.matches?(@list_search, &1.model_name))
+      |> Enum.filter(&Stats.price_status_matches?(@price_status, &1)) %>
     <% model_total = Stats.breakdown_total(rows) %>
     <% list_rows = Stats.shown_rows(rows, "model-list", @shown_counts, @per_page) %>
     <Stats.ranked_list_card
@@ -66,6 +74,27 @@ defmodule TokengateWeb.StatsLive.Models do
           period: Stats.period_label(@period)
         )}
       </:description>
+      <:filter>
+        <div
+          :if={Stats.has_data?(@breakdown_model)}
+          class="flex flex-wrap items-center gap-1"
+          id="model-price-filter"
+        >
+          <.price_filter_chip
+            value={nil}
+            label={gettext("All")}
+            period={@period}
+            active={is_nil(@price_status)}
+          />
+          <.price_filter_chip
+            :for={status <- Stats.price_statuses()}
+            value={status}
+            label={Stats.price_status_label(status)}
+            period={@period}
+            active={@price_status == status}
+          />
+        </div>
+      </:filter>
       <:totals>
         <span>
           <span class="text-base-content/40">{gettext("Requests")}</span>
@@ -95,6 +124,10 @@ defmodule TokengateWeb.StatsLive.Models do
               model_total.cache_read_tokens
             )}
           </span>
+        </span>
+        <span>
+          <span class="text-base-content/40">{gettext("Unpriced")}</span>
+          <span class="ml-1">{Stats.format_number(model_total.unpriced_request_count)}</span>
         </span>
       </:totals>
       <:table>
@@ -130,6 +163,17 @@ defmodule TokengateWeb.StatsLive.Models do
           </:col>
           <:col :let={row} label={gettext("Requests")} field={:request_count} align="right">
             <span class="font-mono tabular-nums">{Stats.format_number(row.request_count)}</span>
+          </:col>
+          <:col :let={row} label={gettext("Price status")} align="right">
+            <%= if status = Stats.price_status_of(row) do %>
+              <span
+                title={Stats.price_status_detail(row)}
+                id={"model-price-status-#{row.model_id || "unknown"}"}
+                class={["badge badge-sm font-normal", Stats.price_status_badge_class(status)]}
+              >
+                {Stats.price_status_label(status)}
+              </span>
+            <% end %>
           </:col>
           <:col :let={row} label={gettext("Cost")} field={:cost_usd} align="right">
             <span class="font-mono tabular-nums">{Stats.money(row.cost_usd)}</span>
@@ -199,6 +243,43 @@ defmodule TokengateWeb.StatsLive.Models do
         </.table>
       </:table>
     </Stats.ranked_list_card>
+    """
+  end
+
+  # ── Chip del filtro por estado de precio ─────────────────────────────────
+
+  attr :value, :any, required: true, doc: "Estado de la URL (o nil = todos)"
+  attr :label, :string, required: true
+  attr :period, :any, required: true
+  attr :active, :boolean, default: false
+
+  # Chip del filtro: un patch de URL (`?price_status=…`) como el buscador
+  # (?q=) — comparte la vista sin recargar datos ni esconder el estado.
+  defp price_filter_chip(assigns) do
+    query =
+      if assigns[:value] in [nil, ""],
+        do: URI.encode_query(%{"period" => assigns.period}),
+        else: URI.encode_query(%{"period" => assigns.period, "price_status" => assigns[:value]})
+
+    assigns =
+      assigns
+      |> assign(:href, "/stats/models?" <> query)
+      |> assign(
+        :chip_id,
+        "price-filter-" <> ((assigns[:value] && assigns[:value]) || "all")
+      )
+
+    ~H"""
+    <.link
+      patch={@href}
+      id={@chip_id}
+      class={[
+        "badge badge-sm font-normal",
+        if(@active, do: "!badge-primary cursor-default", else: "cursor-pointer hover:opacity-80")
+      ]}
+    >
+      {@label}
+    </.link>
     """
   end
 

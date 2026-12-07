@@ -54,6 +54,9 @@ defmodule TokengateWeb.StatsLive.Index do
   attr :period, :any, required: true
   attr :timezone, :any, required: true
   attr :current_user, :any, required: true
+  # Cobertura de coste del período: la lectura híbrida `Rollup.cost_coverage/1`
+  # cargada por `index_tasks/2` — la card del hub la pinta tal cual.
+  attr :cost_coverage, :any, required: true
 
   def index(assigns) do
     interval = series_interval(assigns.activity)
@@ -78,6 +81,13 @@ defmodule TokengateWeb.StatsLive.Index do
         period={@period}
         timezone={@timezone}
       />
+
+      <%!-- Cobertura de coste del período: la lectura híbrida `Rollup.cost_
+           coverage/1` cargada en `index_tasks/2`. Cuánto del tráfico fue de
+           pago, gratis con precio conocido, sin precio y sin clasificar —
+           los porcentajes se calculan contra el TOTAL del período (la
+           identidad cuadra por construcción). --%>
+      <.cost_coverage_card id="cost-coverage" coverage={@cost_coverage} />
 
       <ActivityTotals.activity_totals
         id="overview-totals"
@@ -181,6 +191,102 @@ defmodule TokengateWeb.StatsLive.Index do
   end
 
   ## Period labels -----------------------------------------------------------
+
+  # ── Card de cobertura de coste ───────────────────────────────────────────
+
+  attr :id, :string, required: true
+  attr :coverage, :any, required: true
+
+  defp cost_coverage_card(assigns) do
+    coverage = assigns.coverage
+    total = Map.get(coverage, :request_count, 0)
+
+    free_tokens =
+      (Map.get(coverage, :zero_cost_prompt_tokens, 0) || 0) +
+        (Map.get(coverage, :zero_cost_completion_tokens, 0) || 0)
+
+    unpriced_tokens =
+      (Map.get(coverage, :unpriced_prompt_tokens, 0) || 0) +
+        (Map.get(coverage, :unpriced_completion_tokens, 0) || 0)
+
+    lines =
+      [
+        {"paid", gettext("Paid"), Map.get(coverage, :billable_requests, 0)},
+        {"free", gettext("Free"), Map.get(coverage, :zero_cost_requests, 0)},
+        {"unpriced", gettext("Unpriced"), Map.get(coverage, :unpriced_requests, 0)},
+        {"unclassified", gettext("Unclassified"), Map.get(coverage, :unclassified_requests, 0)}
+      ]
+      |> Enum.map(fn {key, label, count} ->
+        %{
+          key: key,
+          label: label,
+          count: count,
+          share: Stats.share_pct(count, total)
+        }
+      end)
+
+    assigns =
+      assigns
+      |> assign(:total, total)
+      |> assign(:lines, lines)
+      |> assign(
+        :tokens_line,
+        if(free_tokens + unpriced_tokens > 0,
+          do:
+            gettext("%{tokens} tokens ran free or without a known price",
+              tokens: Stats.format_number(free_tokens + unpriced_tokens)
+            ),
+          else: nil
+        )
+      )
+
+    ~H"""
+    <div id={@id} class="card bg-base-100 border border-base-300 shadow-sm">
+      <div class="card-body p-5">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <span class="text-xs font-medium text-base-content/60 uppercase tracking-wide">
+              {gettext("Cost coverage")}
+            </span>
+            <p class="text-xs text-base-content/40 mt-0.5">
+              {gettext("Paid, free, unpriced and unclassified requests of the period")}
+            </p>
+          </div>
+          <span class="flex items-center justify-center w-9 h-9 rounded-lg bg-primary/10">
+            <.icon name="hero-currency-dollar" class="w-5 h-5 text-primary" />
+          </span>
+        </div>
+
+        <p :if={@total == 0} class="text-sm text-base-content/40 mt-2">
+          {gettext("No data")}
+        </p>
+
+        <ul :if={@total > 0} class="mt-3 space-y-2">
+          <li
+            :for={line <- @lines}
+            id={"cost-coverage-#{line.key}"}
+            class="flex items-center justify-between gap-3 text-sm"
+          >
+            <span class="text-base-content/60">{line.label}</span>
+            <span class="flex items-baseline gap-2 tabular-nums font-mono">
+              <span class={[
+                "font-medium",
+                line.key == "unpriced" && "text-warning"
+              ]}>
+                {Stats.format_number(line.count)}
+              </span>
+              <span class="text-xs text-base-content/40">{line.share}%</span>
+            </span>
+          </li>
+        </ul>
+
+        <p :if={@tokens_line} class="text-[10px] text-base-content/40 mt-2 tabular-nums">
+          {@tokens_line}
+        </p>
+      </div>
+    </div>
+    """
+  end
 
   # The bucket the series was cut in, read off the package itself: the period
   # series carries its own `:interval`, so the page never guesses.

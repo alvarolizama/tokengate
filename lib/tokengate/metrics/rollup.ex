@@ -14,6 +14,7 @@ defmodule Tokengate.Metrics.Rollup do
     * `agent_breakdown/1`   — per agent_type aggregates
     * `breakdown_by_model/2` — per-model aggregates (requests, costs, tokens, tps)
     * `breakdown_by_member/2` — per-member aggregates (requests, costs, tokens, tps)
+    * `cost_coverage/1` — hybrid paid/free/unpriced/unclassified split of the window
     * `breakdown_by_group/1`   — per-group aggregates (requests, costs, tokens, tps)
     * `provider_ranking/2`    — provider ranking by failures + latency, tier S/A/B/C/D
     * `usage_by_hour_of_day/2` — 24h UTC distribution (recurring usage patterns)
@@ -320,6 +321,26 @@ defmodule Tokengate.Metrics.Rollup do
         market_output_price_per_1m: ma.market_output_price_per_1m,
         market_cache_price_per_1m: ma.market_cache_price_per_1m,
         request_count: count(rl.id),
+        # Cobertura sobre la MISMA población que `request_count`: la ruta de
+        # crudo NO filtra `router_decision` (el rollup horario sí lo excluye
+        # vía `is_decision`), así que los cubos cuentan cada fila del grupo
+        # con su propia `cost_source` — de pago (cualquier $> 0), gratis con
+        # precio conocido ($0 upstream/manual), sin precio ($0 'unpriced')—
+        # y el sin-clasificar queda como resto ($0 'none' y la NULL legada).
+        billable_request_count:
+          fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
+        zero_cost_request_count:
+          fragment(
+            "COUNT(*) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0)",
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        unpriced_request_count:
+          fragment(
+            "COUNT(*) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0)",
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
         error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
         cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
         prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
@@ -338,6 +359,9 @@ defmodule Tokengate.Metrics.Rollup do
         market_output_price_per_1m: row.market_output_price_per_1m,
         market_cache_price_per_1m: row.market_cache_price_per_1m,
         request_count: row.request_count,
+        billable_request_count: row.billable_request_count || 0,
+        zero_cost_request_count: row.zero_cost_request_count || 0,
+        unpriced_request_count: row.unpriced_request_count || 0,
         error_count: row.error_count || 0,
         cost_usd: Decimal.new(to_string(row.cost_usd)),
         prompt_tokens: row.prompt_tokens,
@@ -2639,7 +2663,14 @@ defmodule Tokengate.Metrics.Rollup do
         completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
         cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
         cache_creation_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_creation_tokens),
-        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms)
+        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms),
+        # Medidas de cobertura ya calculadas por `HourlyAggregate` (cobertura
+        # de fila: see the schema docs). El crudo del merge aplica los mismos
+        # predicados sobre `request_logs.cost_source`.
+        billable_request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.billable_request_count),
+        zero_cost_request_count:
+          fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_request_count),
+        unpriced_request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_request_count)
       })
 
     query
@@ -2658,9 +2689,222 @@ defmodule Tokengate.Metrics.Rollup do
         completion_tokens: row.completion_tokens,
         cache_read_tokens: row.cache_read_tokens,
         cache_creation_tokens: row.cache_creation_tokens,
+        billable_request_count: row.billable_request_count || 0,
+        zero_cost_request_count: row.zero_cost_request_count || 0,
+        unpriced_request_count: row.unpriced_request_count || 0,
         avg_tps: compute_tps(row.completion_tokens, row.total_latency_ms)
       }
     end)
+  end
+
+  # -----------------------------------------------------------------------
+  # Cost coverage (hybrid read)
+  # -----------------------------------------------------------------------
+
+  @doc """
+  Cubos de cobertura de coste de la ventana: cuánto del tráfico SERVIDO
+  tuvo precio conocido (pagado), fue gratis con precio conocido ($0 con
+  `cost_source` `upstream`/`manual`), fue sin precio ($0 `unpriced`) y
+  quedó sin clasificar ($0 `none` —cache hit, error, rechazo— y la legada
+  NULL), con los tokens que consumieron el tramo gratis y el sin precio.
+
+  La identidad que sostiene la lectura es
+
+      request_count = billable + zero_cost + unpriced + unclassified
+
+  y vale POR MITAD: el rollup la reparte con las medidas que `HourlyAggregate`
+  escribió sobre su población (`request_count` excluye `is_decision`) y el
+  crudo, con los mismos predicados sobre `request_logs.cost_source` — así el
+  resultado híbrido cuadra con su propio `request_count`.
+
+  Híbrida como las lecturas FinOps vecinas (`finops_overview/1`): el rollup
+  responde el tramo cerrado alineado a la hora cuando se lo justifica
+  (`finops_rollup_span/2`, reconciliación de conteos incluida), la cola
+  fresca ≤3 h y el bucket parcial inicial van crudos y un tramo sin
+  respaldo del rollup hace caer la ventana ENTERA al crudo.
+
+  Tokens: el rollup guarda el reparto gratis/sin precio (seis medidas) pero
+  no el de pagado/sin clasificar, así que la mitad rollup aporta tokens
+  exactos sólo para gratis y sin precio — las rebanadas de tokens pagadas y
+  sin clasificar exigirían medidas nuevas en `request_metrics_hourly` (una
+  migración, fuera del alcance). Los conteos de REQUESTS son exactos para
+  los cuatro cubos en ambas mitades.
+
+  Returns:
+
+      %{
+        request_count: integer,
+        billable_requests: integer,
+        zero_cost_requests: integer,
+        unpriced_requests: integer,
+        unclassified_requests: integer,
+        zero_cost_prompt_tokens: integer,
+        zero_cost_completion_tokens: integer,
+        unpriced_prompt_tokens: integer,
+        unpriced_completion_tokens: integer,
+        prompt_tokens: integer,
+        completion_tokens: integer
+      }
+
+  ## Options
+
+    * `:from` — REQUIRED; `inserted_at >= from`
+    * `:to` — optional upper bound
+    * `:member_ids` / `:user_ids` / `:service_id` / `:model_id` / `:provider_id`
+  """
+  @spec cost_coverage(keyword()) :: map()
+  def cost_coverage(opts \\ []) do
+    window = Map.new(opts) |> Logs.ensure_window!("Rollup.cost_coverage/1")
+
+    legs =
+      case finops_rollup_span(window, opts) do
+        nil ->
+          [coverage_raw_row(window.from, window.to, opts, nil)]
+
+        %{from: rollup_from, to: rollup_to} ->
+          [
+            coverage_rollup_row(rollup_from, rollup_to, opts),
+            coverage_raw_row(window.from, window.to, opts, {rollup_from, rollup_to})
+          ]
+      end
+
+    coverage_result(legs)
+  end
+
+  # Contadores primarios de cada mitad, todos aditivos sobre la suya.
+  @coverage_measures ~w(request_count billable zero_cost unpriced
+    zero_cost_prompt_tokens zero_cost_completion_tokens
+    unpriced_prompt_tokens unpriced_completion_tokens
+    prompt_tokens completion_tokens)a
+
+  defp coverage_result(legs) do
+    summed =
+      Map.new(@coverage_measures, fn key ->
+        {key, legs |> Enum.map(&(Map.get(&1, key) || 0)) |> Enum.sum()}
+      end)
+
+    %{
+      request_count: summed.request_count,
+      billable_requests: summed.billable,
+      zero_cost_requests: summed.zero_cost,
+      unpriced_requests: summed.unpriced,
+      # El cubo que resta: $0 sin precio conocido (`'none'`) y la NULL
+      # legada. Cada mitad reparte su población servida de forma exhaustiva
+      # (una fila $0 es gratis, sin precio o sin clasificar, y una con coste
+      # es pagada), así que el resto es exacto por construcción, no un
+      # redondeo.
+      unclassified_requests:
+        summed.request_count - summed.billable - summed.zero_cost - summed.unpriced,
+      zero_cost_prompt_tokens: summed.zero_cost_prompt_tokens,
+      zero_cost_completion_tokens: summed.zero_cost_completion_tokens,
+      unpriced_prompt_tokens: summed.unpriced_prompt_tokens,
+      unpriced_completion_tokens: summed.unpriced_completion_tokens,
+      prompt_tokens: summed.prompt_tokens,
+      completion_tokens: summed.completion_tokens
+    }
+  end
+
+  # Mitad cruda: los predicados EXACTOS con los que `HourlyAggregate` llenó
+  # las seis medidas de cobertura, aplicados a `request_logs.cost_source`.
+  # `edges: {rollup_from, rollup_to}` dejan fuera el tramo que ya respondió
+  # el rollup (unión de mitades); `nil` es la ventana completa (el fallback).
+  defp coverage_raw_row(from, to, opts, edges) do
+    RequestLog
+    |> where([rl], rl.inserted_at >= ^from)
+    |> maybe_finops_to(to)
+    |> finops_outside_span(edges)
+    # Tráfico servido sólo (misma regla que `finops_source/2` y que los
+    # buckets): una fila `router_decision` no entra en el request_count con
+    # el que cuadra la identidad.
+    |> where([rl], fragment("COALESCE(?, '') <> 'router_decision'", rl.request_type))
+    |> coverage_raw_scope(opts)
+    |> select(
+      [rl],
+      %{
+        request_count: count(rl.id),
+        billable: fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
+        zero_cost:
+          fragment(
+            "COUNT(*) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0)",
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        unpriced:
+          fragment(
+            "COUNT(*) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0)",
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        zero_cost_prompt_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0), 0)::bigint",
+            rl.prompt_tokens,
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        zero_cost_completion_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? IN ('upstream', 'manual') AND COALESCE(?, 0) = 0), 0)::bigint",
+            rl.completion_tokens,
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        unpriced_prompt_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0), 0)::bigint",
+            rl.prompt_tokens,
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        unpriced_completion_tokens:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'unpriced' AND COALESCE(?, 0) = 0), 0)::bigint",
+            rl.completion_tokens,
+            rl.cost_source,
+            rl.provider_cost_usd
+          ),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.completion_tokens)
+      }
+    )
+    |> Repo.one(timeout: stats_timeout())
+  end
+
+  defp coverage_raw_scope(query, opts) do
+    query
+    |> finops_where(:service_id, Keyword.get(opts, :service_id))
+    |> finops_where(:model_id, Keyword.get(opts, :model_id))
+    |> finops_where(:provider_id, Keyword.get(opts, :provider_id))
+    |> maybe_member_ids(Keyword.get(opts, :member_ids))
+    |> maybe_user_ids(Keyword.get(opts, :user_ids))
+  end
+
+  # Mitad rollup: seis medidas YA filtradas por `is_decision` más el total
+  # servido; la proyección es un rename, no un cálculo (misma idea que
+  # `finops_rollup_measure_rows/3`).
+  defp coverage_rollup_row(from, to, opts) do
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> finops_rollup_scope(opts)
+    |> select(
+      [m],
+      %{
+        request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+        billable: fragment("COALESCE(SUM(?), 0)::bigint", m.billable_request_count),
+        zero_cost: fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_request_count),
+        unpriced: fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_request_count),
+        zero_cost_prompt_tokens:
+          fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_prompt_tokens),
+        zero_cost_completion_tokens:
+          fragment("COALESCE(SUM(?), 0)::bigint", m.zero_cost_completion_tokens),
+        unpriced_prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_prompt_tokens),
+        unpriced_completion_tokens:
+          fragment("COALESCE(SUM(?), 0)::bigint", m.unpriced_completion_tokens),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens)
+      }
+    )
+    |> Repo.one(timeout: stats_timeout())
   end
 
   @doc """

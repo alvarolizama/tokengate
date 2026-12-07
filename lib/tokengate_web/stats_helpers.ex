@@ -282,8 +282,96 @@ defmodule TokengateWeb.StatsHelpers do
       completion_tokens: Enum.reduce(rows, 0, &(&1.completion_tokens + &2)),
       cache_read_tokens: Enum.reduce(rows, 0, &(Map.get(&1, :cache_read_tokens, 0) + &2)),
       cache_creation_tokens: Enum.reduce(rows, 0, &(Map.get(&1, :cache_creation_tokens, 0) + &2)),
+      # Coverage by cost of the listing: the lines the rows carry on
+      # themselves (both breakdown halves of models publish them). The rest
+      # of the breakdowns (users, groups…) don't carry the keys and stay
+      # out of the footer.
+      billable_request_count:
+        Enum.reduce(rows, 0, &(Map.get(&1, :billable_request_count, 0) + &2)),
+      zero_cost_request_count:
+        Enum.reduce(rows, 0, &(Map.get(&1, :zero_cost_request_count, 0) + &2)),
+      unpriced_request_count:
+        Enum.reduce(rows, 0, &(Map.get(&1, :unpriced_request_count, 0) + &2)),
       total_tokens: Enum.reduce(rows, 0, &(total_tokens(&1) + &2))
     }
+  end
+
+  # ── Cobertura de coste por fila (tabla de modelos) ────────────────────────
+
+  # Estado de precio de una fila, a partir de sus contadores de cobertura
+  # (`:unpriced_request_count`, `:zero_cost_request_count`,
+  # `:billable_request_count` — la MISMA población que su `request_count`).
+  # Prioridad de exposición: cualquier request sin precio domina la etiqueta,
+  # después el mixto de pago y gratis, y el sin-clasificar queda como resto.
+  # Tokens del vocabulario en `@price_statuses`; `nil` en una fila sin
+  # tráfico (no debería llegar a renderizarse).
+  @price_statuses ~w(paid free unpriced mixed unclassified)
+
+  @doc "The price-status vocabulary of the models table filter (URL values)."
+  def price_statuses, do: @price_statuses
+
+  @doc "True when `value` is a filter state the UI accepts (never `String.to_existing_atom`)."
+  def known_price_status?(value), do: value in @price_statuses
+
+  @doc """
+  Estado de una fila del desglose por modelo: `"paid"` (todo de pago),
+  `"free"` (todo gratis con precio conocido), `"unpriced"` (cualquier
+  request sin precio — la exposición que va a buscar el operador),
+  `"mixed"` (pago y gratis) o `"unclassified"` (todo $0 sin clasificar).
+  """
+  def price_status_of(row) do
+    billable = Map.get(row, :billable_request_count)
+    zero_cost = Map.get(row, :zero_cost_request_count)
+    unpriced = Map.get(row, :unpriced_request_count)
+
+    # Una fila sin cubos (otra ruta del desglose) no se etiqueta: no hay de
+    # dónde inferir la tarifa — la tabla de modelos siempre los lleva desde
+    # F1 (las dos mitades del híbrido los publican con `|| 0`).
+    if is_nil(billable) and is_nil(zero_cost) and is_nil(unpriced) do
+      nil
+    else
+      billable = billable || 0
+      zero_cost = zero_cost || 0
+      unpriced = unpriced || 0
+      requests = Map.get(row, :request_count, 0) || 0
+
+      cond do
+        unpriced > 0 -> "unpriced"
+        billable > 0 and zero_cost > 0 -> "mixed"
+        billable > 0 -> "paid"
+        zero_cost > 0 -> "free"
+        requests > 0 -> "unclassified"
+        true -> nil
+      end
+    end
+  end
+
+  @doc "True when the URL filter selects this row (`nil` filter = everything)."
+  def price_status_matches?(nil, _row), do: true
+  def price_status_matches?(filter, row), do: price_status_of(row) == filter
+
+  @doc "Etiqueta gettext del estado, para el badge de la tabla."
+  def price_status_label("paid"), do: gettext("Paid")
+  def price_status_label("free"), do: gettext("Free")
+  def price_status_label("unpriced"), do: gettext("Unpriced")
+  def price_status_label("mixed"), do: gettext("Mixed")
+  def price_status_label("unclassified"), do: gettext("Unclassified")
+  def price_status_label(_), do: nil
+
+  # Colores semánticos: verde lo de pago, azul lo gratis, AMARILLO la
+  # exposición sin precio (la señal del operador), gris el resto.
+  def price_status_badge_class("paid"), do: "badge-success"
+  def price_status_badge_class("free"), do: "badge-info"
+  def price_status_badge_class("unpriced"), do: "badge-warning"
+  def price_status_badge_class(_), do: "badge-ghost"
+
+  @doc "Detalle de la badge: N de pago · N gratis · N sin precio de la fila."
+  def price_status_detail(row) do
+    gettext("%{billable} paid · %{zero_cost} free · %{unpriced} unpriced",
+      billable: Map.get(row, :billable_request_count, 0),
+      zero_cost: Map.get(row, :zero_cost_request_count, 0),
+      unpriced: Map.get(row, :unpriced_request_count, 0)
+    )
   end
 
   @doc "Average USD cost per request formatted with adaptive precision, or `—`."
@@ -913,6 +1001,7 @@ defmodule TokengateWeb.StatsHelpers do
   slot :table, required: true, doc: "the tab's `<.table>` with its columns and `:empty` block"
   slot :totals, doc: "metric spans of the totals footer (only rendered when `totals_data` is set)"
   slot :description, required: true
+  slot :filter, doc: "optional extra filter controls rendered beside the search box"
 
   def ranked_list_card(assigns) do
     ~H"""
@@ -930,6 +1019,7 @@ defmodule TokengateWeb.StatsHelpers do
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-2 shrink-0">
+              {render_slot(@filter)}
               <.list_search
                 :if={@has_data}
                 id={"#{@id_key}-list-search"}

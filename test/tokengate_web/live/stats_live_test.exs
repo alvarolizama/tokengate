@@ -2627,4 +2627,208 @@ defmodule TokengateWeb.StatsLiveTest do
     _ = wait_stats_loaded(prov_view)
     assert has_element?(prov_view, "#stats-content")
   end
+
+  # ── Cobertura de coste ──────────────────────────────────────────────────
+
+  # Dos modelos servidos por un proveedor con las cuatro procedencias:
+  # A (mixto: 1 de pago + 1 gratis), B (2 sin precio), C (2 sin clasificar,
+  # legado sin `cost_source`). La identidad del total: 6 requests = 1 pago +
+  # 1 gratis + 2 sin precio + 2 sin clasificar.
+  defp coverage_with_models do
+    u = unique()
+
+    {:ok, group} = Accounts.create_group(%{name: "Coverage Group #{u}"})
+
+    {:ok, user} =
+      Accounts.register_user(%{
+        email: "coverage-#{u}@example.com",
+        name: "Coverage #{u}",
+        password: "password-secret-#{u}1"
+      })
+
+    {:ok, member} = Accounts.create_group_member(%{user_id: user.id, group_id: group.id})
+
+    {:ok, provider} =
+      Providers.create_provider(%{name: "Coverage Prov #{u}", base_url: "http://localhost:1"})
+
+    models =
+      for suffix <- ["mixto", "exuesto", "legado"] do
+        {:ok, model} =
+          Providers.create_model(%{name: "coverage-#{suffix}-#{u}", context_window: 128_000})
+
+        model
+      end
+
+    [model_mixed, model_unpriced, model_legacy] = models
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    # A: 1 de pago (upstream, $0.005) + 1 gratis (manual, $0)
+    {:ok, _} =
+      Logs.log_request(%{
+        group_member_id: member.id,
+        provider_id: provider.id,
+        model_id: model_mixed.id,
+        model_requested: model_mixed.name,
+        model_responded: model_mixed.name,
+        status_code: 200,
+        prompt_tokens: 100,
+        completion_tokens: 50,
+        provider_cost_usd: "0.005",
+        cost_source: "upstream",
+        latency_ms: 42,
+        streaming: false,
+        inserted_at: now
+      })
+
+    {:ok, _} =
+      Logs.log_request(%{
+        group_member_id: member.id,
+        provider_id: provider.id,
+        model_id: model_mixed.id,
+        model_requested: model_mixed.name,
+        model_responded: model_mixed.name,
+        status_code: 200,
+        prompt_tokens: 30,
+        completion_tokens: 20,
+        provider_cost_usd: "0",
+        cost_source: "manual",
+        latency_ms: 20,
+        streaming: false,
+        inserted_at: now
+      })
+
+    # B: 2 sin precio (unpriced, $0) — 10 in / 5 out cada una
+    for _ <- 1..2 do
+      {:ok, _} =
+        Logs.log_request(%{
+          group_member_id: member.id,
+          provider_id: provider.id,
+          model_id: model_unpriced.id,
+          model_requested: model_unpriced.name,
+          model_responded: model_unpriced.name,
+          status_code: 200,
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          provider_cost_usd: "0",
+          cost_source: "unpriced",
+          latency_ms: 15,
+          streaming: false,
+          inserted_at: now
+        })
+    end
+
+    # C: 2 sin clasificar (legado: filas $0 sin `cost_source`)
+    for _ <- 1..2 do
+      {:ok, _} =
+        Logs.log_request(%{
+          group_member_id: member.id,
+          provider_id: provider.id,
+          model_id: model_legacy.id,
+          model_requested: model_legacy.name,
+          model_responded: model_legacy.name,
+          status_code: 200,
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          provider_cost_usd: "0",
+          latency_ms: 15,
+          streaming: false,
+          inserted_at: now
+        })
+    end
+
+    %{
+      member: member,
+      provider: provider,
+      model_mixed: model_mixed,
+      model_unpriced: model_unpriced,
+      model_legacy: model_legacy
+    }
+  end
+
+  describe "cobertura de coste en el hub (/stats/overview)" do
+    test "la card muestra la identidad: pago, gratis, sin precio y sin clasificar", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      _fixture = coverage_with_models()
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/stats/overview")
+      view = wait_stats_loaded(view)
+
+      assert has_element?(view, "#cost-coverage")
+      assert has_element?(view, "#cost-coverage-paid", "De pago")
+      assert has_element?(view, "#cost-coverage-free", "Gratis")
+      assert has_element?(view, "#cost-coverage-unpriced", "Sin precio")
+      assert has_element?(view, "#cost-coverage-unclassified", "Sin clasificar")
+
+      # La identidad se lee en los porcentajes: 1+1+2+2 = 6 requests.
+      assert has_element?(view, "#cost-coverage-paid", "16.7%")
+      assert has_element?(view, "#cost-coverage-free", "16.7%")
+      assert has_element?(view, "#cost-coverage-unpriced", "33.3%")
+      assert has_element?(view, "#cost-coverage-unclassified", "33.3%")
+
+      # Tokens gratis (30+20) + sin precio (2×15) = 80 del período.
+      assert has_element?(
+               view,
+               "#cost-coverage",
+               "80 tokens corrieron gratis o sin precio conocido"
+             )
+    end
+
+    test "sin tráfico la card dice No data", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/stats/overview?period=yesterday")
+      view = wait_stats_loaded(view)
+
+      assert has_element?(view, "#cost-coverage")
+      assert has_element?(view, "#cost-coverage", "Sin datos")
+    end
+  end
+
+  describe "pestaña models: columna Tarifa y filtro por estado de precio" do
+    test "badge por fila y etiqueta del estado dominante", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      fixture = coverage_with_models()
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/stats/models?period=today")
+      view = wait_stats_loaded(view)
+
+      assert has_element?(view, "#model-price-filter")
+      assert has_element?(view, "#price-filter-all")
+      assert has_element?(view, "#price-filter-unpriced")
+
+      assert has_element?(view, "#model-price-status-#{fixture.model_mixed.id}", "Mixto")
+      assert has_element?(view, "#model-price-status-#{fixture.model_unpriced.id}", "Sin precio")
+
+      assert has_element?(
+               view,
+               "#model-price-status-#{fixture.model_legacy.id}",
+               "Sin clasificar"
+             )
+    end
+
+    test "el filtro por URL oculta lo demás sin recargar datos", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      fixture = coverage_with_models()
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/stats/models?period=today")
+      view = wait_stats_loaded(view)
+
+      render_patch(view, ~p"/stats/models?period=today&price_status=unpriced")
+
+      assert has_element?(view, "#model-ranking-row-#{fixture.model_unpriced.id}")
+
+      refute has_element?(view, "#model-ranking-row-#{fixture.model_mixed.id}")
+      refute has_element?(view, "#model-ranking-row-#{fixture.model_legacy.id}")
+
+      # Un valor forjado se ignora: la tabla completa de vuelta.
+      render_patch(view, ~p"/stats/models?period=today&price_status=sandbox")
+
+      assert has_element?(view, "#model-ranking-row-#{fixture.model_unpriced.id}")
+      assert has_element?(view, "#model-ranking-row-#{fixture.model_mixed.id}")
+    end
+  end
 end

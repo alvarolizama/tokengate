@@ -30,6 +30,9 @@ defmodule TokengateWeb.StatsLive.Finops do
   alias TokengateWeb.StatsLive.FinopsCharts
 
   attr :overview, :any, default: nil
+  # Cubos de cobertura de coste del período (`Rollup.cost_coverage/1`,
+  # cargado por `StatsLive` en la pestaña FinOps): la exposición sin precio.
+  attr :cost_coverage, :any, default: %{}
   attr :series, :list, default: []
   attr :request_types, :list, default: []
   attr :scatter, :list, default: []
@@ -296,6 +299,11 @@ defmodule TokengateWeb.StatsLive.Finops do
           </div>
         </div>
       </section>
+
+      <%!-- Exposición sin precio: la MISMA lectura híbrida del hub
+           (`Rollup.cost_coverage/1`). Los porcentajes salen contra el total
+           del período completo, no contra el listado con filtros. --%>
+      <.cost_exposure_block id="finops-cost-exposure" coverage={@cost_coverage} />
 
       <.question
         title={gettext("Who moves the spend?")}
@@ -568,6 +576,107 @@ defmodule TokengateWeb.StatsLive.Finops do
   end
 
   ## Select de filtro --------------------------------------------------------
+
+  # ── Bloque de exposición sin precio ──────────────────────────────────────
+
+  attr :id, :string, required: true
+  attr :coverage, :any, required: true
+
+  # La pregunta de FinOps siempre advierte: ¿cuánto del tráfico del período
+  # corre SIN precio conocido? La barra hace visible la proporción (la
+  # identidad request_count = pagado + gratis + sin precio + sin
+  # clasificar cuadra porque sale de la MISMA lectura `cost_coverage/1`).
+  defp cost_exposure_block(assigns) do
+    coverage = assigns.coverage
+    total = Map.get(coverage, :request_count, 0)
+    unpriced = Map.get(coverage, :unpriced_requests, 0)
+    unclassified = Map.get(coverage, :unclassified_requests, 0)
+    free = Map.get(coverage, :zero_cost_requests, 0)
+    billable = Map.get(coverage, :billable_requests, 0)
+
+    assigns =
+      assigns
+      |> assign(:total, total)
+      |> assign(:unpriced, unpriced)
+      |> assign(:unclassified, unclassified)
+      |> assign(:free, free)
+      |> assign(:billable, billable)
+      |> assign(:unpriced_share, Stats.share_pct(unpriced, total))
+      |> assign(:blind_share, Stats.share_pct(unpriced + unclassified, total))
+
+    ~H"""
+    <div id={@id} class="card bg-base-100 border border-base-300 shadow-sm">
+      <div class="card-body p-4 gap-3">
+        <div class="flex items-center justify-between flex-wrap gap-2">
+          <h2 class="card-title text-base">
+            <.icon name="hero-eye-slash" class="w-5 h-5 text-base-content/60" />
+            {gettext("Cost coverage")}
+          </h2>
+          <span class="text-xs text-base-content/50 tabular-nums whitespace-nowrap">
+            {gettext("%{count} requests of the period", count: Stats.format_number(@total))}
+          </span>
+        </div>
+
+        <div :if={@total > 0} class="space-y-2">
+          <div>
+            <div class="flex items-center justify-between text-[11px] text-base-content/60">
+              <span>{gettext("With a known price (paid or free)")}</span>
+              <span class="tabular-nums">
+                {gettext("%{count} of %{total} · %{priced}%",
+                  count: Stats.format_number(@billable + @free),
+                  total: Stats.format_number(@total),
+                  priced: 100.0 - @blind_share
+                )}
+              </span>
+            </div>
+            <div
+              class="flex h-2.5 w-full overflow-hidden rounded-full bg-base-300/30 mt-1"
+              id="finops-coverage-blind"
+            >
+              <div
+                id="finops-coverage-blind-gap"
+                class="h-full bg-warning"
+                style={"width: #{@blind_share}%"}
+              />
+            </div>
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-base-content/50 mt-1">
+              <span class="flex items-center gap-1.5">
+                <span class="w-2 h-2 rounded-sm bg-warning" />
+                {gettext("No price known")}
+              </span>
+              <span class="tabular-nums">
+                {gettext("%{unpriced} unpriced + %{unclassified} unclassified",
+                  unpriced: Stats.format_number(@unpriced),
+                  unclassified: Stats.format_number(@unclassified)
+                )}
+              </span>
+              <span class="tabular-nums">
+                {gettext("%{count} free", count: Stats.format_number(@free))}
+              </span>
+              <span class="tabular-nums">
+                {gettext("%{count} paid", count: Stats.format_number(@billable))}
+              </span>
+            </div>
+          </div>
+
+          <p class="text-[10px] text-base-content/40 tabular-nums">
+            <%= if @unpriced_share > 0 do %>
+              {gettext("%{share}% of this period's requests had no price to bill at all.",
+                share: @unpriced_share
+              )}
+            <% else %>
+              {gettext("Every paid-or-free request carried a known price.")}
+            <% end %>
+          </p>
+        </div>
+
+        <p :if={@total == 0} class="text-sm text-base-content/40">
+          {gettext("No data in this period.")}
+        </p>
+      </div>
+    </div>
+    """
+  end
 
   attr :id, :string, required: true
   attr :name, :string, required: true

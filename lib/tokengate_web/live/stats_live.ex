@@ -185,6 +185,7 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:finops_entity, "models")
       |> assign(:finops_entity_metric, "cpr")
       |> assign(:list_search, "")
+      |> assign(:price_status, nil)
       |> assign(:stats_loading, true)
       |> assign(:load_error, false)
       |> assign(:counters_error, false)
@@ -285,6 +286,25 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:agent_key, agent_key)
       |> assign(:shadow_config_id, shadow_config_id)
 
+    # Orden por estado de precio de la tabla de modelos (`?price_status=`):
+    # el filtro vive en la URL como el buscador (`?q=`) y NO dispara carga
+    # de datos — filtra el listado ya cargado. Un valor forjado se ignora,
+    # nunca se vuelve átomo.
+    price_status =
+      case socket.assigns.live_action do
+        :models ->
+          case params["price_status"] do
+            value when is_binary(value) and value != "" ->
+              if Stats.known_price_status?(value), do: value, else: nil
+
+            _ ->
+              nil
+          end
+
+        _ ->
+          nil
+      end
+
     # Cada sección tiene su propio listado: el filtro y el orden de la
     # anterior no aplican y esconderían filas sin que se vea por qué.
     # Ambos viven en la URL de la sección (?q=, ?sort[<tabla>]=campo:dir):
@@ -305,6 +325,13 @@ defmodule TokengateWeb.StatsLive do
     # sortable guarda y comparte su propio orden por URL. Las asignaciones
     # de orden de las tablas se aplican al aterrizar los datos.
     socket = assign(socket, :sorts, parse_sorts(params))
+
+    # Filtro por estado de precio: sólo la pestaña de modelos lo consume.
+    socket =
+      case socket.assigns.live_action do
+        :models -> assign(socket, :price_status, price_status)
+        _ -> assign(socket, :price_status, nil)
+      end
 
     socket =
       case socket.assigns.live_action do
@@ -1543,6 +1570,9 @@ defmodule TokengateWeb.StatsLive do
 
           [
             fn -> {:finops_overview, Rollup.finops_overview(opts)} end,
+            # La exposición del período: qué parte del tráfico no tiene
+            # precio conocido, con la MISMA lectura híbrida del hub.
+            fn -> {:cost_coverage, Rollup.cost_coverage(opts)} end,
             fn ->
               {:finops_series,
                Rollup.finops_subject_series(
@@ -1674,6 +1704,11 @@ defmodule TokengateWeb.StatsLive do
       fn -> {:activity_provider_consumers, Activity.consumers(:providers, opts)} end,
       fn -> {:previous_consumers, previous_consumers(previous, opts)} end,
       fn -> {:peak_concurrency, Rollup.peak_concurrency(nil, opts)} end,
+      # Cobertura de coste del período (la LECTURA híbrida de Rollup): la
+      # card responde cuánto del tráfico del período fue de pago, gratis,
+      # sin precio o sin clasificar. El LiveView nunca consulta
+      # `request_logs` directamente.
+      fn -> {:cost_coverage, Rollup.cost_coverage(opts)} end,
       fn -> {:requests_rows, overview_requests(opts)} end,
       fn ->
         {:requests_failed_rows,
@@ -1832,7 +1867,30 @@ defmodule TokengateWeb.StatsLive do
       finops_service_keys: [],
       finops_prev_models: [],
       finops_prev_providers: [],
-      finops_prev_scatter: []
+      finops_prev_scatter: [],
+      # Cobertura de coste del período (hub y FinOps): identidad
+      # request_count = pagado + gratis + sin precio + sin clasificar.
+      cost_coverage: empty_cost_coverage()
+    }
+  end
+
+  # El valor vacío de la cobertura: ceros de su propio shape, para que la
+  # card del hub y el bloque FinOps rendericen "sin datos" en mount y
+  # mientras la carga asíncrona aterriza. Público: es el contrato que las
+  # superficies usan cuando el cálculo todavía no aterrizó.
+  def empty_cost_coverage do
+    %{
+      request_count: 0,
+      billable_requests: 0,
+      zero_cost_requests: 0,
+      unpriced_requests: 0,
+      unclassified_requests: 0,
+      zero_cost_prompt_tokens: 0,
+      zero_cost_completion_tokens: 0,
+      unpriced_prompt_tokens: 0,
+      unpriced_completion_tokens: 0,
+      prompt_tokens: 0,
+      completion_tokens: 0
     }
   end
 
