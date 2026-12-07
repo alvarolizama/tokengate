@@ -72,6 +72,18 @@ defmodule Tokengate.Metrics.RequestMetricsHourly do
     field :decision_cost_micro, :integer
     field :router_decision_cost_micro, :integer
 
+    # Cost-coverage measures, derived from `request_logs.cost_source`:
+    # free at a known price (upstream/manual, $0) vs. unpriced (unknown
+    # price, $0). `billable_request_count` stays the spent side and
+    # `cost_micro` the only sum of money; rows with `cost_source = 'none'`
+    # and legacy NULL rows sit in neither bucket.
+    field :zero_cost_request_count, :integer
+    field :zero_cost_prompt_tokens, :integer
+    field :zero_cost_completion_tokens, :integer
+    field :unpriced_request_count, :integer
+    field :unpriced_prompt_tokens, :integer
+    field :unpriced_completion_tokens, :integer
+
     field :inserted_at, :utc_datetime
     field :updated_at, :utc_datetime
   end
@@ -83,7 +95,9 @@ defmodule Tokengate.Metrics.RequestMetricsHourly do
     fallback_recovered_count think_count think_cost_micro think_cost_ok_micro
     think_completion_tokens local_cache_hit_count topup_count topup_cost_micro
     prompt_tokens_saved_est decision_count decision_cost_micro
-    router_decision_cost_micro)a
+    router_decision_cost_micro zero_cost_request_count zero_cost_prompt_tokens
+    zero_cost_completion_tokens unpriced_request_count unpriced_prompt_tokens
+    unpriced_completion_tokens)a
 
   @doc """
   Changeset for the idempotent upsert in `Rollup.aggregate_hours/2`.

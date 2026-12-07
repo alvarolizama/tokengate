@@ -121,6 +121,7 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
         rl.effort_applied,
         rl.cache_hit,
         rl.credit_topup_id,
+        rl.cost_source,
         -- The classifier's own billed call. It is NOT served traffic
         -- (`request_count` filters it out) but its spend is real, so it is
         -- kept in its own measure and, with `request_type` in the bucket
@@ -139,7 +140,11 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
        think_cost_micro, think_cost_ok_micro, think_completion_tokens,
        local_cache_hit_count, topup_count, topup_cost_micro,
        prompt_tokens_saved_est, decision_count, decision_cost_micro,
-       router_decision_cost_micro, inserted_at, updated_at)
+       router_decision_cost_micro,
+       zero_cost_request_count, zero_cost_prompt_tokens,
+       zero_cost_completion_tokens, unpriced_request_count,
+       unpriced_prompt_tokens, unpriced_completion_tokens,
+       inserted_at, updated_at)
     SELECT
       gen_random_uuid(),
       b.hour_utc::date,
@@ -194,6 +199,34 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
         FILTER (WHERE b.is_decision), 0)::bigint,
       COALESCE(SUM(ROUND(COALESCE(b.router_decision_cost_usd, 0) * 1000000))
         FILTER (WHERE NOT b.is_decision), 0)::bigint,
+      COUNT(*) FILTER (
+        WHERE NOT b.is_decision AND b.cost_source IN ('upstream', 'manual')
+          AND COALESCE(b.provider_cost_usd, 0) = 0
+      ),
+      COALESCE(SUM(b.prompt_tokens)
+        FILTER (
+          WHERE NOT b.is_decision AND b.cost_source IN ('upstream', 'manual')
+            AND COALESCE(b.provider_cost_usd, 0) = 0
+        ), 0)::bigint,
+      COALESCE(SUM(b.completion_tokens)
+        FILTER (
+          WHERE NOT b.is_decision AND b.cost_source IN ('upstream', 'manual')
+            AND COALESCE(b.provider_cost_usd, 0) = 0
+        ), 0)::bigint,
+      COUNT(*) FILTER (
+        WHERE NOT b.is_decision AND b.cost_source = 'unpriced'
+          AND COALESCE(b.provider_cost_usd, 0) = 0
+      ),
+      COALESCE(SUM(b.prompt_tokens)
+        FILTER (
+          WHERE NOT b.is_decision AND b.cost_source = 'unpriced'
+            AND COALESCE(b.provider_cost_usd, 0) = 0
+        ), 0)::bigint,
+      COALESCE(SUM(b.completion_tokens)
+        FILTER (
+          WHERE NOT b.is_decision AND b.cost_source = 'unpriced'
+            AND COALESCE(b.provider_cost_usd, 0) = 0
+        ), 0)::bigint,
       now(),
       now()
     FROM bucketed b
@@ -225,6 +258,12 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
       decision_count = EXCLUDED.decision_count,
       decision_cost_micro = EXCLUDED.decision_cost_micro,
       router_decision_cost_micro = EXCLUDED.router_decision_cost_micro,
+      zero_cost_request_count = EXCLUDED.zero_cost_request_count,
+      zero_cost_prompt_tokens = EXCLUDED.zero_cost_prompt_tokens,
+      zero_cost_completion_tokens = EXCLUDED.zero_cost_completion_tokens,
+      unpriced_request_count = EXCLUDED.unpriced_request_count,
+      unpriced_prompt_tokens = EXCLUDED.unpriced_prompt_tokens,
+      unpriced_completion_tokens = EXCLUDED.unpriced_completion_tokens,
       updated_at = now()
     """
 

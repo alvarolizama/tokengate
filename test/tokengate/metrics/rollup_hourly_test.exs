@@ -8,8 +8,12 @@ defmodule Tokengate.Metrics.RollupHourlyTest do
   use Tokengate.DataCase, async: true
   alias Tokengate.Accounts
   alias Tokengate.Logs
+  alias Tokengate.Metrics.RequestMetricsHourly
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.Rollup.HourlyAggregate
+  alias Tokengate.Repo
+
+  import Ecto.Query
 
   @base_attrs %{
     model_requested: "gpt-4",
@@ -291,6 +295,155 @@ defmodule Tokengate.Metrics.RollupHourlyTest do
 
       assert Decimal.round(summary_after_second.total_cost_usd, 5) ==
                Decimal.round(summary_after_first.total_cost_usd, 5)
+    end
+  end
+
+  # ---------------------------------------------------------------------
+  # Cost-coverage measures (F2/F3): the rollup buckets served traffic by
+  # `request_logs.cost_source` — free at a known price, unpriced, or "the
+  # resto" (no call to bill: `none` and legacy NULL rows) — without
+  # touching the bucket key.
+  # ---------------------------------------------------------------------
+
+  describe "aggregate_hours/2 + cost-coverage measures" do
+    test "sums the six measures per provenance and leaves decisions out" do
+      {tm, _group} = group_member_fixture()
+      base = DateTime.add(DateTime.utc_now(), -3600, :second)
+
+      # Known $0 price, priced upstream and manually → zero-cost bucket.
+      log_request(tm.id, base, %{cost_source: "upstream", cost_usd: Decimal.new("0.000000")})
+
+      log_request(tm.id, base, %{
+        cost_source: "manual",
+        cost_usd: Decimal.new("0.000000"),
+        completion_tokens: 25
+      })
+
+      # Unknown price → unpriced bucket. (An explicit nil cost is dropped
+      # by cast and the legacy `cost_usd` in @base_attrs folds in; $0.00
+      # exercises the same `COALESCE(cost, 0) = 0` filter.)
+      log_request(tm.id, base, %{
+        cost_source: "unpriced",
+        cost_usd: Decimal.new("0.000000"),
+        prompt_tokens: 111,
+        completion_tokens: 22
+      })
+
+      # Spent traffic → only `billable_request_count`, neither bucket.
+      log_request(tm.id, base, %{cost_source: "upstream", cost_usd: Decimal.new("1.000000")})
+
+      # No call to bill (cache hit) and a legacy NULL row → resto: neither
+      # matches the zero-cost nor the unpriced filter.
+      log_request(tm.id, base, %{cost_source: "none", cost_usd: Decimal.new("0.000000")})
+      log_request(tm.id, base, %{cost_source: nil, cost_usd: Decimal.new("0.000000")})
+
+      # The classifier's own billed call is NOT served traffic: its $0
+      # upstream row must stay out of the coverage measures.
+      log_request(tm.id, base, %{
+        request_type: "router_decision",
+        cost_source: "upstream",
+        cost_usd: Decimal.new("0.000000")
+      })
+
+      aggregate_all!()
+
+      # `request_type` is part of the bucket key, so the classifier's own
+      # call rounds into its own bucket — its coverage measures stay zero.
+      buckets =
+        Repo.all(
+          from m in RequestMetricsHourly,
+            where: m.group_member_id == ^tm.id
+        )
+
+      assert length(buckets) == 2
+
+      served = Enum.find(buckets, &(&1.request_type != "router_decision"))
+      decision = Enum.find(buckets, &(&1.request_type == "router_decision"))
+
+      assert served.request_count == 6
+      assert served.billable_request_count == 1
+
+      assert served.zero_cost_request_count == 2
+      assert served.zero_cost_prompt_tokens == 200
+      assert served.zero_cost_completion_tokens == 75
+
+      assert served.unpriced_request_count == 1
+      assert served.unpriced_prompt_tokens == 111
+      assert served.unpriced_completion_tokens == 22
+
+      assert decision.request_count == 0
+      assert decision.billable_request_count == 0
+      assert decision.zero_cost_request_count == 0
+      assert decision.unpriced_request_count == 0
+    end
+  end
+
+  describe "HourlyAggregate.backfill/3 + coverage identity" do
+    # Five rows per day, each its own bucket within the day: spent, free at
+    # a known $0 price, unpriced (unknown price), none (no call to bill)
+    # and a legacy NULL item.
+    @provenances [
+      %{cost_source: "upstream", cost_usd: Decimal.new("0.500000")},
+      %{cost_source: "manual", cost_usd: Decimal.new("0.000000")},
+      # $0.00 stands in for a NULL price: cast drops explicit nils and
+      # `merge_legacy_cost_keys` folds @base_attrs' cost back in, and the
+      # coverage filters only read `COALESCE(cost, 0) = 0` anyway.
+      %{cost_source: "unpriced", cost_usd: Decimal.new("0.000000")},
+      %{cost_source: "none", cost_usd: Decimal.new("0.000000")},
+      %{cost_source: nil, cost_usd: Decimal.new("0.000000")}
+    ]
+
+    test "per-day identity holds over a multi-day seeded window" do
+      {tm, _group} = group_member_fixture()
+
+      days = for offset <- [4, 3, 2], do: Date.add(Date.utc_today(), -offset)
+
+      for day <- days,
+          {provenance, row_index} <- Enum.with_index(@provenances) do
+        at =
+          DateTime.new!(day, Time.add(~T[00:00:00], 3600 * (row_index + 1)), "Etc/UTC")
+
+        log_request(tm.id, at, Map.merge(@base_attrs, provenance))
+      end
+
+      from = DateTime.new!(List.first(days), ~T[00:00:00], "Etc/UTC")
+      to = DateTime.new!(Date.add(Date.utc_today(), 1), ~T[00:00:00], "Etc/UTC")
+
+      {:ok, result} = HourlyAggregate.backfill(from, to)
+      # Each seeded row is its own (day, hour) bucket; the range is today-4
+      # through tomorrow, six days, only the first three carry rows.
+      assert result.days == 6
+      assert result.rows == length(days) * length(@provenances)
+      assert result.remaining_days == 0
+
+      {:ok, result_again} = HourlyAggregate.backfill(from, to)
+      assert result_again.rows == result.rows
+
+      buckets =
+        Repo.all(
+          from m in RequestMetricsHourly,
+            where: m.group_member_id == ^tm.id
+        )
+
+      assert length(buckets) == result.rows
+
+      # Per-day identity: request_count = billable + zero_cost + unpriced +
+      # resto, where resto counts the seeded `none`/NULL rows (2 per day).
+      for day <- days do
+        day_rows = Enum.filter(buckets, &(&1.day == day))
+
+        request_count = Enum.sum(Enum.map(day_rows, & &1.request_count))
+        billable = Enum.sum(Enum.map(day_rows, & &1.billable_request_count))
+        zero_cost = Enum.sum(Enum.map(day_rows, & &1.zero_cost_request_count))
+        unpriced = Enum.sum(Enum.map(day_rows, & &1.unpriced_request_count))
+        resto = Enum.count(@provenances, &(&1.cost_source in [nil, "none"]))
+
+        assert request_count == length(@provenances)
+        assert billable == 1
+        assert zero_cost == 1
+        assert unpriced == 1
+        assert request_count == billable + zero_cost + unpriced + resto
+      end
     end
   end
 end
