@@ -448,8 +448,8 @@ defmodule TokengateWeb.StatsFinopsLiveTest do
 
   # ── Exposición sin precio (cobertura de coste) ──────────────────────────
 
-  # Los mismos cuatro cubos que el hub: 1 de pago + 1 gratis + 2 sin precio
-  # + 1 legado sin clasificar = 5 requests del período.
+  # Los mismos cubos que el hub: 1 de pago + 1 gratis + 2 sin precio +
+  # 1 legado $0 (que entra en gratis) = 5 requests del período.
   defp coverage_log(member, provider, model, opts) do
     {:ok, _} =
       Logs.log_request(
@@ -504,7 +504,7 @@ defmodule TokengateWeb.StatsFinopsLiveTest do
       coverage_log(member, provider, model, %{cost: "0", cost_source: "manual"})
       coverage_log(member, provider, model, %{cost: "0", cost_source: "unpriced"})
       coverage_log(member, provider, model, %{cost: "0", cost_source: "unpriced"})
-      # Legado: fila $0 sin `cost_source` — sin clasificar.
+      # Legado: fila $0 sin `cost_source` — entra en gratis.
       coverage_log(member, provider, model, %{cost: "0"})
 
       conn = login(conn, admin, password)
@@ -514,16 +514,17 @@ defmodule TokengateWeb.StatsFinopsLiveTest do
       assert has_element?(view, "#finops-cost-exposure")
       assert has_element?(view, "#finops-cost-exposure", "Cobertura de coste")
 
-      # Con precio conocido (de pago o gratis) = 2 de 5 · 40.0%
+      # Con precio conocido (de pago o gratis —el legado cuenta como gratis—)
+      # = 3 de 5 · 60.0%
       assert has_element?(view, "#finops-cost-exposure", "Con precio conocido (de pago o gratis)")
-      assert has_element?(view, "#finops-cost-exposure", "2 de 5 · 40.0%")
+      assert has_element?(view, "#finops-cost-exposure", "3 de 5 · 60.0%")
       assert has_element?(view, "#finops-coverage-blind")
 
-      # El desglose a mano: 2 sin precio + 1 sin clasificar, y la leyenda
-      # compra/venta: 1 de pago, 1 gratis.
-      assert has_element?(view, "#finops-cost-exposure", "2 sin precio + 1 sin clasificar")
+      # El desglose a mano: 2 sin precio, y la leyenda compra/venta:
+      # 1 de pago, 2 gratis (el legado entra en gratis).
+      assert has_element?(view, "#finops-cost-exposure", "2 sin precio")
       assert has_element?(view, "#finops-cost-exposure", "1 de pago")
-      assert has_element?(view, "#finops-cost-exposure", "1 gratis")
+      assert has_element?(view, "#finops-cost-exposure", "2 gratis")
 
       # Concreta: 40.0% del período corrió sin precio.
       assert has_element?(

@@ -2631,9 +2631,9 @@ defmodule TokengateWeb.StatsLiveTest do
   # ── Cobertura de coste ──────────────────────────────────────────────────
 
   # Dos modelos servidos por un proveedor con las cuatro procedencias:
-  # A (mixto: 1 de pago + 1 gratis), B (2 sin precio), C (2 sin clasificar,
-  # legado sin `cost_source`). La identidad del total: 6 requests = 1 pago +
-  # 1 gratis + 2 sin precio + 2 sin clasificar.
+  # A (mixto: 1 de pago + 1 gratis), B (2 sin precio), C (2 legado $0 sin
+  # `cost_source`, que entran en gratis). La identidad del total: 6 requests
+  # = 1 pago + 3 gratis + 2 sin precio.
   defp coverage_with_models do
     u = unique()
 
@@ -2717,7 +2717,7 @@ defmodule TokengateWeb.StatsLiveTest do
         })
     end
 
-    # C: 2 sin clasificar (legado: filas $0 sin `cost_source`)
+    # C: 2 legado $0 (entran en gratis)
     for _ <- 1..2 do
       {:ok, _} =
         Logs.log_request(%{
@@ -2746,7 +2746,7 @@ defmodule TokengateWeb.StatsLiveTest do
   end
 
   describe "cobertura de coste en el hub (/stats/overview)" do
-    test "la card muestra la identidad: pago, gratis, sin precio y sin clasificar", %{conn: conn} do
+    test "la card muestra la identidad: pago, gratis y sin precio", %{conn: conn} do
       %{user: admin, password: password} = register("admin")
       _fixture = coverage_with_models()
 
@@ -2758,13 +2758,13 @@ defmodule TokengateWeb.StatsLiveTest do
       assert has_element?(view, "#cost-coverage-paid", "De pago")
       assert has_element?(view, "#cost-coverage-free", "Gratis")
       assert has_element?(view, "#cost-coverage-unpriced", "Sin precio")
-      assert has_element?(view, "#cost-coverage-unclassified", "Sin clasificar")
+      refute has_element?(view, "#cost-coverage-unclassified")
 
-      # La identidad se lee en los porcentajes: 1+1+2+2 = 6 requests.
+      # La identidad se lee en los porcentajes: 1+3+2 = 6 requests (el
+      # legado $0 entra en gratis).
       assert has_element?(view, "#cost-coverage-paid", "16.7%")
-      assert has_element?(view, "#cost-coverage-free", "16.7%")
+      assert has_element?(view, "#cost-coverage-free", "50.0%")
       assert has_element?(view, "#cost-coverage-unpriced", "33.3%")
-      assert has_element?(view, "#cost-coverage-unclassified", "33.3%")
 
       # Tokens gratis (30+20) + sin precio (2×15) = 80 del período.
       assert has_element?(
@@ -2798,14 +2798,18 @@ defmodule TokengateWeb.StatsLiveTest do
       assert has_element?(view, "#model-price-filter")
       assert has_element?(view, "#price-filter-all")
       assert has_element?(view, "#price-filter-unpriced")
+      # Ya no existe el filtro "sin clasificar": el resto $0 entra en gratis.
+      refute has_element?(view, "#price-filter-unclassified")
 
       assert has_element?(view, "#model-price-status-#{fixture.model_mixed.id}", "Mixto")
       assert has_element?(view, "#model-price-status-#{fixture.model_unpriced.id}", "Sin precio")
 
+      # El legado ($0 sin `cost_source`) ya no se etiqueta "Sin clasificar":
+      # entra en el cubo gratis.
       assert has_element?(
                view,
                "#model-price-status-#{fixture.model_legacy.id}",
-               "Sin clasificar"
+               "Gratis"
              )
     end
 

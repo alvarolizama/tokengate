@@ -5,11 +5,11 @@ defmodule Tokengate.Metrics.CostCoverageTest do
   híbrido (`StatsQueries.breakdown_by_model/2` + `sum_row/2`).
 
   Siembran las CUATRO procedencias (pagado upstream, gratis manual, sin
-  precio, sin clasificar `'none'`/legada NULL) repartidas entre la ventana
-  cerrada (agregada al rollup) y la cola fresca ≤3 h, y verifican:
+  precio, `'none'`/legada NULL —que entra en gratis—) repartidas entre la
+  ventana cerrada (agregada al rollup) y la cola fresca ≤3 h, y verifican:
 
-    * la identidad `request_count = pagado + gratis + sin precio + sin
-      clasificar` contra el `request_count` que la misma lectura devuelve;
+    * la identidad `request_count = pagado + gratis + sin precio` contra el
+      `request_count` que la misma lectura devuelve;
     * los cubos exactos y sus tokens (gratis/sin precio) en el híbrido;
     * que el fallback (rollup sin respaldo) responde lo mismo desde el crudo;
     * el scoping por miembro;
@@ -71,12 +71,12 @@ defmodule Tokengate.Metrics.CostCoverageTest do
       # Identidad contra el request_count de la MISMA lectura:
       assert coverage.request_count ==
                coverage.billable_requests + coverage.zero_cost_requests +
-                 coverage.unpriced_requests + coverage.unclassified_requests
+                 coverage.unpriced_requests
 
       assert coverage.billable_requests == 2
-      assert coverage.zero_cost_requests == 1
+      # Gratis absorbe el resto $0: 1 manual + 'none' + legada NULL.
+      assert coverage.zero_cost_requests == 3
       assert coverage.unpriced_requests == 2
-      assert coverage.unclassified_requests == 2
 
       assert coverage.zero_cost_prompt_tokens == @free_prompt
       assert coverage.zero_cost_completion_tokens == @free_completion
@@ -100,9 +100,8 @@ defmodule Tokengate.Metrics.CostCoverageTest do
 
       assert fallback.request_count == 7
       assert fallback.billable_requests == 2
-      assert fallback.zero_cost_requests == 1
+      assert fallback.zero_cost_requests == 3
       assert fallback.unpriced_requests == 2
-      assert fallback.unclassified_requests == 2
       assert fallback.unpriced_prompt_tokens == @unpriced_prompt + @tail_unpriced_prompt
       assert fallback.zero_cost_prompt_tokens == @free_prompt
     end
@@ -146,8 +145,8 @@ defmodule Tokengate.Metrics.CostCoverageTest do
 
       # Ruta cruda completa (la MISMA población sin filtro de decisión):
       # la cuadratura es contra el request_count de la MISMA ruta — las dos
-      # filas $0 sin clasificar quedan fuera de los tres cubos publicados,
-      # exactamente como en `Rollup.cost_coverage/1`.
+      # filas $0 quedan fuera de los tres cubos publicados (el resto entra
+      # en gratis al leer la cobertura agregada).
       raw_rows = Rollup.breakdown_by_model(nil, member_ids: [member.id], from: hours_ago(30))
       raw_row = Enum.find(raw_rows, &(&1.model_id == model.id))
 
@@ -169,8 +168,9 @@ defmodule Tokengate.Metrics.CostCoverageTest do
       assert merged.zero_cost_request_count == 1
       assert merged.unpriced_request_count == 2
 
-      # La identidad del merge: las dos filas $0 sin clasificar (ambas en la
-      # ventana cerrada) quedan como resto contra el request_count del merge.
+      # La identidad del merge: las dos filas $0 (ambas en la ventana
+      # cerrada) quedan como resto contra el request_count del merge — el
+      # resto entra en gratis al leer la cobertura.
       assert merged.request_count - merged.billable_request_count -
                merged.zero_cost_request_count - merged.unpriced_request_count == 2
     end
@@ -187,7 +187,13 @@ defmodule Tokengate.Metrics.CostCoverageTest do
       assert Enum.sum(Enum.map(rows, &(&1.billable_request_count || 0))) ==
                coverage.billable_requests
 
-      assert Enum.sum(Enum.map(rows, &(&1.zero_cost_request_count || 0))) ==
+      # Gratis de la lectura = gratis conocido de las filas + el resto $0
+      # ('none'/legada) que entra como gratis.
+      known_free = Enum.sum(Enum.map(rows, &(&1.zero_cost_request_count || 0)))
+
+      assert known_free +
+               (coverage.request_count - coverage.billable_requests -
+                  coverage.unpriced_requests - known_free) ==
                coverage.zero_cost_requests
 
       assert Enum.sum(Enum.map(rows, &(&1.unpriced_request_count || 0))) ==
@@ -258,7 +264,7 @@ defmodule Tokengate.Metrics.CostCoverageTest do
       completion_tokens: @none_completion
     })
 
-    # Legada: fila $0 sin `cost_source` — sin clasificar.
+    # Legada: fila $0 sin `cost_source` — entra en gratis.
     seed_log(member, model, closed, %{
       provider_id: provider.id,
       provider_cost_usd: Decimal.new("0"),

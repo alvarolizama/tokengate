@@ -2703,14 +2703,14 @@ defmodule Tokengate.Metrics.Rollup do
 
   @doc """
   Cubos de cobertura de coste de la ventana: cuánto del tráfico SERVIDO
-  tuvo precio conocido (pagado), fue gratis con precio conocido ($0 con
-  `cost_source` `upstream`/`manual`), fue sin precio ($0 `unpriced`) y
-  quedó sin clasificar ($0 `none` —cache hit, error, rechazo— y la legada
-  NULL), con los tokens que consumieron el tramo gratis y el sin precio.
+  tuvo precio conocido (pagado), fue gratis o fue sin precio ($0 `unpriced`),
+  con los tokens que consumieron el tramo gratis y el sin precio. El cubo
+  gratis ABSORBE el resto $0 (`none` —cache hit, error, rechazo— y la NULL
+  legada): ya no existe "sin clasificar".
 
   La identidad que sostiene la lectura es
 
-      request_count = billable + zero_cost + unpriced + unclassified
+      request_count = billable + zero_cost + unpriced
 
   y vale POR MITAD: el rollup la reparte con las medidas que `HourlyAggregate`
   escribió sobre su población (`request_count` excluye `is_decision`) y el
@@ -2724,11 +2724,10 @@ defmodule Tokengate.Metrics.Rollup do
   respaldo del rollup hace caer la ventana ENTERA al crudo.
 
   Tokens: el rollup guarda el reparto gratis/sin precio (seis medidas) pero
-  no el de pagado/sin clasificar, así que la mitad rollup aporta tokens
-  exactos sólo para gratis y sin precio — las rebanadas de tokens pagadas y
-  sin clasificar exigirían medidas nuevas en `request_metrics_hourly` (una
-  migración, fuera del alcance). Los conteos de REQUESTS son exactos para
-  los cuatro cubos en ambas mitades.
+  no el de pagado, así que la mitad rollup aporta tokens exactos sólo para
+  gratis y sin precio — la rebanada de tokens pagados exigiría medidas
+  nuevas en `request_metrics_hourly` (una migración, fuera del alcance).
+  Los conteos de REQUESTS son exactos para los tres cubos en ambas mitades.
 
   Returns:
 
@@ -2737,7 +2736,6 @@ defmodule Tokengate.Metrics.Rollup do
         billable_requests: integer,
         zero_cost_requests: integer,
         unpriced_requests: integer,
-        unclassified_requests: integer,
         zero_cost_prompt_tokens: integer,
         zero_cost_completion_tokens: integer,
         unpriced_prompt_tokens: integer,
@@ -2786,15 +2784,13 @@ defmodule Tokengate.Metrics.Rollup do
     %{
       request_count: summed.request_count,
       billable_requests: summed.billable,
-      zero_cost_requests: summed.zero_cost,
+      # El cubo gratis ABSORBE el resto $0 (`'none'` —cache hit, error,
+      # rechazo— y la NULL legada): ya no existe "sin clasificar", así que
+      # gratis = todo lo servido que no es de pago ni sin precio. Exacto por
+      # construcción (cada mitad reparte su población de forma exhaustiva),
+      # no un redondeo.
+      zero_cost_requests: summed.request_count - summed.billable - summed.unpriced,
       unpriced_requests: summed.unpriced,
-      # El cubo que resta: $0 sin precio conocido (`'none'`) y la NULL
-      # legada. Cada mitad reparte su población servida de forma exhaustiva
-      # (una fila $0 es gratis, sin precio o sin clasificar, y una con coste
-      # es pagada), así que el resto es exacto por construcción, no un
-      # redondeo.
-      unclassified_requests:
-        summed.request_count - summed.billable - summed.zero_cost - summed.unpriced,
       zero_cost_prompt_tokens: summed.zero_cost_prompt_tokens,
       zero_cost_completion_tokens: summed.zero_cost_completion_tokens,
       unpriced_prompt_tokens: summed.unpriced_prompt_tokens,

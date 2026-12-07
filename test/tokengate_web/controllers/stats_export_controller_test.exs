@@ -1423,7 +1423,7 @@ defmodule TokengateWeb.StatsExportControllerTest do
       # Sin precio: 2 request `unpriced`.
       seed.(unpriced_model, %{cost_source: "unpriced"})
       seed.(unpriced_model, %{cost_source: "unpriced"})
-      # Legado: 2 filas $0 sin `cost_source` — sin clasificar.
+      # Legado: 2 filas $0 sin `cost_source` — entran en gratis.
       seed.(legacy_model, %{})
       seed.(legacy_model, %{})
 
@@ -1435,25 +1435,25 @@ defmodule TokengateWeb.StatsExportControllerTest do
         |> get(~p"/stats/export?type=models&period=today")
         |> response(200)
 
-      assert body =~ "tokens_total,pagadas,gratis,sin_precio,sin_clasificar"
+      assert body =~ "tokens_total,pagadas,gratis,sin_precio"
 
       rows = csv_rows(body)
 
       [paid_row] = Enum.filter(rows, &String.contains?(&1["modelo"], "csv-cov-paid-#{u}"))
 
-      assert {paid_row["pagadas"], paid_row["gratis"], paid_row["sin_precio"],
-              paid_row["sin_clasificar"]} == {"1", "1", "0", "0"}
+      assert {paid_row["pagadas"], paid_row["gratis"], paid_row["sin_precio"]} ==
+               {"1", "1", "0"}
 
       [unpriced_row] =
         Enum.filter(rows, &String.contains?(&1["modelo"], "csv-cov-unpriced-#{u}"))
 
-      assert {unpriced_row["pagadas"], unpriced_row["gratis"], unpriced_row["sin_precio"],
-              unpriced_row["sin_clasificar"]} == {"0", "0", "2", "0"}
+      assert {unpriced_row["pagadas"], unpriced_row["gratis"], unpriced_row["sin_precio"]} ==
+               {"0", "0", "2"}
 
       [legacy_row] = Enum.filter(rows, &String.contains?(&1["modelo"], "csv-cov-legacy-#{u}"))
 
-      assert {legacy_row["pagadas"], legacy_row["gratis"], legacy_row["sin_precio"],
-              legacy_row["sin_clasificar"]} == {"0", "0", "0", "2"}
+      assert {legacy_row["pagadas"], legacy_row["gratis"], legacy_row["sin_precio"]} ==
+               {"0", "2", "0"}
     end
   end
 end

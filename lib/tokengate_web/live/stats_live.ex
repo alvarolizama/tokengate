@@ -1869,7 +1869,7 @@ defmodule TokengateWeb.StatsLive do
       finops_prev_providers: [],
       finops_prev_scatter: [],
       # Cobertura de coste del período (hub y FinOps): identidad
-      # request_count = pagado + gratis + sin precio + sin clasificar.
+      # request_count = pagado + gratis + sin precio.
       cost_coverage: empty_cost_coverage()
     }
   end
@@ -1884,7 +1884,6 @@ defmodule TokengateWeb.StatsLive do
       billable_requests: 0,
       zero_cost_requests: 0,
       unpriced_requests: 0,
-      unclassified_requests: 0,
       zero_cost_prompt_tokens: 0,
       zero_cost_completion_tokens: 0,
       unpriced_prompt_tokens: 0,

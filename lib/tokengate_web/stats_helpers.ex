@@ -301,11 +301,12 @@ defmodule TokengateWeb.StatsHelpers do
   # Estado de precio de una fila, a partir de sus contadores de cobertura
   # (`:unpriced_request_count`, `:zero_cost_request_count`,
   # `:billable_request_count` — la MISMA población que su `request_count`).
-  # Prioridad de exposición: cualquier request sin precio domina la etiqueta,
-  # después el mixto de pago y gratis, y el sin-clasificar queda como resto.
+  # El resto $0 (`'none'` y la NULL legada) ENTRA EN GRATIS: ya no existe el
+  # estado "sin clasificar". Prioridad de exposición: cualquier request sin
+  # precio domina la etiqueta, después el mixto de pago y gratis.
   # Tokens del vocabulario en `@price_statuses`; `nil` en una fila sin
   # tráfico (no debería llegar a renderizarse).
-  @price_statuses ~w(paid free unpriced mixed unclassified)
+  @price_statuses ~w(paid free unpriced mixed)
 
   @doc "The price-status vocabulary of the models table filter (URL values)."
   def price_statuses, do: @price_statuses
@@ -315,9 +316,9 @@ defmodule TokengateWeb.StatsHelpers do
 
   @doc """
   Estado de una fila del desglose por modelo: `"paid"` (todo de pago),
-  `"free"` (todo gratis con precio conocido), `"unpriced"` (cualquier
-  request sin precio — la exposición que va a buscar el operador),
-  `"mixed"` (pago y gratis) o `"unclassified"` (todo $0 sin clasificar).
+  `"free"` (todo $0 —gratis conocido y el resto `'none'`/NULL legada, que
+  entra en el cubo gratis—), `"unpriced"` (cualquier request sin precio —
+  la exposición que va a buscar el operador) o `"mixed"` (pago y gratis).
   """
   def price_status_of(row) do
     billable = Map.get(row, :billable_request_count)
@@ -335,12 +336,15 @@ defmodule TokengateWeb.StatsHelpers do
       unpriced = unpriced || 0
       requests = Map.get(row, :request_count, 0) || 0
 
+      # Gratis efectivo = gratis conocido + el resto $0 que la fila no
+      # publica en cubo ('none'/NULL legada).
+      free = zero_cost + max(requests - billable - zero_cost - unpriced, 0)
+
       cond do
         unpriced > 0 -> "unpriced"
-        billable > 0 and zero_cost > 0 -> "mixed"
+        billable > 0 and free > 0 -> "mixed"
         billable > 0 -> "paid"
-        zero_cost > 0 -> "free"
-        requests > 0 -> "unclassified"
+        free > 0 -> "free"
         true -> nil
       end
     end
@@ -350,12 +354,11 @@ defmodule TokengateWeb.StatsHelpers do
   def price_status_matches?(nil, _row), do: true
   def price_status_matches?(filter, row), do: price_status_of(row) == filter
 
-  @doc "Etiqueta gettext del estado, para el badge de la tabla."
+  @doc "Etiqueta gettext del estado, para la badge de la tabla."
   def price_status_label("paid"), do: gettext("Paid")
   def price_status_label("free"), do: gettext("Free")
   def price_status_label("unpriced"), do: gettext("Unpriced")
   def price_status_label("mixed"), do: gettext("Mixed")
-  def price_status_label("unclassified"), do: gettext("Unclassified")
   def price_status_label(_), do: nil
 
   # Colores semánticos: verde lo de pago, azul lo gratis, AMARILLO la
@@ -365,12 +368,20 @@ defmodule TokengateWeb.StatsHelpers do
   def price_status_badge_class("unpriced"), do: "badge-warning"
   def price_status_badge_class(_), do: "badge-ghost"
 
-  @doc "Detalle de la badge: N de pago · N gratis · N sin precio de la fila."
+  @doc """
+  Detalle de la badge: N de pago · N gratis (el resto $0 entra aquí) ·
+  N sin precio de la fila.
+  """
   def price_status_detail(row) do
+    billable = Map.get(row, :billable_request_count, 0)
+    zero_cost = Map.get(row, :zero_cost_request_count, 0)
+    unpriced = Map.get(row, :unpriced_request_count, 0)
+    requests = Map.get(row, :request_count, 0)
+
     gettext("%{billable} paid · %{zero_cost} free · %{unpriced} unpriced",
-      billable: Map.get(row, :billable_request_count, 0),
-      zero_cost: Map.get(row, :zero_cost_request_count, 0),
-      unpriced: Map.get(row, :unpriced_request_count, 0)
+      billable: billable,
+      zero_cost: zero_cost + max((requests || 0) - billable - zero_cost - unpriced, 0),
+      unpriced: unpriced
     )
   end
 

@@ -584,13 +584,13 @@ defmodule TokengateWeb.StatsLive.Finops do
 
   # La pregunta de FinOps siempre advierte: ¿cuánto del tráfico del período
   # corre SIN precio conocido? La barra hace visible la proporción (la
-  # identidad request_count = pagado + gratis + sin precio + sin
-  # clasificar cuadra porque sale de la MISMA lectura `cost_coverage/1`).
+  # identidad request_count = pagado + gratis + sin precio cuadra porque
+  # sale de la MISMA lectura `cost_coverage/1`; el $0 sin fuente conocida
+  # entra en gratis, ya no hay "sin clasificar").
   defp cost_exposure_block(assigns) do
     coverage = assigns.coverage
     total = Map.get(coverage, :request_count, 0)
     unpriced = Map.get(coverage, :unpriced_requests, 0)
-    unclassified = Map.get(coverage, :unclassified_requests, 0)
     free = Map.get(coverage, :zero_cost_requests, 0)
     billable = Map.get(coverage, :billable_requests, 0)
 
@@ -598,11 +598,10 @@ defmodule TokengateWeb.StatsLive.Finops do
       assigns
       |> assign(:total, total)
       |> assign(:unpriced, unpriced)
-      |> assign(:unclassified, unclassified)
       |> assign(:free, free)
       |> assign(:billable, billable)
       |> assign(:unpriced_share, Stats.share_pct(unpriced, total))
-      |> assign(:blind_share, Stats.share_pct(unpriced + unclassified, total))
+      |> assign(:blind_share, Stats.share_pct(unpriced, total))
 
     ~H"""
     <div id={@id} class="card bg-base-100 border border-base-300 shadow-sm">
@@ -645,10 +644,7 @@ defmodule TokengateWeb.StatsLive.Finops do
                 {gettext("No price known")}
               </span>
               <span class="tabular-nums">
-                {gettext("%{unpriced} unpriced + %{unclassified} unclassified",
-                  unpriced: Stats.format_number(@unpriced),
-                  unclassified: Stats.format_number(@unclassified)
-                )}
+                {gettext("%{count} unpriced", count: Stats.format_number(@unpriced))}
               </span>
               <span class="tabular-nums">
                 {gettext("%{count} free", count: Stats.format_number(@free))}

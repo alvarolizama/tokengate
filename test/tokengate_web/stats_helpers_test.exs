@@ -406,7 +406,7 @@ defmodule TokengateWeb.StatsHelpersTest do
       assert Stats.price_status_of(row) == "mixed"
     end
 
-    test "sólo paid, sólo free y sólo sin clasificar" do
+    test "sólo paid, sólo free y el resto $0 sin cubos entra en gratis" do
       assert Stats.price_status_of(%{
                request_count: 2,
                billable_request_count: 2,
@@ -421,13 +421,15 @@ defmodule TokengateWeb.StatsHelpersTest do
                unpriced_request_count: 0
              }) == "free"
 
+      # El resto $0 ('none'/NULL legada) ya no se etiqueta "sin clasificar":
+      # entra en el cubo gratis.
       assert Stats.price_status_of(%{
                request_count: 2,
                billable_request_count: 0,
                zero_cost_request_count: 0,
                unpriced_request_count: 0
              }) ==
-               "unclassified"
+               "free"
     end
 
     test "una fila sin los cubos (otra ruta) no se etiqueta y pasa el filtro" do
@@ -437,9 +439,10 @@ defmodule TokengateWeb.StatsHelpersTest do
     end
 
     test "el vocabulario del filtro es cerrado y sin átomos extraños" do
-      assert Stats.price_statuses() == ~w(paid free unpriced mixed unclassified)
+      assert Stats.price_statuses() == ~w(paid free unpriced mixed)
       assert Stats.known_price_status?("unpriced")
       refute Stats.known_price_status?("sandbox")
+      refute Stats.known_price_status?("unclassified")
     end
 
     test "breakdown_total/1 suma los cubos de cobertura cuando existen" do

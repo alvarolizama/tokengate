@@ -84,7 +84,7 @@ defmodule TokengateWeb.StatsLive.Index do
 
       <%!-- Cobertura de coste del período: la lectura híbrida `Rollup.cost_
            coverage/1` cargada en `index_tasks/2`. Cuánto del tráfico fue de
-           pago, gratis con precio conocido, sin precio y sin clasificar —
+           pago, gratis (absorbe el $0 sin fuente conocida) y sin precio —
            los porcentajes se calculan contra el TOTAL del período (la
            identidad cuadra por construcción). --%>
       <.cost_coverage_card id="cost-coverage" coverage={@cost_coverage} />
@@ -213,8 +213,7 @@ defmodule TokengateWeb.StatsLive.Index do
       [
         {"paid", gettext("Paid"), Map.get(coverage, :billable_requests, 0)},
         {"free", gettext("Free"), Map.get(coverage, :zero_cost_requests, 0)},
-        {"unpriced", gettext("Unpriced"), Map.get(coverage, :unpriced_requests, 0)},
-        {"unclassified", gettext("Unclassified"), Map.get(coverage, :unclassified_requests, 0)}
+        {"unpriced", gettext("Unpriced"), Map.get(coverage, :unpriced_requests, 0)}
       ]
       |> Enum.map(fn {key, label, count} ->
         %{
@@ -249,7 +248,7 @@ defmodule TokengateWeb.StatsLive.Index do
               {gettext("Cost coverage")}
             </span>
             <p class="text-xs text-base-content/40 mt-0.5">
-              {gettext("Paid, free, unpriced and unclassified requests of the period")}
+              {gettext("Paid, free and unpriced requests of the period")}
             </p>
           </div>
           <span class="flex items-center justify-center w-9 h-9 rounded-lg bg-primary/10">
