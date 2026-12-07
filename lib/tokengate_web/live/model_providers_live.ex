@@ -117,19 +117,48 @@ defmodule TokengateWeb.ModelProvidersLive do
 
     socket
     |> assign(:routes, routes)
-    |> assign(:routes_by_scope, group_routes_by_scope(routes))
+    |> assign(:route_blocks, build_route_blocks(routes, socket.assigns))
   end
 
-  # La tabla se parte por scope: cada bloque se ordena por su cuenta y sólo se
-  # listan los bloques que tienen filas (un modelo típico no usa los cuatro).
-  defp group_routes_by_scope(routes) do
-    by_scope = Enum.group_by(routes, &ModelRoute.scope/1)
-
-    for scope <- @scope_order,
-        scope_routes = Map.get(by_scope, scope, []),
-        scope_routes != [],
-        do: {scope, scope_routes}
+  # Un bloque por DESTINO, no por tipo de scope: dos perfiles distintos (o dos
+  # servicios) no comparten prioridad, así que no comparten tabla. Global es un
+  # solo bloque sin target. Sólo se listan los bloques que tienen filas.
+  #
+  # Un target admite UNA sola ruta (índices únicos `model_routes_*_exclusive_
+  # target_unique_index`), así que los bloques exclusivos traen una fila y el
+  # único bloque que de verdad ordena varias es el global.
+  defp build_route_blocks(routes, assigns) do
+    routes
+    |> Enum.group_by(&block_key/1)
+    |> Enum.map(fn {key = {scope, target_id}, block_routes} ->
+      %{
+        id: block_id(key),
+        key: key,
+        scope: scope,
+        target: target_id && scope_target(hd(block_routes), assigns),
+        routes: block_routes
+      }
+    end)
+    |> Enum.sort_by(fn block ->
+      {scope_rank(block.scope), String.downcase(block.target || "")}
+    end)
   end
+
+  # Identidad del bloque: el scope y, si es exclusivo, su target. Es también la
+  # llave con la que se busca el vecino al subir/bajar una fila.
+  defp block_key(route) do
+    case ModelRoute.scope(route) do
+      :global -> {:global, nil}
+      :group -> {:group, route.exclusive_to_group_id}
+      :member -> {:member, route.exclusive_to_group_member_id}
+      :service -> {:service, route.exclusive_to_service_id}
+    end
+  end
+
+  defp block_id({:global, _target_id}), do: "global"
+  defp block_id({scope, target_id}), do: "#{scope}-#{target_id}"
+
+  defp scope_rank(scope), do: Enum.find_index(@scope_order, &(&1 == scope))
 
   # Las ofertas que el form puede montar para el scope elegido: mismo tipo que
   # el modelo, con keys efectivas, y sin duplicar una oferta ya montada en ese
@@ -510,15 +539,14 @@ defmodule TokengateWeb.ModelProvidersLive do
     end
   end
 
-  # Subir/bajar mueve la fila DENTRO de su bloque de scope: el vecino se busca
-  # entre las rutas del mismo scope, no en la tabla completa.
+  # Subir/bajar mueve la fila DENTRO de su bloque: el vecino se busca entre las
+  # rutas del MISMO scope y el MISMO target, no en la tabla completa.
   defp move_route(socket, route_id, direction) do
     routes = socket.assigns.routes
 
     with index when is_integer(index) <- Enum.find_index(routes, &(&1.id == route_id)),
-         %ModelRoute{} = route <- Enum.at(routes, index),
-         target when is_integer(target) <-
-           sibling_index(routes, index, ModelRoute.scope(route), direction) do
+         %ModelRoute{} <- Enum.at(routes, index),
+         target when is_integer(target) <- sibling_index(routes, index, direction) do
       ids = Enum.map(routes, & &1.id)
       reordered = ids |> List.delete_at(index) |> List.insert_at(target, route_id)
 
@@ -538,10 +566,11 @@ defmodule TokengateWeb.ModelProvidersLive do
     end
   end
 
-  # Índice de la ruta vecina más cercana del MISMO scope en la dirección pedida.
-  # `nil` cuando la fila ya está en el borde de su bloque.
-  defp sibling_index(routes, index, scope, direction) do
+  # Índice de la ruta vecina más cercana del MISMO bloque (scope + target) en
+  # la dirección pedida. `nil` cuando la fila ya está en el borde de su bloque.
+  defp sibling_index(routes, index, direction) do
     last = length(routes) - 1
+    key = routes |> Enum.at(index) |> block_key()
 
     candidates =
       case direction do
@@ -551,7 +580,7 @@ defmodule TokengateWeb.ModelProvidersLive do
 
     Enum.find(candidates, fn candidate ->
       candidate >= 0 and candidate <= last and
-        ModelRoute.scope(Enum.at(routes, candidate)) == scope
+        block_key(Enum.at(routes, candidate)) == key
     end)
   end
 
@@ -864,42 +893,51 @@ defmodule TokengateWeb.ModelProvidersLive do
               </.button>
             </div>
 
-            <%= if @routes_by_scope == [] do %>
+            <%= if @route_blocks == [] do %>
               <div id={"routes-#{@model.id}-empty"} class="text-center py-12 text-base-content/40">
                 <.icon name="hero-arrows-right-left" class="w-10 h-10 mx-auto mb-2 opacity-40" />
                 <p>{gettext("No routes yet: nothing can serve this model.")}</p>
               </div>
             <% else %>
-              <%!-- Un bloque por scope: cada uno se ordena por su cuenta, así que
-                   la tabla se parte en vez de mezclar prioridades ajenas. --%>
+              <%!-- Un bloque por destino: global, y uno por cada perfil, usuario o
+                   servicio al que se le dio una ruta exclusiva. Cada bloque
+                   ordena sus prioridades solo. --%>
               <div class="mt-3 space-y-4">
-                <%= for {scope, scope_routes} <- @routes_by_scope do %>
+                <%= for block <- @route_blocks do %>
                   <section
-                    id={"routes-scope-#{scope}"}
+                    id={"routes-block-#{block.id}"}
                     class="rounded-box border border-base-300/70 bg-base-100"
                   >
                     <header class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300/70 bg-base-200/40 px-3 py-2">
                       <span
-                        class={["badge badge-sm", scope_badge(scope)]}
-                        id={"routes-scope-badge-#{scope}"}
+                        class={["badge badge-sm", scope_badge(block.scope)]}
+                        id={"routes-block-badge-#{block.id}"}
                       >
-                        {scope_label(scope)}
+                        {scope_label(block.scope)}
+                      </span>
+                      <span
+                        :if={block.target}
+                        class="text-sm font-medium truncate max-w-[20rem]"
+                        id={"routes-block-target-#{block.id}"}
+                        title={block.target}
+                      >
+                        {block.target}
                       </span>
                       <span
                         class="text-xs tabular-nums text-base-content/50"
-                        id={"routes-scope-count-#{scope}"}
+                        id={"routes-block-count-#{block.id}"}
                       >
-                        {route_count_label(length(scope_routes))}
+                        {route_count_label(length(block.routes))}
                       </span>
                       <span class="ml-auto text-[11px] text-base-content/40">
-                        {scope_hint(scope)}
+                        {scope_hint(block.scope)}
                       </span>
                     </header>
 
                     <div class="overflow-x-auto">
                       <.table
-                        id={"routes-#{@model.id}-#{scope}"}
-                        rows={scope_routes}
+                        id={"routes-#{@model.id}-#{block.id}"}
+                        rows={block.routes}
                         row_id={fn route -> "route-#{route.id}" end}
                         row_class="align-top"
                       >
@@ -912,7 +950,7 @@ defmodule TokengateWeb.ModelProvidersLive do
                               {route.priority}
                             </span>
                             <button
-                              :if={@is_admin}
+                              :if={@is_admin and length(block.routes) > 1}
                               type="button"
                               phx-click="move_route"
                               phx-value-id={route.id}
@@ -925,7 +963,7 @@ defmodule TokengateWeb.ModelProvidersLive do
                               <.icon name="hero-chevron-up" class="w-3 h-3" />
                             </button>
                             <button
-                              :if={@is_admin}
+                              :if={@is_admin and length(block.routes) > 1}
                               type="button"
                               phx-click="move_route"
                               phx-value-id={route.id}
@@ -995,15 +1033,6 @@ defmodule TokengateWeb.ModelProvidersLive do
                               {active_key_label(active_key_count(route))}
                             </span>
                           </div>
-                        </:col>
-
-                        <:col :let={route} :if={scope != :global} label={gettext("Exclusive to")}>
-                          <span
-                            class="text-[10px] text-base-content/50 truncate block max-w-[12rem]"
-                            id={"route-scope-target-#{route.id}"}
-                          >
-                            {scope_target(route, assigns) || "—"}
-                          </span>
                         </:col>
 
                         <:action :let={route} :if={@is_admin}>

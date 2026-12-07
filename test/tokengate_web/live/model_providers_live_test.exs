@@ -295,7 +295,7 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
 
       assert [route] = Providers.list_all_routes(model.id)
       assert route.exclusive_to_group_id == group.id
-      assert has_element?(view, "#route-scope-target-#{route.id}", group.name)
+      assert has_element?(view, "#routes-block-target-group-#{group.id}", group.name)
     end
 
     test "creates a member-exclusive route", %{conn: conn} do
@@ -326,7 +326,7 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
 
       assert [route] = Providers.list_all_routes(model.id)
       assert route.exclusive_to_group_member_id == member.id
-      assert has_element?(view, "#route-scope-target-#{route.id}", user.email)
+      assert has_element?(view, "#routes-block-target-member-#{member.id}", user.email)
     end
 
     test "creates a service-exclusive route", %{conn: conn} do
@@ -356,7 +356,7 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
 
       assert [route] = Providers.list_all_routes(model.id)
       assert route.exclusive_to_service_id == service.id
-      assert has_element?(view, "#route-scope-target-#{route.id}", service.name)
+      assert has_element?(view, "#routes-block-target-service-#{service.id}", service.name)
     end
 
     test "an offer already routed in the scope is not offered again", %{conn: conn} do
@@ -398,35 +398,54 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
       assert has_element?(view, "#route-price-#{route.id}", "$1.5 in")
       assert has_element?(view, "#route-state-#{route.id}", "Active")
       assert has_element?(view, "#route-keys-#{route.id}", "1 active key")
-      assert has_element?(view, "#routes-scope-badge-global", "Global")
+      assert has_element?(view, "#routes-block-badge-global", "Global")
       assert has_element?(view, "#route-configure-offer-#{route.id}")
     end
 
-    test "splits the table into one block per scope", %{conn: conn} do
+    test "splits the table into one block per target", %{conn: conn} do
       model = create_model()
-      group = create_group()
+      alpha = create_group("alpha-#{unique()}")
+      beta = create_group("beta-#{unique()}")
+      service = create_service("svc-#{unique()}")
+
       global_route = create_route(model, create_offer(), %{priority: 1})
 
-      group_route =
-        create_route(model, create_offer(), %{priority: 2, exclusive_to_group_id: group.id})
+      alpha_route =
+        create_route(model, create_offer(), %{priority: 2, exclusive_to_group_id: alpha.id})
+
+      beta_route =
+        create_route(model, create_offer(), %{priority: 3, exclusive_to_group_id: beta.id})
+
+      service_route =
+        create_route(model, create_offer(), %{priority: 4, exclusive_to_service_id: service.id})
 
       {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models/#{model.id}")
 
-      assert has_element?(view, "#routes-scope-global")
-      assert has_element?(view, "#routes-scope-group")
-      assert has_element?(view, "#routes-scope-badge-group", "Profile exclusive")
-      assert has_element?(view, "#routes-scope-count-global", "1 route")
-      refute has_element?(view, "#routes-scope-member")
-      refute has_element?(view, "#routes-scope-service")
+      # Global, un bloque POR PERFIL y otro por servicio: cada target ordena solo.
+      assert has_element?(view, "#routes-block-global")
+      assert has_element?(view, "#routes-block-group-#{alpha.id}")
+      assert has_element?(view, "#routes-block-group-#{beta.id}")
+      assert has_element?(view, "#routes-block-service-#{service.id}")
+      assert has_element?(view, "#routes-block-badge-group-#{alpha.id}", "Profile exclusive")
+      assert has_element?(view, "#routes-block-target-group-#{alpha.id}", alpha.name)
+      assert has_element?(view, "#routes-block-target-group-#{beta.id}", beta.name)
+      assert has_element?(view, "#routes-block-target-service-#{service.id}", service.name)
+      assert has_element?(view, "#routes-block-count-global", "1 route")
+      refute has_element?(view, "#routes-block-member")
+      refute has_element?(view, "#routes-#{model.id}-member")
 
-      # Cada fila vive en el bloque de SU scope, no en la tabla mezclada.
+      # Cada fila vive en el bloque de SU target, no en la tabla mezclada.
       assert has_element?(view, "#routes-#{model.id}-global #route-#{global_route.id}")
-      assert has_element?(view, "#routes-#{model.id}-group #route-#{group_route.id}")
-      refute has_element?(view, "#routes-#{model.id}-global #route-#{group_route.id}")
-      refute has_element?(view, "#routes-#{model.id}-group #route-#{global_route.id}")
+      assert has_element?(view, "#routes-#{model.id}-group-#{alpha.id} #route-#{alpha_route.id}")
+      assert has_element?(view, "#routes-#{model.id}-group-#{beta.id} #route-#{beta_route.id}")
 
-      # El target del scope exclusivo se sigue leyendo en su fila.
-      assert has_element?(view, "#route-scope-target-#{group_route.id}", group.name)
+      assert has_element?(
+               view,
+               "#routes-#{model.id}-service-#{service.id} #route-#{service_route.id}"
+             )
+
+      refute has_element?(view, "#routes-#{model.id}-group-#{alpha.id} #route-#{beta_route.id}")
+      refute has_element?(view, "#routes-#{model.id}-global #route-#{alpha_route.id}")
     end
 
     test "a disabled offer shows the effective warning", %{conn: conn} do
@@ -535,7 +554,7 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
              ]
     end
 
-    test "a route alone in its scope cannot move", %{conn: conn} do
+    test "a route alone in its block shows no reorder arrows", %{conn: conn} do
       model = create_model()
       group = create_group()
       top = create_route(model, create_offer(), %{priority: 1})
@@ -546,8 +565,13 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
 
       {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models/#{model.id}")
 
-      view |> element("#route-up-#{solo.id}") |> render_click()
-      view |> element("#route-down-#{solo.id}") |> render_click()
+      # Un perfil sólo admite una ruta: su bloque no tiene nada que ordenar.
+      refute has_element?(view, "#route-up-#{solo.id}")
+      refute has_element?(view, "#route-down-#{solo.id}")
+      assert has_element?(view, "#route-priority-#{solo.id}")
+
+      # El bloque global sí tiene dos filas y sí ofrece flechas.
+      assert has_element?(view, "#route-up-#{bottom.id}")
 
       assert Enum.map(Providers.list_all_routes(model.id), & &1.id) == [
                top.id,
