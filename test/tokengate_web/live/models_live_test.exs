@@ -163,6 +163,90 @@ defmodule TokengateWeb.ModelsLiveTest do
     end
   end
 
+  ## Pricing status -------------------------------------------------------
+
+  describe "pricing status in the table" do
+    test "a model with a fully priced route is Paid", %{conn: conn} do
+      model = create_model(%{name: "paid-#{unique()}"})
+      offer = create_offer(%{input_cost_per_million: "0.15", output_cost_per_million: "0.6"})
+      create_route(model, offer)
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models")
+
+      assert has_element?(view, "#model-pricing-status-#{model.id}", "Paid")
+    end
+
+    test "a model without routes is Unpriced", %{conn: conn} do
+      model = create_model(%{name: "lonely-#{unique()}"})
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models")
+
+      assert has_element?(view, "#model-pricing-status-#{model.id}", "Unpriced")
+    end
+
+    test "rates explicitly at zero are Free, missing rates are Unpriced", %{conn: conn} do
+      free_model = create_model(%{name: "free-#{unique()}"})
+
+      free_offer =
+        create_offer(%{input_cost_per_million: "0", output_cost_per_million: "0"})
+
+      create_route(free_model, free_offer)
+
+      hole_model = create_model(%{name: "hole-#{unique()}"})
+      hole_offer = create_offer(%{input_cost_per_million: "0.15"})
+      create_route(hole_model, hole_offer)
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models")
+
+      # token_pricing/3 needs input AND output: one missing rate is not a zero.
+      assert has_element?(view, "#model-pricing-status-#{free_model.id}", "Free")
+      assert has_element?(view, "#model-pricing-status-#{hole_model.id}", "Unpriced")
+    end
+
+    test "a non-token offer bills by unit_cost, and it counts as Paid", %{conn: conn} do
+      model = create_model(%{name: "image-#{unique()}"})
+
+      offer =
+        create_offer(%{pricing_unit: "per_image", input_cost_per_million: "", unit_cost: "0.01"})
+
+      create_route(model, offer)
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models")
+
+      assert has_element?(view, "#model-pricing-status-#{model.id}", "Paid")
+    end
+
+    test "a disabled route or offer cannot make the model Paid", %{conn: conn} do
+      # Todo se crea antes del mount: el DOM de la vista es del momento del
+      # mount y un modelo creado después no entra en la tabla.
+      disabled_route_model = create_model(%{name: "off-1-#{unique()}"})
+      offer = create_offer(%{input_cost_per_million: "0.15", output_cost_per_million: "0.6"})
+      create_route(disabled_route_model, offer, %{enabled: false})
+
+      disabled_offer_model = create_model(%{name: "off-2-#{unique()}"})
+      off_offer = create_offer(%{enabled: false})
+      create_route(disabled_offer_model, off_offer)
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models")
+
+      assert has_element?(view, "#model-pricing-status-#{disabled_route_model.id}", "Unpriced")
+      assert has_element?(view, "#model-pricing-status-#{disabled_offer_model.id}", "Unpriced")
+    end
+
+    test "a paid offer next to a free offer is Mixed", %{conn: conn} do
+      model = create_model(%{name: "mix-#{unique()}"})
+      paid = create_offer(%{input_cost_per_million: "0.15", output_cost_per_million: "0.6"})
+      free = create_offer(%{input_cost_per_million: "0", output_cost_per_million: "0"})
+
+      create_route(model, paid)
+      create_route(model, free)
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models")
+
+      assert has_element?(view, "#model-pricing-status-#{model.id}", "Mixed")
+    end
+  end
+
   ## Creating ------------------------------------------------------------
 
   describe "creating a model" do

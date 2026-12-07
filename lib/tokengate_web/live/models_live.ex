@@ -1089,6 +1089,31 @@ defmodule TokengateWeb.ModelsLive do
     {unit, amount}
   end
 
+  # Estado de las ofertas de la fila, derivado en memoria de las rutas ya
+  # precargadas (`Model.pricing_status/1`): nada de consultas por fila. La
+  # etiqueta vive en la columna de precio porque es la misma pregunta: ¿qué
+  # cobra este modelo?
+  defp pricing_status_label(%Model{} = model) do
+    case Model.pricing_status(model) do
+      :paid -> gettext("Paid")
+      :free -> gettext("Free")
+      :mixed -> gettext("Mixed")
+      :unpriced -> gettext("Unpriced")
+    end
+  end
+
+  # Sufijo del badge: de pago y gratis son estados buenos (verde/azul); sin
+  # precio es la trampa ancestral (advertencia) y mixto también avisa, porque
+  # el resumen de precio de la fila puede venir de una sola de sus ofertas.
+  defp pricing_status_badge(%Model{} = model) do
+    case Model.pricing_status(model) do
+      :paid -> "badge-success"
+      :free -> "badge-info"
+      :mixed -> "badge-warning"
+      :unpriced -> "badge-warning"
+    end
+  end
+
   defp format_market_summary(%Model{} = model) do
     in_str =
       if model.market_input_price_per_1m,
@@ -1300,6 +1325,17 @@ defmodule TokengateWeb.ModelsLive do
             </:col>
             <:col :let={model} label={gettext("Price")} align="right">
               <div class="flex flex-col items-end gap-0.5" id={"model-price-#{model.id}"}>
+                <span
+                  id={"model-pricing-status-#{model.id}"}
+                  class={["badge badge-sm badge-outline", pricing_status_badge(model)]}
+                  title={
+                    gettext(
+                      "Whether this model charges, is free, or serves traffic without complete pricing"
+                    )
+                  }
+                >
+                  {pricing_status_label(model)}
+                </span>
                 <%= case price_summary(model) do %>
                   <% nil -> %>
                     <span class="text-base-content/30">—</span>

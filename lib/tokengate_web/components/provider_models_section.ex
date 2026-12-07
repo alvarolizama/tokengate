@@ -68,7 +68,7 @@ defmodule TokengateWeb.ProviderModelsSection do
   import TokengateWeb.Audit, only: [audit: 5]
 
   alias Tokengate.Providers
-  alias Tokengate.Providers.{Model, Pricing, ProviderLimits}
+  alias Tokengate.Providers.{Model, Pricing, ProviderLimits, ProviderModel}
   alias TokengateWeb.ModelPicker
   alias TokengateWeb.ProviderKeysSection
 
@@ -543,6 +543,7 @@ defmodule TokengateWeb.ProviderModelsSection do
 
         {:ok,
          socket
+         |> maybe_warn_unpriced(provider_model)
          |> put_flash(:info, gettext("Model saved."))
          |> close_form()
          |> reload(), true}
@@ -571,6 +572,30 @@ defmodule TokengateWeb.ProviderModelsSection do
       :error -> {:error, :not_found}
     end
   end
+
+  # Aviso sin bloqueo: la oferta YA quedó guardada y el guardado sigue en pie;
+  # el aviso sólo dice lo que el cobrador va a hacer con ella. Aplica cuando la
+  # oferta quedó HABILITADA sin tarifa completa (`ProviderModel.pricing_state/1
+  # == :unpriced`): el tráfico que sirva se cobraría $0 con procedencia
+  # `:unpriced` (`Tokengate.Proxy.CostCalculator`) porque no hay tarifa que
+  # aplicar — una oferta deshabilitada no sirve tráfico, así que no avisa. Lo
+  # que bloquea el ciclo es la omisión, no la recomendación: bloquear impide
+  # dar de alta las ofertas free-tier, que viven de tarifas en cero.
+  defp maybe_warn_unpriced(socket, %ProviderModel{enabled: true} = provider_model) do
+    if ProviderModel.pricing_state(provider_model) == :unpriced do
+      put_flash(
+        socket,
+        :warning,
+        gettext(
+          "Saved, but this offer is enabled without complete pricing: the traffic it serves will be recorded as unpriced."
+        )
+      )
+    else
+      socket
+    end
+  end
+
+  defp maybe_warn_unpriced(socket, _provider_model), do: socket
 
   ## Row actions ------------------------------------------------------------
 

@@ -216,6 +216,77 @@ defmodule TokengateWeb.ProviderModelsLiveTest do
     assert has_element?(view, "#detail-nav-models", "1")
   end
 
+  test "saving an enabled offer without complete pricing warns without blocking", %{conn: conn} do
+    provider = create_provider()
+    key = create_key(provider, %{name: "Default"})
+    {:ok, _provider} = Providers.set_default_api_key(provider, key)
+
+    conn = admin_session(conn)
+    {:ok, view, _html} = live(conn, models_path(provider))
+
+    view |> element("#detail-new-model") |> render_click()
+
+    html =
+      view
+      |> form("#provider-model-form",
+        provider_model: %{upstream_model: "unpriced-model-#{unique()}"}
+      )
+      |> render_submit()
+
+    # No bloquea: el guardado landed y el aviso viaja al lado del éxito.
+    assert html =~ "Modelo guardado."
+    assert html =~ "sin tarifas completas"
+
+    [offer] = Providers.list_provider_models(provider.id)
+    assert offer.upstream_model =~ "unpriced-model-"
+    assert offer.enabled
+  end
+
+  test "a complete or zeroed pricing does not warn", %{conn: conn} do
+    provider = create_provider()
+    key = create_key(provider, %{name: "Default"})
+    {:ok, _provider} = Providers.set_default_api_key(provider, key)
+
+    conn = admin_session(conn)
+    {:ok, view, _html} = live(conn, models_path(provider))
+
+    view |> element("#detail-new-model") |> render_click()
+
+    html =
+      view
+      |> form("#provider-model-form",
+        provider_model: %{upstream_model: "priced-model-#{unique()}"}
+      )
+      |> render_change()
+
+    html =
+      view
+      |> form("#provider-model-form",
+        provider_model: %{input_cost_per_million: "0.15", output_cost_per_million: "0.6"}
+      )
+      |> render_submit()
+
+    # Cobrada; también el free-tier (todas las tarifas en 0) no avisa.
+    assert html =~ "Modelo guardado."
+    refute html =~ "sin tarifas completas"
+
+    view |> element("#detail-new-model") |> render_click()
+
+    html =
+      view
+      |> form("#provider-model-form",
+        provider_model: %{
+          upstream_model: "free-model-#{unique()}",
+          input_cost_per_million: "0",
+          output_cost_per_million: "0"
+        }
+      )
+      |> render_submit()
+
+    assert html =~ "Modelo guardado."
+    refute html =~ "sin tarifas completas"
+  end
+
   test "editing an offer saves the form and the picker fills the id", %{conn: conn} do
     provider = create_provider()
     key = create_key(provider, %{name: "Default"})

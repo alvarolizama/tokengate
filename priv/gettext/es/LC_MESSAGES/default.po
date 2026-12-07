@@ -2811,6 +2811,15 @@ msgstr "Reenvío en cola."
 msgid "Save token"
 msgstr "Guardar token"
 
+#: lib/tokengate_web/components/provider_models_section.ex:589
+#, elixir-autogen, elixir-format
+msgid ""
+"Saved, but this offer is enabled without complete pricing: the traffic it "
+"serves will be recorded as unpriced."
+msgstr ""
+"Guardado, pero la oferta está habilitada sin tarifas completas: el tráfico "
+"que sirva se registrará sin precio."
+
 #: lib/tokengate_web/live/notifications_live.ex:412
 #, elixir-autogen, elixir-format
 msgid "Security"
@@ -3863,6 +3872,11 @@ msgstr "Webhook eliminado."
 #, elixir-autogen, elixir-format
 msgid "Webhook saved."
 msgstr "Webhook guardado."
+
+#: lib/tokengate_web/live/models_live.ex:1331
+#, elixir-autogen, elixir-format
+msgid "Whether this model charges, is free, or serves traffic without complete pricing"
+msgstr "Si este modelo cobra, es gratis o sirve tráfico sin tarifas completas"
 
 #: lib/tokengate_web/stats_helpers.ex:600
 #, elixir-autogen, elixir-format

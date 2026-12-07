@@ -9,6 +9,7 @@ defmodule Tokengate.Providers.Model do
   import Ecto.Changeset
 
   alias Tokengate.Providers.Lab
+  alias Tokengate.Providers.ProviderModel
 
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
@@ -147,6 +148,68 @@ defmodule Tokengate.Providers.Model do
   campo para el resto y el changeset no lo exige.
   """
   def context_window_types, do: @context_window_types
+
+  @doc """
+  El estado de cobro del modelo: `:paid`, `:free`, `:unpriced` o `:mixed`,
+  derivado AL INSTANTE de las ofertas (`provider_models`) de sus rutas YA
+  PRECARGADAS — sin columnas guardadas (se quedan viejas en cuanto se edita
+  una oferta) y sin consultar la base (el catálogo precarga
+  `routes -> provider_model` en una sola query; esto lo recorre en memoria).
+
+  Por oferta rige la MISMA regla de completitud que cobra
+  `Tokengate.Proxy.CostCalculator`, con el vocabulario de
+  `Tokengate.Providers.Pricing`:
+
+    * unidad de token (`Pricing.token_unit?/1`) → tarifa completa exige
+      `input_cost_per_million` Y `output_cost_per_million` no nulos;
+    * cualquier otra unidad → tarifa completa es `unit_cost` no nulo
+      (`Pricing.divisor/1` no entra: la unidad dice EN QUÉ se cobra, no si
+      hay tarifa);
+    * oferta con tarifa completa y algún monto `> 0` → `:paid`;
+    * oferta con tarifa completa y TODAS las tarifas requeridas en `0` →
+      `:free`;
+    * oferta sin tarifa completa → `:unpriced` (una tarifa que falta no es
+      una tarifa en cero).
+
+  Sólo participan rutas HABILITADAS con ofertas HABILITADAS: una ruta o una
+  oferta apagada no puede servir tráfico, así que no puede devolver «de
+  pago» a un modelo (ni silenciar que el resto quedó sin precio).
+
+    * `:unpriced` — no hay rutas habilitadas, o ninguna oferta habilitada
+      tiene tarifa completa;
+    * `:paid` — todas las ofertas con tarifa completa cobran algo;
+    * `:free` — todas son gratis;
+    * `:mixed` — conviven estados distintos (pago con gratis, pago con sin
+      precio o gratis con sin precio). No se promedia: la oferta gratis no
+      perdona a la que cobra ni al hueco de tarifas faltante.
+
+  NOTA: este criterio es el del CONTRATO (habilitado de ruta y oferta); la
+  tabla del catálogo además considera `active_route?/1` (key activa) y
+  `ModelRoute.global_scope?/1` al resumir precios — ver
+  `TokengateWeb.ModelsLive.price_summary/1`.
+  """
+  @spec pricing_status(%__MODULE__{} | map() | nil) :: :paid | :free | :unpriced | :mixed
+  def pricing_status(%{routes: %Ecto.Association.NotLoaded{}}), do: :unpriced
+
+  def pricing_status(%{routes: routes}) when is_list(routes) do
+    routes
+    |> Enum.filter(&match?(%{enabled: true}, &1))
+    |> Enum.flat_map(fn
+      %{provider_model: %ProviderModel{enabled: true} = offer} ->
+        [ProviderModel.pricing_state(offer)]
+
+      _ ->
+        []
+    end)
+    |> Enum.uniq()
+    |> case do
+      [] -> :unpriced
+      [state] -> state
+      _distinct_states -> :mixed
+    end
+  end
+
+  def pricing_status(_), do: :unpriced
 
   @doc """
   ¿La ventana de este modelo se anuncia en la UI?

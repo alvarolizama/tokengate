@@ -179,6 +179,74 @@ defmodule Tokengate.Providers.ProviderModel do
   def effective_api_keys(_provider_model), do: []
 
   # -------------------------------------------------------------------
+  # Estado de cobro de la oferta (lo que `CostCalculator` cobraría por ella)
+  # -------------------------------------------------------------------
+
+  # La referencia de $0: el monto que NO mueve dinero.
+  @zero Decimal.new("0")
+
+  @doc """
+  El estado de cobro de UNA oferta: `:paid`, `:free` o `:unpriced`, mirando
+  exclusivamente sus tarifas — sin tocar la base.
+
+  La regla de completitud es la de `Tokengate.Proxy.CostCalculator`, y
+  depende de la unidad de cobro (`Tokengate.Providers.Pricing`)— la unidad
+  dice EN QUÉ se cobra, no si hay tarifa:
+
+    * en unidades de token (`Pricing.token_unit?/1`), `token_pricing/3`
+      exige `input_cost_per_million` Y `output_cost_per_million` no nulos;
+      con tarifa completa es **de pago** si alguna de sus tarifas (entrada,
+      salida, caché o caché de escritura) es `> 0` y **gratis** cuando las
+      requeridas van explícitamente en 0;
+    * en el resto, la tarifa es `unit_cost`: no nulo y `> 0` es de pago,
+      no nulo y en 0 es gratis, nulo es sin precio.
+
+  Una tarifa que falta es `:unpriced`, NUNCA gratis — clasificar sin tarifas
+  como gratis es la confusión que el proyecto está desarmando.
+
+  No mira `enabled`: quien decide si la oferta sirve tráfico y puede volver
+  «de pago» es el recorredor (`Tokengate.Providers.Model.pricing_status/1`).
+  """
+  @spec pricing_state(%__MODULE__{} | term()) :: :paid | :free | :unpriced
+  def pricing_state(%__MODULE__{} = offer) do
+    unit = offer.pricing_unit || Pricing.default_unit()
+
+    if Pricing.token_unit?(unit),
+      do: token_state(offer),
+      else: unit_state(offer.unit_cost)
+  end
+
+  def pricing_state(_), do: :unpriced
+
+  # En tokens hace falta la tarifa COMPLETA (entrada + salida son los mínimos
+  # cobrables; `token_pricing/3` con una sola da $0): con las dos presentes
+  # cualquier monto `> 0` es cobro, y todas en cero (las requeridas, con las
+  # opcionales ausentes o en cero) es gratis.
+  defp token_state(offer) do
+    input = offer.input_cost_per_million
+    output = offer.output_cost_per_million
+
+    if is_struct(input, Decimal) and is_struct(output, Decimal) do
+      charged_any? =
+        [input, output, offer.cache_cost_per_million, offer.cache_write_cost_per_million]
+        |> Enum.any?(&positive?/1)
+
+      if charged_any?, do: :paid, else: :free
+    else
+      :unpriced
+    end
+  end
+
+  defp unit_state(%Decimal{} = cost) do
+    if positive?(cost), do: :paid, else: :free
+  end
+
+  defp unit_state(_), do: :unpriced
+
+  defp positive?(%Decimal{} = amount), do: Decimal.gt?(amount, @zero)
+  defp positive?(_), do: false
+
+  # -------------------------------------------------------------------
   # Override parsing (same rules as the retired ModelProvider)
   # -------------------------------------------------------------------
 
