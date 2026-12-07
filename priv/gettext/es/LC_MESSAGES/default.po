@@ -10918,6 +10918,11 @@ msgstr "— Elige un destino —"
 msgid "Pick one or more: the route serves all of them."
 msgstr "Elige uno o varios: la ruta sirve a todos."
 
+#: lib/tokengate_web/live/model_providers_live.ex:1228
+#, elixir-autogen, elixir-format
+msgid "Nothing to pick here yet."
+msgstr "Todavía no hay nada que elegir aquí."
+
 #: lib/tokengate_web/live/model_providers_live.ex:992
 #, elixir-autogen, elixir-format
 msgid "— Pick an offer —"

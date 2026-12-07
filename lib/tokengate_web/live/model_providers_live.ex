@@ -811,6 +811,9 @@ defmodule TokengateWeb.ModelProvidersLive do
     end
   end
 
+  @doc "True cuando ese destino ya está marcado en el form."
+  def target_selected?(form, id), do: id in scope_target_value(form)
+
   @doc "Opciones del select de oferta, agrupadas por proveedor."
   def offer_options(offers) do
     offers
@@ -1199,28 +1202,66 @@ defmodule TokengateWeb.ModelProvidersLive do
 
             <.input field={@route_form[:enabled]} type="checkbox" label={gettext("Route enabled")} />
 
-            <div class="grid sm:grid-cols-2 gap-x-6 gap-y-1 mt-2">
-              <.input
-                name="route[scope]"
-                value={@route_scope}
-                type="select"
-                label={gettext("Scope")}
-                options={scope_options()}
-                id="route-scope"
-                hint={gettext("Global routes serve everyone with access to the model.")}
-              />
+            <div class="mt-2 space-y-1">
+              <div class="grid sm:grid-cols-2 gap-x-6">
+                <.input
+                  name="route[scope]"
+                  value={@route_scope}
+                  type="select"
+                  label={gettext("Scope")}
+                  options={scope_options()}
+                  id="route-scope"
+                  hint={gettext("Global routes serve everyone with access to the model.")}
+                />
+              </div>
 
-              <.input
-                :if={@route_scope not in ["global", "router"]}
-                name={scope_target_field(@route_scope)}
-                value={scope_target_value(@route_form)}
-                type="select"
-                multiple
-                label={gettext("Exclusive to")}
-                options={scope_target_options(@route_scope, assigns)}
-                id="route-scope-target"
-                hint={gettext("Pick one or more: the route serves all of them.")}
-              />
+              <%!-- Los destinos son chips que HACEN WRAP: el multi-select nativo
+                   empujaba la fila más allá del modal y cortaba el último
+                   nombre. Con muchas opciones scrollea en vertical, nunca en
+                   horizontal. --%>
+              <div :if={@route_scope not in ["global", "router"]} class="min-w-0">
+                <span class="block text-xs font-medium text-base-content/70 mb-1">
+                  {gettext("Exclusive to")}
+                </span>
+
+                <div
+                  id="route-scope-target"
+                  class="flex flex-wrap items-center gap-1.5 max-h-40 overflow-y-auto rounded-lg border border-base-300/70 bg-base-100 p-2"
+                >
+                  <p
+                    :if={scope_target_options(@route_scope, assigns) == []}
+                    id="route-scope-target-empty"
+                    class="text-xs text-base-content/50 px-1"
+                  >
+                    {gettext("Nothing to pick here yet.")}
+                  </p>
+
+                  <label
+                    :for={{label, id} <- scope_target_options(@route_scope, assigns)}
+                    id={"route-target-pick-#{id}"}
+                    class={[
+                      "inline-flex items-center gap-1.5 max-w-full min-w-0 rounded-full border px-2.5 py-1 text-xs cursor-pointer transition-colors",
+                      if(target_selected?(@route_form, id),
+                        do: "border-primary/60 bg-primary/10 text-primary",
+                        else: "border-base-300 hover:border-base-content/30"
+                      )
+                    ]}
+                  >
+                    <input
+                      type="checkbox"
+                      name={scope_target_field(@route_scope)}
+                      value={id}
+                      checked={target_selected?(@route_form, id)}
+                      class="checkbox checkbox-xs"
+                    />
+                    <span class="truncate">{label}</span>
+                  </label>
+                </div>
+
+                <p class="text-xs text-base-content/50 mt-1">
+                  {gettext("Pick one or more: the route serves all of them.")}
+                </p>
+              </div>
             </div>
 
             <div class="flex gap-2 mt-4 justify-end">

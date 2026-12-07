@@ -294,6 +294,66 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
       assert has_element?(view, "#routes-#{model.id}-router #route-#{route.id}")
     end
 
+    test "the target picker is a wrapping chip list, not a native multi-select", %{conn: conn} do
+      model = create_model()
+      offer = create_offer()
+      group = create_group("Ingenieros")
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models/#{model.id}")
+      view |> element("#new-route-btn") |> render_click()
+
+      view
+      |> form("#model-provider-form",
+        route: %{provider_model_id: offer.id, priority: "1", scope: "group"}
+      )
+      |> render_change()
+
+      assert has_element?(view, "#route-scope-target")
+      assert has_element?(view, "#route-target-pick-#{group.id}", "Ingenieros")
+      assert has_element?(view, "#route-target-pick-#{group.id} input[type=checkbox]")
+
+      # El multi-select nativo desbordaba el modal y cortaba el último nombre.
+      refute has_element?(view, "#route-scope-target[multiple]")
+    end
+
+    test "a route can serve two profiles at once", %{conn: conn} do
+      model = create_model()
+      offer = create_offer()
+      alpha = create_group("Alpha")
+      beta = create_group("Beta")
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models/#{model.id}")
+      view |> element("#new-route-btn") |> render_click()
+
+      view
+      |> form("#model-provider-form",
+        route: %{provider_model_id: offer.id, priority: "1", scope: "group"}
+      )
+      |> render_change()
+
+      view
+      |> form("#model-provider-form",
+        route: %{
+          provider_model_id: offer.id,
+          priority: "1",
+          scope: "group",
+          target_ids: [alpha.id, beta.id]
+        }
+      )
+      |> render_submit()
+
+      assert [route] = Providers.list_all_routes(model.id)
+      assert Enum.sort(ModelRoute.target_ids(route)) == Enum.sort([alpha.id, beta.id])
+      assert route.exclusive_to_group_id in [alpha.id, beta.id]
+
+      # Un solo bloque, con los dos perfiles en el encabezado.
+      block_id = "group-" <> Enum.join(Enum.sort([alpha.id, beta.id]), "-")
+      assert has_element?(view, "#routes-block-#{block_id}")
+      assert has_element?(view, "#routes-block-target-#{block_id}", "Alpha")
+      assert has_element?(view, "#routes-block-target-#{block_id}", "Beta")
+      assert has_element?(view, "#routes-#{model.id}-#{block_id} #route-#{route.id}")
+    end
+
     test "creates a group-exclusive route", %{conn: conn} do
       model = create_model()
       offer = create_offer()
