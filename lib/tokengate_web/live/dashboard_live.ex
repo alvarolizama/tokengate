@@ -12,20 +12,24 @@ defmodule TokengateWeb.DashboardLive do
 
   Reading order, top to bottom:
 
-      * the header: the page and the canonical period selector (the period
+      * the header: the page, the canonical period selector (the period
         travels in the URL, `?period=week`; an out-of-set bookmark degrades to
-        the default instead of raising)
-      * "Your consumption" (`activity_totals` + `activity_chart`): what the
-        window cost, consumed and served, with the change against the window
+        the default instead of raising) and the «My keys» button that opens the
+        keys panel modal
+      * "Your consumption" (`activity_totals` + `activity_chart`), headed by the
+        budget strip (cap / spend / top-ups per limit profile, UTC month): what
+        the window cost, consumed and served, with the change against the window
         before, the subject's series, the models it used and what each key spent
       * "Your position" (`activity_position`): rank and share of the instance
         for requests and for cost, and one row per model with its rank
       * "What the others consumed" (`activity_top`): the peers' ranking, the
         subject's row highlighted
-      * "API keys" (`activity_keys`): the user's keys, always visible, with a
-        compact create row and one row of icon actions per key
-      * the rest of the page: credits, supervised services and the accessible
-        models catalogue
+      * the supervised-services shortcut and the accessible models catalogue
+        (reference material, at the bottom)
+
+  The API keys are NOT a card on the page anymore: the header button opens the
+  shared `KeysPanel` modal, which owns the full lifecycle (create, rename,
+  revoke, delete, sticky routing) and the one-time token display.
 
   The first paint never waits on Postgres: mount paints the shell and the
   skeleton, and the bundle is computed by an async task (`start_async/3`) whose
@@ -63,7 +67,6 @@ defmodule TokengateWeb.DashboardLive do
   alias Tokengate.Providers.Model
   alias TokengateWeb.ActivityChart
   alias TokengateWeb.ActivityConsumers
-  alias TokengateWeb.ActivityKeys
   alias TokengateWeb.ActivityPosition
   alias TokengateWeb.ActivityTop
   alias TokengateWeb.ActivityTotals
@@ -325,8 +328,8 @@ defmodule TokengateWeb.DashboardLive do
 
   # La gestión es SIEMPRE del usuario logueado: el `current_user` del socket fija
   # el dueño, nunca un id que venga del cliente. El panel compartido
-  # (`KeysPanel`) sigue detrás del botón «Manage keys»; la tarjeta compacta
-  # renderiza la misma lista y emite los mismos eventos.
+  # (`KeysPanel`) vive detrás del botón «My keys» del header: la tarjeta compacta
+  # que antes listaba las claves en la página se retiró.
   @impl true
   def handle_event("manage_keys", _params, socket) do
     user = socket.assigns[:current_user]
@@ -338,8 +341,9 @@ defmodule TokengateWeb.DashboardLive do
      |> load_user_keys(user.id)}
   end
 
-  # Closing the panel does NOT unload the keys: the compact card on the page
-  # shows the same list, so clearing it would empty the card too.
+  # Closing the panel does NOT unload the keys: the next open refetches them
+  # anyway (`manage_keys`), and keeping the assign lets the pubsub reloads keep
+  # the panel fresh while it stays open.
   def handle_event("cancel_manage_keys", _params, socket) do
     {:noreply,
      socket
@@ -533,8 +537,10 @@ defmodule TokengateWeb.DashboardLive do
     |> assign(:memberships, data.memberships)
     |> assign(:groups, data.groups)
     |> assign(:accessible_models, Map.get(data, :accessible_models, []))
-    # The keys card is always visible, so the user's keys travel with the
-    # cards: one batched read, cached with them.
+    # The keys travel with the personal data: one batched read, cached with
+    # the rest. An open panel refreshes on every pubsub reload
+    # (`reload_open_keys_panel`); closing it does not unload them — the next
+    # open refetches them (`manage_keys`).
     |> assign(:keys, Map.get(data, :keys, []))
     |> assign(:has_access, data.has_access)
   end
@@ -767,16 +773,6 @@ defmodule TokengateWeb.DashboardLive do
     do: Calendar.strftime(to, "%b %d")
 
   def end_label(_bundle, _interval), do: nil
-
-  @doc """
-  What each key of the bundle spent, indexed by key id — the compact card's
-  spend column. A key without traffic in the period is simply absent.
-  """
-  def key_spend(%{keys: keys}) do
-    Map.new(keys, &{&1.id, &1})
-  end
-
-  def key_spend(_bundle), do: %{}
 
   defp format_window_day(%DateTime{} = dt, timezone) do
     case DateTime.shift_zone(dt, timezone) do

@@ -3398,6 +3398,11 @@ msgstr "Límite mensual"
 msgid "My API keys"
 msgstr "Mis claves API"
 
+#: lib/tokengate_web/live/dashboard_live.html.heex:29
+#, elixir-autogen, elixir-format
+msgid "My keys"
+msgstr "Mis claves"
+
 #: lib/tokengate_web/live/dashboard_live.html.heex:575
 #: lib/tokengate_web/live/dashboard_live.html.heex:587
 #: lib/tokengate_web/live/dashboard_live.html.heex:598

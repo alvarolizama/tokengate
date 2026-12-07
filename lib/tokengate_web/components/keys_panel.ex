@@ -136,8 +136,20 @@ defmodule TokengateWeb.KeysPanel do
         <p class="text-xs mb-1 font-semibold">
           {gettext("Copy it now: it is not shown again.")}
         </p>
-        <code class="text-xs font-mono break-all">{@new_token}</code>
-        <div class="flex justify-end mt-2">
+        <code id="new-key-token-value" class="text-xs font-mono break-all">{@new_token}</code>
+        <div class="flex justify-end gap-2 mt-2">
+          <%!-- Global CopyToClipboard hook (app.js): copies the VISIBLE token,
+               never a mask. Text-only on purpose — the hook rewrites the
+               button's whole textContent and would eat an icon. --%>
+          <button
+            type="button"
+            phx-hook="CopyToClipboard"
+            data-target="new-key-token-value"
+            id="copy-new-key-token"
+            class="btn btn-xs btn-ghost"
+          >
+            {gettext("Copy")}
+          </button>
           <button
             type="button"
             phx-click={@dismiss_event}

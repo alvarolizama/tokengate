@@ -309,9 +309,9 @@ defmodule TokengateWeb.DashboardPersonalTest do
     assert has_element?(view, "#personal-top-row-#{fixture.user.id}", "Tú")
   end
 
-  ## R5 — the keys card is on the page -------------------------------------
+  ## R5 — the keys live behind the header's «My keys» button ------------------
 
-  test "the keys card is visible without opening a modal and lists the user's keys", %{
+  test "the dashboard's keys live behind the header button and open the panel", %{
     conn: conn
   } do
     fixture = user_with_profile()
@@ -322,17 +322,15 @@ defmodule TokengateWeb.DashboardPersonalTest do
     conn = login(conn, fixture.user, fixture.password)
     {:ok, view, _html} = live(conn, ~p"/dashboard")
 
-    # Visible without clicking anything: the table, the key row and the count.
-    assert has_element?(view, "#keys-card")
-    assert has_element?(view, "#keys-card-row-#{api_key.id}")
-    assert has_element?(view, "#keys-card-key-text-#{api_key.id}", api_key.key_prefix <> "••••")
-    assert has_element?(view, "#keys-card-count", "1")
-
-    # The full panel — sticky routing and the long form — stays one click away.
+    # The entry point is the header's «My keys» button. The panel is closed
+    # until it is opened, and no key table sits on the page.
+    assert has_element?(view, "#dashboard-keys-button")
     refute has_element?(view, "#user-keys-modal")
-    assert has_element?(view, "#keys-card-manage")
 
-    view |> element("#keys-card-manage") |> render_click()
+    view |> element("#dashboard-keys-button") |> render_click()
+
+    # The full panel — key row, sticky routing and the long form — opens.
     assert has_element?(view, "#user-keys-modal")
+    assert has_element?(view, "#key-#{api_key.id}", api_key.key_prefix <> "••••")
   end
 end

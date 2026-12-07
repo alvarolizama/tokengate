@@ -18,6 +18,16 @@
            patches the query string, so the active period lives in the URL. --%>
       <:actions :if={@has_access}>
         <div class="flex items-center gap-3">
+          <button
+            type="button"
+            phx-click="manage_keys"
+            id="dashboard-keys-button"
+            class="btn btn-soft btn-primary btn-sm gap-1.5"
+            title={gettext("My API keys")}
+          >
+            <.icon name="hero-key" class="w-4 h-4" />
+            <span>{gettext("My keys")}</span>
+          </button>
           <span
             :if={@loading and @displayed_period != nil}
             class="loading loading-spinner loading-sm text-primary"
@@ -124,49 +134,118 @@
 
     <%= if @has_access do %>
       <div class={["space-y-6 transition-opacity duration-200", @loading && "opacity-60"]}>
-        <%= if @activity == nil do %>
-          <%!-- Skeleton: the only state that paints before the bundle lands. A
-               period switch keeps the previous bundle visible (dimmed) instead. --%>
-          <div id="metrics-skeleton" class="space-y-6" aria-busy="true" aria-live="polite">
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div
-                :for={i <- 1..3}
-                class="card bg-base-100 border border-base-300 shadow-sm animate-pulse"
-                data-skeleton={i}
-              >
-                <div class="card-body p-5 space-y-3">
-                  <div class="h-3 w-24 rounded bg-base-300"></div>
-                  <div class="h-7 w-32 rounded bg-base-300"></div>
-                  <div class="h-2 w-20 rounded bg-base-200"></div>
-                </div>
-              </div>
-            </div>
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div
-                :for={i <- 1..2}
-                class="card bg-base-100 border border-base-300 shadow-sm animate-pulse"
-                data-skeleton-chart={i}
-              >
-                <div class="card-body p-5 space-y-3">
-                  <div class="h-3 w-20 rounded bg-base-300"></div>
-                  <div class="h-40 rounded bg-base-200"></div>
-                </div>
-              </div>
-            </div>
-            <span class="sr-only">{gettext("Loading metrics…")}</span>
+        <%!-- B. Your consumption ---------------------------------------------%>
+        <%!-- El encabezado y la franja de presupuesto se pintan con el primer
+             render: los datos personales (perfiles de límite y créditos) llegan
+             en mount, así que la franja nunca espera al bundle de actividad.
+             Las tarjetas que sí dependen del bundle esperan: el esqueleto las
+             sustituye hasta que aterriza. Un cambio de período deja el bundle
+             anterior visible (atenuado) en vez del esqueleto. --%>
+        <section id="personal-consumption" class="space-y-4">
+          <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 class="text-lg font-semibold text-base-content">
+              {gettext("Your consumption")}
+            </h2>
+            <span
+              :if={@activity}
+              class="text-xs text-base-content/50"
+              id="personal-consumption-window"
+            >
+              {window_label(@activity, @timezone)}
+            </span>
           </div>
-        <% else %>
-          <% bundle = @activity %>
-          <%!-- B. Your consumption ---------------------------------------------%>
-          <section id="personal-consumption" class="space-y-4">
-            <div class="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 class="text-lg font-semibold text-base-content">
-                {gettext("Your consumption")}
-              </h2>
-              <span class="text-xs text-base-content/50" id="personal-consumption-window">
-                {window_label(bundle, @timezone)}
-              </span>
+
+          <%!-- Budget strip: cap, spend and top-ups per limit profile. It is
+               the UTC month, NOT the period of the selector above — hence the
+               badge; mixing the two windows would make the strip lie. --%>
+          <div
+            :if={@groups != []}
+            id="personal-budget-strip"
+            class="card bg-base-100 border border-base-300 shadow-sm"
+          >
+            <div class="card-body p-4 gap-3">
+              <div :for={t <- @groups} id={"budget-strip-#{t.group.id}"} class="space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <.icon name="hero-banknotes" class="w-4 h-4 text-primary shrink-0" />
+                    <span class="font-semibold text-sm truncate">{t.group.name}</span>
+                    <span class="badge badge-xs badge-ghost shrink-0">
+                      {gettext("UTC month")}
+                    </span>
+                  </div>
+                  <div
+                    :if={t.credit && Decimal.compare(t.credit.remaining_topup_usd, 0) == :gt}
+                    class="flex items-center gap-1.5 text-xs"
+                  >
+                    <span class="text-base-content/60">{gettext("Available top-ups")}</span>
+                    <span class="font-mono text-success">
+                      ${format_decimal(t.credit.remaining_topup_usd)}
+                    </span>
+                    <span
+                      :if={expiry = next_topup_expiry(t.credit)}
+                      class="text-[10px] text-base-content/50"
+                    >
+                      ({gettext("expires %{date}", date: format_date(expiry, @timezone))})
+                    </span>
+                  </div>
+                </div>
+
+                <%= if credit_visible?(t.credit) do %>
+                  <div class="flex items-center gap-3">
+                    <.budget_badge pct={credit_pct(t.credit)} />
+                    <div class="flex-1">
+                      <.budget_bar
+                        spend={t.credit.limit_spend_usd}
+                        limit={t.credit.limit_usd}
+                        pct={credit_pct(t.credit)}
+                      />
+                    </div>
+                  </div>
+                <% else %>
+                  <div class="flex items-center gap-2 text-xs">
+                    <span class="text-base-content/60">{gettext("Monthly cap")}</span>
+                    <span class="text-base-content/40">{gettext("No budget")}</span>
+                    <span class="text-base-content/30">·</span>
+                    <span class="text-base-content/60">{gettext("Monthly spend")}</span>
+                    <span class="font-mono">${format_decimal(t.monthly_spend)}</span>
+                  </div>
+                <% end %>
+              </div>
             </div>
+          </div>
+
+          <%= if @activity == nil do %>
+            <%!-- Skeleton: the only state that paints before the bundle lands. --%>
+            <div id="metrics-skeleton" class="space-y-6" aria-busy="true" aria-live="polite">
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div
+                  :for={i <- 1..3}
+                  class="card bg-base-100 border border-base-300 shadow-sm animate-pulse"
+                  data-skeleton={i}
+                >
+                  <div class="card-body p-5 space-y-3">
+                    <div class="h-3 w-24 rounded bg-base-300"></div>
+                    <div class="h-7 w-32 rounded bg-base-300"></div>
+                    <div class="h-2 w-20 rounded bg-base-200"></div>
+                  </div>
+                </div>
+              </div>
+              <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div
+                  :for={i <- 1..2}
+                  class="card bg-base-100 border border-base-300 shadow-sm animate-pulse"
+                  data-skeleton-chart={i}
+                >
+                  <div class="card-body p-5 space-y-3">
+                    <div class="h-3 w-20 rounded bg-base-300"></div>
+                    <div class="h-40 rounded bg-base-200"></div>
+                  </div>
+                </div>
+              </div>
+              <span class="sr-only">{gettext("Loading metrics…")}</span>
+            </div>
+          <% else %>
+            <% bundle = @activity %>
 
             <%= if bundle.totals.requests == 0 do %>
               <div
@@ -268,140 +347,59 @@
                 </div>
               </div>
             </div>
-          </section>
+          <% end %>
+        </section>
 
+        <%= if @activity do %>
           <%!-- C. Your position ------------------------------------------------%>
           <ActivityPosition.activity_position
             id="personal-position"
-            position={bundle.position}
-            models={bundle.models}
+            position={@activity.position}
+            models={@activity.models}
           />
 
           <%!-- D. What the others consumed -------------------------------------%>
           <ActivityTop.activity_top
             id="personal-top"
-            rows={bundle.top}
+            rows={@activity.top}
             sort={@top_sort}
-            window_label={window_label(bundle, @timezone)}
+            window_label={window_label(@activity, @timezone)}
           />
         <% end %>
 
-        <%!-- E. API keys --------------------------------------------------------%>
-        <ActivityKeys.activity_keys
-          id="keys-card"
-          keys={@keys}
-          spend={key_spend(@activity)}
-          new_token={@new_key_token}
-          editing_key_id={@editing_key_id}
-          timezone={@timezone}
-        />
+        <%!-- E. (removed) API keys: the compact card moved to the header's
+             «My keys» button, which opens the same full panel below. --%>
 
         <%!-- F. El resto de la página, alineado con las tarjetas de arriba:
              crédito del perfil, servicios supervisados y catálogo de modelos
              accesibles (material de consulta, al pie). --%>
-        <section id="groups-section">
-          <% card_count = length(@groups) + if(@supervised_services_count > 0, do: 1, else: 0) %>
-          <div class={["grid grid-cols-1 gap-4", card_count > 1 && "lg:grid-cols-2"]}>
-            <%= for t <- @groups do %>
-              <div
-                class="card bg-base-100 border border-base-300 shadow-sm hover:shadow-md transition-shadow h-full"
-                id={"group-#{t.group.id}"}
-              >
-                <div class="card-body p-5 flex flex-col h-full">
-                  <div class="flex items-center justify-between gap-2">
-                    <h3 class="font-semibold text-base-content">{t.group.name}</h3>
-                    <span class="flex items-center justify-center w-9 h-9 rounded-lg bg-primary/10">
-                      <.icon name="hero-banknotes" class="w-5 h-5 text-primary" />
-                    </span>
-                  </div>
-
-                  <div class="mt-auto pt-4 border-t border-base-200 space-y-3">
-                    <div>
-                      <%= if credit_visible?(t.credit) do %>
-                        <% cpct = credit_pct(t.credit) %>
-                        <div class="flex items-center justify-between text-xs mb-1.5">
-                          <span class="text-base-content/60">{gettext("Monthly cap")}</span>
-                          <.budget_badge pct={cpct} />
-                        </div>
-                        <.budget_bar
-                          spend={t.credit.limit_spend_usd}
-                          limit={t.credit.limit_usd}
-                          pct={cpct}
-                        />
-                        <div
-                          :if={Decimal.compare(t.credit.remaining_topup_usd, 0) == :gt}
-                          class="flex items-center justify-between text-xs mt-2"
-                        >
-                          <span class="text-base-content/60">{gettext("Available top-ups")}</span>
-                          <span class="font-mono text-success">
-                            ${format_decimal(t.credit.remaining_topup_usd)}
-                            <span
-                              :if={expiry = next_topup_expiry(t.credit)}
-                              class="text-[10px] text-base-content/50 font-sans ml-1"
-                            >
-                              ({gettext("expires %{date}", date: format_date(expiry, @timezone))})
-                            </span>
-                          </span>
-                        </div>
-                      <% else %>
-                        <div class="flex items-center justify-between text-xs">
-                          <span class="text-base-content/60">{gettext("Monthly cap")}</span>
-                          <span class="text-base-content/40">{gettext("No budget")}</span>
-                        </div>
-                        <div class="flex items-center justify-between text-xs mt-1">
-                          <span class="text-base-content/60">{gettext("Monthly spend")}</span>
-                          <span class="font-mono">${format_decimal(t.monthly_spend)}</span>
-                        </div>
-                        <div
-                          :if={
-                            t.credit && Decimal.compare(t.credit.remaining_topup_usd, 0) == :gt
-                          }
-                          class="flex items-center justify-between text-xs mt-1"
-                        >
-                          <span class="text-base-content/60">{gettext("Available top-ups")}</span>
-                          <span class="font-mono text-success">
-                            ${format_decimal(t.credit.remaining_topup_usd)}
-                            <span
-                              :if={expiry = next_topup_expiry(t.credit)}
-                              class="text-[10px] text-base-content/50 font-sans ml-1"
-                            >
-                              ({gettext("expires %{date}", date: format_date(expiry, @timezone))})
-                            </span>
-                          </span>
-                        </div>
-                      <% end %>
-                    </div>
-                  </div>
+        <section :if={@supervised_services_count > 0} id="groups-section">
+          <%!-- The per-profile credit cards moved up: the cap / spend / top-ups
+               summary is now the budget strip at the top of "Your consumption".
+               Only the supervised-services shortcut stays down here. --%>
+          <.link
+            navigate={~p"/services/supervised"}
+            class="card bg-base-100 border border-base-300 shadow-sm hover:shadow-md transition-shadow block"
+            id="supervised-services-card"
+          >
+            <div class="card-body p-5 flex flex-col h-full">
+              <div class="flex items-center justify-between">
+                <div>
+                  <h3 class="font-semibold text-base-content">
+                    {gettext("Supervised services")}
+                  </h3>
+                  <p class="text-xs text-base-content/50 mt-0.5">
+                    {gettext("%{count} assigned service(s) · Read-only view",
+                      count: @supervised_services_count
+                    )}
+                  </p>
                 </div>
+                <span class="flex items-center justify-center w-9 h-9 rounded-lg bg-primary/10">
+                  <.icon name="hero-eye" class="w-5 h-5 text-primary" />
+                </span>
               </div>
-            <% end %>
-
-            <%!-- Supervised services shortcut — visible when the user supervises any service --%>
-            <.link
-              :if={@supervised_services_count > 0}
-              navigate={~p"/services/supervised"}
-              class="card bg-base-100 border border-base-300 shadow-sm hover:shadow-md transition-shadow block"
-              id="supervised-services-card"
-            >
-              <div class="card-body p-5 flex flex-col h-full">
-                <div class="flex items-center justify-between">
-                  <div>
-                    <h3 class="font-semibold text-base-content">
-                      {gettext("Supervised services")}
-                    </h3>
-                    <p class="text-xs text-base-content/50 mt-0.5">
-                      {gettext("%{count} assigned service(s) · Read-only view",
-                        count: @supervised_services_count
-                      )}
-                    </p>
-                  </div>
-                  <span class="flex items-center justify-center w-9 h-9 rounded-lg bg-primary/10">
-                    <.icon name="hero-eye" class="w-5 h-5 text-primary" />
-                  </span>
-                </div>
-              </div>
-            </.link>
-          </div>
+            </div>
+          </.link>
         </section>
 
         <%!-- Read-only accessible models catalog with lab logos, API URLs, and
@@ -628,9 +626,9 @@
     <% end %>
   </div>
 
-  <%!-- Panel completo de claves (ruteo sticky y la forma larga del mismo ciclo
-       de vida). La tarjeta de la página ya lista las claves: este panel es el
-       botón «Manage keys», no la única forma de verlas. --%>
+  <%!-- Panel completo de claves (ruteo sticky y el ciclo de vida largo). Vive
+       detrás del botón «My keys» del header: la tarjeta compacta que antes lo
+       listaba en la página se retiró. --%>
   <.modal
     :if={@keys_modal_open}
     id="user-keys-modal"
@@ -658,6 +656,12 @@
       sticky_event="clear_user_sticky_routes"
       empty_text={gettext("You have no active keys yet.")}
     />
+
+    <p class="text-[11px] text-base-content/40 mt-4" id="keys-panel-help">
+      {gettext(
+        "Revoke issues a new key and voids the previous one · Delete hides the key from the listings and preserves historical consumption."
+      )}
+    </p>
 
     <div class="flex gap-2 mt-4 justify-end">
       <button type="button" phx-click="cancel_manage_keys" class="btn btn-ghost btn-sm">
