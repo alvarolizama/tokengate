@@ -398,8 +398,35 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
       assert has_element?(view, "#route-price-#{route.id}", "$1.5 in")
       assert has_element?(view, "#route-state-#{route.id}", "Active")
       assert has_element?(view, "#route-keys-#{route.id}", "1 active key")
-      assert has_element?(view, "#route-scope-#{route.id}", "Global")
+      assert has_element?(view, "#routes-scope-badge-global", "Global")
       assert has_element?(view, "#route-configure-offer-#{route.id}")
+    end
+
+    test "splits the table into one block per scope", %{conn: conn} do
+      model = create_model()
+      group = create_group()
+      global_route = create_route(model, create_offer(), %{priority: 1})
+
+      group_route =
+        create_route(model, create_offer(), %{priority: 2, exclusive_to_group_id: group.id})
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models/#{model.id}")
+
+      assert has_element?(view, "#routes-scope-global")
+      assert has_element?(view, "#routes-scope-group")
+      assert has_element?(view, "#routes-scope-badge-group", "Profile exclusive")
+      assert has_element?(view, "#routes-scope-count-global", "1 route")
+      refute has_element?(view, "#routes-scope-member")
+      refute has_element?(view, "#routes-scope-service")
+
+      # Cada fila vive en el bloque de SU scope, no en la tabla mezclada.
+      assert has_element?(view, "#routes-#{model.id}-global #route-#{global_route.id}")
+      assert has_element?(view, "#routes-#{model.id}-group #route-#{group_route.id}")
+      refute has_element?(view, "#routes-#{model.id}-global #route-#{group_route.id}")
+      refute has_element?(view, "#routes-#{model.id}-group #route-#{global_route.id}")
+
+      # El target del scope exclusivo se sigue leyendo en su fila.
+      assert has_element?(view, "#route-scope-target-#{group_route.id}", group.name)
     end
 
     test "a disabled offer shows the effective warning", %{conn: conn} do
@@ -475,6 +502,58 @@ defmodule TokengateWeb.ModelProvidersLiveTest do
       view |> element("#route-down-#{second.id}") |> render_click()
 
       assert Enum.map(Providers.list_all_routes(model.id), & &1.id) == [first.id, second.id]
+    end
+
+    test "moving a route only swaps with the neighbour of its own scope", %{conn: conn} do
+      model = create_model()
+      group = create_group()
+      top = create_route(model, create_offer(), %{priority: 1})
+
+      middle =
+        create_route(model, create_offer(), %{priority: 2, exclusive_to_group_id: group.id})
+
+      bottom = create_route(model, create_offer(), %{priority: 3})
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models/#{model.id}")
+
+      # `bottom` salta por encima de la ruta del perfil: su vecino es `top`, no
+      # la fila que está en medio de la tabla. La ruta del perfil no se mueve.
+      view |> element("#route-up-#{bottom.id}") |> render_click()
+
+      assert Enum.map(Providers.list_all_routes(model.id), & &1.id) == [
+               bottom.id,
+               top.id,
+               middle.id
+             ]
+
+      view |> element("#route-down-#{bottom.id}") |> render_click()
+
+      assert Enum.map(Providers.list_all_routes(model.id), & &1.id) == [
+               top.id,
+               bottom.id,
+               middle.id
+             ]
+    end
+
+    test "a route alone in its scope cannot move", %{conn: conn} do
+      model = create_model()
+      group = create_group()
+      top = create_route(model, create_offer(), %{priority: 1})
+
+      solo = create_route(model, create_offer(), %{priority: 2, exclusive_to_group_id: group.id})
+
+      bottom = create_route(model, create_offer(), %{priority: 3})
+
+      {:ok, view, _html} = live(admin_conn(conn), ~p"/catalog/models/#{model.id}")
+
+      view |> element("#route-up-#{solo.id}") |> render_click()
+      view |> element("#route-down-#{solo.id}") |> render_click()
+
+      assert Enum.map(Providers.list_all_routes(model.id), & &1.id) == [
+               top.id,
+               solo.id,
+               bottom.id
+             ]
     end
 
     test "deletes a route after confirming", %{conn: conn} do

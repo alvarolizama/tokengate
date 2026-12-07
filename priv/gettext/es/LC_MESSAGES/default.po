@@ -10373,6 +10373,36 @@ msgstr "0 llaves: este modelo se volvería a desactivar. Agrega una llave primer
 msgid "1 active key"
 msgstr "1 llave activa"
 
+#: lib/tokengate_web/live/model_providers_live.ex:674
+#, elixir-autogen, elixir-format
+msgid "1 route"
+msgstr "1 ruta"
+
+#: lib/tokengate_web/live/model_providers_live.ex:675
+#, elixir-autogen, elixir-format
+msgid "%{count} routes"
+msgstr "%{count} rutas"
+
+#: lib/tokengate_web/live/model_providers_live.ex:681
+#, elixir-autogen, elixir-format
+msgid "Serves every consumer with access to the model."
+msgstr "Sirve a cualquier consumidor con acceso al modelo."
+
+#: lib/tokengate_web/live/model_providers_live.ex:682
+#, elixir-autogen, elixir-format
+msgid "Wins over global routes for the chosen profile."
+msgstr "Gana sobre las rutas globales para el perfil elegido."
+
+#: lib/tokengate_web/live/model_providers_live.ex:683
+#, elixir-autogen, elixir-format
+msgid "Wins over global routes for the chosen user."
+msgstr "Gana sobre las rutas globales para el usuario elegido."
+
+#: lib/tokengate_web/live/model_providers_live.ex:684
+#, elixir-autogen, elixir-format
+msgid "Wins over global routes for the chosen service."
+msgstr "Gana sobre las rutas globales para el servicio elegido."
+
 #: lib/tokengate_web/components/provider_models_section.ex:221
 #, elixir-autogen, elixir-format
 msgid "Add an API key to this provider first: discovery calls the upstream."

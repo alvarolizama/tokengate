@@ -44,6 +44,10 @@ defmodule TokengateWeb.ModelProvidersLive do
 
   @scopes ~w(global group member service)
 
+  # Orden en el que se apilan los bloques de la tabla: de lo más general a lo
+  # más específico. Es el mismo orden en el que el router resuelve visibilidad.
+  @scope_order Enum.map(@scopes, &String.to_atom/1)
+
   @impl true
   def mount(%{"id" => model_id}, _session, socket) do
     user = socket.assigns[:current_user]
@@ -111,7 +115,20 @@ defmodule TokengateWeb.ModelProvidersLive do
       |> Providers.list_all_routes()
       |> Repo.preload(@route_preload)
 
-    assign(socket, :routes, routes)
+    socket
+    |> assign(:routes, routes)
+    |> assign(:routes_by_scope, group_routes_by_scope(routes))
+  end
+
+  # La tabla se parte por scope: cada bloque se ordena por su cuenta y sólo se
+  # listan los bloques que tienen filas (un modelo típico no usa los cuatro).
+  defp group_routes_by_scope(routes) do
+    by_scope = Enum.group_by(routes, &ModelRoute.scope/1)
+
+    for scope <- @scope_order,
+        scope_routes = Map.get(by_scope, scope, []),
+        scope_routes != [],
+        do: {scope, scope_routes}
   end
 
   # Las ofertas que el form puede montar para el scope elegido: mismo tipo que
@@ -493,12 +510,16 @@ defmodule TokengateWeb.ModelProvidersLive do
     end
   end
 
+  # Subir/bajar mueve la fila DENTRO de su bloque de scope: el vecino se busca
+  # entre las rutas del mismo scope, no en la tabla completa.
   defp move_route(socket, route_id, direction) do
-    ids = Enum.map(socket.assigns.routes, & &1.id)
+    routes = socket.assigns.routes
 
-    with index when is_integer(index) <- Enum.find_index(ids, &(&1 == route_id)),
-         target = if(direction == "up", do: index - 1, else: index + 1),
-         true <- target >= 0 and target < length(ids) do
+    with index when is_integer(index) <- Enum.find_index(routes, &(&1.id == route_id)),
+         %ModelRoute{} = route <- Enum.at(routes, index),
+         target when is_integer(target) <-
+           sibling_index(routes, index, ModelRoute.scope(route), direction) do
+      ids = Enum.map(routes, & &1.id)
       reordered = ids |> List.delete_at(index) |> List.insert_at(target, route_id)
 
       case Providers.reorder_routes(socket.assigns.model.id, reordered) do
@@ -515,6 +536,23 @@ defmodule TokengateWeb.ModelProvidersLive do
     else
       _ -> socket
     end
+  end
+
+  # Índice de la ruta vecina más cercana del MISMO scope en la dirección pedida.
+  # `nil` cuando la fila ya está en el borde de su bloque.
+  defp sibling_index(routes, index, scope, direction) do
+    last = length(routes) - 1
+
+    candidates =
+      case direction do
+        "up" -> (index - 1)..0//-1
+        _ -> (index + 1)..last
+      end
+
+    Enum.find(candidates, fn candidate ->
+      candidate >= 0 and candidate <= last and
+        ModelRoute.scope(Enum.at(routes, candidate)) == scope
+    end)
   end
 
   ## Row helpers ---------------------------------------------------------
@@ -631,6 +669,20 @@ defmodule TokengateWeb.ModelProvidersLive do
   def scope_badge(:member), do: "badge-warning"
   def scope_badge(:service), do: "badge-secondary"
   def scope_badge(_), do: "badge-ghost"
+
+  @doc "Conteo de rutas de un bloque de la tabla."
+  def route_count_label(1), do: gettext("1 route")
+  def route_count_label(count), do: gettext("%{count} routes", count: count)
+
+  @doc """
+  Qué significa el bloque: las rutas exclusivas se inyectan con prioridad -1 y
+  ganan sobre las globales para su target, por eso se ordenan aparte.
+  """
+  def scope_hint(:global), do: gettext("Serves every consumer with access to the model.")
+  def scope_hint(:group), do: gettext("Wins over global routes for the chosen profile.")
+  def scope_hint(:member), do: gettext("Wins over global routes for the chosen user.")
+  def scope_hint(:service), do: gettext("Wins over global routes for the chosen service.")
+  def scope_hint(_), do: nil
 
   def scope_options do
     [
@@ -812,158 +864,191 @@ defmodule TokengateWeb.ModelProvidersLive do
               </.button>
             </div>
 
-            <div class="overflow-x-auto">
-              <.table
-                id={"routes-#{@model.id}"}
-                rows={@routes}
-                row_id={fn route -> "route-#{route.id}" end}
-                row_class="align-top"
-                empty?={Enum.empty?(@routes)}
-              >
-                <:col :let={route} label={gettext("Order")}>
-                  <div class="flex items-center gap-1">
-                    <span class="font-mono text-xs tabular-nums" id={"route-priority-#{route.id}"}>
-                      {route.priority}
-                    </span>
-                    <button
-                      :if={@is_admin}
-                      type="button"
-                      phx-click="move_route"
-                      phx-value-id={route.id}
-                      phx-value-direction="up"
-                      class="btn btn-xs btn-ghost"
-                      id={"route-up-#{route.id}"}
-                      title={gettext("Move up")}
-                      aria-label={gettext("Move up")}
-                    >
-                      <.icon name="hero-chevron-up" class="w-3 h-3" />
-                    </button>
-                    <button
-                      :if={@is_admin}
-                      type="button"
-                      phx-click="move_route"
-                      phx-value-id={route.id}
-                      phx-value-direction="down"
-                      class="btn btn-xs btn-ghost"
-                      id={"route-down-#{route.id}"}
-                      title={gettext("Move down")}
-                      aria-label={gettext("Move down")}
-                    >
-                      <.icon name="hero-chevron-down" class="w-3 h-3" />
-                    </button>
-                  </div>
-                </:col>
+            <%= if @routes_by_scope == [] do %>
+              <div id={"routes-#{@model.id}-empty"} class="text-center py-12 text-base-content/40">
+                <.icon name="hero-arrows-right-left" class="w-10 h-10 mx-auto mb-2 opacity-40" />
+                <p>{gettext("No routes yet: nothing can serve this model.")}</p>
+              </div>
+            <% else %>
+              <%!-- Un bloque por scope: cada uno se ordena por su cuenta, así que
+                   la tabla se parte en vez de mezclar prioridades ajenas. --%>
+              <div class="mt-3 space-y-4">
+                <%= for {scope, scope_routes} <- @routes_by_scope do %>
+                  <section
+                    id={"routes-scope-#{scope}"}
+                    class="rounded-box border border-base-300/70 bg-base-100"
+                  >
+                    <header class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300/70 bg-base-200/40 px-3 py-2">
+                      <span
+                        class={["badge badge-sm", scope_badge(scope)]}
+                        id={"routes-scope-badge-#{scope}"}
+                      >
+                        {scope_label(scope)}
+                      </span>
+                      <span
+                        class="text-xs tabular-nums text-base-content/50"
+                        id={"routes-scope-count-#{scope}"}
+                      >
+                        {route_count_label(length(scope_routes))}
+                      </span>
+                      <span class="ml-auto text-[11px] text-base-content/40">
+                        {scope_hint(scope)}
+                      </span>
+                    </header>
 
-                <:col :let={route} label={gettext("Provider")}>
-                  <div class="flex items-center gap-2">
-                    <.logo_chip
-                      logo_url={
-                        route.provider_model && route.provider_model.provider &&
-                          route.provider_model.provider.logo_url
-                      }
-                      size="md"
-                    />
-                    <span class="text-sm" id={"route-provider-#{route.id}"}>
-                      {provider_name(route)}
-                    </span>
-                  </div>
-                </:col>
+                    <div class="overflow-x-auto">
+                      <.table
+                        id={"routes-#{@model.id}-#{scope}"}
+                        rows={scope_routes}
+                        row_id={fn route -> "route-#{route.id}" end}
+                        row_class="align-top"
+                      >
+                        <:col :let={route} label={gettext("Order")}>
+                          <div class="flex items-center gap-1">
+                            <span
+                              class="font-mono text-xs tabular-nums"
+                              id={"route-priority-#{route.id}"}
+                            >
+                              {route.priority}
+                            </span>
+                            <button
+                              :if={@is_admin}
+                              type="button"
+                              phx-click="move_route"
+                              phx-value-id={route.id}
+                              phx-value-direction="up"
+                              class="btn btn-xs btn-ghost"
+                              id={"route-up-#{route.id}"}
+                              title={gettext("Move up")}
+                              aria-label={gettext("Move up")}
+                            >
+                              <.icon name="hero-chevron-up" class="w-3 h-3" />
+                            </button>
+                            <button
+                              :if={@is_admin}
+                              type="button"
+                              phx-click="move_route"
+                              phx-value-id={route.id}
+                              phx-value-direction="down"
+                              class="btn btn-xs btn-ghost"
+                              id={"route-down-#{route.id}"}
+                              title={gettext("Move down")}
+                              aria-label={gettext("Move down")}
+                            >
+                              <.icon name="hero-chevron-down" class="w-3 h-3" />
+                            </button>
+                          </div>
+                        </:col>
 
-                <:col :let={route} label={gettext("Offer")}>
-                  <div class="flex flex-col gap-0.5">
-                    <span class="font-mono text-xs" id={"route-upstream-#{route.id}"}>
-                      {upstream_model(route)}
-                    </span>
-                    <span class="text-[10px] text-base-content/50" id={"route-price-#{route.id}"}>
-                      {offer_price_summary(route.provider_model)}
-                    </span>
-                    <.link
-                      :if={route.provider_model && route.provider_model.provider_id}
-                      navigate={
+                        <:col :let={route} label={gettext("Provider")}>
+                          <div class="flex items-center gap-2">
+                            <.logo_chip
+                              logo_url={
+                                route.provider_model && route.provider_model.provider &&
+                                  route.provider_model.provider.logo_url
+                              }
+                              size="md"
+                            />
+                            <span class="text-sm" id={"route-provider-#{route.id}"}>
+                              {provider_name(route)}
+                            </span>
+                          </div>
+                        </:col>
+
+                        <:col :let={route} label={gettext("Offer")}>
+                          <div class="flex flex-col gap-0.5">
+                            <span class="font-mono text-xs" id={"route-upstream-#{route.id}"}>
+                              {upstream_model(route)}
+                            </span>
+                            <span
+                              class="text-[10px] text-base-content/50"
+                              id={"route-price-#{route.id}"}
+                            >
+                              {offer_price_summary(route.provider_model)}
+                            </span>
+                            <.link
+                              :if={route.provider_model && route.provider_model.provider_id}
+                              navigate={
                         "/catalog/providers/#{route.provider_model.provider_id}/models"
                       }
-                      class="text-[10px] link link-hover"
-                      id={"route-configure-offer-#{route.id}"}
-                    >
-                      {gettext("Configure offer")}
-                    </.link>
-                  </div>
-                </:col>
+                              class="text-[10px] link link-hover"
+                              id={"route-configure-offer-#{route.id}"}
+                            >
+                              {gettext("Configure offer")}
+                            </.link>
+                          </div>
+                        </:col>
 
-                <:col :let={route} label={gettext("State")}>
-                  <div class="flex flex-col gap-1">
-                    <span
-                      class={["badge badge-sm", route_state_badge(route_state(route))]}
-                      id={"route-state-#{route.id}"}
-                      title={route_state_label(route_state(route))}
-                    >
-                      {route_state_label(route_state(route))}
-                    </span>
-                    <span class="text-[10px] text-base-content/50" id={"route-keys-#{route.id}"}>
-                      {active_key_label(active_key_count(route))}
-                    </span>
-                  </div>
-                </:col>
+                        <:col :let={route} label={gettext("State")}>
+                          <div class="flex flex-col gap-1">
+                            <span
+                              class={["badge badge-sm", route_state_badge(route_state(route))]}
+                              id={"route-state-#{route.id}"}
+                              title={route_state_label(route_state(route))}
+                            >
+                              {route_state_label(route_state(route))}
+                            </span>
+                            <span
+                              class="text-[10px] text-base-content/50"
+                              id={"route-keys-#{route.id}"}
+                            >
+                              {active_key_label(active_key_count(route))}
+                            </span>
+                          </div>
+                        </:col>
 
-                <:col :let={route} label={gettext("Scope")}>
-                  <div class="flex flex-col gap-0.5">
-                    <span
-                      class={["badge badge-sm", scope_badge(ModelRoute.scope(route))]}
-                      id={"route-scope-#{route.id}"}
-                    >
-                      {scope_label(ModelRoute.scope(route))}
-                    </span>
-                    <span
-                      :if={target = scope_target(route, assigns)}
-                      class="text-[10px] text-base-content/50 truncate max-w-[12rem]"
-                      id={"route-scope-target-#{route.id}"}
-                    >
-                      {target}
-                    </span>
-                  </div>
-                </:col>
+                        <:col :let={route} :if={scope != :global} label={gettext("Exclusive to")}>
+                          <span
+                            class="text-[10px] text-base-content/50 truncate block max-w-[12rem]"
+                            id={"route-scope-target-#{route.id}"}
+                          >
+                            {scope_target(route, assigns) || "—"}
+                          </span>
+                        </:col>
 
-                <:action :let={route} :if={@is_admin}>
-                  <button
-                    phx-click="toggle_route"
-                    phx-value-id={route.id}
-                    class="btn btn-xs btn-ghost"
-                    id={"toggle-route-#{route.id}"}
-                    title={if route.enabled, do: gettext("Disable"), else: gettext("Enable")}
-                    aria-label={if route.enabled, do: gettext("Disable"), else: gettext("Enable")}
-                  >
-                    <.icon
-                      name={if route.enabled, do: "hero-pause", else: "hero-play"}
-                      class="w-3.5 h-3.5"
-                    />
-                  </button>
-                  <button
-                    phx-click="edit_route"
-                    phx-value-id={route.id}
-                    class="btn btn-xs btn-ghost"
-                    id={"edit-route-#{route.id}"}
-                    title={gettext("Edit")}
-                    aria-label={gettext("Edit")}
-                  >
-                    <.icon name="hero-pencil-square" class="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    phx-click="confirm_delete"
-                    phx-value-id={route.id}
-                    class="btn btn-xs btn-ghost text-error"
-                    id={"delete-route-#{route.id}"}
-                    title={gettext("Delete")}
-                    aria-label={gettext("Delete")}
-                  >
-                    <.icon name="hero-trash" class="w-3.5 h-3.5" />
-                  </button>
-                </:action>
-                <:empty>
-                  <.icon name="hero-arrows-right-left" class="w-10 h-10 mx-auto mb-2 opacity-40" />
-                  <p>{gettext("No routes yet: nothing can serve this model.")}</p>
-                </:empty>
-              </.table>
-            </div>
+                        <:action :let={route} :if={@is_admin}>
+                          <button
+                            phx-click="toggle_route"
+                            phx-value-id={route.id}
+                            class="btn btn-xs btn-ghost"
+                            id={"toggle-route-#{route.id}"}
+                            title={if route.enabled, do: gettext("Disable"), else: gettext("Enable")}
+                            aria-label={
+                              if route.enabled, do: gettext("Disable"), else: gettext("Enable")
+                            }
+                          >
+                            <.icon
+                              name={if route.enabled, do: "hero-pause", else: "hero-play"}
+                              class="w-3.5 h-3.5"
+                            />
+                          </button>
+                          <button
+                            phx-click="edit_route"
+                            phx-value-id={route.id}
+                            class="btn btn-xs btn-ghost"
+                            id={"edit-route-#{route.id}"}
+                            title={gettext("Edit")}
+                            aria-label={gettext("Edit")}
+                          >
+                            <.icon name="hero-pencil-square" class="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            phx-click="confirm_delete"
+                            phx-value-id={route.id}
+                            class="btn btn-xs btn-ghost text-error"
+                            id={"delete-route-#{route.id}"}
+                            title={gettext("Delete")}
+                            aria-label={gettext("Delete")}
+                          >
+                            <.icon name="hero-trash" class="w-3.5 h-3.5" />
+                          </button>
+                        </:action>
+                      </.table>
+                    </div>
+                  </section>
+                <% end %>
+              </div>
+            <% end %>
           </div>
         </div>
 
