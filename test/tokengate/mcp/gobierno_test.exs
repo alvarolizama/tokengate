@@ -10,9 +10,12 @@ defmodule Tokengate.MCP.GobiernoTest do
   use TokengateWeb.ConnCase, async: false
 
   alias Tokengate.Accounts
+  alias Tokengate.Auditing.AuditLog
   alias Tokengate.MCP
   alias Tokengate.MCP.{ApiKey, Settings}
   alias Tokengate.Repo
+
+  import Ecto.Query, only: [from: 2]
 
   @accept "application/json, text/event-stream"
   @protocol "2025-06-18"
@@ -166,6 +169,40 @@ defmodule Tokengate.MCP.GobiernoTest do
       assert json_status(retired) == 401
       assert decode_rpc(retired)["error"]["message"] =~ "Bootstrap key retired"
     end
+  end
+
+  describe "auditoría del agente" do
+    test "una escritura con llave MCP deja origin \"mcp\" y el actor de la llave", %{user: user} do
+      {:ok, key, _token} = create_key(user, %{"scopes" => ["admin"]})
+
+      # El actor es la LLAVE, no el usuario: el log tiene que poder distinguir
+      # lo que hizo el agente de lo que hizo el admin en la UI. Sin este test la
+      # promesa del contrato (P7) era solo una intención en un moduledoc.
+      {:ok, _} = MCP.set_tool_enabled("health__status", false, key)
+
+      assert [log] = tool_audits()
+      assert log.origin == "mcp"
+      assert log.actor_email == "mcp:" <> key.name
+      assert is_nil(log.user_id)
+    end
+
+    test "la misma escritura desde la UI queda con origin \"web\" y el usuario", %{user: user} do
+      {:ok, _} = MCP.set_tool_enabled("health__status", false, user)
+
+      assert [log] = tool_audits()
+      assert log.origin == "web"
+      assert log.user_id == user.id
+    end
+  end
+
+  # `inserted_at` es `:utc_datetime` (precisión de segundo), así que ordenar por
+  # fecha empata entre filas del mismo test: se afirma sobre el conjunto.
+  defp tool_audits do
+    Repo.all(
+      from(l in AuditLog,
+        where: l.action == "mcp_tool.update" and l.entity_id == "health__status"
+      )
+    )
   end
 
   describe "las llaves del proxy nunca abren /mcp" do
