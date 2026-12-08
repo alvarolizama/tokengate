@@ -278,4 +278,76 @@ defmodule TokengateWeb.AdminComponents do
 
   defp gap_when(true), do: [:gap]
   defp gap_when(false), do: []
+
+  # ---------------------------------------------------------------------------
+  # Tope diario de una oferta upstream
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  True when the offer carries a daily cap. Both screens ask this before
+  rendering a consumption line, so an uncapped offer never grows a bar it has
+  no numbers for.
+  """
+  def daily_capped?(provider_model),
+    do: Tokengate.Providers.ProviderLimits.daily_limit(provider_model) != :none
+
+  @doc """
+  Daily cap of ONE upstream offer as the operator reads it:
+  `"2.41M / 5M · reopens in 6h 12m"` in tokens, the same shape in dollars, and
+  `"unlimited"` for an offer without a cap.
+
+  The budget is per OFFER: every route mounting this row reads the same number,
+  and it reopens by itself at 00:00 UTC.
+  """
+  def daily_cap_label(provider_model) do
+    case Tokengate.Providers.ProviderLimits.daily_limit(provider_model) do
+      :none ->
+        gettext("unlimited")
+
+      %{unit: unit} = limit ->
+        status = Tokengate.Limits.TokenBudget.status(provider_model.id, limit)
+
+        "#{format_daily_amount(unit, status.used)} / #{format_daily_amount(unit, status.limit)} · " <>
+          reopen_label(status)
+    end
+  end
+
+  @doc "Tokens compacted for the operator: 5_000_000 → `5M`."
+  def format_daily_amount(:tokens, value) when is_integer(value) do
+    cond do
+      value >= 1_000_000 -> trim_zero(value / 1_000_000) <> "M"
+      value >= 1_000 -> trim_zero(value / 1_000) <> "k"
+      true -> Integer.to_string(value)
+    end
+  end
+
+  def format_daily_amount(:usd, %Decimal{} = value), do: "$" <> Decimal.to_string(value, :normal)
+  def format_daily_amount(:usd, value), do: "$" <> to_string(value)
+  def format_daily_amount(_unit, nil), do: "—"
+
+  @doc "`6h 12m` — what is left before the counter reopens (next 00:00 UTC)."
+  def format_daily_reset(seconds) when is_integer(seconds) and seconds >= 0 do
+    hours = div(seconds, 3600)
+    minutes = div(rem(seconds, 3600), 60)
+    minutes = if(hours > 0 and minutes == 0, do: 1, else: minutes)
+
+    cond do
+      hours > 0 -> "#{hours}h #{minutes}m"
+      minutes > 0 -> "#{minutes}m"
+      true -> gettext("<1m")
+    end
+  end
+
+  defp reopen_label(%{exhausted?: true, resets_in: seconds}),
+    do: gettext("reopens in %{time}", time: format_daily_reset(seconds))
+
+  defp reopen_label(%{resets_in: seconds}),
+    do: gettext("resets in %{time}", time: format_daily_reset(seconds))
+
+  defp trim_zero(value) when is_float(value) do
+    value
+    |> :erlang.float_to_binary(decimals: 2)
+    |> String.trim_trailing("0")
+    |> String.trim_trailing(".")
+  end
 end

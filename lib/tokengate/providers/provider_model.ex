@@ -60,12 +60,23 @@ defmodule Tokengate.Providers.ProviderModel do
     field :max_concurrent_per_user, :integer
     field :receive_timeout_ms, :integer
 
+    # Tope diario de consumo de ESTA oferta, medido en el día UTC. `nil` en la
+    # unidad = sin tope (ilimitado). No es heredable ni se reparte entre rutas:
+    # todas las rutas y todas las keys que montan esta fila suman al mismo
+    # contador (ver `Tokengate.Limits.TokenBudget`).
+    field :daily_limit_unit, :string
+    field :daily_limit_amount, :decimal
+
     # Per-upstream request overrides (defaults are no-ops).
     field :extra_body, :map, default: %{}
     field :omit_body_fields, {:array, :string}, default: []
     field :omit_headers, {:array, :string}, default: []
 
-    # Form mirrors of the stored overrides.
+    # Form mirror of the token cap: the operator types MILLIONS (5 = 5M tokens)
+    # and the changeset writes `daily_limit_amount` in tokens. Only the token
+    # unit uses it; the dollar unit types the amount directly.
+    field :daily_limit_millions, :integer, virtual: true
+
     field :extra_body_json, :string, virtual: true
     field :omit_body_fields_csv, :string, virtual: true
     field :omit_headers_csv, :string, virtual: true
@@ -114,7 +125,10 @@ defmodule Tokengate.Providers.ProviderModel do
       :max_rpm,
       :max_concurrent,
       :max_concurrent_per_user,
-      :receive_timeout_ms
+      :receive_timeout_ms,
+      :daily_limit_unit,
+      :daily_limit_amount,
+      :daily_limit_millions
     ])
     |> validate_required([
       :provider_id,
@@ -136,6 +150,9 @@ defmodule Tokengate.Providers.ProviderModel do
     |> validate_number(:cache_cost_per_million, greater_than_or_equal_to: 0)
     |> validate_number(:cache_write_cost_per_million, greater_than_or_equal_to: 0)
     |> validate_number(:unit_cost, greater_than_or_equal_to: 0)
+    |> normalize_daily_limit_unit()
+    |> sync_daily_limit_millions()
+    |> validate_daily_limit()
     |> sync_override_fields()
     |> foreign_key_constraint(:provider_id)
     |> unique_constraint(:upstream_model,
@@ -143,6 +160,90 @@ defmodule Tokengate.Providers.ProviderModel do
       message: "this model is already offered by this provider"
     )
   end
+
+  @doc """
+  Unidades válidas del tope diario de una oferta. `nil` en la columna es
+  "sin tope": ni tokens ni dólares, la oferta sirve mientras el upstream
+  responda.
+  """
+  def daily_limit_units, do: ["tokens", "usd"]
+
+  # El select del form manda `""` cuando el operador elige "sin tope" y el
+  # navegador siempre envía la opción elegida —vacía incluida—, así que el
+  # blanco se normaliza a NULL aquí: la columna no guarda `""` (el CHECK de la
+  # base sólo acepta `tokens`, `usd` o NULL) y la validación no lo ve como una
+  # unidad inválida.
+  defp normalize_daily_limit_unit(changeset) do
+    case get_field(changeset, :daily_limit_unit) do
+      "" -> put_change(changeset, :daily_limit_unit, nil)
+      _unit -> changeset
+    end
+  end
+
+  # El form pide MILLONES para los tokens (5 = 5M): el espejo manda y escribe el
+  # monto en tokens. Un campo enviado y vacío limpia el tope (mismo contrato que
+  # `sticky_ttl_seconds` en la ruta). Con la unidad en dólares el espejo no se
+  # toca: ahí el operador escribe el monto tal cual.
+  defp sync_daily_limit_millions(changeset) do
+    params = changeset.params || %{}
+
+    submitted? =
+      Map.has_key?(params, "daily_limit_millions") or Map.has_key?(params, :daily_limit_millions)
+
+    millions = get_field(changeset, :daily_limit_millions)
+
+    cond do
+      not submitted? ->
+        changeset
+
+      get_field(changeset, :daily_limit_unit) != "tokens" ->
+        changeset
+
+      is_integer(millions) and millions > 0 ->
+        # `put_change/3` NO castea: el campo es `:decimal`, así que el valor
+        # tiene que entrar ya como Decimal o la validación (y el dump) truenan.
+        put_change(changeset, :daily_limit_amount, Decimal.new(millions * 1_000_000))
+
+      true ->
+        put_change(changeset, :daily_limit_amount, nil)
+    end
+  end
+
+  # El tope diario es un par: unidad + monto. Sin unidad no hay monto, con
+  # unidad el monto es obligatorio y positivo, y en tokens además entero (el
+  # form pide millones; medio token no existe). La base refuerza la misma
+  # forma con un CHECK, así que una fila escrita por fuera tampoco se cuela.
+  defp validate_daily_limit(changeset) do
+    unit = get_field(changeset, :daily_limit_unit)
+    amount = get_field(changeset, :daily_limit_amount)
+
+    cond do
+      is_nil(unit) and is_nil(amount) ->
+        changeset
+
+      unit not in daily_limit_units() ->
+        add_error(changeset, :daily_limit_unit, "must be one of: %{units}",
+          units: Enum.join(daily_limit_units(), ", ")
+        )
+
+      is_nil(amount) ->
+        add_error(changeset, :daily_limit_amount, "required when a daily limit unit is set")
+
+      not positive_decimal?(amount) ->
+        add_error(changeset, :daily_limit_amount, "must be greater than 0")
+
+      unit == "tokens" and not whole_decimal?(amount) ->
+        add_error(changeset, :daily_limit_amount, "a token limit must be a whole number")
+
+      true ->
+        changeset
+    end
+  end
+
+  defp positive_decimal?(%Decimal{} = amount), do: Decimal.compare(amount, 0) == :gt
+  defp positive_decimal?(_amount), do: false
+
+  defp whole_decimal?(%Decimal{} = amount), do: Decimal.equal?(amount, Decimal.round(amount, 0))
 
   @doc """
   Keys efectivas de un `provider_model`.

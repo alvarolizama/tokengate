@@ -11714,3 +11714,77 @@ msgid ""
 msgstr ""
 "Abre toda la sección de Estadísticas y Operaciones › Monitoreo, en solo lectura. "
 "No abre ninguna otra sección y no puede editar nada."
+
+#: lib/tokengate_web/components/admin_components.ex:302
+#, elixir-autogen, elixir-format
+msgid "Daily cap of this offer"
+msgstr "Tope diario de esta oferta"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1216
+#, elixir-autogen, elixir-format
+msgid ""
+"Every route mounting this offer shares this budget (tokens or dollars, UTC "
+"day). It reopens by itself at 00:00 UTC — nothing gets disabled."
+msgstr ""
+"Todas las rutas que montan esta oferta comparten este presupuesto (tokens o "
+"dólares, día UTC). Se reabre solo a las 00:00 UTC: nada se apaga."
+
+#: lib/tokengate_web/components/provider_models_section.ex:1226
+#, elixir-autogen, elixir-format
+msgid "Daily cap"
+msgstr "Tope diario"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1229
+#, elixir-autogen, elixir-format
+msgid "No cap"
+msgstr "Sin tope"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1239
+#, elixir-autogen, elixir-format
+msgid "Tokens per day (millions)"
+msgstr "Tokens por día (millones)"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1241
+#, elixir-autogen, elixir-format
+msgid "5 = 5 000 000 tokens"
+msgstr "5 = 5 000 000 tokens"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1249
+#, elixir-autogen, elixir-format
+msgid "USD per day"
+msgstr "USD por día"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1258
+#, elixir-autogen, elixir-format
+msgid "Today:"
+msgstr "Hoy:"
+
+#: lib/tokengate_web/components/provider_models_section.ex:905
+#, elixir-autogen, elixir-format
+msgid "Daily"
+msgstr "Diario"
+
+#: lib/tokengate_web/live/model_providers_live.ex:1073
+#, elixir-autogen, elixir-format
+msgid "Daily cap of this offer: every route mounting it shares it"
+msgstr "Tope diario de esta oferta: todas sus rutas lo comparten"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1233
+#, elixir-autogen, elixir-format
+msgid "USD"
+msgstr "USD"
+
+#: lib/tokengate_web/components/admin_components.ex:334
+#, elixir-autogen, elixir-format
+msgid "reopens in %{time}"
+msgstr "se reabre en %{time}"
+
+#: lib/tokengate_web/components/admin_components.ex:337
+#, elixir-autogen, elixir-format
+msgid "resets in %{time}"
+msgstr "reinicia en %{time}"
+
+#: lib/tokengate_web/components/admin_components.ex:324
+#, elixir-autogen, elixir-format
+msgid "<1m"
+msgstr "<1m"

@@ -1064,6 +1064,16 @@ defmodule TokengateWeb.ModelProvidersLive do
                             >
                               {offer_price_summary(route.provider_model)}
                             </span>
+                            <span
+                              :if={daily_capped?(route.provider_model)}
+                              class="text-[10px] tabular-nums text-base-content/50"
+                              id={"route-daily-cap-#{route.id}"}
+                              title={
+                                gettext("Daily cap of this offer: every route mounting it shares it")
+                              }
+                            >
+                              {daily_cap_label(route.provider_model)}
+                            </span>
                             <.link
                               :if={route.provider_model && route.provider_model.provider_id}
                               navigate={

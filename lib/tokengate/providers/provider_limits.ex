@@ -33,15 +33,21 @@ defmodule Tokengate.Providers.ProviderLimits do
   Effective limits for a provider, optionally overridden per `provider_model`.
 
   Returns `%{max_rpm:, max_concurrent:, max_concurrent_per_user:,
-  receive_timeout_ms:}`. Each override field on `provider_model` wins when set
-  (not `nil`); otherwise the provider's value applies, and the receive timeout
-  falls back to `default_receive_timeout_ms/0`.
+  receive_timeout_ms:, daily_limit:}`. Each override field on `provider_model`
+  wins when set (not `nil`); otherwise the provider's value applies, and the
+  receive timeout falls back to `default_receive_timeout_ms/0`.
+
+  `daily_limit` is the offer's daily consumption cap (`:none` when the offer
+  does not set one). It is NOT inheritable: it belongs to the offer row, which
+  is what actually burns tokens upstream, so every route mounting that row
+  shares the same budget.
   """
   @spec effective_limits(map(), map() | nil) :: %{
           max_rpm: integer() | nil,
           max_concurrent: integer() | nil,
           max_concurrent_per_user: integer() | nil,
-          receive_timeout_ms: integer()
+          receive_timeout_ms: integer(),
+          daily_limit: daily_limit()
         }
   def effective_limits(provider, provider_model \\ nil) do
     %{
@@ -51,9 +57,54 @@ defmodule Tokengate.Providers.ProviderLimits do
       max_concurrent_per_user:
         limit_value(provider_model, :max_concurrent_per_user) ||
           limit_value(provider, :max_concurrent_per_user),
-      receive_timeout_ms: receive_timeout_ms(provider, provider_model)
+      receive_timeout_ms: receive_timeout_ms(provider, provider_model),
+      daily_limit: daily_limit(provider_model)
     }
   end
+
+  @type daily_limit ::
+          :none
+          | %{unit: :tokens, amount: non_neg_integer()}
+          | %{unit: :usd, amount: Decimal.t()}
+
+  @doc """
+  Daily consumption cap of one offer, in its own unit: tokens as an integer,
+  dollars as a `Decimal`. `:none` means the offer has no cap.
+
+  A row with a unit but no amount (or the other way round) is `:none` here
+  instead of raising: the changeset and the DB CHECK reject that shape, so a
+  half-written row can only come from a manual edit and must not take the
+  proxy down — it simply serves uncapped.
+  """
+  @spec daily_limit(map() | nil) :: daily_limit()
+  def daily_limit(provider_model \\ nil) do
+    case limit_value(provider_model, :daily_limit_unit) do
+      "tokens" -> daily_limit_entry(:tokens, limit_value(provider_model, :daily_limit_amount))
+      "usd" -> daily_limit_entry(:usd, limit_value(provider_model, :daily_limit_amount))
+      _unit -> :none
+    end
+  end
+
+  defp daily_limit_entry(:tokens, amount) do
+    case token_count(amount) do
+      tokens when is_integer(tokens) and tokens > 0 -> %{unit: :tokens, amount: tokens}
+      _none -> :none
+    end
+  end
+
+  defp daily_limit_entry(:usd, %Decimal{} = amount) do
+    if Decimal.compare(amount, 0) == :gt, do: %{unit: :usd, amount: amount}, else: :none
+  end
+
+  defp daily_limit_entry(:usd, amount) when is_number(amount) and amount > 0 do
+    %{unit: :usd, amount: Decimal.new(to_string(amount))}
+  end
+
+  defp daily_limit_entry(_unit, _amount), do: :none
+
+  defp token_count(%Decimal{} = amount), do: amount |> Decimal.round(0) |> Decimal.to_integer()
+  defp token_count(amount) when is_integer(amount), do: amount
+  defp token_count(_amount), do: nil
 
   @doc """
   Effective upstream receive timeout (ms): the `provider_model` override when

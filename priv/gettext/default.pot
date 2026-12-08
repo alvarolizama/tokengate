@@ -356,18 +356,18 @@ msgstr ""
 #: lib/tokengate_web/components/service_stats_body.ex:128
 #: lib/tokengate_web/live/monitoring_live.ex:1672
 #: lib/tokengate_web/live/provider_detail_live.ex:693
-#: lib/tokengate_web/live/provider_detail_live.ex:814
+#: lib/tokengate_web/live/provider_detail_live.ex:815
 #, elixir-autogen, elixir-format
 msgid "API key"
 msgstr ""
 
 #: lib/tokengate_web/components/keys_panel.ex:215
 #: lib/tokengate_web/components/provider_keys_section.ex:571
-#: lib/tokengate_web/components/provider_models_section.ex:811
+#: lib/tokengate_web/components/provider_models_section.ex:829
 #: lib/tokengate_web/live/model_providers_live.ex:627
 #: lib/tokengate_web/live/observability_live.ex:561
 #: lib/tokengate_web/live/provider_detail_live.ex:567
-#: lib/tokengate_web/live/provider_detail_live.ex:760
+#: lib/tokengate_web/live/provider_detail_live.ex:761
 #: lib/tokengate_web/live/providers_live.ex:1040
 #: lib/tokengate_web/live/providers_live.ex:1420
 #: lib/tokengate_web/live/topups_live.html.heex:127
@@ -393,7 +393,7 @@ msgstr ""
 #: lib/tokengate_web/components/admin_components.ex:144
 #: lib/tokengate_web/components/keys_panel.ex:203
 #: lib/tokengate_web/components/provider_keys_section.ex:651
-#: lib/tokengate_web/components/provider_models_section.ex:1241
+#: lib/tokengate_web/components/provider_models_section.ex:1335
 #: lib/tokengate_web/live/group_members_live.ex:914
 #: lib/tokengate_web/live/groups_live.ex:771
 #: lib/tokengate_web/live/labs_live.ex:599
@@ -401,7 +401,7 @@ msgstr ""
 #: lib/tokengate_web/live/maintenance_live.ex:624
 #: lib/tokengate_web/live/maintenance_live.ex:663
 #: lib/tokengate_web/live/mcp_live.html.heex:277
-#: lib/tokengate_web/live/model_providers_live.ex:1269
+#: lib/tokengate_web/live/model_providers_live.ex:1279
 #: lib/tokengate_web/live/models_live.ex:1742
 #: lib/tokengate_web/live/models_live.ex:1781
 #: lib/tokengate_web/live/observability_live.ex:487
@@ -523,14 +523,14 @@ msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:865
 #: lib/tokengate_web/components/provider_keys_section.ex:866
-#: lib/tokengate_web/components/provider_models_section.ex:1348
-#: lib/tokengate_web/components/provider_models_section.ex:1349
+#: lib/tokengate_web/components/provider_models_section.ex:1442
+#: lib/tokengate_web/components/provider_models_section.ex:1443
 #: lib/tokengate_web/live/groups_live.ex:976
 #: lib/tokengate_web/live/groups_live.ex:978
 #: lib/tokengate_web/live/labs_live.ex:485
 #: lib/tokengate_web/live/labs_live.ex:486
-#: lib/tokengate_web/live/model_providers_live.ex:1129
-#: lib/tokengate_web/live/model_providers_live.ex:1130
+#: lib/tokengate_web/live/model_providers_live.ex:1139
+#: lib/tokengate_web/live/model_providers_live.ex:1140
 #: lib/tokengate_web/live/models_live.ex:1414
 #: lib/tokengate_web/live/models_live.ex:1415
 #: lib/tokengate_web/live/providers_live.ex:1516
@@ -548,10 +548,10 @@ msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:834
 #: lib/tokengate_web/components/provider_keys_section.ex:839
-#: lib/tokengate_web/components/provider_models_section.ex:1325
-#: lib/tokengate_web/components/provider_models_section.ex:1326
-#: lib/tokengate_web/live/model_providers_live.ex:1104
-#: lib/tokengate_web/live/model_providers_live.ex:1106
+#: lib/tokengate_web/components/provider_models_section.ex:1419
+#: lib/tokengate_web/components/provider_models_section.ex:1420
+#: lib/tokengate_web/live/model_providers_live.ex:1114
+#: lib/tokengate_web/live/model_providers_live.ex:1116
 #: lib/tokengate_web/live/provider_detail_live.ex:604
 #: lib/tokengate_web/live/provider_detail_live.ex:613
 #: lib/tokengate_web/live/providers_live.ex:1494
@@ -564,7 +564,7 @@ msgid "Disable"
 msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:572
-#: lib/tokengate_web/components/provider_models_section.ex:812
+#: lib/tokengate_web/components/provider_models_section.ex:830
 #: lib/tokengate_web/live/mcp_live.html.heex:68
 #: lib/tokengate_web/live/provider_detail_live.ex:568
 #: lib/tokengate_web/live/providers_live.ex:1041
@@ -582,15 +582,15 @@ msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:854
 #: lib/tokengate_web/components/provider_keys_section.ex:855
-#: lib/tokengate_web/components/provider_models_section.ex:1338
-#: lib/tokengate_web/components/provider_models_section.ex:1339
+#: lib/tokengate_web/components/provider_models_section.ex:1432
+#: lib/tokengate_web/components/provider_models_section.ex:1433
 #: lib/tokengate_web/live/groups_live.ex:966
 #: lib/tokengate_web/live/groups_live.ex:968
 #: lib/tokengate_web/live/labs_live.ex:475
 #: lib/tokengate_web/live/labs_live.ex:476
 #: lib/tokengate_web/live/mcp_live.html.heex:199
-#: lib/tokengate_web/live/model_providers_live.ex:1119
-#: lib/tokengate_web/live/model_providers_live.ex:1120
+#: lib/tokengate_web/live/model_providers_live.ex:1129
+#: lib/tokengate_web/live/model_providers_live.ex:1130
 #: lib/tokengate_web/live/models_live.ex:1404
 #: lib/tokengate_web/live/models_live.ex:1405
 #: lib/tokengate_web/live/router_live.html.heex:444
@@ -608,10 +608,10 @@ msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:835
 #: lib/tokengate_web/components/provider_keys_section.ex:840
-#: lib/tokengate_web/components/provider_models_section.ex:1325
-#: lib/tokengate_web/components/provider_models_section.ex:1326
-#: lib/tokengate_web/live/model_providers_live.ex:1104
-#: lib/tokengate_web/live/model_providers_live.ex:1106
+#: lib/tokengate_web/components/provider_models_section.ex:1419
+#: lib/tokengate_web/components/provider_models_section.ex:1420
+#: lib/tokengate_web/live/model_providers_live.ex:1114
+#: lib/tokengate_web/live/model_providers_live.ex:1116
 #: lib/tokengate_web/live/provider_detail_live.ex:605
 #: lib/tokengate_web/live/provider_detail_live.ex:614
 #: lib/tokengate_web/live/providers_live.ex:1495
@@ -627,8 +627,8 @@ msgstr ""
 #: lib/tokengate_web/components/activity_totals.ex:157
 #: lib/tokengate_web/components/provider_keys_section.ex:737
 #: lib/tokengate_web/live/monitoring_live.ex:1738
-#: lib/tokengate_web/live/provider_detail_live.ex:793
-#: lib/tokengate_web/live/provider_detail_live.ex:816
+#: lib/tokengate_web/live/provider_detail_live.ex:794
+#: lib/tokengate_web/live/provider_detail_live.ex:817
 #: lib/tokengate_web/live/router_live.html.heex:1865
 #, elixir-autogen, elixir-format
 msgid "In flight"
@@ -650,7 +650,7 @@ msgstr ""
 msgid "LLM providers and credentials"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:488
+#: lib/tokengate_web/components/provider_models_section.ex:495
 #: lib/tokengate_web/live/group_members_live.ex:1008
 #: lib/tokengate_web/live/groups_live.ex:864
 #: lib/tokengate_web/live/providers_live.ex:821
@@ -659,14 +659,14 @@ msgid "Limits"
 msgstr ""
 
 #: lib/tokengate_web/components/provider_general_form.ex:124
-#: lib/tokengate_web/components/provider_models_section.ex:1183
+#: lib/tokengate_web/components/provider_models_section.ex:1222
 #: lib/tokengate_web/live/providers_live.ex:1310
 #, elixir-autogen, elixir-format
 msgid "Max concurrency"
 msgstr ""
 
 #: lib/tokengate_web/components/provider_general_form.ex:130
-#: lib/tokengate_web/components/provider_models_section.ex:1189
+#: lib/tokengate_web/components/provider_models_section.ex:1228
 #: lib/tokengate_web/live/providers_live.ex:1316
 #, elixir-autogen, elixir-format
 msgid "Max concurrency per user"
@@ -797,10 +797,10 @@ msgstr ""
 #: lib/tokengate_web/components/keys_panel.ex:194
 #: lib/tokengate_web/components/provider_general_form.ex:215
 #: lib/tokengate_web/components/provider_keys_section.ex:654
-#: lib/tokengate_web/components/provider_models_section.ex:1244
+#: lib/tokengate_web/components/provider_models_section.ex:1338
 #: lib/tokengate_web/live/groups_live.ex:774
 #: lib/tokengate_web/live/mcp_live.html.heex:283
-#: lib/tokengate_web/live/model_providers_live.ex:1272
+#: lib/tokengate_web/live/model_providers_live.ex:1282
 #: lib/tokengate_web/live/models_live.ex:1745
 #: lib/tokengate_web/live/models_live.ex:1784
 #: lib/tokengate_web/live/notifications_live.ex:676
@@ -944,7 +944,7 @@ msgid "A user can have several active keys, each with its own label."
 msgstr ""
 
 #: lib/tokengate_web/components/layouts.ex:617
-#: lib/tokengate_web/components/provider_models_section.ex:486
+#: lib/tokengate_web/components/provider_models_section.ex:493
 #: lib/tokengate_web/components/service_stats_body.ex:312
 #: lib/tokengate_web/live/mcp_live.html.heex:22
 #: lib/tokengate_web/live/users_live.ex:1916
@@ -1100,7 +1100,7 @@ msgstr ""
 msgid "Key revoked."
 msgstr ""
 
-#: lib/tokengate_web/live/provider_detail_live.ex:752
+#: lib/tokengate_web/live/provider_detail_live.ex:753
 #: lib/tokengate_web/live/providers_live.ex:1426
 #: lib/tokengate_web/live/services_live.ex:1619
 #: lib/tokengate_web/live/supervised_services_live.ex:378
@@ -1205,7 +1205,7 @@ msgid "Previous page"
 msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:720
-#: lib/tokengate_web/live/provider_detail_live.ex:879
+#: lib/tokengate_web/live/provider_detail_live.ex:880
 #: lib/tokengate_web/live/users_live.ex:1598
 #, elixir-autogen, elixir-format
 msgid "Reset"
@@ -1245,7 +1245,7 @@ msgstr ""
 #: lib/tokengate_web/live/monitoring_live.ex:1734
 #: lib/tokengate_web/live/notifications_live.ex:883
 #: lib/tokengate_web/live/observability_live.ex:544
-#: lib/tokengate_web/live/provider_detail_live.ex:815
+#: lib/tokengate_web/live/provider_detail_live.ex:816
 #: lib/tokengate_web/live/providers_live.ex:1414
 #: lib/tokengate_web/live/router_live.html.heex:2134
 #: lib/tokengate_web/live/router_live.html.heex:2188
@@ -1478,7 +1478,7 @@ msgstr ""
 msgid "Could not remove the supervisor."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:641
+#: lib/tokengate_web/components/provider_models_section.ex:659
 #: lib/tokengate_web/live/group_members_live.ex:605
 #: lib/tokengate_web/live/group_members_live.ex:613
 #: lib/tokengate_web/live/groups_live.ex:490
@@ -1899,7 +1899,7 @@ msgstr ""
 
 #: lib/tokengate_web/components/activity_position.ex:80
 #: lib/tokengate_web/components/activity_requests.ex:138
-#: lib/tokengate_web/components/provider_models_section.ex:485
+#: lib/tokengate_web/components/provider_models_section.ex:492
 #: lib/tokengate_web/components/service_stats_body.ex:383
 #: lib/tokengate_web/components/service_stats_body.ex:527
 #: lib/tokengate_web/components/service_stats_body.ex:547
@@ -2172,7 +2172,7 @@ msgstr ""
 msgid "user@example.com"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:666
+#: lib/tokengate_web/components/provider_models_section.ex:684
 #: lib/tokengate_web/live/models_live.ex:693
 #, elixir-autogen, elixir-format
 msgid "Could not delete the model."
@@ -2197,7 +2197,7 @@ msgstr ""
 msgid "Limit profile"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:655
+#: lib/tokengate_web/components/provider_models_section.ex:673
 #: lib/tokengate_web/live/models_live.ex:673
 #, elixir-autogen, elixir-format
 msgid "Model deleted."
@@ -2242,7 +2242,7 @@ msgstr ""
 msgid "Context window (tokens)"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:938
+#: lib/tokengate_web/components/provider_models_section.ex:977
 #: lib/tokengate_web/live/models_live.ex:1433
 #, elixir-autogen, elixir-format
 msgid "Edit model"
@@ -2279,7 +2279,7 @@ msgstr ""
 msgid "Name (identifier)"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:938
+#: lib/tokengate_web/components/provider_models_section.ex:977
 #: lib/tokengate_web/live/models_live.ex:1155
 #: lib/tokengate_web/live/models_live.ex:1433
 #, elixir-autogen, elixir-format
@@ -2304,7 +2304,7 @@ msgstr ""
 msgid "Preview"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1191
+#: lib/tokengate_web/live/model_providers_live.ex:1201
 #: lib/tokengate_web/live/router_live.html.heex:397
 #: lib/tokengate_web/live/router_live.html.heex:613
 #: lib/tokengate_web/live/router_live.html.heex:748
@@ -2330,7 +2330,7 @@ msgstr ""
 msgid "Provider"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1211
+#: lib/tokengate_web/live/model_providers_live.ex:1221
 #, elixir-autogen, elixir-format
 msgid "Scope"
 msgstr ""
@@ -2634,7 +2634,7 @@ msgstr ""
 msgid "Delivery log"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1015
+#: lib/tokengate_web/components/provider_models_section.ex:1054
 #: lib/tokengate_web/live/mcp_live.html.heex:68
 #: lib/tokengate_web/live/notifications_live.ex:627
 #: lib/tokengate_web/live/router_live.html.heex:24
@@ -2800,13 +2800,13 @@ msgstr ""
 msgid "Quiet hours updated."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:984
+#: lib/tokengate_web/components/provider_models_section.ex:1023
 #: lib/tokengate_web/live/notifications_live.ex:842
 #, elixir-autogen, elixir-format
 msgid "Refresh"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1078
+#: lib/tokengate_web/components/provider_models_section.ex:1117
 #: lib/tokengate_web/live/notifications_live.ex:785
 #: lib/tokengate_web/live/service_members_live.ex:447
 #: lib/tokengate_web/live/service_members_live.ex:448
@@ -3123,6 +3123,7 @@ msgstr ""
 
 #: lib/tokengate_web/components/activity_chart.ex:273
 #: lib/tokengate_web/components/activity_totals.ex:105
+#: lib/tokengate_web/components/provider_models_section.ex:1261
 #: lib/tokengate_web/live/calculator_live.html.heex:337
 #: lib/tokengate_web/live/dashboard_live.html.heex:325
 #: lib/tokengate_web/live/router_live.html.heex:1949
@@ -3423,7 +3424,7 @@ msgstr ""
 #: lib/tokengate_web/live/monitoring_live.ex:1270
 #: lib/tokengate_web/live/monitoring_live.ex:1522
 #: lib/tokengate_web/live/monitoring_live.ex:1699
-#: lib/tokengate_web/live/provider_detail_live.ex:768
+#: lib/tokengate_web/live/provider_detail_live.ex:769
 #, elixir-autogen, elixir-format
 msgid "Error"
 msgstr ""
@@ -3550,7 +3551,7 @@ msgstr ""
 msgid "Time to first token — streaming only"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:960
+#: lib/tokengate_web/components/provider_models_section.ex:999
 #: lib/tokengate_web/live/dashboard_live.html.heex:535
 #: lib/tokengate_web/live/models_live.ex:1268
 #: lib/tokengate_web/live/monitoring_live.ex:1493
@@ -5041,7 +5042,7 @@ msgid "Documentation"
 msgstr ""
 
 #: lib/tokengate_web/live/provider_detail_live.ex:670
-#: lib/tokengate_web/live/provider_detail_live.ex:744
+#: lib/tokengate_web/live/provider_detail_live.ex:745
 #: lib/tokengate_web/live/providers_live.ex:1455
 #, elixir-autogen, elixir-format
 msgid "Health"
@@ -5059,9 +5060,9 @@ msgid "Requests in flight across this provider's keys"
 msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:670
-#: lib/tokengate_web/components/provider_models_section.ex:999
-#: lib/tokengate_web/components/provider_models_section.ex:1098
-#: lib/tokengate_web/live/provider_detail_live.ex:808
+#: lib/tokengate_web/components/provider_models_section.ex:1038
+#: lib/tokengate_web/components/provider_models_section.ex:1137
+#: lib/tokengate_web/live/provider_detail_live.ex:809
 #, elixir-autogen, elixir-format
 msgid "This provider has no API keys yet."
 msgstr ""
@@ -5888,7 +5889,7 @@ msgstr ""
 msgid "Statistics"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1198
+#: lib/tokengate_web/live/model_providers_live.ex:1208
 #, elixir-autogen, elixir-format
 msgid "Sticky TTL (seconds)"
 msgstr ""
@@ -6110,7 +6111,7 @@ msgstr ""
 msgid "Pick at least one capability to continue."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:487
+#: lib/tokengate_web/components/provider_models_section.ex:494
 #, elixir-autogen, elixir-format
 msgid "Pricing"
 msgstr ""
@@ -6265,7 +6266,7 @@ msgstr ""
 msgid "Delete limit profile"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1254
+#: lib/tokengate_web/components/provider_models_section.ex:1348
 #: lib/tokengate_web/live/models_live.ex:1794
 #, elixir-autogen, elixir-format
 msgid "Delete model"
@@ -6321,7 +6322,7 @@ msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:717
 #: lib/tokengate_web/components/provider_keys_section.ex:718
-#: lib/tokengate_web/live/provider_detail_live.ex:876
+#: lib/tokengate_web/live/provider_detail_live.ex:877
 #, elixir-autogen, elixir-format
 msgid "Reset circuit breaker"
 msgstr ""
@@ -6372,8 +6373,8 @@ msgstr ""
 msgid "The models granted to the limit profile"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1261
-#: lib/tokengate_web/live/model_providers_live.ex:1289
+#: lib/tokengate_web/components/provider_models_section.ex:1355
+#: lib/tokengate_web/live/model_providers_live.ex:1299
 #: lib/tokengate_web/live/models_live.ex:1801
 #: lib/tokengate_web/live/providers_live.ex:1540
 #, elixir-autogen, elixir-format
@@ -6419,7 +6420,7 @@ msgstr ""
 msgid "in 5 min"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:876
+#: lib/tokengate_web/components/provider_models_section.ex:895
 #: lib/tokengate_web/live/group_members_live.ex:1019
 #: lib/tokengate_web/live/group_members_live.ex:1030
 #, elixir-autogen, elixir-format
@@ -7996,7 +7997,7 @@ msgstr ""
 msgid "Paste the user message you want to test…"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:489
+#: lib/tokengate_web/components/provider_models_section.ex:496
 #: lib/tokengate_web/live/router_live.ex:1635
 #, elixir-autogen, elixir-format
 msgid "Payload"
@@ -8249,7 +8250,7 @@ msgstr ""
 #: lib/tokengate_web/components/activity_providers.ex:165
 #: lib/tokengate_web/live/mcp_live.html.heex:21
 #: lib/tokengate_web/live/mcp_live.html.heex:167
-#: lib/tokengate_web/live/model_providers_live.ex:1080
+#: lib/tokengate_web/live/model_providers_live.ex:1090
 #: lib/tokengate_web/live/monitoring_live.ex:1252
 #: lib/tokengate_web/live/router_live.html.heex:428
 #: lib/tokengate_web/live/router_live.html.heex:533
@@ -8837,8 +8838,8 @@ msgid "Decision time"
 msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:687
-#: lib/tokengate_web/components/provider_models_section.ex:833
-#: lib/tokengate_web/components/provider_models_section.ex:1029
+#: lib/tokengate_web/components/provider_models_section.ex:851
+#: lib/tokengate_web/components/provider_models_section.ex:1068
 #: lib/tokengate_web/live/router_live.html.heex:2107
 #, elixir-autogen, elixir-format
 msgid "Default"
@@ -10040,7 +10041,7 @@ msgstr ""
 msgid "%{count} key(s) · enabled"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:810
+#: lib/tokengate_web/components/provider_models_section.ex:828
 #, elixir-autogen, elixir-format
 msgid "0 keys (disabled)"
 msgstr ""
@@ -10050,12 +10051,12 @@ msgstr ""
 msgid "0 keys · disabled"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1040
+#: lib/tokengate_web/components/provider_models_section.ex:1079
 #, elixir-autogen, elixir-format
 msgid "0 keys: this model will be saved disabled."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:615
+#: lib/tokengate_web/components/provider_models_section.ex:633
 #, elixir-autogen, elixir-format
 msgid "0 keys: this model would be disabled again. Add a key first."
 msgstr ""
@@ -10065,12 +10066,12 @@ msgstr ""
 msgid "1 active key"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:221
+#: lib/tokengate_web/components/provider_models_section.ex:226
 #, elixir-autogen, elixir-format
 msgid "Add an API key to this provider first: discovery calls the upstream."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1093
+#: lib/tokengate_web/components/provider_models_section.ex:1132
 #, elixir-autogen, elixir-format
 msgid "Add key"
 msgstr ""
@@ -10085,17 +10086,17 @@ msgstr ""
 msgid "Behavior (advanced)"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1134
+#: lib/tokengate_web/components/provider_models_section.ex:1173
 #, elixir-autogen, elixir-format
 msgid "Cache read / 1M"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1142
+#: lib/tokengate_web/components/provider_models_section.ex:1181
 #, elixir-autogen, elixir-format
 msgid "Cache write / 1M"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:662
+#: lib/tokengate_web/components/provider_models_section.ex:680
 #, elixir-autogen, elixir-format
 msgid "Cannot delete: a model route still mounts this offer."
 msgstr ""
@@ -10125,12 +10126,12 @@ msgstr ""
 msgid "Configure models and the routes that serve them"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1075
+#: lib/tokengate_web/live/model_providers_live.ex:1085
 #, elixir-autogen, elixir-format
 msgid "Configure offer"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1150
+#: lib/tokengate_web/components/provider_models_section.ex:1189
 #, elixir-autogen, elixir-format
 msgid "Cost per unit"
 msgstr ""
@@ -10140,13 +10141,13 @@ msgstr ""
 msgid "Could not delete the route."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:239
+#: lib/tokengate_web/components/provider_models_section.ex:244
 #, elixir-autogen, elixir-format
 msgid "Could not list the models of this provider."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:383
-#: lib/tokengate_web/components/provider_models_section.ex:390
+#: lib/tokengate_web/components/provider_models_section.ex:388
+#: lib/tokengate_web/components/provider_models_section.ex:395
 #, elixir-autogen, elixir-format
 msgid "Could not load the market price."
 msgstr ""
@@ -10156,12 +10157,12 @@ msgstr ""
 msgid "Could not reorder the routes."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:783
+#: lib/tokengate_web/components/provider_models_section.ex:801
 #, elixir-autogen, elixir-format
 msgid "Could not save the model — %{details}"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:565
+#: lib/tokengate_web/components/provider_models_section.ex:583
 #, elixir-autogen, elixir-format
 msgid "Could not save the model."
 msgstr ""
@@ -10176,52 +10177,52 @@ msgstr ""
 msgid "Could not update the route."
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1182
+#: lib/tokengate_web/live/model_providers_live.ex:1192
 #, elixir-autogen, elixir-format
 msgid "Create or enable an offer in Providers"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1282
+#: lib/tokengate_web/live/model_providers_live.ex:1292
 #, elixir-autogen, elixir-format
 msgid "Delete route"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:990
+#: lib/tokengate_web/components/provider_models_section.ex:1029
 #, elixir-autogen, elixir-format
 msgid "Discovery failed."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1012
+#: lib/tokengate_web/components/provider_models_section.ex:1051
 #, elixir-autogen, elixir-format
 msgid "Display name (optional)"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1147
+#: lib/tokengate_web/live/model_providers_live.ex:1157
 #, elixir-autogen, elixir-format
 msgid "Edit route"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1105
+#: lib/tokengate_web/components/provider_models_section.ex:1144
 #, elixir-autogen, elixir-format
 msgid "Empty = the cost the upstream reports, if any."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1171
+#: lib/tokengate_web/components/provider_models_section.ex:1210
 #, elixir-autogen, elixir-format
 msgid "Empty inherits the provider's value (shown as the placeholder)."
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1224
+#: lib/tokengate_web/live/model_providers_live.ex:1234
 #, elixir-autogen, elixir-format
 msgid "Exclusive to"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1214
+#: lib/tokengate_web/components/provider_models_section.ex:1308
 #, elixir-autogen, elixir-format
 msgid "Extra body (JSON)"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1214
+#: lib/tokengate_web/live/model_providers_live.ex:1224
 #, elixir-autogen, elixir-format
 msgid "Global routes serve everyone with access to the model."
 msgstr ""
@@ -10236,17 +10237,17 @@ msgstr ""
 msgid "Guard rails"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1013
+#: lib/tokengate_web/components/provider_models_section.ex:1052
 #, elixir-autogen, elixir-format
 msgid "How the dashboard shows it"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1120
+#: lib/tokengate_web/components/provider_models_section.ex:1159
 #, elixir-autogen, elixir-format
 msgid "Input / 1M"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1033
+#: lib/tokengate_web/components/provider_models_section.ex:1072
 #, elixir-autogen, elixir-format
 msgid "Key pool (rotation order)"
 msgstr ""
@@ -10261,17 +10262,17 @@ msgstr ""
 msgid "Lazy cleanup enabled"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1164
+#: lib/tokengate_web/components/provider_models_section.ex:1203
 #, elixir-autogen, elixir-format
 msgid "Looking up…"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1165
+#: lib/tokengate_web/components/provider_models_section.ex:1204
 #, elixir-autogen, elixir-format
 msgid "Lookup market price"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1192
+#: lib/tokengate_web/live/model_providers_live.ex:1202
 #, elixir-autogen, elixir-format
 msgid "Lower runs first. 0 is the highest priority a global route can have."
 msgstr ""
@@ -10287,7 +10288,7 @@ msgstr ""
 msgid "Manage the routes that serve this model"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:368
+#: lib/tokengate_web/components/provider_models_section.ex:373
 #, elixir-autogen, elixir-format
 msgid "Market price loaded for %{model}."
 msgstr ""
@@ -10309,7 +10310,7 @@ msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:790
 #: lib/tokengate_web/components/provider_keys_section.ex:791
-#: lib/tokengate_web/components/provider_models_section.ex:1068
+#: lib/tokengate_web/components/provider_models_section.ex:1107
 #: lib/tokengate_web/live/model_providers_live.ex:1033
 #: lib/tokengate_web/live/model_providers_live.ex:1034
 #, elixir-autogen, elixir-format
@@ -10318,7 +10319,7 @@ msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:777
 #: lib/tokengate_web/components/provider_keys_section.ex:778
-#: lib/tokengate_web/components/provider_models_section.ex:1057
+#: lib/tokengate_web/components/provider_models_section.ex:1096
 #: lib/tokengate_web/live/model_providers_live.ex:1020
 #: lib/tokengate_web/live/model_providers_live.ex:1021
 #, elixir-autogen, elixir-format
@@ -10326,7 +10327,7 @@ msgid "Move up"
 msgstr ""
 
 #: lib/tokengate_web/live/model_providers_live.ex:952
-#: lib/tokengate_web/live/model_providers_live.ex:1147
+#: lib/tokengate_web/live/model_providers_live.ex:1157
 #, elixir-autogen, elixir-format
 msgid "New route"
 msgstr ""
@@ -10336,12 +10337,12 @@ msgstr ""
 msgid "No active keys"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:376
+#: lib/tokengate_web/components/provider_models_section.ex:381
 #, elixir-autogen, elixir-format
 msgid "No market price found for this model."
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1180
+#: lib/tokengate_web/live/model_providers_live.ex:1190
 #, elixir-autogen, elixir-format
 msgid "No offers available for this type and scope."
 msgstr ""
@@ -10356,7 +10357,7 @@ msgstr ""
 msgid "Offer"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1164
+#: lib/tokengate_web/live/model_providers_live.ex:1174
 #, elixir-autogen, elixir-format
 msgid "Offer (provider model)"
 msgstr ""
@@ -10366,22 +10367,22 @@ msgstr ""
 msgid "Offer disabled"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1227
+#: lib/tokengate_web/components/provider_models_section.ex:1321
 #, elixir-autogen, elixir-format
 msgid "Omit body fields (comma separated)"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1233
+#: lib/tokengate_web/components/provider_models_section.ex:1327
 #, elixir-autogen, elixir-format
 msgid "Omit headers (comma separated)"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1168
+#: lib/tokengate_web/live/model_providers_live.ex:1178
 #, elixir-autogen, elixir-format
 msgid "Only offers of this model's type (%{type}) that are not already routed in this scope are listed."
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1199
+#: lib/tokengate_web/live/model_providers_live.ex:1209
 #, elixir-autogen, elixir-format
 msgid "Optional: keeps a session on this route for a while."
 msgstr ""
@@ -10391,7 +10392,7 @@ msgstr ""
 msgid "Order"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1127
+#: lib/tokengate_web/components/provider_models_section.ex:1166
 #, elixir-autogen, elixir-format
 msgid "Output / 1M"
 msgstr ""
@@ -10422,7 +10423,7 @@ msgstr ""
 msgid "Route deleted."
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1203
+#: lib/tokengate_web/live/model_providers_live.ex:1213
 #, elixir-autogen, elixir-format
 msgid "Route enabled"
 msgstr ""
@@ -10447,12 +10448,12 @@ msgstr ""
 msgid "Routes (offers that serve this model)"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1207
+#: lib/tokengate_web/components/provider_models_section.ex:1301
 #, elixir-autogen, elixir-format
 msgid "Sent on every request to this upstream. Empty = none."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1222
+#: lib/tokengate_web/components/provider_models_section.ex:1316
 #, elixir-autogen, elixir-format
 msgid "Service tier: priority"
 msgstr ""
@@ -10468,17 +10469,17 @@ msgstr ""
 msgid "That model does not exist."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1007
+#: lib/tokengate_web/components/provider_models_section.ex:1046
 #, elixir-autogen, elixir-format
 msgid "The exact id this provider expects in the request body."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:560
+#: lib/tokengate_web/components/provider_models_section.ex:578
 #, elixir-autogen, elixir-format
 msgid "The model no longer exists."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1262
+#: lib/tokengate_web/components/provider_models_section.ex:1356
 #, elixir-autogen, elixir-format
 msgid "The offer and its key links are deleted."
 msgstr ""
@@ -10493,42 +10494,42 @@ msgstr ""
 msgid "The route could not be saved."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:702
+#: lib/tokengate_web/components/provider_models_section.ex:720
 #, elixir-autogen, elixir-format
 msgid "This model does not belong to this provider."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1273
+#: lib/tokengate_web/components/provider_models_section.ex:1367
 #, elixir-autogen, elixir-format
 msgid "This provider offers no models yet."
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1290
+#: lib/tokengate_web/live/model_providers_live.ex:1300
 #, elixir-autogen, elixir-format
 msgid "Traffic will no longer use this route."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:314
+#: lib/tokengate_web/components/provider_models_section.ex:319
 #, elixir-autogen, elixir-format
 msgid "Type the upstream model first, then look it up."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1026
+#: lib/tokengate_web/components/provider_models_section.ex:1065
 #, elixir-autogen, elixir-format
 msgid "Unchecked: mount an ordered pool of this provider's keys."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1111
+#: lib/tokengate_web/components/provider_models_section.ex:1150
 #, elixir-autogen, elixir-format
 msgid "Unit"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1005
+#: lib/tokengate_web/components/provider_models_section.ex:1044
 #, elixir-autogen, elixir-format
 msgid "Upstream model"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:1024
+#: lib/tokengate_web/components/provider_models_section.ex:1063
 #, elixir-autogen, elixir-format
 msgid "Use the provider's default API key"
 msgstr ""
@@ -10544,23 +10545,24 @@ msgstr ""
 msgid "disabled · no keys"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:996
+#: lib/tokengate_web/components/provider_models_section.ex:1035
 #, elixir-autogen, elixir-format
 msgid "found"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:886
+#: lib/tokengate_web/components/provider_models_section.ex:924
 #, elixir-autogen, elixir-format
 msgid "no default key"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:880
-#: lib/tokengate_web/components/provider_models_section.ex:900
+#: lib/tokengate_web/components/admin_components.ex:305
+#: lib/tokengate_web/components/provider_models_section.ex:918
+#: lib/tokengate_web/components/provider_models_section.ex:938
 #, elixir-autogen, elixir-format
 msgid "unlimited"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1166
+#: lib/tokengate_web/live/model_providers_live.ex:1176
 #, elixir-autogen, elixir-format
 msgid "— Pick an offer —"
 msgstr ""
@@ -10623,17 +10625,17 @@ msgid "This provider offers %{count} models."
 msgstr ""
 
 #: lib/tokengate_web/components/activity_totals.ex:167
-#: lib/tokengate_web/live/provider_detail_live.ex:782
+#: lib/tokengate_web/live/provider_detail_live.ex:783
 #, elixir-autogen, elixir-format
 msgid "Breakers"
 msgstr ""
 
-#: lib/tokengate_web/live/provider_detail_live.ex:817
+#: lib/tokengate_web/live/provider_detail_live.ex:818
 #, elixir-autogen, elixir-format
 msgid "Circuit breaker"
 msgstr ""
 
-#: lib/tokengate_web/live/provider_detail_live.ex:746
+#: lib/tokengate_web/live/provider_detail_live.ex:747
 #, elixir-autogen, elixir-format
 msgid "Live key health: breakers and in-flight requests."
 msgstr ""
@@ -10706,17 +10708,17 @@ msgstr ""
 msgid "Half-Open"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:636
+#: lib/tokengate_web/components/provider_models_section.ex:654
 #, elixir-autogen, elixir-format
 msgid "Model activated."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:636
+#: lib/tokengate_web/components/provider_models_section.ex:654
 #, elixir-autogen, elixir-format
 msgid "Model deactivated."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:547
+#: lib/tokengate_web/components/provider_models_section.ex:565
 #, elixir-autogen, elixir-format
 msgid "Model saved."
 msgstr ""
@@ -10732,22 +10734,22 @@ msgstr ""
 msgid "unknown lab"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:973
+#: lib/tokengate_web/components/provider_models_section.ex:1012
 #, elixir-autogen, elixir-format
 msgid "Listed live with the default API key."
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:987
+#: lib/tokengate_web/components/provider_models_section.ex:1026
 #, elixir-autogen, elixir-format
 msgid "Listing…"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:969
+#: lib/tokengate_web/components/provider_models_section.ex:1008
 #, elixir-autogen, elixir-format
 msgid "Provider models"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:971
+#: lib/tokengate_web/components/provider_models_section.ex:1010
 #, elixir-autogen, elixir-format
 msgid "— Select a model —"
 msgstr ""
@@ -10994,7 +10996,7 @@ msgid "Inherit (automatic)"
 msgstr ""
 
 #: lib/tokengate_web/components/provider_general_form.ex:118
-#: lib/tokengate_web/components/provider_models_section.ex:1177
+#: lib/tokengate_web/components/provider_models_section.ex:1216
 #: lib/tokengate_web/live/providers_live.ex:1304
 #, elixir-autogen, elixir-format
 msgid "Max RPM"
@@ -11006,7 +11008,7 @@ msgid "Think"
 msgstr ""
 
 #: lib/tokengate_web/components/provider_general_form.ex:136
-#: lib/tokengate_web/components/provider_models_section.ex:1195
+#: lib/tokengate_web/components/provider_models_section.ex:1234
 #: lib/tokengate_web/live/providers_live.ex:1322
 #, elixir-autogen, elixir-format
 msgid "Timeout (ms)"
@@ -11447,7 +11449,7 @@ msgstr ""
 msgid "Wins over global routes for the chosen user."
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1262
+#: lib/tokengate_web/live/model_providers_live.ex:1272
 #, elixir-autogen, elixir-format
 msgid "Pick one or more: the route serves all of them."
 msgstr ""
@@ -11462,7 +11464,7 @@ msgstr ""
 msgid "Smart router only"
 msgstr ""
 
-#: lib/tokengate_web/live/model_providers_live.ex:1236
+#: lib/tokengate_web/live/model_providers_live.ex:1246
 #, elixir-autogen, elixir-format
 msgid "Nothing to pick here yet."
 msgstr ""
@@ -11558,7 +11560,7 @@ msgstr ""
 msgid "%{count} paid"
 msgstr ""
 
-#: lib/tokengate_web/components/provider_models_section.ex:589
+#: lib/tokengate_web/components/provider_models_section.ex:607
 #, elixir-autogen, elixir-format
 msgid "Saved, but this offer is enabled without complete pricing: the traffic it serves will be recorded as unpriced."
 msgstr ""
@@ -11943,4 +11945,74 @@ msgstr ""
 #: lib/tokengate_web/live/users_live.ex:1545
 #, elixir-autogen, elixir-format
 msgid "Read-only operator"
+msgstr ""
+
+#: lib/tokengate_web/components/provider_models_section.ex:1274
+#, elixir-autogen, elixir-format
+msgid "5 = 5 000 000 tokens"
+msgstr ""
+
+#: lib/tokengate_web/components/admin_components.ex:337
+#, elixir-autogen, elixir-format
+msgid "<1m"
+msgstr ""
+
+#: lib/tokengate_web/components/provider_models_section.ex:901
+#, elixir-autogen, elixir-format
+msgid "Daily"
+msgstr ""
+
+#: lib/tokengate_web/components/provider_models_section.ex:1257
+#, elixir-autogen, elixir-format
+msgid "Daily cap"
+msgstr ""
+
+#: lib/tokengate_web/components/provider_models_section.ex:1245
+#, elixir-autogen, elixir-format
+msgid "Daily cap of this offer"
+msgstr ""
+
+#: lib/tokengate_web/live/model_providers_live.ex:1072
+#, elixir-autogen, elixir-format
+msgid "Daily cap of this offer: every route mounting it shares it"
+msgstr ""
+
+#: lib/tokengate_web/components/provider_models_section.ex:1248
+#, elixir-autogen, elixir-format
+msgid "Every route mounting this offer shares this budget (tokens or dollars, UTC day). It reopens by itself at 00:00 UTC — nothing gets disabled."
+msgstr ""
+
+#: lib/tokengate_web/components/provider_models_section.ex:1260
+#, elixir-autogen, elixir-format
+msgid "No cap"
+msgstr ""
+
+#: lib/tokengate_web/components/provider_models_section.ex:1294
+#, elixir-autogen, elixir-format
+msgid "Today:"
+msgstr ""
+
+#: lib/tokengate_web/components/provider_models_section.ex:1271
+#, elixir-autogen, elixir-format
+msgid "Tokens per day (millions)"
+msgstr ""
+
+#: lib/tokengate_web/components/provider_models_section.ex:1262
+#, elixir-autogen, elixir-format
+msgid "USD"
+msgstr ""
+
+#: lib/tokengate_web/components/provider_models_section.ex:1283
+#, elixir-autogen, elixir-format
+msgid "USD per day"
+msgstr ""
+
+#: lib/tokengate_web/components/admin_components.ex:342
+#, elixir-autogen, elixir-format
+msgid "reopens in %{time}"
+msgstr ""
+
+#: lib/tokengate_web/components/admin_components.ex:345
+#, elixir-autogen, elixir-format
+msgid "resets in %{time}"
 msgstr ""

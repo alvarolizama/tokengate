@@ -69,6 +69,7 @@ defmodule TokengateWeb.ProxyController do
   alias Tokengate.Accounts
   alias Tokengate.Accounts.GroupMember
   alias Tokengate.Limits.Manager, as: Limits
+  alias Tokengate.Limits.TokenBudget
   alias Tokengate.Logs.WriteWorker
   alias Tokengate.Metrics.Collector
   alias Tokengate.Providers
@@ -171,6 +172,8 @@ defmodule TokengateWeb.ProxyController do
     Process.delete(:tg_budget_actual_cost)
     Process.delete(:tg_credit_topup_id)
     Process.delete(:tg_acquired_limits)
+    Process.delete(:tg_daily_budget_hold)
+    Process.delete(:tg_daily_budget_actual)
     Process.delete(:tg_active_probe)
     Process.delete(:tg_deferred_fallback_logs)
     Process.delete(:tg_upstream_retry_after_ms)
@@ -499,7 +502,7 @@ defmodule TokengateWeb.ProxyController do
           {:ok, route} ->
             key_id = member.api_key.id
 
-            case acquire_provider_model_limits(route, key_id) do
+            case acquire_provider_model_limits(route, key_id, payload) do
               :ok ->
                 Process.put(:tg_acquired_limits, {route.provider_model.id, key_id})
                 {:ok, route, %{ctx | position: position, last_reject: nil}}
@@ -541,12 +544,20 @@ defmodule TokengateWeb.ProxyController do
 
   defp router_reject({:provider_rate_limited, _retry_ms}), do: :provider_rate_limited
   defp router_reject(:provider_user_concurrency_exceeded), do: :provider_concurrency_exceeded
+
+  defp router_reject({:provider_daily_limit_exhausted, _retry_ms}),
+    do: :provider_daily_limit_exhausted
+
   defp router_reject(reject), do: reject
 
   # Every destination failed. A saturation/rate-limit refusal keeps its honest
   # 429; anything else means the router had no servable destination at all.
   defp router_chain_error(%{last_reject: reject})
-       when reject in [:provider_concurrency_exceeded, :provider_rate_limited] do
+       when reject in [
+              :provider_concurrency_exceeded,
+              :provider_rate_limited,
+              :provider_daily_limit_exhausted
+            ] do
     {:cascade_exhausted, reject}
   end
 
@@ -1067,6 +1078,8 @@ defmodule TokengateWeb.ProxyController do
     Process.delete(:tg_budget_actual_cost)
     Process.delete(:tg_credit_topup_id)
     Process.delete(:tg_acquired_limits)
+    Process.delete(:tg_daily_budget_hold)
+    Process.delete(:tg_daily_budget_actual)
     Process.delete(:tg_active_probe)
     Process.delete(:tg_deferred_fallback_logs)
     Process.delete(:tg_upstream_retry_after_ms)
@@ -1497,8 +1510,10 @@ defmodule TokengateWeb.ProxyController do
     {cost, cost_source} = cost_with_fallback(route, provider_reported, usage, quantities)
 
     # Budget is settled in the caller's `after` (it owns the hold); stash the
-    # real cost for it here.
+    # real cost for it here. The daily budget of the OFFER is settled in the same
+    # `after`, so it gets the real consumption stashed alongside.
     Process.put(:tg_budget_actual_cost, cost)
+    stash_daily_budget_actual(usage, cost)
 
     Collector.record_request(%{
       model_id: route.model.id,
@@ -1810,7 +1825,12 @@ defmodule TokengateWeb.ProxyController do
   #      swallowing every slot of a shared offer. When it trips, only that user
   #      falls back to the next route; everyone else keeps using it. nil means
   #      unlimited (track but don't block).
-  defp acquire_provider_model_limits(route, key_id) do
+  # Three gates on ONE offer, in order: RPM, concurrency per key, and the offer's
+  # daily consumption cap. The daily cap is the offer's own budget — every route
+  # mounting this `provider_model` shares it — so an exhausted offer is skipped
+  # by the cascade exactly like a saturated or rate-limited one: the rejection
+  # excludes `route.provider_model.id`, never `enabled` and never the subject.
+  defp acquire_provider_model_limits(route, key_id, payload) do
     provider_model = route.provider_model
     limits = ProviderLimits.effective_limits(route.provider, provider_model)
 
@@ -1824,7 +1844,7 @@ defmodule TokengateWeb.ProxyController do
                limits.max_concurrent_per_user
              ) do
           :ok ->
-            :ok
+            acquire_daily_budget(route, key_id, limits.daily_limit, payload)
 
           {:error, :concurrency_exceeded} ->
             # Roll back the global slot so it doesn't leak while the user's
@@ -1840,6 +1860,87 @@ defmodule TokengateWeb.ProxyController do
         {:error, :provider_concurrency_exceeded}
     end
   end
+
+  # Daily budget of the offer: hold the estimated consumption before the request
+  # leaves. The hold is what stops N concurrent requests from jointly blowing
+  # past the cap (each would read the same counter and all would pass). It rides
+  # in the process dictionary and is settled — or released — by
+  # `release_active_credential_limits/0`, the same place that frees the RPM and
+  # concurrency slots.
+  defp acquire_daily_budget(_route, _key_id, :none, _payload) do
+    Process.delete(:tg_daily_budget_hold)
+    :ok
+  end
+
+  defp acquire_daily_budget(route, key_id, daily_limit, payload) do
+    requested = estimate_daily_budget(daily_limit.unit, payload)
+
+    case TokenBudget.reserve(route.provider_model.id, daily_limit, requested) do
+      {:ok, hold} ->
+        Process.put(:tg_daily_budget_hold, hold)
+        :ok
+
+      {:error, :exhausted} ->
+        # The offer is dry for today: give back the slots already taken so the
+        # fallback starts clean, and refuse with the reason the cascade knows how
+        # to skip (offer id, not key id).
+        Process.delete(:tg_daily_budget_hold)
+        release_provider_model_limits(route.provider_model.id, key_id)
+        {:error, {:provider_daily_limit_exhausted, TokenBudget.resets_in() * 1000}}
+    end
+  end
+
+  # Pre-flight estimate in the offer's unit. Tokens: what the payload measures
+  # plus the client's own completion ceiling (`max_tokens`), floored at a
+  # conservative default when the client did not send one. Dollars: the same
+  # per-request ceiling the subject budget already holds.
+  defp estimate_daily_budget(:tokens, payload) do
+    prompt = TokenEstimator.estimate_messages(payload["messages"] || [])
+
+    completion =
+      case payload["max_tokens"] || payload["max_completion_tokens"] do
+        tokens when is_integer(tokens) and tokens > 0 -> tokens
+        _unset -> max(div(prompt, 2), 256)
+      end
+
+    prompt + completion
+  end
+
+  defp estimate_daily_budget(:usd, _payload), do: max_request_cost_usd()
+
+  # Real consumption of the request, stashed by the finalize step for the
+  # settle: the same tokens the log row carries (`prompt_tokens` already
+  # includes the cache read; `cache_creation` is additive) and the cost actually
+  # charged. A gateway cache hit never reaches a finalize, so it consumes nothing.
+  defp stash_daily_budget_actual(usage, cost) do
+    Process.put(:tg_daily_budget_actual, %{
+      tokens:
+        (Map.get(usage, :prompt_tokens) || 0) + (Map.get(usage, :cache_creation_tokens) || 0) +
+          (Map.get(usage, :completion_tokens) || 0),
+      usd: cost
+    })
+
+    :ok
+  end
+
+  defp settle_daily_budget do
+    case Process.delete(:tg_daily_budget_hold) do
+      %{kind: :none} ->
+        :ok
+
+      %{unit: unit} = hold ->
+        case Process.get(:tg_daily_budget_actual) do
+          %{} = actual -> TokenBudget.settle(hold, daily_budget_amount(unit, actual))
+          _no_consumption -> TokenBudget.release(hold)
+        end
+
+      _none ->
+        :ok
+    end
+  end
+
+  defp daily_budget_amount(:tokens, %{tokens: tokens}), do: tokens
+  defp daily_budget_amount(:usd, %{usd: cost}), do: cost
 
   defp release_provider_model_limits(provider_model_id, key_id) do
     Limits.release({:pm, provider_model_id})
@@ -1973,7 +2074,7 @@ defmodule TokengateWeb.ProxyController do
     }
 
     with {:ok, route} <- Router.route(model_requested, member, request_context) do
-      case acquire_provider_model_limits(route, key_id) do
+      case acquire_provider_model_limits(route, key_id, payload) do
         :ok ->
           Process.put(:tg_acquired_limits, {route.provider_model.id, key_id})
           reserve_or_release(member, limits, route, key_id)
@@ -2018,6 +2119,20 @@ defmodule TokengateWeb.ProxyController do
             route_opts,
             {attempt + 1, :provider_rate_limited}
           )
+
+        {:error, {:provider_daily_limit_exhausted, _retry_ms}} ->
+          # The offer burned its daily budget: same treatment as a rate limit —
+          # drop the whole offer (every route mounting it) and try the next one.
+          # The day stamp reopens it at 00:00 UTC with no write anywhere.
+          route_and_acquire(
+            member,
+            payload,
+            api_key_hash,
+            limits,
+            [limit_exclusion_id(route) | exclude],
+            route_opts,
+            {attempt + 1, :provider_daily_limit_exhausted}
+          )
       end
     else
       {:error, :no_available_provider} when exclude != [] ->
@@ -2034,14 +2149,15 @@ defmodule TokengateWeb.ProxyController do
   # reservation releases the credential slot so it doesn't leak, and returns
   # the `{:ok, route, hold}` tri-tuple the callers expect. Reserving here (after
   # acquire, not before the retry loop) means route retries never double-hold.
-  defp reserve_or_release(member, limits, route, key_id) do
+  defp reserve_or_release(member, limits, route, _key_id) do
     case reserve_budget(member, limits, route) do
       {:ok, hold} ->
         {:ok, route, hold}
 
       {:error, error} ->
-        Process.delete(:tg_acquired_limits)
-        release_provider_model_limits(route.provider_model.id, key_id)
+        # Suelta el slot de la oferta Y el hold del tope diario: la request no
+        # llegó a salir, así que no consumió nada.
+        release_active_credential_limits()
         {:error, error}
     end
   end
@@ -2159,7 +2275,7 @@ defmodule TokengateWeb.ProxyController do
     }
 
     with {:ok, new_route} <- Router.route(model_name, member, request_context) do
-      case acquire_provider_model_limits(new_route, key_id) do
+      case acquire_provider_model_limits(new_route, key_id, payload) do
         :ok ->
           Process.put(:tg_acquired_limits, {new_route.provider_model.id, key_id})
           {:ok, new_route, exclude}
@@ -2233,6 +2349,11 @@ defmodule TokengateWeb.ProxyController do
   end
 
   defp release_active_credential_limits do
+    # El hold del tope diario se cierra en el MISMO punto que los slots de la
+    # oferta: si la request dejó consumo real, se asienta; si nunca llegó al
+    # upstream (fallo, cache hit local, excepción), se devuelve.
+    settle_daily_budget()
+
     case Process.delete(:tg_acquired_limits) do
       {provider_model_id, key_id} -> release_provider_model_limits(provider_model_id, key_id)
       _ -> :ok
@@ -3830,8 +3951,10 @@ defmodule TokengateWeb.ProxyController do
     conn = send_stream_frame(conn, "data: [DONE]\n\n")
 
     # Budget is settled in the caller's `after` (it owns the hold); stash the
-    # real cost for it here.
+    # real cost for it here. The daily budget of the OFFER is settled in the same
+    # `after`, so it gets the real consumption stashed alongside.
     Process.put(:tg_budget_actual_cost, cost)
+    stash_daily_budget_actual(usage, cost)
 
     Collector.record_request(%{
       model_id: route.model.id,
@@ -4002,8 +4125,10 @@ defmodule TokengateWeb.ProxyController do
 
     # Hot-path state updates (ETS only)
     # Budget is settled in the caller's `after` (it owns the hold); stash the
-    # real cost for it here.
+    # real cost for it here. The daily budget of the OFFER is settled in the same
+    # `after`, so it gets the real consumption stashed alongside.
     Process.put(:tg_budget_actual_cost, cost)
+    stash_daily_budget_actual(usage, cost)
 
     Collector.record_request(%{
       model_id: route.model.id,
@@ -4689,6 +4814,14 @@ defmodule TokengateWeb.ProxyController do
         {429, {:provider_rate_limited, retry_ms}} ->
           put_resp_header(conn, "retry-after", Integer.to_string(div(retry_ms, 1000) + 1))
 
+        {429, {:provider_daily_limit_exhausted, retry_ms}} ->
+          put_resp_header(conn, "retry-after", Integer.to_string(div(retry_ms, 1000) + 1))
+
+        # Un cascade agotado por tope diario no trae el retry en el error: se
+        # calcula del contador, que sabe cuánto falta para el próximo 00:00 UTC.
+        {429, {:cascade_exhausted, :provider_daily_limit_exhausted}} ->
+          put_resp_header(conn, "retry-after", Integer.to_string(TokenBudget.resets_in()))
+
         _ ->
           conn
       end
@@ -4784,9 +4917,23 @@ defmodule TokengateWeb.ProxyController do
   defp client_error({:provider_rate_limited, retry_ms}),
     do: {429, "rate_limit_error", "rate_limited", "Rate limit exceeded, retry in #{retry_ms}ms"}
 
+  # Daily budget of the offer. Not the subject's money (that is a 402): the model
+  # is reachable again when the UTC day flips, so it reads as a retryable 429
+  # with the real wait in `Retry-After`.
+  defp client_error({:provider_daily_limit_exhausted, _retry_ms}),
+    do:
+      {429, "rate_limit_error", "daily_limit_exhausted",
+       "This model's daily capacity is exhausted, retry after the UTC day resets"}
+
+  defp client_error({:cascade_exhausted, :provider_daily_limit_exhausted}),
+    do:
+      {429, "rate_limit_error", "daily_limit_exhausted",
+       "This model's daily capacity is exhausted, retry after the UTC day resets"}
+
   defp client_error(reason)
        when reason in [
               :provider_concurrency_exceeded,
+              :provider_daily_limit_exhausted,
               {:cascade_exhausted, :provider_concurrency_exceeded},
               {:cascade_exhausted, :provider_rate_limited}
             ],
@@ -4861,6 +5008,11 @@ defmodule TokengateWeb.ProxyController do
       {429, "rate_limit_error", "provider_rate_limited",
        "Provider rate limit exceeded, retry in #{retry_ms}ms"}
 
+  defp error_details({:provider_daily_limit_exhausted, retry_ms}),
+    do:
+      {429, "rate_limit_error", "provider_daily_limit_exhausted",
+       "Provider daily token/spend budget exhausted, retry in #{retry_ms}ms"}
+
   defp error_details(:provider_concurrency_exceeded),
     do:
       {429, "rate_limit_error", "provider_concurrency_exceeded",
@@ -4880,6 +5032,11 @@ defmodule TokengateWeb.ProxyController do
     do:
       {429, "rate_limit_error", "provider_rate_limited",
        "All provider candidates are rate limited; retry later"}
+
+  defp error_details({:cascade_exhausted, :provider_daily_limit_exhausted}),
+    do:
+      {429, "rate_limit_error", "provider_daily_limit_exhausted",
+       "Every provider candidate exhausted its daily budget; retry after the UTC day resets"}
 
   defp error_details({:cascade_exhausted, _other}),
     do: {503, "service_unavailable", "cascade_exhausted", "All provider candidates were rejected"}

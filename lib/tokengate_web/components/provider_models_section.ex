@@ -64,7 +64,10 @@ defmodule TokengateWeb.ProviderModelsSection do
   import Phoenix.Component
   import Phoenix.LiveView, only: [put_flash: 3, start_async: 3]
   import TokengateWeb.CoreComponents
-  import TokengateWeb.AdminComponents, only: [admin_delete_modal: 1]
+
+  import TokengateWeb.AdminComponents,
+    only: [admin_delete_modal: 1, daily_capped?: 1, daily_cap_label: 1]
+
   import TokengateWeb.Audit, only: [audit: 5]
 
   alias Tokengate.Providers
@@ -80,6 +83,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     input_cost_per_million output_cost_per_million cache_cost_per_million
     cache_write_cost_per_million pricing_unit unit_cost
     max_rpm max_concurrent max_concurrent_per_user receive_timeout_ms
+    daily_limit_unit daily_limit_amount daily_limit_millions
   )
 
   ## Data loading ---------------------------------------------------------
@@ -106,6 +110,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     |> assign_new(:pm_tab, fn -> "model" end)
     |> assign_new(:pm_market_loading, fn -> false end)
     |> assign_new(:pm_delete_target, fn -> nil end)
+    |> assign_new(:pm_daily_usage, fn -> nil end)
   end
 
   @doc "Drops the create/edit modal state (Cancel, and leaving the tab)."
@@ -444,6 +449,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     |> assign(:pm_editing_id, provider_model.id)
     |> reset_transient()
     |> assign(:pm_key_ids, key_ids)
+    |> assign(:pm_daily_usage, daily_usage_label(provider_model))
     |> auto_discover()
   end
 
@@ -456,6 +462,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     |> assign(:pm_market_loading, false)
     |> assign(:pm_key_ids, [])
     |> assign(:pm_tab, "model")
+    |> assign(:pm_daily_usage, nil)
   end
 
   # The picker fills itself on open: the provider's DEFAULT key (or its first
@@ -509,7 +516,18 @@ defmodule TokengateWeb.ProviderModelsSection do
       :service_tier_priority,
       get_in(provider_model.extra_body || %{}, ["service_tier"]) == "priority"
     )
+    |> Ecto.Changeset.put_change(
+      :daily_limit_millions,
+      daily_limit_millions(provider_model.daily_limit_unit, provider_model.daily_limit_amount)
+    )
   end
+
+  # El espejo del form sólo aplica a tokens: es lo que el operador escribe en
+  # millones. Un tope en dólares se edita tal cual, y sin tope el campo va vacío.
+  defp daily_limit_millions("tokens", %Decimal{} = amount),
+    do: amount |> Decimal.div(1_000_000) |> Decimal.round(0) |> Decimal.to_integer()
+
+  defp daily_limit_millions(_unit, _amount), do: nil
 
   defp save_provider_model(socket, nil, _params), do: {:ok, socket, false}
 
@@ -866,15 +884,35 @@ defmodule TokengateWeb.ProviderModelsSection do
   defp limits_label(provider, provider_model) do
     effective = ProviderLimits.effective_limits(provider, provider_model)
 
-    [
-      {"RPM", provider_model.max_rpm, effective.max_rpm},
-      {"Conc.", provider_model.max_concurrent, effective.max_concurrent},
-      {"Conc./user", provider_model.max_concurrent_per_user, effective.max_concurrent_per_user},
-      {"Timeout", provider_model.receive_timeout_ms, "#{effective.receive_timeout_ms} ms"}
-    ]
-    |> Enum.map_join(" · ", fn {label, override, inherited} ->
-      "#{label} #{limit_text(inherited)}#{if override, do: " (" <> gettext("own") <> ")", else: ""}"
-    end)
+    rate_limits =
+      [
+        {"RPM", provider_model.max_rpm, effective.max_rpm},
+        {"Conc.", provider_model.max_concurrent, effective.max_concurrent},
+        {"Conc./user", provider_model.max_concurrent_per_user, effective.max_concurrent_per_user},
+        {"Timeout", provider_model.receive_timeout_ms, "#{effective.receive_timeout_ms} ms"}
+      ]
+      |> Enum.map_join(" · ", fn {label, override, inherited} ->
+        "#{label} #{limit_text(inherited)}#{if override, do: " (" <> gettext("own") <> ")", else: ""}"
+      end)
+
+    # El tope diario se pinta con su consumo del día, porque es el único límite
+    # que el operador necesita ver "en vivo". Sin tope no se agrega nada.
+    if daily_capped?(provider_model) do
+      rate_limits <> " · " <> gettext("Daily") <> " " <> daily_cap_label(provider_model)
+    else
+      rate_limits
+    end
+  end
+
+  # Unidad del tope en el form abierto: decide qué input se pinta (millones de
+  # tokens o dólares). Se lee del changeset para que el select reaccione antes
+  # de guardar.
+  defp daily_unit(form), do: Ecto.Changeset.get_field(form.source, :daily_limit_unit)
+
+  # Consumo de hoy de la oferta que se está editando: una lectura por apertura
+  # del form, y sólo si la oferta tiene tope.
+  defp daily_usage_label(provider_model) do
+    if daily_capped?(provider_model), do: daily_cap_label(provider_model), else: nil
   end
 
   defp limit_text(nil), do: gettext("unlimited")
@@ -926,6 +964,7 @@ defmodule TokengateWeb.ProviderModelsSection do
   attr :market_loading, :boolean, default: false
   attr :delete_target, :any, default: nil
   attr :pm_tab, :string, default: "model"
+  attr :daily_usage, :string, default: nil
 
   def models_section(assigns) do
     ~H"""
@@ -1199,6 +1238,61 @@ defmodule TokengateWeb.ProviderModelsSection do
                   )
                 }
               />
+            </div>
+
+            <div class="mt-5 rounded-box border border-base-300/70 p-3">
+              <p class="text-xs font-semibold uppercase tracking-wide text-base-content/50">
+                {gettext("Daily cap of this offer")}
+              </p>
+              <p class="text-xs text-base-content/50 mt-1 mb-3">
+                {gettext(
+                  "Every route mounting this offer shares this budget (tokens or dollars, UTC day). It reopens by itself at 00:00 UTC — nothing gets disabled."
+                )}
+              </p>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-5">
+                <.input
+                  field={@form[:daily_limit_unit]}
+                  type="select"
+                  label={gettext("Daily cap")}
+                  id="pm-daily-limit-unit"
+                  options={[
+                    {gettext("No cap"), ""},
+                    {gettext("Tokens"), "tokens"},
+                    {gettext("USD"), "usd"}
+                  ]}
+                />
+
+                <.input
+                  :if={daily_unit(@form) == "tokens"}
+                  field={@form[:daily_limit_millions]}
+                  type="number"
+                  min="1"
+                  label={gettext("Tokens per day (millions)")}
+                  id="pm-daily-limit-millions"
+                  placeholder="5"
+                  hint={gettext("5 = 5 000 000 tokens")}
+                />
+
+                <.input
+                  :if={daily_unit(@form) == "usd"}
+                  field={@form[:daily_limit_amount]}
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  label={gettext("USD per day")}
+                  id="pm-daily-limit-usd"
+                  placeholder="3.50"
+                />
+              </div>
+
+              <p
+                :if={@daily_usage}
+                id="pm-daily-usage"
+                class="mt-3 text-xs tabular-nums text-base-content/60"
+              >
+                {gettext("Today:")} {@daily_usage}
+              </p>
             </div>
           </div>
 

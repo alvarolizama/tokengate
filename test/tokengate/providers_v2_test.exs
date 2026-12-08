@@ -662,7 +662,8 @@ defmodule Tokengate.ProvidersV2Test do
                max_rpm: 50,
                max_concurrent: 10,
                max_concurrent_per_user: 2,
-               receive_timeout_ms: 1_500
+               receive_timeout_ms: 1_500,
+               daily_limit: :none
              }
     end
 
@@ -673,7 +674,8 @@ defmodule Tokengate.ProvidersV2Test do
                max_rpm: 7,
                max_concurrent: 3,
                max_concurrent_per_user: nil,
-               receive_timeout_ms: ProviderLimits.default_receive_timeout_ms()
+               receive_timeout_ms: ProviderLimits.default_receive_timeout_ms(),
+               daily_limit: :none
              }
     end
 
@@ -685,7 +687,10 @@ defmodule Tokengate.ProvidersV2Test do
                max_rpm: 12,
                max_concurrent: nil,
                max_concurrent_per_user: nil,
-               receive_timeout_ms: 9_000
+               receive_timeout_ms: 9_000,
+               # El tope diario no se hereda: sin unidad en la oferta, no hay
+               # tope, aunque el proveedor tenga límites de tasa.
+               daily_limit: :none
              }
     end
 
