@@ -43,6 +43,22 @@ defmodule Tokengate.MCP.Tools.Analytics.TopSpenders do
     "provider" => :provider_id
   }
 
+  # Scopes que las filas del lector de cada dimensión honran. Fuera de este
+  # set la respuesta es error antes de leer: summary, cobertura y filas
+  # describen al mismo tiempo la población y las tres piezas deben describirla
+  # IGUAL — un total filtrado contra filas org-wide abandona el porcentaje
+  # (`percent_of_period_cost`) que el tool anuncia.
+  # `group_id` es honrada por traducción: la población resuelta ya viene en
+  # member ids y las filas de member/model/group/agent la aplican.
+  @dimension_scopes %{
+    "user" => [:provider_id],
+    "group" => [:provider_id, :model_id, :member_ids, :user_ids],
+    "member" => [:group_id, :provider_id, :model_id, :member_ids, :user_ids],
+    "model" => [:group_id, :provider_id, :service_id, :member_ids, :user_ids],
+    "provider" => [:group_id],
+    "agent" => [:group_id, :member_ids]
+  }
+
   @impl true
   def execute(params, frame) do
     case Common.dimension_param(params, :dimension, @dimensions) do
@@ -55,16 +71,28 @@ defmodule Tokengate.MCP.Tools.Analytics.TopSpenders do
   end
 
   defp execute_dimension(dimension, params, frame) do
-    with {:ok, window} <- Common.resolve_window(params) do
+    with {:ok, window} <- Common.resolve_window(params),
+         {:ok, scopes} <- Common.resolve_scopes(params),
+         :ok <-
+           Common.assert_scopes_declared(
+             params,
+             @dimension_scopes[dimension],
+             "dimension \"#{dimension}\""
+           ) do
       limit = Common.clamp_limit(Common.integer_param(params, :limit, 5))
-      scopes = summary_scopes(dimension)
+      # La población resuelta vive en la ventana: breakdown_rows (filas) la
+      # lee de `params`, summary y cobertura del mismo mapa de scopes.
+      window = Common.with_resolved_scopes(window, scopes)
 
-      current_rows = Common.breakdown_rows(dimension, window, params)
-      previous_rows = Common.breakdown_rows(dimension, Common.previous_window(window), params)
+      current_rows = Common.breakdown_rows(dimension, window, window.params)
 
-      # El total de la MISMA ventana/scopes que respondió el ranking: el %
-      # del top compara contra lo que respondió el summary, no contra otra cosa.
-      total_cost = StatsQueries.summary(Common.window_opts(window, scopes)).total_cost_usd
+      previous_rows =
+        Common.breakdown_rows(dimension, Common.previous_window(window), window.params)
+
+      # El total de la MISMA población que las filas y la cobertura: un solo
+      # mapa de scopes (`group_id` traducido a member ids, el idioma en que
+      # summary y cobertura lo aplican), nunca una lista reconstruida aparte.
+      total_cost = StatsQueries.summary(Common.summary_opts(window, scopes)).total_cost_usd
 
       previous_by_key = Map.new(previous_rows, &{key(dimension, &1), &1})
 
@@ -90,7 +118,7 @@ defmodule Tokengate.MCP.Tools.Analytics.TopSpenders do
         dimension: dimension,
         rows: Common.serialize(ranked),
         period_total_cost_usd: Common.serialize(total_cost),
-        cost_coverage: Common.serialize(Common.cost_coverage(window, scopes))
+        cost_coverage: Common.serialize(Common.population_coverage(window, scopes))
       }
 
       Common.reply(payload, frame)
@@ -106,15 +134,6 @@ defmodule Tokengate.MCP.Tools.Analytics.TopSpenders do
   # `row_cost/2` tolera fila previa inexistente: no hay variación sin contraste.
   defp row_cost(_dimension, nil), do: nil
   defp row_cost(_dimension, %{cost_usd: cost}), do: cost
-
-  # Scopes para el TOTAL (`StatsQueries.summary/1`): lo que el summary
-  # reconoce. Los scope keys que otros readers ni el filtro de cost_summary
-  # conocen quedan fuera, para no pedir al reader un filtro que no hace.
-  defp summary_scopes("provider"), do: []
-  defp summary_scopes("agent"), do: [:member_ids]
-
-  defp summary_scopes(_dimension),
-    do: [:service_id, :user_ids, :member_ids, :model_id, :provider_id]
 
   # El % del top es aritmética de presentación: misma ventana, mismo reader y
   # un Decimal.div sobre el total ya leído. Nada de agrupaciones nuevas.

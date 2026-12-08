@@ -12,6 +12,7 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
 
   alias Anubis.MCP.Error
   alias Anubis.Server.Response
+  alias Tokengate.Accounts
   alias Tokengate.Metrics.Activity
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.StatsQueries
@@ -195,6 +196,164 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
     end)
   end
 
+  # ---------------------------------------------------------------------
+  # Población: los scopes resueltos UNA vez por llamada
+  # ---------------------------------------------------------------------
+
+  # Los scopes de población que los schemas de los tools anuncian. Éste es el
+  # vocabulario canónico: cada lector lo traduce después (:group_member_ids
+  # para el summary, :member_ids para el resto), pero TODAS las piezas
+  # derivan la suya de este único mapa.
+  @population_scopes [:group_id, :user_ids, :member_ids, :model_id, :service_id, :provider_id]
+
+  @doc "Vocabulario canónico de scopes de población de la familia."
+  def population_scopes, do: @population_scopes
+
+  @doc """
+  Resolves the call's scope filters ONCE into one canonical atom-keyed map —
+  the only place that knows how the population is built.
+
+  `group_id` is translated to its live member ids (ONE `Accounts` read), and
+  when explicit `member_ids` are also declared the population is their
+  INTERSECTION: two declared scopes are an AND, never an OR. The series, the
+  total, the rows and the coverage must all derive from THIS map — two lists
+  resolved separately is exactly the bug that silently ships scoped-looking,
+  unfiltered numbers. An unknown `group_id` is a domain error (a typo'd scope
+  deserves a refusal, not an empty population).
+  """
+  def resolve_scopes(params) do
+    scopes = %{
+      group_id: param(params, :group_id),
+      user_ids: param(params, :user_ids),
+      member_ids: param(params, :member_ids),
+      model_id: param(params, :model_id),
+      service_id: param(params, :service_id),
+      provider_id: param(params, :provider_id)
+    }
+
+    with {:ok, member_ids} <- member_population(scopes.group_id, scopes.member_ids) do
+      {:ok, scopes |> Map.put(:member_ids, member_ids) |> Map.take(@population_scopes)}
+    end
+  end
+
+  # Con `group_id` la población son los miembros VIVOS del grupo, el mismo
+  # set que el filtro nativo `group_id` de `Logs` arma por subquery — leerla
+  # una vez aquí es lo que hace que serie y cobertura no puedan divergir.
+  defp member_population(nil, member_ids), do: {:ok, member_ids}
+
+  defp member_population(group_id, explicit) when is_binary(group_id) do
+    case Accounts.get_group(group_id) do
+      nil ->
+        {:error, "unknown group_id `#{group_id}`: no group exists with that id"}
+
+      _group ->
+        member_ids = Accounts.list_member_ids_for_group(group_id)
+
+        {:ok,
+         if(is_list(explicit),
+           do: Enum.filter(explicit, &(&1 in member_ids)),
+           else: member_ids
+         )}
+    end
+  end
+
+  @doc """
+  The window carrying the RESOLVED scopes in its `params` (both atom and
+  string shape, so `window_opts/2` and `Common.breakdown_rows/3` read the
+  same population without a second resolution). `group_id` travels as-is:
+  readers that honor it natively (`Rollup.hourly_series/2`,
+  `Rollup.provider_ranking/2`, los desgloses posicionales) answer the same
+  population as the translated member list.
+  """
+  def with_resolved_scopes(window, scopes) do
+    params =
+      Enum.reduce(scopes, window.params, fn {key, value}, acc ->
+        acc
+        |> Map.put(key, value)
+        |> Map.put(Atom.to_string(key), value)
+      end)
+
+    %{window | params: params}
+  end
+
+  @doc """
+  Refuses the scopes the caller CANNOT honor with an explicit error. Un
+  filtro que el schema anuncia y el lector no aplica devuelve un número que
+  parece filtrado y no lo está — peor que un error. `honored` es el set que
+  TODAS las piezas de la respuesta (serie/filas, total, cobertura) describen;
+  cualquier scope declarado fuera de él rompe la respuesta antes de leer.
+
+  Lee los PARAMS crudos, no el mapa resuelto: la lista de membresías del
+  mapa ya incluye la traducción de `group_id`, y una lista computada no es
+  un scope que el caller haya declarado.
+  """
+  def assert_scopes_declared(params, honored, context) when is_list(honored) do
+    # `[]` también es un scope declarado: población declarada y sin miembros
+    # significa cero, nunca org-wide.
+    ignored =
+      @population_scopes
+      |> Enum.filter(fn key -> param(params, key) != nil end)
+      |> Enum.reject(&(&1 in honored))
+
+    if ignored == [] do
+      :ok
+    else
+      {:error,
+       "the reader for #{context} cannot filter by #{key_names(ignored)}: it ignores " <>
+         "those scopes entirely. Remove them or use a shape whose reader honors them — " <>
+         "passing a filter the reader does not apply answers with numbers that look " <>
+         "scoped and are not"}
+    end
+  end
+
+  defp key_names(keys), do: keys |> Enum.map(&"`#{Atom.to_string(&1)}`") |> Enum.join(", ")
+
+  @doc """
+  Window bounds plus the chosen keys from the RESOLVED scope map — the opts
+  vocabulary the series/breakdown readers share (`:member_ids`). Nunca lee
+  params: por ahí entran los scopes crudos sin traducir.
+  """
+  def scope_opts(window, scopes, keys) when is_list(keys) do
+    Keyword.merge(
+      [from: window.from, to: window.to],
+      Enum.flat_map(keys, &scope_entry(scopes, &1))
+    )
+  end
+
+  # `[]` viaja igual: población vacía declarada no degrada a org-wide.
+  defp scope_entry(scopes, key) do
+    case Map.get(scopes, key) do
+      nil -> []
+      value -> [{key, value}]
+    end
+  end
+
+  @doc """
+  Summary opts over the RESOLVED scopes. La lista de membresías viaja como
+  `:group_member_ids`: la mitad cruda del summary (`Logs.cost_summary/1`)
+  sólo reconoce ese nombre y `:member_ids` lo ignora en silencio; la mitad
+  rollup aplica el mismo id (`filters[:member_ids] || filters[:group_member_ids]`).
+  """
+  def summary_opts(window, scopes) do
+    scope_opts(window, scopes, [:user_ids, :service_id, :model_id, :provider_id]) ++
+      member_summary_entry(scopes.member_ids)
+  end
+
+  defp member_summary_entry(nil), do: []
+  defp member_summary_entry(ids), do: [{:group_member_ids, ids}]
+
+  @doc """
+  Cost coverage over the SAME population as the series/total, from the
+  resolved scope map. La cobertura no entiende `group_id` — llega ya
+  traducido a member_ids, el único idioma en que ambas mitades de
+  `Rollup.cost_coverage/1` lo aplican.
+  """
+  def population_coverage(window, scopes) do
+    Rollup.cost_coverage(
+      scope_opts(window, scopes, [:member_ids, :user_ids, :service_id, :model_id, :provider_id])
+    )
+  end
+
   @doc """
   Cost coverage for the window (`Rollup.cost_coverage/1`): EVERY response
   that reports money carries it — a cost figure without coverage is ambiguous.
@@ -217,7 +376,12 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
   end
 
   def breakdown_rows("group", window, _params) do
-    StatsQueries.breakdown_by_group(window_opts(window, [:provider_id, :model_id]))
+    # El lector honra member_ids/user_ids (crudo y rollup); sin pasarlos,
+    # filas y cobertura describirían poblaciones distintas cuando llega la
+    # lista resuelta del scope.
+    StatsQueries.breakdown_by_group(
+      window_opts(window, [:provider_id, :model_id, :member_ids, :user_ids])
+    )
   end
 
   def breakdown_rows("member", window, params) do

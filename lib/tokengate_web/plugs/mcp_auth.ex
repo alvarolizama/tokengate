@@ -31,12 +31,20 @@ defmodule TokengateWeb.Plugs.MCPAuth do
        hatch, validates constant-time), then the `tgmc_` keys in
        `mcp_api_keys` via `Tokengate.MCP.Auth` (sha256 + ETS cache + IP
        budget on invalid attempts + per-key rate limit). 401/429, JSON-RPC.
+    4. the source-IP restriction, `allowed_cidrs` (`mcp_settings`): once the
+       subject is resolved and the switch is up, the request IP must fall
+       inside one of the configured CIDRs — an empty list keeps the old
+       behavior of accepting every source. 403 with `MCP_FORBIDDEN_SOURCE`,
+       JSON-RPC.
+    5. method gating (`tools/list` / `tools/call`).
 
   Two rules that are not negotiable for this surface: the errors are
   JSON-RPC 2.0 shapes — never HTML, never a redirect to `/login` (an agent
   cannot follow a login form) — and no token in any response (the private
   plaintext never leaves the context; responses carry prefixes only).
   """
+
+  import Bitwise, only: [bsl: 2, band: 2]
 
   import Plug.Conn
 
@@ -120,7 +128,21 @@ defmodule TokengateWeb.Plugs.MCPAuth do
         # Kill switch de base: se evalúa en CADA request — la sesión SSE
         # que quedó viva no le da permiso de seguir llamando.
         if Tokengate.MCP.server_enabled?() do
-          gate_method(conn, subject)
+          # Restricción de origen (`allowed_cidrs`): el sujeto ya está
+          # resuelto y el chequeo corre ANTES de despachar a `gate_method/2`,
+          # así que tampoco `tools/list` se escapa de ella. Una lista vacía
+          # no restringe nada (comportamiento histórico); con entradas, la
+          # IP del request tiene que caer dentro de alguna.
+          if cidr_allowed?(conn) do
+            gate_method(conn, subject)
+          else
+            reject(
+              conn,
+              403,
+              "MCP_FORBIDDEN_SOURCE",
+              "Source IP is not within the configured allowed CIDRs"
+            )
+          end
         else
           reject(conn, 503, "MCP_DISABLED_BY_OPERATOR", "MCP disabled by operator")
         end
@@ -325,6 +347,116 @@ defmodule TokengateWeb.Plugs.MCPAuth do
     |> send_resp(429, Jason.encode!(body))
     |> halt()
   end
+
+  # ------------------------------------------------------------------
+  # allowed_cidrs: restricción de IP de origen, sin dependencias nuevas
+  # ------------------------------------------------------------------
+
+  @v4_bits 32
+  @v6_bits 128
+
+  # Lista vacía = todas las IPs pasan (default histórico, nadie restringe).
+  defp cidr_allowed?(_conn, []), do: true
+
+  defp cidr_allowed?(conn, entries) do
+    results = Enum.map(entries, &match_entry(conn.remote_ip, &1))
+
+    cond do
+      # Basta con que UNA entrada cubra la IP.
+      :allow in results ->
+        true
+
+      true ->
+        # Falla segura ante entradas inválidas: el request se niega (una
+        # allowlist rota no puede dejar pasar de más) y se avisa para que el
+        # operador la corrija; nunca se levanta dentro del plug.
+        results
+        |> Enum.find(&match?({:error, _}, &1))
+        |> case do
+          {:error, detail} ->
+            Logger.warning(
+              "mcp_auth_invalid_cidr ip=#{to_string(:inet.ntoa(conn.remote_ip))} " <>
+                "detail=#{inspect(detail)}"
+            )
+
+          _valid_denials_only ->
+            :ok
+        end
+
+        false
+    end
+  end
+
+  defp cidr_allowed?(conn) do
+    cidr_allowed?(conn, server_settings().allowed_cidrs)
+  end
+
+  # :allow | :deny | {:error, información de la entrada inválida}
+  defp match_entry(ip, entry) when is_binary(entry) do
+    trimmed = String.trim(entry)
+    bits_s = String.split(trimmed, "/", parts: 2)
+
+    with [base | rest] <- bits_s,
+         {:ok, base_ip} <- parse_addr(base) do
+      prefix =
+        case rest do
+          ["" <> prefix_s] -> parse_prefix(prefix_s, address_bits(base_ip))
+          # Sin "/prefijo": el host entero (prefijo = todos los bits).
+          [] -> {:ok, address_bits(base_ip)}
+        end
+
+      case prefix do
+        {:ok, p} -> match_same_family(ip, base_ip, p)
+        {:error, _} = err -> err
+      end
+    else
+      _not_a_list_or_bad_address -> {:error, entry}
+    end
+  end
+
+  defp match_entry(_ip, other), do: {:error, other}
+
+  defp parse_addr(base) do
+    case :inet.parse_address(String.to_charlist(base)) do
+      {:ok, tuple} -> {:ok, tuple}
+      # `:inet` maneja IPv4 e IPv6; lo demás es entrada inválida.
+      {:error, _} -> {:error, :invalid_address}
+    end
+  end
+
+  defp parse_prefix(s, bits) do
+    case Integer.parse(s) do
+      {n, ""} when n >= 0 and n <= bits -> {:ok, n}
+      _other -> {:error, :invalid_prefix}
+    end
+  end
+
+  defp address_bits({_, _, _, _}), do: @v4_bits
+  defp address_bits(_ipv6), do: @v6_bits
+
+  # IPv4 e IPv6 nunca se comparan entre sí: la entrada cubre a su propia
+  # familia, otra dirección es un deny (no un error).
+  defp match_same_family(ip, base_ip, prefix) do
+    if same_family?(ip, base_ip) do
+      bits = address_bits(ip)
+      mask = bsl(bsl(1, prefix) - 1, bits - prefix)
+      (band(to_number(ip), mask) == band(to_number(base_ip), mask)) |> to_allow_deny()
+    else
+      :deny
+    end
+  end
+
+  # La familia la da el tamaño de la tupla: 4 = IPv4, 8 = IPv6. Familias
+  # distintas (y cualquier tupla rara) nunca empatan.
+  defp same_family?(ip, base) when tuple_size(ip) == tuple_size(base), do: true
+  defp same_family?(_, _), do: false
+
+  defp to_number(addr) do
+    Enum.reduce(Tuple.to_list(addr), 0, fn byte, acc -> acc * 256 + byte end)
+  end
+
+  defp to_allow_deny(true), do: :allow
+  defp to_allow_deny(false), do: :deny
 
   # ------------------------------------------------------------------
   # Helpers

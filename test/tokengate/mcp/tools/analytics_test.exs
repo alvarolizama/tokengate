@@ -57,6 +57,24 @@ defmodule Tokengate.MCP.Tools.AnalyticsTest do
 
   defp iso(dt), do: DateTime.to_iso8601(dt)
 
+  # Usuario suelto (para memberships adicionales de un grupo ya creado).
+  defp user_fixture do
+    {:ok, user} =
+      Accounts.register_user(%{
+        email: "mcp-#{uniq()}@example.com",
+        name: "MCP User",
+        password: "ValidPassword123"
+      })
+
+    user
+  end
+
+  # request_count de una serie compuesta por buckets (hour/day): lo que la
+  # INVARIANTE compara contra `cost_coverage.request_count`.
+  defp series_request_count(rows) do
+    Enum.reduce(rows, 0, fn row, acc -> acc + row["request_count"] end)
+  end
+
   defp member_fixture do
     {:ok, group} = Accounts.create_group(%{name: "mcp-group-#{uniq()}"})
 
@@ -224,6 +242,21 @@ defmodule Tokengate.MCP.Tools.AnalyticsTest do
       assert {:error, error} = call(PeriodSummary, %{"period" => "bogus_window"})
       assert error.reason == :invalid_params
       assert error_detail(error) =~ "unknown period"
+    end
+
+    # INVARIANTE: el KPI y su cobertura describen la MISMA población. Antes,
+    # `group_id` anunciado no llegaba ni al summary ni a la cobertura.
+    test "group_id scopes the summary AND its coverage onto the same population" do
+      {member_a, group_a, _user_a} = member_fixture()
+      {member_b, _group_b, _user_b} = member_fixture()
+      from = custom_window().from
+      log(member_a, DateTime.add(from, 60, :second))
+      log(member_b, DateTime.add(from, 90, :second))
+
+      assert {:ok, payload} = call(PeriodSummary, custom_params(%{"group_id" => group_a.id}))
+
+      assert payload["summary"]["request_count"] == 1
+      assert payload["cost_coverage"]["request_count"] == 1
     end
   end
 
@@ -395,6 +428,126 @@ defmodule Tokengate.MCP.Tools.AnalyticsTest do
       assert error.reason == :invalid_params
       assert error_detail(error) =~ "hour"
     end
+
+    # -------------------------------------------------------------------
+    # INVARIANTE de población: con un scope puesto, la serie y su cobertura
+    # reportan el MISMO request_count. Este test es la razón de ser del
+    # arreglo: scopes ignorados en silencio describían poblaciones distintas
+    # (la serie sin filtrar, la cobertura filtrada) y el agente no tenía
+    # forma de enterarse.
+    # -------------------------------------------------------------------
+    test "hour + group_id: series and coverage count the SAME population" do
+      {member_a, group_a, _user_a} = member_fixture()
+      {member_b, _group_b, _user_b} = member_fixture()
+      from = custom_window().from
+      log(member_a, DateTime.add(from, 60, :second))
+      log(member_b, DateTime.add(from, 90, :second))
+
+      assert {:ok, payload} = call(CostSeries, custom_params(%{"group_id" => group_a.id}))
+      assert payload["shape"] == "hourly"
+
+      assert series_request_count(payload["series"]) == 1
+      assert payload["cost_coverage"]["request_count"] == 1
+    end
+
+    test "hour rejects the scopes the hourly reader cannot filter" do
+      {member, group, _user} = member_fixture()
+      model = model_fixture()
+      from = custom_window().from
+      log(member, DateTime.add(from, 60, :second))
+
+      for params <- [
+            custom_params(%{"member_ids" => [member.id]}),
+            custom_params(%{"group_id" => group.id, "member_ids" => [member.id]}),
+            custom_params(%{"model_id" => model.id}),
+            custom_params(%{"provider_id" => "1a1a1a1a-1a1a-1a1a-1a1a-1a1a1a1a1a1a"})
+          ] do
+        assert {:error, error} = call(CostSeries, params)
+        assert error.reason == :invalid_params
+        assert error_detail(error) =~ "cannot filter by"
+      end
+    end
+
+    test "unknown group_id is a domain error, not an empty population" do
+      assert {:error, error} =
+               call(
+                 CostSeries,
+                 custom_params(%{"group_id" => "1a1a1a1a-1a1a-1a1a-1a1a-1a1a1a1a1a1a"})
+               )
+
+      assert error_detail(error) =~ "unknown group_id"
+    end
+
+    test "day + member_ids: series and coverage count the SAME population" do
+      {member_a, group_a, _user_a} = member_fixture()
+      user_two = user_fixture()
+
+      {:ok, member_b} =
+        Accounts.create_group_member(%{group_id: group_a.id, user_id: user_two.id})
+
+      from = custom_window().from
+      log(member_a, DateTime.add(from, 60, :second))
+      log(member_b, DateTime.add(from, 90, :second))
+
+      # Intersección: grupo completo, pero la población explicita es member_a.
+      params =
+        custom_params(%{
+          "granularity" => "day",
+          "group_id" => group_a.id,
+          "member_ids" => [member_a.id]
+        })
+
+      assert {:ok, payload} = call(CostSeries, params)
+      assert payload["shape"] == "daily_by_provider"
+
+      assert series_request_count(payload["series"]) == 1
+      assert payload["cost_coverage"]["request_count"] == 1
+    end
+
+    test "day rejects model_id/service_id/provider_id: no half of the daily reader filters them" do
+      assert {:error, error} =
+               call(
+                 CostSeries,
+                 custom_params(%{
+                   "granularity" => "day",
+                   "provider_id" => "1a1a1a1a-1a1a-1a1a-1a1a-1a1a1a1a1a1a"
+                 })
+               )
+
+      assert error.reason == :invalid_params
+      assert error_detail(error) =~ "`provider_id`"
+    end
+
+    test "stack_by model + group_id: composition and coverage count the SAME population" do
+      {member_a, group_a, _user_a} = member_fixture()
+      {member_b, _group_b, _user_b} = member_fixture()
+      model = model_fixture()
+      from = custom_window().from
+      log(member_a, DateTime.add(from, 60, :second), %{model_id: model.id})
+      log(member_b, DateTime.add(from, 90, :second), %{model_id: model.id})
+
+      assert {:ok, payload} =
+               call(CostSeries, custom_params(%{"stack_by" => "model", "group_id" => group_a.id}))
+
+      assert [%{"total_requests" => 1}] = payload["series"]
+      assert payload["cost_coverage"]["request_count"] == 1
+    end
+
+    test "stack_by model rejects model_id/service_id/provider_id beyond the member ids" do
+      model = model_fixture()
+
+      for params <- [
+            custom_params(%{"stack_by" => "model", "model_id" => model.id}),
+            custom_params(%{
+              "stack_by" => "model",
+              "service_id" => "1a1a1a1a-1a1a-1a1a-1a1a-1a1a1a1a1a1a"
+            })
+          ] do
+        assert {:error, error} = call(CostSeries, params)
+        assert error.reason == :invalid_params
+        assert error_detail(error) =~ "cannot filter by"
+      end
+    end
   end
 
   # ---------------------------------------------------------------------
@@ -437,6 +590,48 @@ defmodule Tokengate.MCP.Tools.AnalyticsTest do
       assert provider_pid == provider.id
       assert payload["period_b"]["rows"] == []
       assert payload["period_b"]["summary"]["request_count"] == 0
+    end
+
+    # INVARIANTE en los lados A/B: los scopes del request LLEGAN a las
+    # ventanas de etiqueta (antes se perdían en silencio: se construían con
+    # period/timezone solos) y summary y cobertura describen la MISMA
+    # población en cada lado.
+    test "group_id reaches the label windows: summary and coverage on the same population" do
+      {member_a, group_a, _user_a} = member_fixture()
+      {member_b, _group_b, _user_b} = member_fixture()
+      log(member_a, early_today())
+      log(member_b, early_today())
+
+      assert {:ok, payload} =
+               call(
+                 ComparePeriods,
+                 %{
+                   "period_a" => "today",
+                   "period_b" => "yesterday",
+                   "group_id" => group_a.id
+                 }
+               )
+
+      assert payload["period_a"]["summary"]["request_count"] == 1
+      assert payload["period_a"]["cost_coverage"]["request_count"] == 1
+      assert payload["period_b"]["summary"]["request_count"] == 0
+      assert payload["period_b"]["cost_coverage"]["request_count"] == 0
+    end
+
+    test "a scope the dimension rows cannot honor is an explicit error" do
+      {member, _group, _user} = member_fixture()
+
+      params =
+        %{
+          "period_a" => "today",
+          "period_b" => "yesterday",
+          "dimension" => "provider",
+          "member_ids" => [member.id]
+        }
+
+      assert {:error, error} = call(ComparePeriods, params)
+      assert error.reason == :invalid_params
+      assert error_detail(error) =~ "cannot filter by"
     end
   end
 
@@ -545,6 +740,49 @@ defmodule Tokengate.MCP.Tools.AnalyticsTest do
                call(TopSpenders, custom_params(%{"dimension" => "user", "limit" => 500}))
 
       assert is_list(payload["rows"])
+    end
+
+    # INVARIANTE: total, filas y cobertura describen la MISMA población. Antes,
+    # el ranking (provider_ranking) filtraba por group_id y el total NO: el
+    # `percent_of_period_cost` quedaba por el suelo.
+    test "provider dimension + group_id: total, rows and coverage are the same population" do
+      {member_a, group_a, _user_a} = member_fixture()
+      {member_b, _group_b, _user_b} = member_fixture()
+      provider = provider_fixture()
+      from = custom_window().from
+
+      log(member_a, DateTime.add(from, 60, :second), %{provider_id: provider.id})
+      log(member_b, DateTime.add(from, 90, :second), %{provider_id: provider.id})
+
+      assert {:ok, payload} =
+               call(
+                 TopSpenders,
+                 custom_params(%{"dimension" => "provider", "group_id" => group_a.id})
+               )
+
+      assert Decimal.equal?(
+               Decimal.new(payload["period_total_cost_usd"]),
+               Decimal.new("1.500000")
+             )
+
+      [ranked] = payload["rows"]
+      assert ranked["row"]["provider_id"] == provider.id
+      # La única fila del período filtrado ES el período: 100%.
+      assert ranked["percent_of_period_cost"] == 100.0
+      assert payload["cost_coverage"]["request_count"] == 1
+    end
+
+    test "a scope the dimension rows cannot honor is an explicit error" do
+      {member, _group, _user} = member_fixture()
+
+      assert {:error, error} =
+               call(
+                 TopSpenders,
+                 custom_params(%{"dimension" => "provider", "member_ids" => [member.id]})
+               )
+
+      assert error.reason == :invalid_params
+      assert error_detail(error) =~ "cannot filter by"
     end
   end
 

@@ -75,6 +75,23 @@ defmodule Tokengate.MCP.SettingsTest do
       assert {:ok, %Settings{mode: "read_write"}} = MCP.set_server_mode("read_write", key)
       assert {:error, %Ecto.Changeset{}} = MCP.set_server_mode("yolo", user)
     end
+
+    # Guarda del cierre de campos muertos: session_idle_minutes y
+    # public_base_url se quitaron porque NADA los leía (el idle timeout real
+    # vive en application.ex y la URL pública en config/runtime.exs). Que el
+    # changeset los componga a medias tampoco vale: la columna ya no existe.
+    test "los campos que nada puede efectuar ya ni existen en el schema" do
+      refute :session_idle_minutes in Settings.__schema__(:fields)
+      refute :public_base_url in Settings.__schema__(:fields)
+
+      changeset =
+        Settings.changeset(%Settings{}, %{
+          "session_idle_minutes" => 10,
+          "public_base_url" => "https://gate.example"
+        })
+
+      assert changeset.changes == %{}
+    end
   end
 
   describe "per-tool switches" do

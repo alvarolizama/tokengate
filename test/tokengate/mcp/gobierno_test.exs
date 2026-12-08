@@ -16,9 +16,12 @@ defmodule Tokengate.MCP.GobiernoTest do
   alias Tokengate.Repo
 
   import Ecto.Query, only: [from: 2]
+  import ExUnit.CaptureLog, only: [capture_log: 1]
 
   @accept "application/json, text/event-stream"
   @protocol "2025-06-18"
+  # El código error JSON-RPC del rechazo del gate (plug, MCPAuth).
+  @jsonrpc_code -32_000
 
   setup do
     Ecto.Adapters.SQL.Sandbox.mode(Tokengate.Repo, {:shared, self()})
@@ -245,6 +248,108 @@ defmodule Tokengate.MCP.GobiernoTest do
     end
   end
 
+  describe "allowed_cidrs restringe la IP de origen" do
+    setup do
+      {:ok, user: new_user()}
+    end
+
+    test "la lista vacía (default) no restringe nada", %{conn: conn, user: user} do
+      {:ok, _key, token} = create_key(user, %{"scopes" => ["read"]})
+
+      resp = rpc(conn, tools_list_payload(), token: token)
+      assert json_status(resp) == 200
+    end
+
+    test "la IP dentro del CIDR pasa y la de fuera responde 403 JSON-RPC, nunca HTML", %{
+      conn: conn,
+      user: user
+    } do
+      {:ok, _key, token} = create_key(user, %{"scopes" => ["read"]})
+      set_cidrs(["10.0.0.0/8"])
+
+      allowed = rpc(conn, tools_list_payload(), token: token, remote_ip: {10, 42, 7, 9})
+      assert json_status(allowed) == 200
+
+      denied = rpc(conn, tools_list_payload(), token: token, remote_ip: {192, 168, 1, 5})
+      assert json_status(denied) == 403
+      assert get_resp_header(denied, "location") == []
+
+      assert %{
+               "error" => %{
+                 "code" => @jsonrpc_code,
+                 "data" => %{"code" => "MCP_FORBIDDEN_SOURCE"}
+               }
+             } = decode_rpc(denied)
+    end
+
+    test "una entrada por host /32 sin prefijo corta su propia IP", %{conn: conn, user: user} do
+      {:ok, _key, token} = create_key(user, %{"scopes" => ["read"]})
+      set_cidrs(["10.1.2.3"])
+
+      # El rpc default usa 10.x arbitrarios: fuera del host exacto → bloqueado.
+      other = rpc(conn, tools_list_payload(), token: token)
+      assert json_status(other) == 403
+
+      exact = rpc(conn, tools_list_payload(), token: token, remote_ip: {10, 1, 2, 3})
+      assert json_status(exact) == 200
+    end
+
+    test "IPv6 se cubre con su propio CIDR y no casa contra IPv4", %{conn: conn, user: user} do
+      {:ok, _key, token} = create_key(user, %{"scopes" => ["read"]})
+      set_cidrs(["2001:db8::/32"])
+
+      # '::1'-style %{8193, 3512} = 0x2001 0x0db8 → dentro de 2001:db8::/32.
+      inside =
+        rpc(conn, tools_list_payload(), token: token, remote_ip: {8193, 3512, 0, 0, 0, 0, 0, 1})
+
+      assert json_status(inside) == 200
+
+      # Una IPv6 contra una entrada IPv4 es deny (no error).
+      v4_side = rpc(conn, tools_list_payload(), token: token, remote_ip: {10, 0, 0, 1})
+      assert json_status(v4_side) == 403
+    end
+
+    test "una entrada inválida niega el request de forma segura y avisa", %{
+      conn: conn,
+      user: user
+    } do
+      {:ok, _key, token} = create_key(user, %{"scopes" => ["read"]})
+      set_cidrs(["no-es-una-ip/8"])
+
+      log =
+        capture_log(fn ->
+          conn = rpc(conn, tools_list_payload(), token: token)
+          assert json_status(conn) == 403
+        end)
+
+      assert log =~ "mcp_auth_invalid_cidr"
+    end
+
+    test "una entrada válida deja pasar aunque otra sea inválida", %{conn: conn, user: user} do
+      {:ok, _key, token} = create_key(user, %{"scopes" => ["read"]})
+      set_cidrs(["10.0.0.0/8", "también-rota/999"])
+
+      resp = rpc(conn, tools_list_payload(), token: token)
+      assert json_status(resp) == 200
+    end
+
+    test "el chequeo corre DESPUÉS del bearer: token inválido sigue en 401, no en 403", %{
+      conn: conn
+    } do
+      set_cidrs(["10.0.0.0/8"])
+
+      bad_token = "tgmc_" <> String.duplicate("0", 32)
+
+      resp =
+        rpc(conn, tools_list_payload(),
+          token: bad_token,
+          remote_ip: {192, 168, 9, 9}
+        )
+
+      assert json_status(resp) == 401
+    end
+  end
+
   ## Helpers ---------------------------------------------------------------
 
   defp new_user do
@@ -265,19 +370,41 @@ defmodule Tokengate.MCP.GobiernoTest do
     )
   end
 
+  # `allowed_cidrs` vive en la fila singleton; aún no hay función de contexto
+  # de escritura (la pantalla de settings es la fase siguiente), así que el
+  # test escribe por changeset como lo hará la UI.
+  defp set_cidrs(cidrs) do
+    Repo.get!(Settings, Settings.singleton_id())
+    |> Settings.changeset(%{"allowed_cidrs" => cidrs})
+    |> Repo.update!()
+  end
+
+  defp rpc(conn, payload, token: token, session: session, remote_ip: ip) when not is_nil(ip) do
+    rpc(conn, payload, token, session, ip)
+  end
+
   defp rpc(conn, payload, token: token, session: session) do
-    rpc(conn, payload, token, session)
+    rpc(conn, payload, token, session, nil)
+  end
+
+  defp rpc(conn, payload, token: token, remote_ip: ip) when not is_nil(ip) do
+    rpc(conn, payload, token, nil, ip)
   end
 
   defp rpc(conn, payload, token: token) do
-    rpc(conn, payload, token, nil)
+    rpc(conn, payload, token, nil, nil)
   end
 
-  defp rpc(conn, payload, token, session) do
+  # `ip` explícito o nil; nil delega a la IP única por request-node.
+  defp rpc(conn, payload, token, session, nil) do
     # IP única por request-node: el cubo de intentos inválidos es por IP en
     # una tabla ETS global y no debe acumularse entre tests.
     n = System.unique_integer([:positive])
-    conn = %{conn | remote_ip: {10, rem(n, 256), 0, 0}}
+    rpc(conn, payload, token, session, {10, rem(n, 256), 0, 0})
+  end
+
+  defp rpc(conn, payload, token, session, ip) do
+    conn = %{conn | remote_ip: ip}
 
     conn = put_req_header(conn, "accept", @accept)
     conn = put_req_header(conn, "content-type", "application/json")

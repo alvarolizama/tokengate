@@ -20,9 +20,6 @@ defmodule Tokengate.MCP.Tools.Analytics.PeriodSummary do
 
   @period_labels Common.period_labels()
 
-  # Llaves de scope que `StatsQueries.summary/1` reconoce en sus filtros.
-  @scope_keys [:service_id, :user_ids, :group_id, :model_id, :provider_id]
-
   schema do
     field(:period, {:enum, @period_labels}, default: "week")
     field(:from, :string, description: "ISO-8601 window start (custom period)")
@@ -37,15 +34,19 @@ defmodule Tokengate.MCP.Tools.Analytics.PeriodSummary do
 
   @impl true
   def execute(params, frame) do
-    with {:ok, window} <- Common.resolve_window(params) do
-      filters = Common.window_opts(window, @scope_keys)
-
-      summary = StatsQueries.summary(filters)
+    with {:ok, window} <- Common.resolve_window(params),
+         {:ok, scopes} <- Common.resolve_scopes(params) do
+      # Un solo mapa de scopes resueltos para las TRES piezas: summary,
+      # deltas y cobertura. `group_id` viaja traducido a member ids — el
+      # único idioma en que el summary (mitad rollup y cruda) y la cobertura
+      # lo aplican; el total y su cobertura describen la misma población por
+      # construcción, no por coordinar dos listas.
+      summary = StatsQueries.summary(Common.summary_opts(window, scopes))
       prev_window = Common.previous_window(window)
       # Los MISMOS scopes en las dos ventanas: sin esto, filtrar por usuario o
       # servicio comparaba ese subconjunto contra el total global del período
       # anterior y el delta salía inflado.
-      previous = StatsQueries.summary(Common.window_opts(prev_window, @scope_keys))
+      previous = StatsQueries.summary(Common.summary_opts(prev_window, scopes))
 
       payload = %{
         period_resolved: Common.period_resolved(window),
@@ -53,8 +54,8 @@ defmodule Tokengate.MCP.Tools.Analytics.PeriodSummary do
         summary: Common.serialize(summary),
         deltas: deltas(summary, previous),
         # Two readers, one verdict: la cobertura se mide sobre la MISMA
-        # ventana y scopes que respondió el summary.
-        cost_coverage: Common.serialize(Common.cost_coverage(window, @scope_keys))
+        # ventana y población que respondió el summary.
+        cost_coverage: Common.serialize(Common.population_coverage(window, scopes))
       }
 
       Common.reply(payload, frame)

@@ -31,19 +31,33 @@ defmodule Tokengate.MCP.Tools.Analytics.ComparePeriods do
     field(:provider_id, :string)
   end
 
-  # Scopes que `StatsQueries.summary/1` reconoce (sin `group_id`: el lado
-  # rollup del hybrid summary no lo mapea — el breakdown sí lo acepta).
-  @summary_scopes Common.summary_scopes()
+  # Scopes que las filas del lector de cada dimensión honran; sin dimensión
+  # la respuesta es sólo summary+cobertura, que honran TODO el set resuelto.
+  @dimension_scopes %{
+    "user" => [:provider_id],
+    "group" => [:provider_id, :model_id, :member_ids, :user_ids],
+    "member" => [:group_id, :provider_id, :model_id, :member_ids, :user_ids],
+    "model" => [:group_id, :provider_id, :service_id, :member_ids, :user_ids],
+    "provider" => [:group_id],
+    "agent" => [:group_id, :member_ids]
+  }
 
   @impl true
   def execute(params, frame) do
     with {:ok, dimension} <- Common.dimension_param(params, :dimension, @dimensions),
+         {:ok, scopes} <- Common.resolve_scopes(params),
          {:ok, window_a} <- label_window(params, :period_a),
-         {:ok, window_b} <- label_window(params, :period_b) do
+         {:ok, window_b} <- label_window(params, :period_b),
+         :ok <-
+           Common.assert_scopes_declared(
+             params,
+             if(dimension, do: @dimension_scopes[dimension], else: Common.population_scopes()),
+             if(dimension, do: "dimension \"#{dimension}\"", else: "summary read")
+           ) do
       Common.reply(
         %{
-          period_a: Common.serialize(read_side(window_a, params, dimension)),
-          period_b: Common.serialize(read_side(window_b, params, dimension))
+          period_a: Common.serialize(read_side(window_a, scopes, params, dimension)),
+          period_b: Common.serialize(read_side(window_b, scopes, params, dimension))
         },
         frame
       )
@@ -54,14 +68,20 @@ defmodule Tokengate.MCP.Tools.Analytics.ComparePeriods do
 
   # El mismo lector en los DOS lados — la comparación no es lógica nueva:
   # son dos llamadas idénticas con ventanas distintas.
-  defp read_side(window, params, dimension) do
-    summary = StatsQueries.summary(Common.window_opts(window, @summary_scopes))
+  defp read_side(window, scopes, params, dimension) do
+    # La población resuelta sustituye a los params crudos EN la ventana: las
+    # ventanas de etiqueta no llevaba ningún scope (se construyeron con
+    # `period`/`timezone` y el resto de los scopes del request se perdía en
+    # silencio); ahora filas, summary y cobertura leen el MISMO mapa.
+    window = Common.with_resolved_scopes(window, scopes)
+
+    summary = StatsQueries.summary(Common.summary_opts(window, scopes))
 
     rows =
       if dimension do
         limit = Common.clamp_limit(Common.integer_param(params, :limit, 10))
 
-        Common.breakdown_rows(dimension, window, params)
+        Common.breakdown_rows(dimension, window, window.params)
         |> Enum.take(limit)
         |> Common.serialize()
       end
@@ -70,7 +90,8 @@ defmodule Tokengate.MCP.Tools.Analytics.ComparePeriods do
       window: %{from: window.from, to: window.to, timezone: window.timezone},
       summary: Common.serialize(summary),
       rows: rows,
-      cost_coverage: Common.serialize(Common.cost_coverage(window, @summary_scopes))
+      # La cobertura de la MISMA población que el summary/filas del lado.
+      cost_coverage: Common.serialize(Common.population_coverage(window, scopes))
     }
   end
 
