@@ -97,3 +97,10 @@ config :tokengate, :google_oauth,
   client_secret: "test-client-secret",
   redirect_uri: "http://localhost:4002/auth/google/callback",
   allowed_domains: []
+
+# MCP: the boot ceiling is on and the bootstrap key is fixed, so the endpoint
+# test never depends on the shell's environment. `runtime.exs` keeps these
+# values unless TOKENGATE_MCP_ENABLED/TOKENGATE_MCP_BOOTSTRAP_KEY are exported.
+config :tokengate, :mcp,
+  enabled_at_boot: true,
+  bootstrap_key: "tgmc_test_bootstrap_key"

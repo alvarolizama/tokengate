@@ -85,7 +85,14 @@ defmodule Tokengate.Application do
       # MCP server: owns the session supervisor and registry for /mcp. The
       # HTTP surface is the plug the router forwards to; this is the process
       # that answers the protocol.
-      {Tokengate.MCP.Server, transport: :streamable_http, session_idle_timeout: 600_000},
+      #
+      # `start: true` is explicit on purpose: anubis otherwise decides by
+      # asking `:phoenix, :serve_endpoints`, which is false under `mix test` —
+      # the server would stay `:ignore` and `/mcp` would crash on the missing
+      # session config. Our surface is served by the Phoenix router, so the
+      # decision is ours and not the endpoint's.
+      {Tokengate.MCP.Server,
+       transport: {:streamable_http, start: true}, session_idle_timeout: 600_000},
       TokengateWeb.Endpoint
     ]
 

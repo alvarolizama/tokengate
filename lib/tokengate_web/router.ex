@@ -50,6 +50,16 @@ defmodule TokengateWeb.Router do
     plug TokengateWeb.Plugs.ApiAuth
   end
 
+  # MCP surface (docs/mcp.md). Deliberately NOT the :browser pipeline: no
+  # session cookie, no CSRF, no locale plug and no login redirect. The bearer
+  # gate speaks JSON-RPC on failure, because the caller is an agent and cannot
+  # follow a form. `:accepts` is also absent — MCP clients negotiate
+  # `application/json` and `text/event-stream` themselves and the transport
+  # answers 406 on its own terms.
+  pipeline :mcp do
+    plug TokengateWeb.Plugs.MCPAuth
+  end
+
   # Liveness probe for the container/proxy. Deliberately OUTSIDE :browser (no
   # session, no CSRF, no cookie decrypt) and with NO database access: it runs
   # while the app is still warming up, which is when the pool is busiest. Use
@@ -260,6 +270,20 @@ defmodule TokengateWeb.Router do
     post "/images/generations", ProxyController, :image_generations
     post "/decisions", ProxyController, :decisions
     post "/systemone", ProxyController, :systemone
+  end
+
+  # MCP over Streamable HTTP (docs/mcp.md). Own surface, own bearer gate: the
+  # transport lives in anubis and `Tokengate.MCP.Server` owns the tool catalog.
+  # The session idle timeout is NOT an option here — `Plug.init/1` only reads
+  # `:server`, and the real value is passed to the supervised child in
+  # `Tokengate.Application`.
+  # No `TokengateWeb` alias on this scope: it would be prefixed onto
+  # `Anubis.Server.Transport.StreamableHTTP.Plug` and resolve to a module that
+  # does not exist.
+  scope "/mcp" do
+    pipe_through :mcp
+
+    forward "/", Anubis.Server.Transport.StreamableHTTP.Plug, server: Tokengate.MCP.Server
   end
 
   # Other scopes may use custom stacks.

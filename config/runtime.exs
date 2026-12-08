@@ -71,6 +71,32 @@ config :tokengate,
        :session_absolute_max_age_seconds,
        String.to_integer(System.get_env("SESSION_ABSOLUTE_MAX_AGE_SECONDS", "2592000"))
 
+# ---------------------------------------------------------------------------
+# MCP (docs/mcp.md)
+# ---------------------------------------------------------------------------
+# `enabled_at_boot` is a CEILING, not a preference: when it is false, /mcp
+# answers 503 regardless of what the database row says. The operator's switch
+# can only lower it, never raise it, so a deployment where the MCP must not
+# exist cannot be opened by a stray settings write.
+#
+# The env var, when present, wins. When absent, whatever config/<env>.exs set
+# is kept — that is how the test suite enables the endpoint deterministically
+# instead of depending on the shell it runs in.
+mcp_config = Application.get_env(:tokengate, :mcp, [])
+
+mcp_enabled_at_boot =
+  case System.get_env("TOKENGATE_MCP_ENABLED") do
+    nil -> Keyword.get(mcp_config, :enabled_at_boot, false)
+    value -> value == "true"
+  end
+
+config :tokengate, :mcp,
+  enabled_at_boot: mcp_enabled_at_boot,
+  public_base_url:
+    System.get_env("TOKENGATE_PUBLIC_URL") || Keyword.get(mcp_config, :public_base_url),
+  bootstrap_key:
+    System.get_env("TOKENGATE_MCP_BOOTSTRAP_KEY") || Keyword.get(mcp_config, :bootstrap_key)
+
 # In prod the server is always enabled — PaaS start commands expect the
 # endpoint to boot without depending on PHX_SERVER. In dev/test the
 # PHX_SERVER gate is kept so `mix test` doesn't boot the endpoint.
