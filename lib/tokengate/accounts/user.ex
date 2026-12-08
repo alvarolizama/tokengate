@@ -50,6 +50,11 @@ defmodule Tokengate.Accounts.User do
     field :default_concurrency_limit, :integer
     field :default_rpm_limit, :integer
 
+    # Operador de solo lectura: ve /stats y /operations/monitoring completos
+    # (alcance de toda la organización) y no escribe en ninguna sección. Es
+    # independiente de `global_role`: no convierte al usuario en admin.
+    field :read_only_operator, :boolean, default: false
+
     # Virtual
     field :password, :string, virtual: true
     # Virtual: contraseña actual, exigida para autorizar un cambio de
@@ -67,6 +72,11 @@ defmodule Tokengate.Accounts.User do
   # propios). `changeset/2` y `admin_create_changeset/2` los castean vía
   # @permitted; `admin_update_changeset/2` los agrega explícitamente.
   @spend_fields ~w(monthly_spend_limit_usd unlimited_spend default_concurrency_limit default_rpm_limit)a
+
+  # Permisos de solo lectura que un admin concede al crear/editar a alguien.
+  # NO van en @permitted: el registro (público) y el alta por OAuth no pueden
+  # otorgarse acceso a /stats ni a /operations/monitoring.
+  @operator_fields ~w(read_only_operator)a
 
   @doc """
   Changeset for self-registration (sign-up). Requires email + password
@@ -87,7 +97,7 @@ defmodule Tokengate.Accounts.User do
   """
   def admin_create_changeset(user, attrs) do
     user
-    |> cast(attrs, @permitted)
+    |> cast(attrs, @permitted ++ @operator_fields)
     |> validate_required([:email, :name, :password])
     |> validate_email()
     |> validate_password()
@@ -105,7 +115,7 @@ defmodule Tokengate.Accounts.User do
   """
   def admin_update_changeset(user, attrs) do
     user
-    |> cast(attrs, [:email, :name, :global_role, :status] ++ @spend_fields)
+    |> cast(attrs, [:email, :name, :global_role, :status] ++ @spend_fields ++ @operator_fields)
     |> validate_email()
     |> validate_inclusion(:global_role, ~w(user admin))
     |> validate_inclusion(:status, ~w(active suspended))

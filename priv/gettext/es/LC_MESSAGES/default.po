@@ -5458,6 +5458,18 @@ msgstr "Selecciona un modelo…"
 msgid "Read-only"
 msgstr "Solo lectura"
 
+#: lib/tokengate_web/components/layouts.ex:591
+#: lib/tokengate_web/live/users_live.ex:1668
+#, elixir-autogen, elixir-format
+msgid "Read-only access to Stats and Monitoring."
+msgstr "Acceso de solo lectura a Estadísticas y Monitoreo."
+
+#: lib/tokengate_web/live/users_live.ex:1455
+#: lib/tokengate_web/live/users_live.ex:1545
+#, elixir-autogen, elixir-format
+msgid "Read-only operator"
+msgstr "Operador de solo lectura"
+
 #: lib/tokengate_web/live/calculator_live.html.heex:307
 #, elixir-autogen, elixir-format
 msgid "Real − Estimated (custom): positive = you paid more than estimated"
@@ -11692,3 +11704,13 @@ msgstr "Total · %{count} modelos × proveedores"
 #, elixir-autogen, elixir-format
 msgid "Unpriced tokens"
 msgstr "Tokens sin precio"
+
+#: lib/tokengate_web/live/users_live.ex:1458
+#: lib/tokengate_web/live/users_live.ex:1548
+#, elixir-autogen, elixir-format
+msgid ""
+"Can open the whole Stats area and Operations › Monitoring, read-only. Opens no "
+"other section and can edit nothing."
+msgstr ""
+"Abre toda la sección de Estadísticas y Operaciones › Monitoreo, en solo lectura. "
+"No abre ninguna otra sección y no puede editar nada."

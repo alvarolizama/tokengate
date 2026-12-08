@@ -237,7 +237,7 @@ defmodule Tokengate.Accounts do
   # has no use for it and a select* over 30 rows drags it into the socket.
   @user_page_fields ~w(id email name google_id global_role status timezone locale
     monthly_spend_limit_usd unlimited_spend default_concurrency_limit default_rpm_limit
-    inserted_at updated_at)a
+    read_only_operator inserted_at updated_at)a
 
   # Minimum size before the free-text search hits the DB (1 = any non-empty
   # query, matching list_services_page/1 and list_groups_page/1).
@@ -625,8 +625,13 @@ defmodule Tokengate.Accounts do
   end
 
   @doc """
-  Admin-updates a user profile (name, global_role, status). Does NOT
-  touch password — use `reset_user_password/2` for that.
+  Admin-updates a user profile. Does NOT touch password — use
+  `reset_user_password/2` for that.
+
+  `User.admin_update_changeset/2` accepts `email`, `name`, `global_role`,
+  `status`, the user's own limits (`monthly_spend_limit_usd`,
+  `unlimited_spend`, `default_concurrency_limit`, `default_rpm_limit`) and the
+  read-only operator permission (`read_only_operator`), que no cambia el rol.
   """
   def admin_update_user(%User{} = user, attrs) do
     user
@@ -1007,6 +1012,8 @@ defmodule Tokengate.Accounts do
   """
   def scope_member_ids(%{global_role: "admin"}), do: nil
 
+  def scope_member_ids(%{read_only_operator: true}), do: nil
+
   def scope_member_ids(%{global_role: "user"} = user) do
     # Sorted: the list feeds DashboardCache keys and `in ^ids` filters — it
     # must be deterministic regardless of row return order.
@@ -1017,10 +1024,33 @@ defmodule Tokengate.Accounts do
   def scope_member_ids(_), do: []
 
   @doc """
+  `true` when the user holds the read-only operator permission.
+
+  El permiso es **independiente** del rol: no convierte a nadie en admin, no
+  otorga escritura en ninguna sección y se concede/retira desde la edición del
+  usuario (`/access/users`).
+  """
+  def read_only_operator?(%{read_only_operator: true}), do: true
+  def read_only_operator?(_), do: false
+
+  @doc """
+  `true` when the user reads the whole organization's numbers.
+
+  Son los admins (lo ven y lo administran todo) y los operadores de solo
+  lectura (lo ven todo, no escriben nada). Es la pregunta que deciden las
+  superficies de lectura — /stats, /operations/monitoring y sus CSV —, nunca
+  las de escritura.
+  """
+  def org_reader?(%{global_role: "admin"}), do: true
+  def org_reader?(user), do: read_only_operator?(user)
+
+  @doc """
   Group ids a user is allowed to drill into: all for admins (`nil` =
   unrestricted), empty for non-admins.
   """
   def scope_group_ids(%{global_role: "admin"}), do: nil
+
+  def scope_group_ids(%{read_only_operator: true}), do: nil
 
   def scope_group_ids(%{global_role: "user"}), do: []
 

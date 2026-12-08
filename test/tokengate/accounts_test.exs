@@ -1332,4 +1332,55 @@ defmodule Tokengate.AccountsTest do
       assert Accounts.list_service_supervisors_page(service.id, search: "%_%").total == 0
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Permiso de solo lectura (`users.read_only_operator`)
+  # ---------------------------------------------------------------------------
+
+  describe "read-only operator permission" do
+    test "register_user cannot grant it (only an admin can)" do
+      user = user_fixture(%{"read_only_operator" => "true"})
+
+      refute user.read_only_operator
+      refute Accounts.read_only_operator?(user)
+      refute Accounts.org_reader?(user)
+    end
+
+    test "admin_update_user toggles it without changing the role" do
+      user = user_fixture()
+
+      {:ok, operator} = Accounts.admin_update_user(user, %{"read_only_operator" => "true"})
+
+      assert operator.read_only_operator
+      assert operator.global_role == "user"
+      assert Accounts.read_only_operator?(operator)
+      assert Accounts.org_reader?(operator)
+
+      {:ok, plain} = Accounts.admin_update_user(operator, %{"read_only_operator" => "false"})
+      refute Accounts.read_only_operator?(plain)
+      refute Accounts.org_reader?(plain)
+    end
+
+    test "org_reader? covers admins and operators, nobody else" do
+      assert Accounts.org_reader?(%User{global_role: "admin", read_only_operator: false})
+      assert Accounts.org_reader?(%User{global_role: "user", read_only_operator: true})
+      refute Accounts.org_reader?(%User{global_role: "user", read_only_operator: false})
+      refute Accounts.org_reader?(nil)
+    end
+
+    test "scope ids open to the whole organization for an operator" do
+      group = group_fixture()
+      owner = user_fixture()
+      member = elem(Accounts.create_group_member(valid_group_member_attrs(owner, group)), 1)
+
+      # Un usuario normal ve solo su membresía y ningún perfil de límites.
+      assert Accounts.scope_member_ids(owner) == [member.id]
+      assert Accounts.scope_group_ids(owner) == []
+
+      {:ok, operator} = Accounts.admin_update_user(owner, %{"read_only_operator" => "true"})
+
+      assert Accounts.scope_member_ids(operator) == nil
+      assert Accounts.scope_group_ids(operator) == nil
+    end
+  end
 end

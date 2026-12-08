@@ -172,6 +172,9 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:group_filter, nil)
       |> assign(:scope_label, scope_label_for(user))
       |> assign(:scope_member_ids, Accounts.scope_member_ids(user))
+      # Org-wide read flag for the templates (FinOps/Overview expose the
+      # service-level cards only on org-wide scope).
+      |> assign(:org_reader, Accounts.org_reader?(user))
       |> assign(:group_id, nil)
       |> assign(:agent_key, nil)
       |> assign(:shadow_config_id, nil)
@@ -1336,12 +1339,15 @@ defmodule TokengateWeb.StatsLive do
     end
   end
 
-  # Cache-scope element. Admins share one global entry (`nil`); every other
-  # role sees its own numbers, so the key carries the USER id — not the
-  # membership ids: a user with no live membership has `[]`, the same list a
-  # manager has, and both would collide with each other's answer.
-  defp cache_scope(%{user: %{global_role: "admin"}}), do: nil
-  defp cache_scope(%{user: %{id: id}}), do: {:user, id}
+  # Elemento de alcance del caché. Los que leen toda la organización (admins
+  # y operadores de solo lectura) comparten UNA entrada global (`nil`); el
+  # resto ve sus propios números, así que la clave lleva el id del USUARIO — no
+  # los ids de membresía: un usuario sin membresía viva tiene `[]`, la misma
+  # lista que un manager, y ambas respuestas se pisarían entre sí.
+  defp cache_scope(%{user: user}) when not is_nil(user) do
+    if Accounts.org_reader?(user), do: nil, else: {:user, user.id}
+  end
+
   defp cache_scope(_params), do: :anonymous
 
   # Fetch the previous period's summary for delta comparison.
@@ -1551,7 +1557,7 @@ defmodule TokengateWeb.StatsLive do
         # Interior de la tabla de proveedores: métricas del proveedor, los
         # modelos que sirve y quién lo usa (usuarios, servicios, perfiles de límites).
         provider_id = params.provider_id
-        admin? = params.user.global_role == "admin"
+        org_wide? = Accounts.org_reader?(params.user)
 
         if is_nil(provider_id) do
           [fn -> {:provider, nil} end]
@@ -1575,7 +1581,7 @@ defmodule TokengateWeb.StatsLive do
             end,
             fn ->
               {:breakdown_service,
-               if admin? do
+               if org_wide? do
                  Rollup.breakdown_by_service(Keyword.put(opts, :provider_id, provider_id))
                else
                  []
@@ -1588,14 +1594,14 @@ defmodule TokengateWeb.StatsLive do
         end
 
       :groups ->
-        admin? = params.user.global_role == "admin"
+        org_wide? = Accounts.org_reader?(params.user)
 
         case params.group_filter do
           nil ->
             [
-              fn -> {:breakdown_group, breakdown_by_group_if_admin(admin?, opts)} end
+              fn -> {:breakdown_group, breakdown_by_group_if_org_wide(org_wide?, opts)} end
             ] ++
-              if admin? do
+              if org_wide? do
                 [fn -> {:group_budgets, Budgets.list_group_budgets(params.timezone)} end]
               else
                 []
@@ -1617,19 +1623,20 @@ defmodule TokengateWeb.StatsLive do
         ]
 
       :services ->
-        admin? = params.user.global_role == "admin"
+        org_wide? = Accounts.org_reader?(params.user)
 
         # Services have a dedicated service_id column. El detalle completo
         # vive en /stats/services/:service_id (navegación, no drilldown).
         [fn -> {:service_budgets, Budgets.list_service_budgets()} end] ++
-          [fn -> {:breakdown_service, breakdown_by_service_if_admin(admin?, opts)} end]
+          [fn -> {:breakdown_service, breakdown_by_service_if_org_wide(org_wide?, opts)} end]
 
       :finops ->
         # Economía del período en cuatro lecturas acotadas (overview, serie,
         # capabilities y dispersión), todas de la misma ventana canónica. La
-        # ruta es admin-only; el guard mantiene el bundle coherente si la
-        # acción se reusara desde una vista con scope.
-        if params.user.global_role == "admin" do
+        # ruta es de lectura de organización (admin u operador de solo
+        # lectura); el guard mantiene el bundle coherente si la acción se
+        # reusara desde una vista con scope.
+        if Accounts.org_reader?(params.user) do
           # "Hoy"/"Ayer" se leen por hora: en el día, un punto por día no dice
           # nada. El resto, por día.
           granularity = if params.period in ["today", "yesterday"], do: :hour, else: :day
@@ -1708,7 +1715,7 @@ defmodule TokengateWeb.StatsLive do
   defp model_detail_tasks(nil, _user, _opts), do: [fn -> {:model, nil} end]
 
   defp model_detail_tasks(model_id, user, opts) do
-    admin? = user.global_role == "admin"
+    org_wide? = Accounts.org_reader?(user)
 
     [
       fn -> {:model, Tokengate.Providers.get_model(model_id)} end,
@@ -1721,7 +1728,7 @@ defmodule TokengateWeb.StatsLive do
       fn -> {:breakdown_member, Rollup.breakdown_by_member_for_model(model_id, opts)} end,
       fn ->
         {:breakdown_service,
-         if(admin?, do: Rollup.breakdown_by_service_for_model(model_id, opts), else: [])}
+         if(org_wide?, do: Rollup.breakdown_by_service_for_model(model_id, opts), else: [])}
       end,
       fn -> {:breakdown_agent, Rollup.breakdown_by_agent_for_model(model_id, opts)} end,
       fn -> {:drilldown_series, Rollup.daily_series_by_provider_for_model(model_id, opts)} end
@@ -2051,22 +2058,30 @@ defmodule TokengateWeb.StatsLive do
     }
   end
 
-  defp breakdown_by_group_if_admin(true, opts), do: StatsQueries.breakdown_by_group(opts)
-  defp breakdown_by_group_if_admin(false, _opts), do: []
+  # Breakdowns que solo tienen sentido con alcance de organización (llevan
+  # emails de otras personas): admins y operadores de solo lectura.
+  defp breakdown_by_group_if_org_wide(true, opts), do: StatsQueries.breakdown_by_group(opts)
+  defp breakdown_by_group_if_org_wide(false, _opts), do: []
 
-  defp breakdown_by_service_if_admin(true, opts), do: Rollup.breakdown_by_service(opts)
-  defp breakdown_by_service_if_admin(false, _opts), do: []
+  defp breakdown_by_service_if_org_wide(true, opts), do: Rollup.breakdown_by_service(opts)
+  defp breakdown_by_service_if_org_wide(false, _opts), do: []
 
-  defp fetch_summary(%{user: %{global_role: "admin"}} = params, opts) do
-    # Hybrid read: rollup for the bulk of the window + raw tail (last 3h)
-    # — see Tokengate.Metrics.StatsQueries. Falls back to raw when the
-    # window is recent-only or the rollup flag is off.
-    opts
-    |> apply_stats_filters(params)
-    |> StatsQueries.summary()
+  defp fetch_summary(%{user: user} = params, opts) when not is_nil(user) do
+    if Accounts.org_reader?(user) do
+      # Hybrid read: rollup for the bulk of the window + raw tail (last 3h)
+      # — see Tokengate.Metrics.StatsQueries. Falls back to raw when the
+      # window is recent-only or the rollup flag is off.
+      opts
+      |> apply_stats_filters(params)
+      |> StatsQueries.summary()
+    else
+      own_summary(user, opts)
+    end
   end
 
-  defp fetch_summary(%{user: %{global_role: "user"} = user}, opts) do
+  defp fetch_summary(_params, _opts), do: empty_summary()
+
+  defp own_summary(%{global_role: "user"} = user, opts) do
     # Durable identity, NOT the current memberships: a rotated membership
     # (key/member re-created for the same user) must keep its historical spend
     # in the KPI. `request_logs.user_id` / the rollup's `user_id` column carry
@@ -2079,7 +2094,7 @@ defmodule TokengateWeb.StatsLive do
     |> StatsQueries.summary()
   end
 
-  defp fetch_summary(_params, _opts), do: empty_summary()
+  defp own_summary(_user, _opts), do: empty_summary()
 
   # Build a filter map from the active stats page filter so cost_summary
   # returns data scoped to the selected model / group / service.
@@ -2310,9 +2325,13 @@ defmodule TokengateWeb.StatsLive do
     }
   end
 
-  defp scope_label_for(%{global_role: "admin"}), do: gettext("Whole organization")
-
-  defp scope_label_for(%{global_role: "user"}), do: gettext("Your usage")
+  defp scope_label_for(user) when not is_nil(user) do
+    cond do
+      Accounts.org_reader?(user) -> gettext("Whole organization")
+      user.global_role == "user" -> gettext("Your usage")
+      true -> "—"
+    end
+  end
 
   defp scope_label_for(_), do: "—"
 end

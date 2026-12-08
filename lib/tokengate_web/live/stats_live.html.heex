@@ -234,6 +234,7 @@
             period={@period}
             timezone={@timezone}
             current_user={@current_user}
+            org_reader={@org_reader}
           />
         <% @live_action == :finops -> %>
           <.finops
@@ -316,7 +317,7 @@
             breakdown_user={@breakdown_user}
             breakdown_service={@breakdown_service}
             breakdown_group={@breakdown_group}
-            show_services={@current_user.global_role == "admin"}
+            show_services={@org_reader}
             period={@period}
             per_page={@per_page}
             shown_counts={@shown_counts}

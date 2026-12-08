@@ -182,8 +182,18 @@ defmodule TokengateWeb.Router do
       live "/services/supervised/:service_id", SupervisedServiceStatsLive
     end
 
-    live_session :admin,
-      on_mount: [{TokengateWeb.UserAuth, :require_admin}] do
+    # Lectura de organización: /stats completo y el feed de
+    # /operations/monitoring. Las abre un admin o un operador de solo lectura
+    # (`users.read_only_operator`): son pantallas de LECTURA (filtros, tablas,
+    # feed, CSV), así que el permiso alcanza sin conceder escritura. Todo lo que
+    # escribe sigue en la live_session :admin, que este permiso no abre.
+    #
+    # Sesión propia a propósito: mezclar las dos en :admin obligaría a abrir
+    # esa sesión al operador, y con ella las páginas que sí escriben. El precio
+    # es que cruzar de esta área a la admin (y al revés) es una navegación
+    # completa, no un patch.
+    live_session :stats_viewer,
+      on_mount: [{TokengateWeb.UserAuth, :require_stats_viewer}] do
       live "/stats", StatsLive, :live
       live "/stats/overview", StatsLive, :index
       live "/stats/finops", StatsLive, :finops
@@ -205,6 +215,12 @@ defmodule TokengateWeb.Router do
       live "/stats/providers/:provider_id", StatsLive, :provider
       live "/stats/users", StatsLive, :users
       live "/stats/users/:user_id", UserStatsLive
+      # Logs en vivo: la única página de Operaciones que es de solo lectura.
+      live "/operations/monitoring", MonitoringLive
+    end
+
+    live_session :admin,
+      on_mount: [{TokengateWeb.UserAuth, :require_admin}] do
       live "/calculator", CalculatorLive
 
       # Las rutas admin se agrupan por la sub-sección del sidebar a la
@@ -232,8 +248,7 @@ defmodule TokengateWeb.Router do
       live "/budget/profiles", GroupsLive
       live "/budget/profiles/:id/members", GroupMembersLive
       live "/budget/topups", TopupsLive
-      # Operaciones — logs en vivo, webhooks y danger zone.
-      live "/operations/monitoring", MonitoringLive
+      # Operaciones — logs en vivo (en :stats_viewer), webhooks y danger zone.
       live "/operations/observability", ObservabilityLive
       live "/operations/notifications", NotificationsLive
       live "/operations/audit", AuditLive

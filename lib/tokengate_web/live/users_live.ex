@@ -1145,7 +1145,8 @@ defmodule TokengateWeb.UsersLive do
               "global_role",
               "status",
               "default_concurrency_limit",
-              "default_rpm_limit"
+              "default_rpm_limit",
+              "read_only_operator"
             ])
             |> Map.put("group_id", sub_id)
         })
@@ -1444,6 +1445,20 @@ defmodule TokengateWeb.UsersLive do
                 )
               }
             />
+            <%!-- Permiso de solo lectura: abre /stats y /operations/monitoring
+                 completos (consumo de toda la organización) y no da escritura
+                 en ninguna sección. Independiente del rol. --%>
+            <.input
+              field={@form[:read_only_operator]}
+              type="checkbox"
+              id="user-read-only-operator"
+              label={gettext("Read-only operator")}
+              hint={
+                gettext(
+                  "Can open the whole Stats area and Operations › Monitoring, read-only. Opens no other section and can edit nothing."
+                )
+              }
+            />
           </.form>
           <:footer>
             <button type="button" phx-click="cancel_form" class="btn btn-ghost btn-sm">
@@ -1516,6 +1531,21 @@ defmodule TokengateWeb.UsersLive do
               hint={
                 gettext(
                   "A user belongs to ONE monthly budget. Changing it replaces the previous one."
+                )
+              }
+            />
+            <%!-- Permiso de solo lectura: abre /stats y /operations/monitoring
+                 completos (consumo de toda la organización) y no da escritura
+                 en ninguna sección. Independiente del rol: un operador no es
+                 admin. --%>
+            <.input
+              field={@form[:read_only_operator]}
+              type="checkbox"
+              id="user-read-only-operator"
+              label={gettext("Read-only operator")}
+              hint={
+                gettext(
+                  "Can open the whole Stats area and Operations › Monitoring, read-only. Opens no other section and can edit nothing."
                 )
               }
             />
@@ -1625,9 +1655,21 @@ defmodule TokengateWeb.UsersLive do
               </div>
             </:col>
             <:col :let={user} label={gettext("Role")} field={:role}>
-              <span class={["badge", "badge-sm", role_badge(user.global_role)]}>
-                {role_label(user.global_role)}
-              </span>
+              <div class="flex flex-wrap items-center gap-1">
+                <span class={["badge", "badge-sm", role_badge(user.global_role)]}>
+                  {role_label(user.global_role)}
+                </span>
+                <%!-- El permiso de solo lectura no es un rol: se muestra al lado
+                     para que el admin lo vea sin abrir el modal. --%>
+                <span
+                  :if={user.read_only_operator}
+                  id={"read-only-#{user.id}"}
+                  class="badge badge-sm badge-outline gap-1"
+                  title={gettext("Read-only access to Stats and Monitoring.")}
+                >
+                  <.icon name="hero-eye" class="size-3" /> {gettext("Read-only")}
+                </span>
+              </div>
             </:col>
             <:col :let={user} label={gettext("Status")} field={:status}>
               <span class={["badge", "badge-sm", status_badge(user.status)]}>

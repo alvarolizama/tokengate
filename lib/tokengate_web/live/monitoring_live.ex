@@ -35,7 +35,9 @@ defmodule TokengateWeb.MonitoringLive do
   @impl true
   def mount(_params, _session, socket) do
     user = socket.assigns[:current_user]
-    is_admin? = user != nil and user.global_role == "admin"
+    # Alcance de organización: admins y operadores de solo lectura ven el
+    # feed completo; el resto, nada (la ruta solo la abre la live_session).
+    full_scope? = Accounts.org_reader?(user)
 
     socket =
       socket
@@ -43,7 +45,7 @@ defmodule TokengateWeb.MonitoringLive do
       |> assign(:page_size, @page_size)
       |> assign(:has_more, false)
       |> assign(:cursor, nil)
-      |> assign(:scope_member_ids, if(is_admin?, do: nil, else: []))
+      |> assign(:scope_member_ids, if(full_scope?, do: nil, else: []))
       |> assign(:filters, default_filters())
       |> assign(:form, to_form(default_filters(), as: :filter))
       |> assign(:summary, empty_summary())
@@ -62,14 +64,14 @@ defmodule TokengateWeb.MonitoringLive do
       |> assign(:agent_type_options, ~w(api claude-code opencode hermes unknown))
       |> assign(:filtered_export_query, "type=logs&period=30d")
       |> assign(:errors_export_query, "type=errors")
-      |> assign(:is_admin, is_admin?)
+      |> assign(:can_read_org, full_scope?)
       |> assign(:error_detail, nil)
       |> assign(:error_detail_shadows, [])
       |> assign(:detail_log, nil)
       |> assign(:detail_shadows, [])
       |> assign(:shadow_by_log_id, %{})
       |> stream(:logs, [], reset: true)
-      |> require_admin_hook()
+      |> require_read_scope_hook()
 
     if connected?(socket) do
       Phoenix.PubSub.subscribe(@pubsub, @logs_topic)
@@ -109,11 +111,13 @@ defmodule TokengateWeb.MonitoringLive do
   end
 
   # Defense-in-depth: the router already gates this LiveView behind
-  # live_session :admin, but a malicious client could fire events directly
-  # over the WebSocket. Halt every event for non-admins.
-  defp require_admin_hook(socket) do
-    attach_hook(socket, :require_admin, :handle_event, fn _event, _params, socket ->
-      if socket.assigns[:is_admin] do
+  # live_session :stats_viewer, but a malicious client could fire events
+  # directly over the WebSocket. Halt every event without org-wide read scope:
+  # the events of this screen are all read-only (filter, pause the feed, open a
+  # log), so an operator de solo lectura los usa igual que un admin.
+  defp require_read_scope_hook(socket) do
+    attach_hook(socket, :require_read_scope, :handle_event, fn _event, _params, socket ->
+      if socket.assigns[:can_read_org] do
         {:cont, socket}
       else
         {:halt, put_flash(socket, :error, gettext("Not authorized."))}

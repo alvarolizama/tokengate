@@ -356,6 +356,25 @@ defmodule TokengateWeb.Layouts do
                 active={active_path?(@current_path, ~p"/calculator")}
               />
             <% end %>
+
+            <%!-- Operador de solo lectura: entra a /stats y a
+                 /operations/monitoring y a nada más. No lleva los badges de
+                 alerta (son de Operaciones, que escribe) ni el resto de las
+                 secciones. --%>
+            <%= if not admin?(@current_scope) and org_reader?(@current_scope) do %>
+              <.nav_link
+                label={gettext("Stats")}
+                icon="hero-chart-pie"
+                path={~p"/stats"}
+                active={active_path?(@current_path, ~p"/stats")}
+              />
+              <.nav_link
+                label={gettext("Monitoring")}
+                icon="hero-signal"
+                path={~p"/operations/monitoring"}
+                active={active_path?(@current_path, ~p"/operations/monitoring")}
+              />
+            <% end %>
           </div>
 
           <%= if admin?(@current_scope) do %>
@@ -563,6 +582,16 @@ defmodule TokengateWeb.Layouts do
         >
           {@current_scope.email}
         </span>
+        <%!-- El permiso es invisible salvo que se diga: un operador de solo
+             lectura tiene que saber por qué no hay botones de escritura. --%>
+        <span
+          :if={Tokengate.Accounts.read_only_operator?(@current_scope)}
+          id="read-only-badge"
+          class="badge badge-ghost badge-xs mt-1 gap-1 text-base-content/60"
+          title={gettext("Read-only access to Stats and Monitoring.")}
+        >
+          <.icon name="hero-eye" class="size-3" /> {gettext("Read-only")}
+        </span>
       </span>
 
       <%!-- El panel se ancla al FOOTER (relative), no al chevron: anclado al
@@ -710,6 +739,9 @@ defmodule TokengateWeb.Layouts do
 
   defp admin?(%{global_role: "admin"}), do: true
   defp admin?(_), do: false
+
+  # Alcance de lectura de organización: admin u operador de solo lectura.
+  defp org_reader?(scope), do: Tokengate.Accounts.org_reader?(scope)
 
   # Solo importa "¿supervisa algo?": un count ligero evita cargar los
   # servicios (con su api_key) en cada render del sidebar.

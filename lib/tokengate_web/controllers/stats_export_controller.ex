@@ -276,7 +276,7 @@ defmodule TokengateWeb.StatsExportController do
       group_id && not group_export_allowed?(user, group_id) ->
         {:error, :forbidden}
 
-      is_nil(group_id) && not admin?(user) ->
+      is_nil(group_id) && not org_reader?(user) ->
         # Sin `group_id` el export es la tabla completa
         # (`Rollup.breakdown_by_group/1`), que agrega org-wide sin filtrar por
         # `member_ids` — la MISMA razón por la que el hub no le pinta el
@@ -295,7 +295,7 @@ defmodule TokengateWeb.StatsExportController do
   # organización entera; el mismo criterio que el drill-down de perfiles de límites: si no
   # eres admin, no baja.
   defp build_csv(user, "providers", params, opts, timezone, period) do
-    if admin?(user) do
+    if org_reader?(user) do
       {:ok, build_providers_csv(opts, timezone, period, params)}
     else
       {:error, :forbidden}
@@ -312,7 +312,7 @@ defmodule TokengateWeb.StatsExportController do
   # el tráfico de servicios de la organización entera. Mismo criterio que el
   # ranking de proveedores: si no eres admin, no baja.
   defp build_csv(user, "services", params, opts, timezone, period) do
-    if admin?(user) do
+    if org_reader?(user) do
       {:ok, build_services_csv(opts, timezone, period, params)}
     else
       {:error, :forbidden}
@@ -323,7 +323,7 @@ defmodule TokengateWeb.StatsExportController do
   # `StatsQueries.breakdown_by_user/1` agrega org-wide sin filtrar por
   # `member_ids`: si no eres admin, no baja.
   defp build_csv(user, "users", params, opts, timezone, period) do
-    if admin?(user) do
+    if org_reader?(user) do
       {:ok, build_users_csv(opts, timezone, period, params)}
     else
       {:error, :forbidden}
@@ -341,7 +341,7 @@ defmodule TokengateWeb.StatsExportController do
   # FinOps: la economía por sujeto (usuario/servicio) del período. El agregado
   # es org-wide (`Rollup.finops_subject_scatter/1`), así que sólo admin.
   defp build_csv(user, "finops", params, opts, timezone, period) do
-    if admin?(user) do
+    if org_reader?(user) do
       {:ok, build_finops_csv(finops_filter_opts(params, opts), timezone, period, params)}
     else
       {:error, :forbidden}
@@ -351,7 +351,7 @@ defmodule TokengateWeb.StatsExportController do
   # Router: el desglose de `SmartRouter.Analytics` sobre la misma ventana. Es
   # org-wide (no conoce scoping por miembro), así que sólo admin.
   defp build_csv(user, "router", params, opts, timezone, period) do
-    if admin?(user) do
+    if org_reader?(user) do
       {:ok, build_router_csv(params, opts, timezone, period)}
     else
       {:error, :forbidden}
@@ -389,7 +389,7 @@ defmodule TokengateWeb.StatsExportController do
   # filtrado por proveedor — la misma tabla del hub). La sección es
   # admin-only en el hub; el export no baja el resto.
   defp build_csv(user, "provider", params, opts, timezone, period) do
-    if admin?(user) do
+    if org_reader?(user) do
       with {:ok, provider_id} <- detail_uuid_param(params["provider_id"]) do
         {:ok, build_provider_detail_csv(provider_id, opts, timezone, period)}
       else
@@ -775,12 +775,13 @@ defmodule TokengateWeb.StatsExportController do
   end
 
   # A group drill-down exposes every member's email and consumption, so only
-  # admins may export it.
-  defp group_export_allowed?(%{global_role: "admin"}, _group_id), do: true
-  defp group_export_allowed?(_, _), do: false
+  # org-wide readers may export it (admins y operadores de solo lectura: la
+  # página /stats/profiles les muestra lo mismo, exportarlo no agrega acceso).
+  defp group_export_allowed?(user, _group_id), do: Accounts.org_reader?(user)
 
-  defp admin?(%{global_role: "admin"}), do: true
-  defp admin?(_), do: false
+  # El export sigue el MISMO alcance que la pantalla de /stats que lo alimenta:
+  # si el CSV dijera menos que la página (o más), uno de los dos miente.
+  defp org_reader?(user), do: Accounts.org_reader?(user)
 
   ## Providers CSV ---------------------------------------------------------
 
@@ -1502,11 +1503,9 @@ defmodule TokengateWeb.StatsExportController do
 
   ## Scoping helpers (mirror StatsLive) ----------------------------------
 
-  defp load_group_breakdown(%{global_role: "admin"}, opts) do
-    Rollup.breakdown_by_group(opts)
+  defp load_group_breakdown(user, opts) do
+    if Accounts.org_reader?(user), do: Rollup.breakdown_by_group(opts), else: []
   end
-
-  defp load_group_breakdown(_, _), do: []
 
   # The period vocabulary lives in `Tokengate.Periods` (the one source): a
   # canonical value passes through and anything else — an old `?period=month`

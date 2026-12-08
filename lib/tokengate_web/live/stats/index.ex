@@ -54,6 +54,9 @@ defmodule TokengateWeb.StatsLive.Index do
   attr :period, :any, required: true
   attr :timezone, :any, required: true
   attr :current_user, :any, required: true
+  # Alcance de lectura de organización (admin u operador de solo lectura): la
+  # card de concurrencia pico no se sirve a un alcance personal.
+  attr :org_reader, :boolean, default: false
   # Cobertura de coste del período: la lectura híbrida `Rollup.cost_coverage/1`
   # cargada por `index_tasks/2` — la card del hub la pinta tal cual.
   attr :cost_coverage, :any, required: true
@@ -233,8 +236,9 @@ defmodule TokengateWeb.StatsLive.Index do
           </div>
 
           <%!-- Concurrency peak: its own raw sweep and its own cache, outside
-             the activity package. Admin-only, like on Live. --%>
-          <%= if @current_user && @current_user.global_role == "admin" do %>
+             the activity package. Org-wide scope only (admin u operador de
+             solo lectura), like on Live. --%>
+          <%= if @org_reader do %>
             <div id="peak-concurrency" class="card bg-base-100 border border-base-300 shadow-sm">
               <div class="card-body p-5">
                 <div class="flex items-center justify-between">

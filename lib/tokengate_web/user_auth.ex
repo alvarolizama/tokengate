@@ -12,6 +12,10 @@ defmodule TokengateWeb.UserAuth do
     * `:require_authenticated` — redirects to `/login` when no current_user.
     * `:require_admin`         — redirects non-admins (or unauthenticated visitors)
       to `/login` or `/dashboard` respectively.
+    * `:require_stats_viewer`  — the read-only analytics area (`/stats*` and
+      `/operations/monitoring`): opened by an admin or by a user with
+      `users.read_only_operator`. Unauthenticated → `/login`; anyone else →
+      `/dashboard`.
     * `:require_service_supervisor` — the supervised-services area: requires a live
       `service_supervisors` row (not a role). Non-supervisors go to `/dashboard`.
 
@@ -94,6 +98,45 @@ defmodule TokengateWeb.UserAuth do
 
       _non_admin ->
         {:halt, Phoenix.LiveView.redirect(socket, to: "/dashboard")}
+    end
+  end
+
+  # Gates the read-only analytics area: /stats (todas sus pantallas) y
+  # /operations/monitoring. Lo abre un admin o un `read_only_operator`; ninguna
+  # de esas pantallas escribe, así que el permiso no concede escritura en
+  # ninguna sección (las de escritura viven en la live_session :admin).
+  #
+  # Se evalúa en cada mount — sockets y reconexiones incluidos, donde los plugs
+  # no vuelven a correr — así que retirar el permiso cierra el acceso al
+  # siguiente mount.
+  def on_mount(:require_stats_viewer, _params, session, socket) do
+    user = fetch_user(session)
+
+    socket =
+      socket
+      |> assign_new(:current_user, fn -> user end)
+      |> assign_new(:impersonator, fn -> fetch_impersonator(session) end)
+      |> assign_timezone(user)
+      |> attach_timezone_handler()
+      |> assign_locale(user)
+      |> attach_locale_handler()
+      |> attach_path_handler()
+
+    cond do
+      is_nil(user) ->
+        {:halt, Phoenix.LiveView.redirect(socket, to: "/login")}
+
+      Accounts.org_reader?(user) ->
+        {:cont, socket}
+
+      true ->
+        {:halt,
+         socket
+         |> Phoenix.LiveView.put_flash(
+           :error,
+           "Solo los administradores y los operadores de solo lectura pueden acceder a esta sección."
+         )
+         |> Phoenix.LiveView.redirect(to: "/dashboard")}
     end
   end
 

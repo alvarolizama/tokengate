@@ -15,9 +15,10 @@ defmodule TokengateWeb.ServiceStatsLive do
   también el que usa la vista supervisada: este módulo sólo se queda con el
   header, el hook de admin, el periodo por URL y el realtime.
 
-  Admin-only by router; defense-in-depth `require_admin_hook/1` rejects event
-  traffic from non-admins (a malicious client could otherwise fire events
-  directly over the WebSocket).
+  Read-only surface gated by the router (live_session :stats_viewer, abierta a
+  admins y a operadores de solo lectura); el hook de defensa en profundidad
+  `require_read_scope_hook/1` rechaza los eventos de quien no lee la
+  organización (un cliente malicioso podría dispararlos por el WebSocket).
   """
 
   use TokengateWeb, :live_view
@@ -77,7 +78,7 @@ defmodule TokengateWeb.ServiceStatsLive do
       # doble service_stats (mount con el default + handle_params corrigiendo).
       |> assign(:period, parse_period(params["period"]))
       |> assign(:timezone, socket.assigns[:timezone] || "Etc/UTC")
-      |> assign(:is_admin, socket.assigns[:current_user].global_role == "admin")
+      |> assign(:can_read_org, Accounts.org_reader?(socket.assigns[:current_user]))
       |> assign(:filters, ServiceStatsBody.default_filters())
       |> assign(:form, to_form(ServiceStatsBody.default_filters(), as: :filter))
       |> assign(:cursor, nil)
@@ -100,7 +101,7 @@ defmodule TokengateWeb.ServiceStatsLive do
       |> assign(:finops_prev_overview, nil)
       |> assign(:tabs, @tabs)
       |> stream(:logs, [], reset: true)
-      |> require_admin_hook()
+      |> require_read_scope_hook()
 
     {:ok, socket}
   end
@@ -114,9 +115,12 @@ defmodule TokengateWeb.ServiceStatsLive do
 
   defp fetch_service(_service_id), do: nil
 
-  defp require_admin_hook(socket) do
-    attach_hook(socket, :require_admin, :handle_event, fn _event, _params, socket ->
-      if socket.assigns[:is_admin] do
+  # Los eventos de esta pantalla son todos de lectura (filtros, pestañas,
+  # paginado): el alcance de organización — admin u operador de solo lectura —
+  # es lo que autoriza, no la escritura.
+  defp require_read_scope_hook(socket) do
+    attach_hook(socket, :require_read_scope, :handle_event, fn _event, _params, socket ->
+      if socket.assigns[:can_read_org] do
         {:cont, socket}
       else
         {:halt, put_flash(socket, :error, gettext("Not authorized."))}
