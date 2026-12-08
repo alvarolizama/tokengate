@@ -51,25 +51,47 @@ defmodule Tokengate.Logs.WriteWorker do
   `insert_fun` lets tests force the failure branch; production always uses
   `Oban.insert/1`.
 
-  ## Where the insert runs (F52)
+  ## Where the insert runs (F52, revised 2026-12-08)
 
-  `Oban.insert/1` stays IN the request process on purpose. On the Basic
-  engine it is a single INSERT on the pool the request already holds — moving
-  it behind a buffer/GenServer would ADD a message hop to the hot path, and a
-  cast is not durable enough to be worth it: the client already has its
-  response by then, so the only thing a hop buys is losing the row when the
-  buffer dies. The multi-round-trip part of the write path — the identity
-  join used for delivery and the per-destination webhook fan-out — already
-  runs in THIS worker's process, off the request.
+  **The per-request `Oban.insert/1` is gone.** This module used to enqueue one
+  Oban job from the request process and let that job do the durable INSERT;
+  the reasoning at the time was that Oban's Basic engine makes `insert/1` a
+  single INSERT on a pool the request already holds, so a buffer would only
+  add a hop. Measurement proved the cost was not the hop but the round trips:
+  `begin` + `INSERT` + `pg_notify` + `commit` inside a process that still owns
+  its keep-alive connection, ~4 queries per request, which at ~5k req/s against
+  a pool of 10 turned into 2.3 ms of pool wait per query and 9.5 ms per
+  request — paid by the client as p50 latency.
+
+  So `enqueue/3` now stages the row in `Tokengate.Logs.WriteBuffer`, which
+  writes the whole batch with one `insert_all` and one fan-out pass. What this
+  module still owns:
+
+    * the **args → attrs** mapping (`attrs_from_args/1`) — the single source of
+      truth for what a `request_logs` row carries, shared by the buffer, this
+      worker and the synchronous fallback;
+    * `perform/1`, which stays as the execution path for jobs enqueued before
+      the buffer existed (and for tests that drive it directly);
+    * the **last-resort synchronous insert** (`fallback_insert/2`) used when the
+      buffer reports a failed write.
+
+  Durability moved from "one Oban row per request" to "the batch is retried,
+  then written row by row": the staged window (`flush_ms`, 200 ms) is what the
+  throughput is bought with, and it is documented in `WriteBuffer`.
   """
   @spec enqueue(
           Ecto.Changeset.t() | Oban.Job.t(),
           map(),
-          (Ecto.Changeset.t() | Oban.Job.t() -> {:ok, Oban.Job.t()} | {:error, term()})
+          (Ecto.Changeset.t() | Oban.Job.t() -> {:ok, Oban.Job.t()} | :ok | {:error, term()})
         ) :: :ok | :error
-  def enqueue(job, context, insert_fun \\ &Oban.insert/1) do
+  def enqueue(job, context, insert_fun \\ nil) do
+    insert_fun = insert_fun || (&default_insert(&1, context))
+
     case insert_fun.(job) do
       {:ok, _job} ->
+        :ok
+
+      :ok ->
         :ok
 
       {:error, reason} ->
@@ -80,6 +102,11 @@ defmodule Tokengate.Logs.WriteWorker do
         fallback_insert(job_args(job), context)
     end
   end
+
+  # The production path: hand the args to the batched writer. In buffered mode
+  # this is one `:ets.insert` in the caller's process; with `flush_ms: 0`
+  # (tests) it writes right here, in the caller's process.
+  defp default_insert(job, context), do: Tokengate.Logs.WriteBuffer.push(job_args(job), context)
 
   # `WriteWorker.new/1` returns a changeset (that is what `Oban.insert/1`
   # takes), while a performed/queued job is a struct — the fallback must read
@@ -121,7 +148,8 @@ defmodule Tokengate.Logs.WriteWorker do
       :error
   end
 
-  defp context_fields(context) do
+  @doc false
+  def context_fields(context) do
     "model_id=#{inspect(context[:model_id])} " <>
       "provider_id=#{inspect(context[:provider_id])} " <>
       "status=#{inspect(context[:status])} " <>
@@ -180,12 +208,13 @@ defmodule Tokengate.Logs.WriteWorker do
     end
   end
 
-  # The exact `RequestLog` attrs the enqueued job carries, built once and
-  # shared by the worker path and the enqueue fallback: both must write the
-  # SAME row (same subject, cost, tokens and partition timestamp). The atom
-  # keys matter — `Logs.log_request/1` merges an atom `:inserted_at`, so a
-  # string-keyed map would raise `Ecto.CastError` (mixed keys).
-  defp attrs_from_args(args) do
+  # The attrs a `request_logs` row carries, built once and shared by the
+  # buffered writer, the worker path and the enqueue fallback: all three must
+  # write the SAME row (same subject, cost, tokens and partition timestamp).
+  # The atom keys matter — `Logs.log_request/1` merges an atom `:inserted_at`,
+  # so a string-keyed map would raise `Ecto.CastError` (mixed keys).
+  @doc false
+  def attrs_from_args(args) do
     %{
       # The proxy pre-generates the log id (S4/Shadow): the Shadow evaluator is
       # dispatched with `{request_log_id, request_inserted_at}` right after the
@@ -363,6 +392,24 @@ defmodule Tokengate.Logs.WriteWorker do
   # still runs on the FULL reloaded struct: it needs the real associations.
   defp broadcast_new_log(log) do
     Phoenix.PubSub.broadcast(@pubsub, @logs_topic, {:new_log, feed_payload(log)})
+  end
+
+  @doc false
+  # The feed shape for a row written by `Tokengate.Logs.WriteBuffer`: the same
+  # `feed_payload/1` shape, but built from maps the buffer resolved with one
+  # query per association kind for the whole BATCH instead of a per-row reload.
+  #
+  # `identity` is `%{provider: %{id => shape}, service: ..., member: ...,
+  # api_key: %{id => label}}`; a missing entry stays `nil`, exactly like a row
+  # whose association does not exist.
+  def with_feed_shapes(%RequestLog{} = log, identity) do
+    %{
+      log
+      | provider: Map.get(identity.provider, log.provider_id),
+        service: Map.get(identity.service, log.service_id),
+        group_member: Map.get(identity.member, log.group_member_id),
+        api_key_label: log.api_key_label || Map.get(identity.api_key, log.api_key_id)
+    }
   end
 
   defp feed_payload(%RequestLog{} = log) do

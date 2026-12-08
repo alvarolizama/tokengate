@@ -2,11 +2,13 @@ defmodule Tokengate.Logs.WriteWorkerEnqueueTest do
   @moduledoc """
   `WriteWorker.enqueue/3` — the durable enqueue and its last-resort backup.
 
-  `Oban.insert/1` failing used to leave only a log line behind: the request
-  stayed invisible to spend reports even though the collector counted it. The
-  fallback inserts the SAME row synchronously, so a request is never lost. The
-  third argument injects a failing inserter (`Oban.insert/1` in production) —
-  a saturated pool cannot be reproduced deterministically in the suite.
+  Since the batched writer landed, `enqueue/3` stages the row in
+  `Tokengate.Logs.WriteBuffer` (which writes the whole batch with one
+  `insert_all`) instead of enqueueing one Oban job per request. What is still
+  worth pinning here is the failure contract: when the write fails, the SAME
+  row is inserted synchronously so a request is never lost. The third argument
+  injects a failing writer — a saturated pool cannot be reproduced
+  deterministically in the suite.
   """
 
   use Tokengate.DataCase, async: true
@@ -20,14 +22,35 @@ defmodule Tokengate.Logs.WriteWorkerEnqueueTest do
   alias Tokengate.Logs.WriteWorker
 
   describe "enqueue/3" do
-    test "a successful enqueue leaves the job for the worker (no backup row)" do
+    test "a successful enqueue writes the row through the buffer (no Oban job)" do
       group_member = group_member_fixture()
       args = log_args(group_member)
 
       assert :ok = WriteWorker.enqueue(WriteWorker.new(args), context())
-      assert_enqueued(worker: WriteWorker)
 
-      assert [] == Logs.list_logs(%{group_member_id: group_member.id})
+      # Desde el buffer batcheado la fila la escribe el flusher, no un job de
+      # Oban por request: no queda ningún WriteWorker en cola.
+      refute_enqueued(worker: WriteWorker)
+
+      [row] = Logs.list_logs(%{group_member_id: group_member.id})
+
+      assert row.status_code == 200
+      assert row.model_requested == args["model_requested"]
+      assert row.prompt_tokens == args["prompt_tokens"]
+      assert row.completion_tokens == args["completion_tokens"]
+      assert row.cache_hit == true
+      assert Decimal.equal?(row.provider_cost_usd, Decimal.new("0.000150"))
+      assert DateTime.compare(row.inserted_at, parse!(args["inserted_at"])) == :eq
+    end
+
+    test "enqueueing the same row twice inserts it once (idempotent batch)" do
+      group_member = group_member_fixture()
+      args = log_args(group_member) |> Map.put("id", Ecto.UUID.generate())
+
+      assert :ok = WriteWorker.enqueue(WriteWorker.new(args), context())
+      assert :ok = WriteWorker.enqueue(WriteWorker.new(args), context())
+
+      assert length(Logs.list_logs(%{group_member_id: group_member.id})) == 1
     end
 
     test "a failed enqueue persists the same row synchronously (no lost request)" do

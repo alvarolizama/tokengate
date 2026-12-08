@@ -541,9 +541,10 @@ defmodule TokengateWeb.ProxyControllerTest do
     # (0.000150 USD = 150 micro-USD = 150 units of crédito at 1:1).
     assert %{consumed_micro: 150} = Budgets.limit_spend({:user, member.user_id})
 
-    # Log job enqueued → drain → request_log row with the single cost dimension
-    assert_enqueued(worker: WriteWorker)
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    # The durable log is written by the batched writer (one insert_all per
+    # flush), so the row is already there when the response returns — no Oban
+    # job to drain in test mode (`flush_ms: 0`).
+    refute_enqueued(worker: WriteWorker)
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.agent_type == "claude-code"
@@ -815,7 +816,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     # The down provider 500s fast, so it gets 1 initial + @max_retries_per_provider (1)
     # retry before being excluded (each one logs a fallback entry), then
     # the healthy provider answers and logs the final success: 2 + 1 jobs.
-    assert %{success: 3} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     fallback_logs =
       Repo.all(
@@ -855,7 +856,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     refute Jason.encode!(json_response(conn, 400)) =~ "Invalid parameter"
     refute Jason.encode!(json_response(conn, 400)) =~ "Provider rejected"
 
-    Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log =
       Repo.one(
@@ -1179,8 +1180,8 @@ defmodule TokengateWeb.ProxyControllerTest do
            } = json_response(conn, 503)
 
     # The final error row plus the per-attempt fallback row of the only key.
-    assert %{failure: 0, success: drained} = Oban.drain_queue(queue: :logs)
-    assert drained >= 1
+    # El buffer batcheado ya escribió la fila: no hay cola que drenar.
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log =
       Repo.one(
@@ -1653,7 +1654,7 @@ defmodule TokengateWeb.ProxyControllerTest do
         0 -> flunk("expected an upstream request")
       end
 
-      Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       log =
         Repo.one!(from l in RequestLog, where: l.model_id == ^model.id and l.status_code == 200)
@@ -1720,7 +1721,7 @@ defmodule TokengateWeb.ProxyControllerTest do
         0 -> flunk("expected an upstream request")
       end
 
-      Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       log =
         Repo.one!(from l in RequestLog, where: l.model_id == ^model.id and l.status_code == 200)
@@ -1753,7 +1754,7 @@ defmodule TokengateWeb.ProxyControllerTest do
         0 -> flunk("expected an upstream request")
       end
 
-      Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       log =
         Repo.one!(from l in RequestLog, where: l.model_id == ^model.id and l.status_code == 200)
@@ -1788,7 +1789,7 @@ defmodule TokengateWeb.ProxyControllerTest do
         0 -> flunk("expected an upstream request")
       end
 
-      Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       log =
         Repo.one!(from l in RequestLog, where: l.model_id == ^model.id and l.status_code == 200)
@@ -1823,7 +1824,7 @@ defmodule TokengateWeb.ProxyControllerTest do
         0 -> flunk("expected an upstream request")
       end
 
-      Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       log =
         Repo.one!(from l in RequestLog, where: l.model_id == ^model.id and l.status_code == 200)
@@ -1932,7 +1933,7 @@ defmodule TokengateWeb.ProxyControllerTest do
 
       assert json_response(conn, 200)
 
-      Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       # Las filas 200 con `error_reason` son la estela del fallback (cada
       # intento que falló y fue recuperado). La fila final real es la única
@@ -2316,7 +2317,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert %{"error" => %{"code" => "rate_limited", "request_id" => request_id}} =
              json_response(conn, 429)
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log =
       Repo.one(
@@ -2608,8 +2609,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert provider_payload["stream_options"]["include_usage"] == true
 
     # Log written with streaming: true
-    assert_enqueued(worker: WriteWorker)
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.streaming == true
@@ -2648,6 +2648,54 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> post(~p"/v1/chat/completions", Map.put(chat_body(model.name), "stream", true))
 
     assert %{"error" => %{"type" => "service_unavailable"}} = json_response(conn, 503)
+  end
+
+  # El primer chunk que no llega NO es un upstream enfermo. Salta al siguiente
+  # (503 acá porque no hay siguiente) pero la racha del breaker queda intacta:
+  # ni suma ni resetea. Antes contaba igual que un cuelgue, y con el techo de
+  # primer token en 10s eso abría el breaker de una key sana cada tres requests
+  # de un modelo de razonamiento con TTFT de 12s.
+  test "stream: a first-token miss never touches the credential's breaker streak", %{
+    conn: conn
+  } do
+    previous = Application.get_env(:tokengate, :first_token_timeout_ms)
+    Application.put_env(:tokengate, :first_token_timeout_ms, 50)
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:tokengate, :first_token_timeout_ms, previous),
+        else: Application.delete_env(:tokengate, :first_token_timeout_ms)
+    end)
+
+    %{token: token, model: model} = proxy_fixture()
+
+    [model_provider] = list_model_providers(model.id)
+    credential_id = model_provider.credential_id
+
+    # Una racha ya en curso: un 5xx CONTADO deja la credencial a un fallo del
+    # umbral. Si el primer token perdido contara, esto abriría el breaker.
+    CircuitBreakerManager.record_failure(credential_id, :server_error)
+
+    assert %{failures: 1, last_reason: :server_error, state: :closed} =
+             CircuitBreakerManager.details(credential_id)
+
+    {:ok, _provider} =
+      Providers.update_provider(model_provider.credential.provider, %{
+        base_url: upstream_url("/slowstream")
+      })
+
+    conn =
+      conn
+      |> authed_conn(token)
+      |> post(~p"/v1/chat/completions", Map.put(chat_body(model.name), "stream", true))
+
+    assert %{"error" => %{"type" => "service_unavailable"}} = json_response(conn, 503)
+
+    # La racha siguió exactamente donde estaba: ni un fallo más, ni reset.
+    assert %{failures: 1, last_reason: :server_error, state: :closed} =
+             CircuitBreakerManager.details(credential_id)
+
+    assert Providers.get_api_key!(credential_id).status == "active"
   end
 
   # C4: un upstream que manda el primer chunk y después se queda mudo mantiene
@@ -2690,7 +2738,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert CircuitBreakerManager.details(credential_id).failures == 1
 
     # La fila reporta el cierre real (504 timeout de stream), no un 200.
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.status_code == 504
     assert log.error_reason == "stream_timeout"
@@ -2716,7 +2764,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert conn.state == :chunked
     assert conn.resp_body =~ ~s("content":"qué")
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.status_code == 499
@@ -2982,8 +3030,7 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert %{consumed_micro: 11} = Budgets.limit_spend({:user, member.user_id})
 
-    assert_enqueued(worker: WriteWorker)
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "embedding"
@@ -3025,7 +3072,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert get_resp_header(conn, "x-tokengate-cost") == ["0.000028"]
     assert %{consumed_micro: 28} = Budgets.limit_spend({:user, member.user_id})
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "embedding"
@@ -3171,7 +3218,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert_receive {:provider_raw_body, received, _headers}
     assert_mapped_model(received, model.name)
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "stt"
   end
@@ -3451,7 +3498,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert get_resp_header(conn, "x-tokengate-cost") == ["0.000500"]
     assert %{consumed_micro: 500} = Budgets.limit_spend({:user, member.user_id})
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "image"
@@ -3493,7 +3540,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert get_resp_header(conn, "x-tokengate-cost") == ["0.040000"]
     assert %{consumed_micro: 40_000} = Budgets.limit_spend({:user, member.user_id})
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "image"
@@ -3549,7 +3596,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     # 10 caracteres × $0.015 / 1000 = 0.00015
     assert get_resp_header(conn, "x-tokengate-cost") == ["0.000150"]
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "tts"
@@ -3713,7 +3760,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert json_response(conn, 200)
     assert get_resp_header(conn, "x-tokengate-cost") == ["0"]
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "stt"
@@ -3747,7 +3794,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert get_resp_header(conn, "x-tokengate-cost") == ["0.060000"]
     assert %{consumed_micro: 60_000} = Budgets.limit_spend({:user, member.user_id})
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "stt"
@@ -3775,7 +3822,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert get_resp_header(conn, "x-tokengate-cost") == ["0.020000"]
     assert %{consumed_micro: 20_000} = Budgets.limit_spend({:user, member.user_id})
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert Decimal.equal?(log.provider_cost_usd, Decimal.new("0.020000"))
@@ -3818,8 +3865,8 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert_receive {:provider_request_path, "/tierrestricted/audio/transcriptions"}, 1_000
     refute_receive {:provider_request_path, _path}, 200
 
-    assert %{failure: 0, success: drained} = Oban.drain_queue(queue: :logs)
-    assert drained >= 1
+    # El buffer batcheado ya escribió la fila: no hay cola que drenar.
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log =
       Repo.one(
@@ -3907,7 +3954,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert get_resp_header(conn, "x-tokengate-cost") == ["0.250000"]
     assert %{consumed_micro: 250_000} = Budgets.limit_spend({:user, member.user_id})
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert Decimal.equal?(log.provider_cost_usd, Decimal.new("0.250000"))
@@ -3943,7 +3990,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert_mapped_model(received, model.name)
     assert :binary.match(received, <<0x52, 0x49, 0xFF, 0x00, 0x46, 0x4D>>) != :nomatch
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "stt"
@@ -4081,7 +4128,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert %{"error" => %{"code" => "missing_audio"}} = json_response(conn, 400)
     refute_receive {:provider_raw_body, _raw, _headers}, 100
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.status_code == 400
@@ -4187,7 +4234,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     # manual pricing: the honest $0).
     assert get_resp_header(conn, "x-tokengate-cost") == ["0"]
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "tts"
@@ -4222,7 +4269,7 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert %{consumed_micro: 420} = Budgets.limit_spend({:user, member.user_id})
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == "tts"
@@ -4295,7 +4342,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     Enum.each(body, fn {key, value} -> assert received[key] == value end)
     assert received["model"] =~ "gpt-4o-real"
 
-    assert %{success: 1} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
 
     log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
     assert log.request_type == request_type
@@ -4351,7 +4398,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       conn = conn |> authed_conn(token) |> post(~p"/v1/chat/completions", chat_body(model.name))
 
       assert json_response(conn, 200)
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       # El log asentado por ESTE request: el único con el monto exacto.
       log =
@@ -4573,7 +4620,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       # M10: el hit dejaba de existir para la contabilidad. Ahora deja fila
       # durable con costo $0 / 0 tokens (nada se consumió aguas arriba) y sin
       # top-up — el hold se LIBERA, no se debita.
-      assert %{success: 2} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       rows =
         Repo.all(
@@ -4665,7 +4712,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       assert closing["usage"]["cost_usd"] > 0
 
       # Y el costo que ve el cliente es el mismo que se contabilizó.
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
 
       assert_in_delta closing["usage"]["cost_usd"],
@@ -4690,7 +4737,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       # El costo es el que reportó el upstream en su header, no un $0.
       assert_in_delta closing["usage"]["cost_usd"], 0.00042, 1.0e-9
 
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
       assert Decimal.equal?(log.provider_cost_usd, Decimal.new("0.000420"))
     end
@@ -4710,7 +4757,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       assert cost_header == "0.000017"
       assert_in_delta body["usage"]["cost_usd"], 0.000017, 1.0e-9
 
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
       assert Decimal.equal?(log.provider_cost_usd, Decimal.new("0.000017"))
     end
@@ -4731,7 +4778,7 @@ defmodule TokengateWeb.ProxyControllerTest do
 
       assert_in_delta closing["usage"]["cost_usd"], 0.000082, 1.0e-9
 
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
       assert Decimal.equal?(log.provider_cost_usd, Decimal.new("0.000082"))
     end
@@ -4812,7 +4859,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       assert json_response(conn, 200)
 
       # Only 1 deferred fallback log for primary_cred (no wasted retry on 429) + 1 success for cred2.
-      assert %{success: 2} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       fallback_logs =
         Repo.all(
@@ -4839,7 +4886,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       conn |> authed_conn(token) |> post(~p"/v1/chat/completions", chat_body(model.name))
       assert_receive {:provider_request, _}
 
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
 
       # El mock chat lleva `usage.cost` = 0.00015: lo cobrado es el reporte.
@@ -4860,7 +4907,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       conn |> authed_conn(token) |> post(~p"/v1/chat/completions", chat_body(model.name))
       assert_receive {:provider_request, _}
 
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
 
       # 20×2.50/1M + 10×10.00/1M = 0.000150 — el mismo monto de siempre, ahora
@@ -4878,7 +4925,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       conn |> authed_conn(token) |> post(~p"/v1/chat/completions", chat_body(model.name))
       assert_receive {:provider_request, _}
 
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
 
       assert Decimal.equal?(log.provider_cost_usd, Decimal.new(0))
@@ -4895,7 +4942,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> authed_conn(token)
       |> post(~p"/v1/chat/completions", Map.put(chat_body(model.name), "stream", true))
 
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
       assert Decimal.equal?(log.provider_cost_usd, Decimal.new("0.000070"))
       assert log.cost_source == "upstream"
@@ -4918,7 +4965,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> authed_conn(token2)
       |> post(~p"/v1/chat/completions", Map.put(chat_body(model2.name), "stream", true))
 
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       manual_log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member2.id)
 
       # El upstream no trae usage: el costo sale del estimador sobre el stream
@@ -4942,7 +4989,7 @@ defmodule TokengateWeb.ProxyControllerTest do
       assert get_resp_header(second, "x-tokengate-cache") == ["hit"]
       refute_receive {:provider_request, _}, 300
 
-      assert %{success: 2} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       rows =
         Repo.all(from l in RequestLog, where: l.group_member_id == ^member.id)
@@ -4967,7 +5014,7 @@ defmodule TokengateWeb.ProxyControllerTest do
 
       assert json_response(conn, 503)
 
-      assert %{success: _} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       rows = Repo.all(from l in RequestLog, where: l.group_member_id == ^member.id)
 
       assert length(rows) >= 1
@@ -4990,7 +5037,7 @@ defmodule TokengateWeb.ProxyControllerTest do
 
       assert %{"error" => %{"code" => "rate_limited"}} = json_response(conn, 429)
 
-      assert %{success: 1} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
       log = Repo.one(from l in RequestLog, where: l.group_member_id == ^member.id)
 
       assert log.error_reason == "provider_concurrency_exceeded"
@@ -5031,7 +5078,7 @@ defmodule TokengateWeb.ProxyControllerTest do
 
       assert json_response(conn, 200)
 
-      assert %{success: 2} = Oban.drain_queue(queue: :logs)
+      Tokengate.Logs.WriteBuffer.flush_now()
 
       logs =
         Repo.all(from l in RequestLog, where: l.group_member_id == ^member.id)

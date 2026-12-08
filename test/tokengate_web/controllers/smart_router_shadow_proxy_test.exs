@@ -18,7 +18,7 @@ defmodule TokengateWeb.SmartRouterShadowProxyTest do
   import Ecto.Query, only: [from: 2]
 
   alias Tokengate.{Accounts, Providers, Repo}
-  alias Tokengate.Logs.{RequestLog, WriteWorker}
+  alias Tokengate.Logs.RequestLog
   alias Tokengate.SmartRouter
 
   alias Tokengate.SmartRouter.{
@@ -220,8 +220,7 @@ defmodule TokengateWeb.SmartRouterShadowProxyTest do
   end
 
   defp drain_logs do
-    assert_enqueued(worker: WriteWorker)
-    assert %{success: _} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
   end
 
   defp logs_for(member) do

@@ -16,7 +16,7 @@ defmodule TokengateWeb.SmartRouterProxyTest do
 
   alias Tokengate.{Accounts, Providers, Repo}
   alias Tokengate.Budgets.Manager, as: Budgets
-  alias Tokengate.Logs.{RequestLog, WriteWorker}
+  alias Tokengate.Logs.RequestLog
   alias Tokengate.Proxy.ResponseCache
   alias Tokengate.Routing.Router
   alias Tokengate.SmartRouter
@@ -361,9 +361,11 @@ defmodule TokengateWeb.SmartRouterProxyTest do
     )
   end
 
+  # La fila la escribe el buffer batcheado en el proceso llamador cuando
+  # `flush_ms: 0` (modo test): no hay job de Oban que drenar. Se deja el hook
+  # para que un test que active el buffer (flush_ms > 0) pueda forzar el vaciado.
   defp drain_logs do
-    assert_enqueued(worker: WriteWorker)
-    assert %{success: _} = Oban.drain_queue(queue: :logs)
+    Tokengate.Logs.WriteBuffer.flush_now()
   end
 
   defp logs_for(member) do

@@ -46,8 +46,11 @@ defmodule TokengateWeb.ProxyController do
   first; if routing succeeds, offer limits are acquired before execution.
 
   Hot path discipline: auth, limits, budgets and routing read from
-  ETS/atomics only. Postgres is touched asynchronously via Oban
-  (`Tokengate.Logs.WriteWorker`).
+  ETS/atomics only. The durable request log leaves the process as an ETS
+  append (`Tokengate.Logs.WriteBuffer`, flushed as one batched INSERT every
+  `LOG_WRITE_FLUSH_MS`) — nothing on the response path waits for Postgres.
+  `Tokengate.Logs.WriteWorker` remains the worker for jobs enqueued by older
+  code and the synchronous fallback when a batch write fails.
 
   ## Gateway-local response cache
 
@@ -1694,10 +1697,16 @@ defmodule TokengateWeb.ProxyController do
   # pushing a PROVIDER_MODEL id (see `limit_exclusion_id/1`) drops the offer.
   #
   #   * `:timeout` — the provider hung for the full receive_timeout (or the
-  #     first_token_timeout in streaming). A hung upstream won't recover in the
-  #     milliseconds a retry takes, and each retry would cost another full
-  #     timeout of client-perceived latency, so we exclude the KEY immediately
-  #     and move on (its sibling key of the same offer may answer).
+  #     stream went silent past `stream_idle_timeout_ms`). A hung upstream won't
+  #     recover in the milliseconds a retry takes, and each retry would cost
+  #     another full timeout of client-perceived latency, so we exclude the KEY
+  #     immediately and move on (its sibling key of the same offer may answer).
+  #   * `:first_token_timeout` — the stream's FIRST chunk did not arrive inside
+  #     `first_token_timeout_ms` (10s). Same CASCADE treatment as `:timeout`
+  #     (exclude the key, no same-key retry) but NOT the same verdict: a slow
+  #     start is routine for reasoning models and large prompts, so it never
+  #     counts against the credential's breaker (`breaker_reason/1` maps it to
+  #     itself, outside `@counting_reasons`).
   #   * `:auth_error` / `:billing_error` (401/402/403) — the KEY is the problem
   #     (invalid, out of balance, forbidden). It is disabled in the background
   #     and excluded at once, so the offer's NEXT key serves this very request
@@ -1721,6 +1730,16 @@ defmodule TokengateWeb.ProxyController do
   #     often transient and cost almost nothing to retry, so the same key gets
   #     up to @max_retries_per_provider attempts before being excluded.
   defp next_candidate(route, exclude, _provider_retries, :timeout) do
+    {[route.api_key.id | exclude], 0}
+  end
+
+  # El primer chunk no llegó en `first_token_timeout_ms`. Misma política que el
+  # `:timeout` para el CASCADE —no se reintenta la misma key, salta a la
+  # siguiente— pero NO cuenta para el breaker (ver `breaker_reason/1`): un
+  # arranque lento no dice nada de la salud de la credencial, y con el techo en
+  # 10s castigar eso abriría el breaker de un proveedor sano (modelos de
+  # razonamiento, prompts grandes).
+  defp next_candidate(route, exclude, _provider_retries, :first_token_timeout) do
     {[route.api_key.id | exclude], 0}
   end
 
@@ -1907,7 +1926,7 @@ defmodule TokengateWeb.ProxyController do
 
     cond do
       route.model.id == ctx.decision.primary.model_id -> to_string(source || "default")
-      Map.get(ctx, :last_reason) == :timeout -> "fallback_timeout"
+      Map.get(ctx, :last_reason) in [:timeout, :first_token_timeout] -> "fallback_timeout"
       true -> "fallback_error"
     end
   end
@@ -3551,7 +3570,10 @@ defmodule TokengateWeb.ProxyController do
   end
 
   defp await_first_chunk(pid, ref) do
-    timeout = Application.get_env(:tokengate, :first_token_timeout_ms, 15_000)
+    # 10s por default (runtime.exs, `FIRST_TOKEN_TIMEOUT_MS`): lo que tarda un
+    # upstream colgado en dar su primer byte es latencia pura del cliente
+    # porque todavía no se le mandó nada.
+    timeout = Application.get_env(:tokengate, :first_token_timeout_ms, 10_000)
     deadline = System.monotonic_time(:millisecond) + timeout
 
     receive do
@@ -3586,7 +3608,13 @@ defmodule TokengateWeb.ProxyController do
       {:DOWN, ^ref, :process, ^pid, reason} ->
         {:error, stream_error_reason(reason), nil, nil}
     after
-      timeout -> {:error, :timeout, nil, nil}
+      # El primer chunk no llegó en `first_token_timeout_ms`. NO es lo mismo que
+      # un cuelgue: un modelo de razonamiento con un prompt grande arranca
+      # legítimamente en 10-15s, y el upstream está sano. Por eso este reason
+      # tiene su propia identidad y NO cuenta para el breaker (ver
+      # `breaker_reason/1`); el cuelgue de verdad —lectura completa de 120s o
+      # stream mudo de 60s— sigue reportando `:timeout` y sí cuenta.
+      timeout -> {:error, :first_token_timeout, nil, nil}
     end
   end
 
@@ -3612,7 +3640,7 @@ defmodule TokengateWeb.ProxyController do
       {:DOWN, ^ref, :process, ^pid, reason} ->
         {:error, stream_error_reason(reason), nil, nil}
     after
-      remaining_ms -> {:error, :timeout, nil, nil}
+      remaining_ms -> {:error, :first_token_timeout, nil, nil}
     end
   end
 
@@ -4604,6 +4632,11 @@ defmodule TokengateWeb.ProxyController do
   ## Errors ######################################################################
 
   defp breaker_reason(:timeout), do: :timeout
+  # Un primer chunk que no llegó a tiempo se salta al siguiente proveedor pero
+  # NO cuenta como fallo de la credencial: no está en `@counting_reasons`, y un
+  # reason fuera de esa lista es un no-op en `:closed` (no suma ni resetea la
+  # racha). Mismo trato que el 524 del edge del proveedor, que tampoco cuenta.
+  defp breaker_reason(:first_token_timeout), do: :first_token_timeout
   defp breaker_reason(:rate_limited), do: :rate_limited
   defp breaker_reason(:auth_error), do: :auth_error
   defp breaker_reason(:connection_error), do: :server_error
@@ -4763,7 +4796,7 @@ defmodule TokengateWeb.ProxyController do
     do: {429, "rate_limit_error", "rate_limited", "Too many requests, retry later"}
 
   defp client_error({:upstream_error, reason, _status})
-       when reason in [:timeout, :gateway_timeout],
+       when reason in [:timeout, :gateway_timeout, :first_token_timeout],
        do: {504, "api_error", "timeout", "The request timed out. Retry later."}
 
   defp client_error({:upstream_error, _reason, _status}), do: service_unavailable()

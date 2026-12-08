@@ -17,10 +17,13 @@ config :tokengate, :circuit_breaker,
     String.to_integer(System.get_env("CIRCUIT_BREAKER_RATE_LIMIT_COOLDOWN_MS", "20000"))
 
 # Streaming: max wait for the provider's first token before falling back.
-# Nothing is sent to the client until the first chunk arrives.
+# Nothing is sent to the client until the first chunk arrives, so this IS the
+# client's perceived latency on a hung upstream: 10s by default. A timeout
+# excludes that credential for THIS request and the cascade moves on (the
+# credential is not deactivated; see `next_candidate/4`).
 config :tokengate,
        :first_token_timeout_ms,
-       String.to_integer(System.get_env("FIRST_TOKEN_TIMEOUT_MS", "30000"))
+       String.to_integer(System.get_env("FIRST_TOKEN_TIMEOUT_MS", "10000"))
 
 # ---------------------------------------------------------------------------
 # Proxy upstream timeout — global fallback, applied to providers that set no
@@ -28,6 +31,26 @@ config :tokengate,
 # ---------------------------------------------------------------------------
 config :tokengate, :proxy,
   receive_timeout_ms: String.to_integer(System.get_env("PROXY_RECEIVE_TIMEOUT_MS", "120000"))
+
+# ---------------------------------------------------------------------------
+# Conexiones simultáneas por proveedor (un pool de Finch por origen). Es el
+# techo de llamadas upstream en vuelo por proveedor; subirlo abre más sockets
+# contra cada proveedor, no contra el gateway.
+#
+# Guardado por env: `runtime.exs` se evalúa DESPUÉS de `config/<env>.exs`, así
+# que sin el guard pisaría el `flush_ms: 0` que los tests necesitan.
+# ---------------------------------------------------------------------------
+if config_env() != :test do
+  config :tokengate,
+         :finch,
+         pool_size: String.to_integer(System.get_env("FINCH_POOL_SIZE", "150"))
+
+  config :tokengate,
+         :log_write_buffer,
+         flush_ms: String.to_integer(System.get_env("LOG_WRITE_FLUSH_MS", "200")),
+         max_batch: String.to_integer(System.get_env("LOG_WRITE_MAX_BATCH", "500")),
+         max_retries: 3
+end
 
 # ---------------------------------------------------------------------------
 # Idle timeout of a proxied SSE stream: the maximum gap between two chunks

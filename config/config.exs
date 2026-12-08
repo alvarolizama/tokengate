@@ -160,6 +160,29 @@ config :tokengate, :proxy,
   # by billing surface, so there is a single default for every credential.
   sticky_default_ttl_ms: 3 * 60 * 1000
 
+# Conexiones simultáneas por proveedor (Finch llavea por origen: un pool por
+# `base_url`). Es el techo de llamadas upstream en vuelo por proveedor.
+# Override en runtime con FINCH_POOL_SIZE.
+config :tokengate, :finch, pool_size: 150
+
+# Escritura batcheada de `request_logs`. El proceso del request solo encola en
+# ETS; el flusher inserta el lote en UN statement y reparte el fan-out (feed en
+# vivo + webhooks) por lote, no por fila.
+#
+# `flush_ms: 0` desactiva el buffer y escribe en el proceso llamador (tests:
+# el sandbox de SQL no permite que un GenServer use la conexión del test).
+config :tokengate,
+       :log_write_buffer,
+       flush_ms: 200,
+       max_batch: 500,
+       max_retries: 3
+
+# Cuánto espera el gateway el PRIMER chunk de un stream antes de dar por
+# colgado al upstream y saltar al siguiente: lo fija `runtime.exs`
+# (`FIRST_TOKEN_TIMEOUT_MS`, 10s por default). El timeout de lectura completa
+# del path non-streaming es `:proxy, :receive_timeout_ms` (120s): cortar una
+# completion legítima a los 10s rompería cualquier respuesta larga.
+
 # Import environment specific config. This must remain at the bottom
 # of this file so it overrides the configuration defined above.
 import_config "#{config_env()}.exs"

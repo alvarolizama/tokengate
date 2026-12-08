@@ -74,6 +74,16 @@ config :tokengate, :stats_structural_cache, enabled: false
 # Disable swoosh api client as it is only required for production adapters
 config :swoosh, :api_client, false
 
+# Escritura de logs: sin buffer en tests. El flusher es un GenServer y el
+# sandbox de SQL solo presta la conexión del test a su propio proceso; con
+# `flush_ms: 0` la fila se escribe en el proceso llamador (mismo contrato que
+# antes: la fila existe al volver del request).
+config :tokengate, :log_write_buffer, flush_ms: 0, max_batch: 500, max_retries: 3
+
+# El refresco anticipado del cache de auth corre en un proceso spawneado, que
+# no tiene la conexión del sandbox de SQL: apagado en tests.
+config :tokengate, :api_key_cache, refresh_ahead_ms: 0
+
 # Print only warnings and errors during test
 config :logger, level: :warning
 

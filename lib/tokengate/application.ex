@@ -24,19 +24,33 @@ defmodule Tokengate.Application do
       Tokengate.Repo,
       {DNSCluster, query: Application.get_env(:tokengate, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Tokengate.PubSub},
-      # Finch: pools sized for upstream concurrency (defaults are 1 pool ×
-      # 50 conns per origin — tight when several providers share load).
+      # Finch: UN POOL POR PROVEEDOR. Finch llavea sus pools por origen
+      # (`scheme://host:port`), así que `:default` no es "un pool compartido":
+      # es la config que se aplica a cada origen que no esté listado, y cada
+      # proveedor del catálogo tiene su propio `base_url` → su propio origen →
+      # su propio pool. Un proveedor saturado no le quita cupo a otro.
+      #
+      # 150 conexiones por proveedor: es el techo de llamadas upstream
+      # SIMULTÁNEAS por proveedor (un SSE retiene su conexión toda la
+      # duración del stream). Con 32×2=64 medido, el cliente #65 esperaba un
+      # round trip completo del upstream (olas de 300/600/900 ms con un
+      # upstream de 300 ms). Los pools se crean perezosamente: un proveedor
+      # que nadie usa no abre sockets, y los idle mueren a los 60s.
+      #
       # Pure HTTP/1.1 pools on purpose: SSE streams hold one connection for
       # their whole duration, and listing :http2 alongside :http1 does NOT
       # multiplex (Finch docs) — it only makes ALPN-negotiated h2 connections
       # misbehave in an HTTP1 pool (connection leak → "excess queuing" 500s
-      # in prod). Idle conns live 60s to survive provider switches.
+      # in prod).
       {Finch,
        name: Tokengate.Finch,
        pools: %{
          :default => [
-           size: 32,
-           count: 2,
+           size: finch_pool_size(),
+           # Un solo shard: con 1 el checkout no reparte entre procesos de
+           # pool y el número de arriba ES el total por proveedor. Subir
+           # `count` multiplica el cupo (size × count).
+           count: 1,
            conn_max_idle_time: 60_000
          ]
        }},
@@ -66,6 +80,7 @@ defmodule Tokengate.Application do
       Tokengate.Budgets.Supervisor,
       Tokengate.Metrics.Supervisor,
       Tokengate.Logs.Inflight,
+      Tokengate.Logs.WriteBuffer,
       Tokengate.Accounts.ApiKeyCache,
       # Generic hot-path ETS cache (observability destinations, other small
       # hot-path sets). Owns its table; see Tokengate.Cache.
@@ -108,6 +123,15 @@ defmodule Tokengate.Application do
   def config_change(changed, _new, removed) do
     TokengateWeb.Endpoint.config_change(changed, removed)
     :ok
+  end
+
+  # Conexiones simultáneas por proveedor (por origen en Finch). Configurable
+  # por `config :tokengate, :finch, pool_size:` — y en producción por la env
+  # `FINCH_POOL_SIZE` (ver runtime.exs) para subirlo sin recompilar.
+  defp finch_pool_size do
+    :tokengate
+    |> Application.get_env(:finch, [])
+    |> Keyword.get(:pool_size, 150)
   end
 
   defp warn_on_short_retention do
