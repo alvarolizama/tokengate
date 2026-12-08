@@ -5,7 +5,7 @@ defmodule Tokengate.MCP.Tools.Config.RouterStatus do
 
   Reader: `Tokengate.SmartRouter.Config.get/0` — the configuration the proxy
   actually routes with, not a copy. No window, no period: this is a state
-  question, not a traffic question (`router__analytics` answers the traffic).
+  question, not a traffic question (`tokengate_router__analytics` answers the traffic).
   """
 
   use Anubis.Server.Component, type: :tool

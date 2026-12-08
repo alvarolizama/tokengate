@@ -58,9 +58,11 @@ defmodule Tokengate.MCP.GobiernoTest do
       list = rpc(conn, tools_list_payload(), token: token, session: session)
       # El catálogo crece con cada familia: la prueba afirma que la tool se ve,
       # no que el catálogo entero mida uno (eso se rompe con cada alta).
-      assert "health__status" in tools_names(list)
+      assert "tokengate_health__status" in tools_names(list)
 
-      call_conn = rpc(conn, call_payload("health__status", %{}), token: token, session: session)
+      call_conn =
+        rpc(conn, call_payload("tokengate_health__status", %{}), token: token, session: session)
+
       assert %{"result" => %{"content" => [content], "isError" => false}} = decode_rpc(call_conn)
 
       payload = Jason.decode!(content["text"])
@@ -72,15 +74,15 @@ defmodule Tokengate.MCP.GobiernoTest do
       {:ok, _key, token} = create_key(user, %{"scopes" => ["read"]})
 
       list = rpc(conn, tools_list_payload(), token: token)
-      assert "health__status" in tools_names(list)
+      assert "tokengate_health__status" in tools_names(list)
 
-      {:ok, _} = MCP.set_tool_enabled("health__status", false, user)
+      {:ok, _} = MCP.set_tool_enabled("tokengate_health__status", false, user)
 
       # Apagada, desaparece del listado aunque las demás sigan visibles.
       list2 = rpc(conn, tools_list_payload(), token: token)
-      refute "health__status" in tools_names(list2)
+      refute "tokengate_health__status" in tools_names(list2)
 
-      call_conn = rpc(conn, call_payload("health__status", %{}), token: token)
+      call_conn = rpc(conn, call_payload("tokengate_health__status", %{}), token: token)
       resp = decode_rpc(call_conn)
       assert resp["error"]["code"] == -32602
       assert resp["error"]["message"] =~ "Unknown tool"
@@ -91,21 +93,21 @@ defmodule Tokengate.MCP.GobiernoTest do
       {:ok, _key, token} =
         create_key(user, %{
           "scopes" => ["read", "write"],
-          "tool_allowlist" => ["requests__list"]
+          "tool_allowlist" => ["tokengate_requests__list"]
         })
 
       list = rpc(conn, tools_list_payload(), token: token)
 
       # El scope read+write concede el catálogo entero (26 tools implementadas
       # hoy); la allowlist lo recorta a UNA. Antes esta aserción era `== []`
-      # porque `requests__list` todavía no tenía módulo y no se anunciaba: la
+      # porque `tokengate_requests__list` todavía no tenía módulo y no se anunciaba: la
       # prueba era válida pero dependía de que el tool faltara, no de la
       # allowlist. Ahora el tool existe y el recorte se ve en positivo.
-      assert tools_names(list) == ["requests__list"]
+      assert tools_names(list) == ["tokengate_requests__list"]
 
       # La invocación a una tool que la allowlist esconde responde igual:
       # desconocida, nunca 403.
-      call_conn = rpc(conn, call_payload("health__status", %{}), token: token)
+      call_conn = rpc(conn, call_payload("tokengate_health__status", %{}), token: token)
       resp = decode_rpc(call_conn)
       assert resp["error"]["code"] == -32602
       assert resp["error"]["message"] =~ "Unknown tool"
@@ -140,7 +142,7 @@ defmodule Tokengate.MCP.GobiernoTest do
       {:ok, key, token} = create_key(user, %{"scopes" => ["read"]})
 
       first = rpc(conn, tools_list_payload(), token: token)
-      assert "health__status" in tools_names(first)
+      assert "tokengate_health__status" in tools_names(first)
 
       {:ok, _} = MCP.revoke_api_key(key, user)
 
@@ -187,7 +189,7 @@ defmodule Tokengate.MCP.GobiernoTest do
       # El actor es la LLAVE, no el usuario: el log tiene que poder distinguir
       # lo que hizo el agente de lo que hizo el admin en la UI. Sin este test la
       # promesa del contrato (P7) era solo una intención en un moduledoc.
-      {:ok, _} = MCP.set_tool_enabled("health__status", false, key)
+      {:ok, _} = MCP.set_tool_enabled("tokengate_health__status", false, key)
 
       assert [log] = tool_audits()
       assert log.origin == "mcp"
@@ -196,7 +198,7 @@ defmodule Tokengate.MCP.GobiernoTest do
     end
 
     test "la misma escritura desde la UI queda con origin \"web\" y el usuario", %{user: user} do
-      {:ok, _} = MCP.set_tool_enabled("health__status", false, user)
+      {:ok, _} = MCP.set_tool_enabled("tokengate_health__status", false, user)
 
       assert [log] = tool_audits()
       assert log.origin == "web"
@@ -209,7 +211,7 @@ defmodule Tokengate.MCP.GobiernoTest do
   defp tool_audits do
     Repo.all(
       from(l in AuditLog,
-        where: l.action == "mcp_tool.update" and l.entity_id == "health__status"
+        where: l.action == "mcp_tool.update" and l.entity_id == "tokengate_health__status"
       )
     )
   end
@@ -244,7 +246,7 @@ defmodule Tokengate.MCP.GobiernoTest do
       assert json_status(list) == 200
 
       # …el tercero rebasa: el request ni llega al protocolo.
-      denied = rpc(conn, call_payload("health__status", %{}), token: token)
+      denied = rpc(conn, call_payload("tokengate_health__status", %{}), token: token)
       assert json_status(denied) == 429
 
       assert [retry_after] = get_resp_header(denied, "retry-after")

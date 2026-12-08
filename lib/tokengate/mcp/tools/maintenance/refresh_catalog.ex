@@ -5,7 +5,7 @@ defmodule Tokengate.MCP.Tools.Maintenance.RefreshCatalog do
   Reader: `Tokengate.Providers.request_catalog_refresh/0` — the same call the
   Maintenance screen's button makes. It ENQUEUES; it does not download. The
   answer says so instead of implying the catalog is already fresh (that is
-  `catalog__state`).
+  `tokengate_catalog__state`).
   """
 
   use Anubis.Server.Component, type: :tool
@@ -24,7 +24,7 @@ defmodule Tokengate.MCP.Tools.Maintenance.RefreshCatalog do
         ok: true,
         enqueued: true,
         result: Common.serialize(Providers.request_catalog_refresh()),
-        note: "enqueued, not downloaded: check catalog__state for the new snapshot"
+        note: "enqueued, not downloaded: check tokengate_catalog__state for the new snapshot"
       },
       frame
     )

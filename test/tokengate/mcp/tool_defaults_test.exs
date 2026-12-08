@@ -39,38 +39,40 @@ defmodule Tokengate.MCP.ToolDefaultsTest do
       assert MCP.enabled_tools_map() == %{}
 
       for tool <- [
-            "maintenance__status",
-            "maintenance__purge_logs",
-            "maintenance__rebuild_rollup",
-            "maintenance__reset_counters",
-            "maintenance__reset_sticky",
-            "maintenance__flush_cache",
-            "maintenance__refresh_catalog"
+            "tokengate_maintenance__status",
+            "tokengate_maintenance__purge_logs",
+            "tokengate_maintenance__rebuild_rollup",
+            "tokengate_maintenance__reset_counters",
+            "tokengate_maintenance__reset_sticky",
+            "tokengate_maintenance__flush_cache",
+            "tokengate_maintenance__refresh_catalog"
           ] do
         refute MCP.tool_enabled?(tool), "#{tool} debería nacer apagada"
       end
 
       for tool <- [
-            "analytics__period_summary",
-            "requests__list",
-            "health__status",
-            "subjects__list"
+            "tokengate_analytics__period_summary",
+            "tokengate_requests__list",
+            "tokengate_health__status",
+            "tokengate_subjects__list"
           ] do
         assert MCP.tool_enabled?(tool), "#{tool} debería nacer prendida"
       end
     end
 
     test "la política se aplica sobre la familia del registro, no sobre el tag" do
-      # `maintenance__status` es de solo lectura y aun así nace apagada: la
+      # `tokengate_maintenance__status` es de solo lectura y aun así nace apagada: la
       # familia manda, y el operador la prende cuando va a mantener.
       assert %{tags: [:read], family: :maintenance} =
-               Tokengate.MCP.Registry.get("maintenance__status")
+               Tokengate.MCP.Registry.get("tokengate_maintenance__status")
 
-      refute MCP.tool_enabled?("maintenance__status")
+      refute MCP.tool_enabled?("tokengate_maintenance__status")
 
-      # Y `catalog__state`, también de lectura pero de otra familia, nace prendida.
-      assert %{tags: [:read], family: :catalog} = Tokengate.MCP.Registry.get("catalog__state")
-      assert MCP.tool_enabled?("catalog__state")
+      # Y `tokengate_catalog__state`, también de lectura pero de otra familia, nace prendida.
+      assert %{tags: [:read], family: :catalog} =
+               Tokengate.MCP.Registry.get("tokengate_catalog__state")
+
+      assert MCP.tool_enabled?("tokengate_catalog__state")
     end
   end
 
@@ -78,16 +80,16 @@ defmodule Tokengate.MCP.ToolDefaultsTest do
     test "la fila explícita del operador gana sobre la política de familia" do
       user = user_fixture()
 
-      refute MCP.tool_enabled?("maintenance__purge_logs")
+      refute MCP.tool_enabled?("tokengate_maintenance__purge_logs")
 
-      {:ok, _} = MCP.set_tool_enabled("maintenance__purge_logs", true, user)
+      {:ok, _} = MCP.set_tool_enabled("tokengate_maintenance__purge_logs", true, user)
 
-      assert MCP.tool_enabled?("maintenance__purge_logs")
+      assert MCP.tool_enabled?("tokengate_maintenance__purge_logs")
       # Y solo esa: prender una no prende la familia.
-      refute MCP.tool_enabled?("maintenance__rebuild_rollup")
+      refute MCP.tool_enabled?("tokengate_maintenance__rebuild_rollup")
 
       # La decisión queda guardada y auditada como del operador.
-      assert Repo.get_by(ToolSetting, tool_name: "maintenance__purge_logs").enabled
+      assert Repo.get_by(ToolSetting, tool_name: "tokengate_maintenance__purge_logs").enabled
     end
 
     test "el default global es el techo: apagado, nada sin fila explícita se prende" do
@@ -100,19 +102,19 @@ defmodule Tokengate.MCP.ToolDefaultsTest do
       |> Settings.changeset(%{tool_default_enabled: false})
       |> Repo.update!()
 
-      refute MCP.tool_enabled?("analytics__period_summary")
-      refute MCP.tool_enabled?("requests__list")
+      refute MCP.tool_enabled?("tokengate_analytics__period_summary")
+      refute MCP.tool_enabled?("tokengate_requests__list")
 
       # Una fila explícita sigue ganando sobre el techo global: es la decisión
       # del humano, no un descuido.
-      {:ok, _} = MCP.set_tool_enabled("requests__list", true, user)
-      assert MCP.tool_enabled?("requests__list")
-      refute MCP.tool_enabled?("analytics__period_summary")
+      {:ok, _} = MCP.set_tool_enabled("tokengate_requests__list", true, user)
+      assert MCP.tool_enabled?("tokengate_requests__list")
+      refute MCP.tool_enabled?("tokengate_analytics__period_summary")
     end
 
     test "un nombre fuera del catálogo nunca se enciende por descuido" do
-      refute MCP.tool_enabled?("no_existe__inventado")
-      refute MCP.tool_enabled?("maintenance__no_existe")
+      refute MCP.tool_enabled?("tokengate_no_existe__inventado")
+      refute MCP.tool_enabled?("tokengate_maintenance__no_existe")
     end
   end
 
@@ -124,13 +126,13 @@ defmodule Tokengate.MCP.ToolDefaultsTest do
       visible = MCP.visible_tools(admin_subject()) |> Enum.map(& &1.name)
 
       # Las de lectura del resto del catálogo sí están...
-      assert "analytics__period_summary" in visible
-      assert "requests__list" in visible
-      assert "health__status" in visible
+      assert "tokengate_analytics__period_summary" in visible
+      assert "tokengate_requests__list" in visible
+      assert "tokengate_health__status" in visible
 
       # ...y ninguna de maintenance, ni la de solo lectura.
-      refute "maintenance__status" in visible
-      refute "maintenance__purge_logs" in visible
+      refute "tokengate_maintenance__status" in visible
+      refute "tokengate_maintenance__purge_logs" in visible
 
       # Y las cuatro destructivas, ninguna es alcanzable de entrada.
       destructivas =
@@ -143,17 +145,17 @@ defmodule Tokengate.MCP.ToolDefaultsTest do
     test "prenderla a conciencia la devuelve, con su frase de confirmación intacta" do
       user = user_fixture()
       {:ok, _} = MCP.set_server_mode("read_write", user)
-      {:ok, _} = MCP.set_tool_enabled("maintenance__purge_logs", true, user)
+      {:ok, _} = MCP.set_tool_enabled("tokengate_maintenance__purge_logs", true, user)
 
       visible = MCP.visible_tools(admin_subject()) |> Enum.map(& &1.name)
-      assert "maintenance__purge_logs" in visible
+      assert "tokengate_maintenance__purge_logs" in visible
 
       # Visible no es ejecutable: sin la frase responde bad_confirm, no :ok.
       assert {:error, :bad_confirm} =
-               MCP.tool_visible?(admin_subject(), "maintenance__purge_logs", %{})
+               MCP.tool_visible?(admin_subject(), "tokengate_maintenance__purge_logs", %{})
 
       assert :ok =
-               MCP.tool_visible?(admin_subject(), "maintenance__purge_logs", %{
+               MCP.tool_visible?(admin_subject(), "tokengate_maintenance__purge_logs", %{
                  "confirm" => "PURGE"
                })
     end

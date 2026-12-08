@@ -45,7 +45,7 @@ defmodule Tokengate.MCP.Tools.MaintenanceTest do
     |> DateTime.to_iso8601()
   end
 
-  describe "maintenance__status" do
+  describe "tokengate_maintenance__status" do
     test "answers coverage and the retention cutoff" do
       assert {:ok, payload} = call(Status, %{"from" => iso(6), "to" => iso(0)})
 
@@ -89,7 +89,9 @@ defmodule Tokengate.MCP.Tools.MaintenanceTest do
       read_only = %{tags: MapSet.new([:read]), allowlist: nil}
 
       assert {:error, :unknown_tool} =
-               MCP.tool_visible?(read_only, "maintenance__purge_logs", %{"confirm" => "PURGE"})
+               MCP.tool_visible?(read_only, "tokengate_maintenance__purge_logs", %{
+                 "confirm" => "PURGE"
+               })
     end
   end
 
@@ -104,7 +106,7 @@ defmodule Tokengate.MCP.Tools.MaintenanceTest do
     user
   end
 
-  describe "maintenance__rebuild_rollup" do
+  describe "tokengate_maintenance__rebuild_rollup" do
     test "re-aggregates the requested window from the raw logs" do
       assert {:ok, payload} =
                call(RebuildRollup, %{
@@ -123,7 +125,7 @@ defmodule Tokengate.MCP.Tools.MaintenanceTest do
     end
   end
 
-  describe "maintenance__purge_logs" do
+  describe "tokengate_maintenance__purge_logs" do
     test "answers the cutoff it applied" do
       assert {:ok, payload} = call(PurgeLogs, %{"confirm" => "PURGE"})
       assert payload["ok"] == true
@@ -131,7 +133,7 @@ defmodule Tokengate.MCP.Tools.MaintenanceTest do
     end
   end
 
-  describe "maintenance__reset_sticky" do
+  describe "tokengate_maintenance__reset_sticky" do
     test "requires the key hash, because the tracker has no global clear" do
       assert {:error, error} = call(ResetSticky, %{"confirm" => "RESET"})
       assert error_detail(error) =~ "no global clear"
@@ -147,7 +149,7 @@ defmodule Tokengate.MCP.Tools.MaintenanceTest do
     end
   end
 
-  describe "maintenance__flush_cache" do
+  describe "tokengate_maintenance__flush_cache" do
     test "dispatches the invalidation of one api key hash" do
       assert {:ok, payload} =
                call(FlushCache, %{
@@ -161,7 +163,7 @@ defmodule Tokengate.MCP.Tools.MaintenanceTest do
     end
   end
 
-  describe "maintenance__refresh_catalog" do
+  describe "tokengate_maintenance__refresh_catalog" do
     test "enqueues the refresh and says it only enqueued" do
       assert {:ok, payload} = call(RefreshCatalog, %{})
       assert payload["enqueued"] == true

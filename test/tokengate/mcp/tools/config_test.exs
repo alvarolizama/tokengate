@@ -73,7 +73,7 @@ defmodule Tokengate.MCP.Tools.ConfigTest do
     model
   end
 
-  describe "providers__list" do
+  describe "tokengate_providers__list" do
     test "lists providers with their effective limits" do
       provider = provider_fixture()
 
@@ -86,7 +86,7 @@ defmodule Tokengate.MCP.Tools.ConfigTest do
     end
   end
 
-  describe "providers__get" do
+  describe "tokengate_providers__get" do
     test "answers the credentials WITHOUT the encrypted secret (P8)" do
       provider = provider_fixture()
       key = credential_fixture(provider)
@@ -108,7 +108,7 @@ defmodule Tokengate.MCP.Tools.ConfigTest do
     end
   end
 
-  describe "providers__toggle_key" do
+  describe "tokengate_providers__toggle_key" do
     test "disables a credential and reads the new state back" do
       provider = provider_fixture()
       key = credential_fixture(provider)
@@ -136,7 +136,7 @@ defmodule Tokengate.MCP.Tools.ConfigTest do
     end
   end
 
-  describe "models__list + models__get" do
+  describe "tokengate_models__list + tokengate_models__get" do
     test "lists models, filters by search and reports the market index" do
       model = model_fixture()
 
@@ -158,7 +158,7 @@ defmodule Tokengate.MCP.Tools.ConfigTest do
     end
   end
 
-  describe "router__status + router__analytics + catalog__state" do
+  describe "tokengate_router__status + tokengate_router__analytics + tokengate_catalog__state" do
     test "router status answers the active configuration" do
       assert {:ok, payload} = call(RouterStatus, %{})
 

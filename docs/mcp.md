@@ -92,7 +92,7 @@ el tool responde error de dominio y no ejecuta nada.
 
 Segunda capa, en el otro eje: `mcp_api_keys.tool_allowlist` (array de nombres, o
 `null` = todos los habilitados globalmente). Sirve para keys de un solo
-propósito (`["analytics__period_summary","analytics__cost_by_dimension"]`) que
+propósito (`["tokengate_analytics__period_summary","tokengate_analytics__cost_by_dimension"]`) que
 no pueden tocar nada más aunque el admin habilite tools después.
 
 ### 2.4 Registro y gating — el interruptor de verdad
@@ -102,7 +102,7 @@ existen, con qué tags y qué familia:
 
 ```elixir
 %Tool{
-  name: "analytics__period_summary",
+  name: "tokengate_analytics__period_summary",
   module: Tokengate.MCP.Tools.Analytics.PeriodSummary,
   family: :analytics,
   tags: [:read],
@@ -211,7 +211,7 @@ volátil; el catálogo sigue funcionando con el contador en memoria.
 
 ## 4. Catálogo de tools
 
-Convención de nombre: `familia__accion` en snake_case (compatible con
+Convención de nombre: `tokengate_familia__accion` en snake_case (compatible con
 `[a-zA-Z0-9_-]{1,64}` de OpenAI/Anthropic). El prefijo agrupa en la UI y en el
 listado del cliente.
 
@@ -238,22 +238,22 @@ ventana respondió, y `cost_coverage` cuando la cifra depende de precios: un
 
 | Tool | Qué responde | Entradas | Fuente real | Tag |
 |---|---|---|---|---|
-| `analytics__period_summary` | KPIs del período: requests, costo, tokens, errores, latencia media, TTFT, TPS, y el delta contra el período anterior | comunes | `StatsQueries.summary/1` + `Periods.previous_period_bounds/3` | read |
-| `analytics__period_bundle` | El paquete completo del Overview: totales usuarios vs servicios, qué cambió más, serie del chart, consumidores, tabla de proveedores, requests más caras/fallidas | comunes + `consumer_tab` | `Activity.period/1` (cacheado; ~800 ms) | read |
-| `analytics__cost_by_dimension` | Breakdown del costo por **una** dimensión: `service`, `user`, `group`, `member`, `model`, `provider`, `agent` | `dimension` (req), comunes, `limit` | `StatsQueries.breakdown_by_*`, `Rollup.breakdown_by_service/1`, `Rollup.agent_breakdown/1` | read |
-| `analytics__cost_series` | Serie temporal (hora o día) del costo/requests/tokens, opcionalmente apilada por proveedor | `granularity`, `stack_by` (`nil`\|`provider`\|`model`), comunes | `Rollup.hourly_series/2`, `StatsQueries.daily_series_by_provider/1`, `StatsQueries.usage_by_model_provider_stacked/1` | read |
-| `analytics__compare_periods` | A/B explícito entre dos ventanas arbitrarias, por dimensión | `period_a`, `period_b`, `dimension` | dos `analytics__period_summary` + breakdown | read |
-| `analytics__finops` | Anatomía del dólar: útil vs impuesto de pensamiento vs desperdicio por error vs overhead del router; scatter de sujetos; tipos de request | comunes | `Rollup.finops_overview/1`, `finops_subject_series/1`, `finops_request_type_breakdown/1` | read |
-| `analytics__cost_coverage` | Qué porcentaje del gasto tiene precio conocido (`upstream`/`manual`) vs `unpriced`, por proveedor y modelo | comunes | `Rollup.cost_coverage/1` | read |
-| `analytics__top_spenders` | Top N por dimensión con % del total del período y variación contra el anterior | `dimension`, `limit`, comunes | `Rollup.provider_ranking/2`, `model_ranking/2`, `top_consumers/2`, `Logs.total_spend_by_user/0` | read |
-| `analytics__budget_risk` | Quién está por toparse con su límite: consumo del mes, límite, % usado, top-ups disponibles, `has_path?` (si le queda algún camino de gasto) | `timezone`, `min_pct` | `Budgets.list_member_budgets/1`, `list_service_budgets/0`, `list_group_budgets/1`, `Credits.summary/2`, `Credits.has_path?/3` | read |
-| `analytics__load_profile` | Concurrencia pico, horas y minutos más cargados, requests por minuto | comunes | `Rollup.peak_concurrency/2`, `busiest_hours/2`, `busiest_minutes/2`, `Logs.requests_per_minute/1` | read |
-| `analytics__errors` | Top errores con costo desperdiciado, tasa de error por dimensión, fallbacks y aperturas de breaker | comunes, `limit` | `Rollup.top_errors/2`, `ActivityProviders` data | read |
-| `analytics__latency` | p50/p95 de latencia, TTFT y tokens/s por modelo y proveedor | comunes | `Logs.today_p95_latency_ms/1`, `Rollup.breakdown_by_model/2` | read |
-| `analytics__efficiency` | Costo por 1k tokens, tokens por request, y tiers de consumo por miembro (pesados/medios/ligeros) | comunes | `Rollup.member_usage_tiers/2`, `member_usage_tiers` | read |
-| `analytics__agent_usage` | Quién consume: por agente/cliente (`Client-Agent`, `X-Agent-Type`) | comunes | `Rollup.agent_breakdown/1`, `StatsLive.agents` data | read |
+| `tokengate_analytics__period_summary` | KPIs del período: requests, costo, tokens, errores, latencia media, TTFT, TPS, y el delta contra el período anterior | comunes | `StatsQueries.summary/1` + `Periods.previous_period_bounds/3` | read |
+| `tokengate_analytics__period_bundle` | El paquete completo del Overview: totales usuarios vs servicios, qué cambió más, serie del chart, consumidores, tabla de proveedores, requests más caras/fallidas | comunes + `consumer_tab` | `Activity.period/1` (cacheado; ~800 ms) | read |
+| `tokengate_analytics__cost_by_dimension` | Breakdown del costo por **una** dimensión: `service`, `user`, `group`, `member`, `model`, `provider`, `agent` | `dimension` (req), comunes, `limit` | `StatsQueries.breakdown_by_*`, `Rollup.breakdown_by_service/1`, `Rollup.agent_breakdown/1` | read |
+| `tokengate_analytics__cost_series` | Serie temporal (hora o día) del costo/requests/tokens, opcionalmente apilada por proveedor | `granularity`, `stack_by` (`nil`\|`provider`\|`model`), comunes | `Rollup.hourly_series/2`, `StatsQueries.daily_series_by_provider/1`, `StatsQueries.usage_by_model_provider_stacked/1` | read |
+| `tokengate_analytics__compare_periods` | A/B explícito entre dos ventanas arbitrarias, por dimensión | `period_a`, `period_b`, `dimension` | dos `tokengate_analytics__period_summary` + breakdown | read |
+| `tokengate_analytics__finops` | Anatomía del dólar: útil vs impuesto de pensamiento vs desperdicio por error vs overhead del router; scatter de sujetos; tipos de request | comunes | `Rollup.finops_overview/1`, `finops_subject_series/1`, `finops_request_type_breakdown/1` | read |
+| `tokengate_analytics__cost_coverage` | Qué porcentaje del gasto tiene precio conocido (`upstream`/`manual`) vs `unpriced`, por proveedor y modelo | comunes | `Rollup.cost_coverage/1` | read |
+| `tokengate_analytics__top_spenders` | Top N por dimensión con % del total del período y variación contra el anterior | `dimension`, `limit`, comunes | `Rollup.provider_ranking/2`, `model_ranking/2`, `top_consumers/2`, `Logs.total_spend_by_user/0` | read |
+| `tokengate_analytics__budget_risk` | Quién está por toparse con su límite: consumo del mes, límite, % usado, top-ups disponibles, `has_path?` (si le queda algún camino de gasto) | `timezone`, `min_pct` | `Budgets.list_member_budgets/1`, `list_service_budgets/0`, `list_group_budgets/1`, `Credits.summary/2`, `Credits.has_path?/3` | read |
+| `tokengate_analytics__load_profile` | Concurrencia pico, horas y minutos más cargados, requests por minuto | comunes | `Rollup.peak_concurrency/2`, `busiest_hours/2`, `busiest_minutes/2`, `Logs.requests_per_minute/1` | read |
+| `tokengate_analytics__errors` | Top errores con costo desperdiciado, tasa de error por dimensión, fallbacks y aperturas de breaker | comunes, `limit` | `Rollup.top_errors/2`, `ActivityProviders` data | read |
+| `tokengate_analytics__latency` | p50/p95 de latencia, TTFT y tokens/s por modelo y proveedor | comunes | `Logs.today_p95_latency_ms/1`, `Rollup.breakdown_by_model/2` | read |
+| `tokengate_analytics__efficiency` | Costo por 1k tokens, tokens por request, y tiers de consumo por miembro (pesados/medios/ligeros) | comunes | `Rollup.member_usage_tiers/2`, `member_usage_tiers` | read |
+| `tokengate_analytics__agent_usage` | Quién consume: por agente/cliente (`Client-Agent`, `X-Agent-Type`) | comunes | `Rollup.agent_breakdown/1`, `StatsLive.agents` data | read |
 
-Nota sobre `analytics__period_bundle`: es el tool más caro del catálogo. Vale la
+Nota sobre `tokengate_analytics__period_bundle`: es el tool más caro del catálogo. Vale la
 pena porque responde de una sola llamada lo que al agente le tomaría ocho, pero
 su descripción debe advertir "usar primero para una vista general; para
 preguntas puntuales preferir los tools específicos" — si no, el modelo lo llama
@@ -263,11 +263,11 @@ para todo y cada mensaje cuesta 800 ms de DB.
 
 | Tool | Qué responde | Entradas | Fuente | Tag |
 |---|---|---|---|---|
-| `requests__list` | Lista filtrada de requests: modelo pedido/respondido, proveedor, estado, costo, latencia, tokens, agente | comunes + `status_code`, `min_cost_usd`, `search`, `cursor`, `limit` (max 200) | `Logs.list_logs/1`, `list_logs_compact/1` | read |
-| `requests__get` | Detalle de una request por `id` (+`inserted_at`) | `id`, `inserted_at` | `Logs.get_log/2` | read |
-| `requests__top` | Las más caras o las fallidas de la ventana | `mode` (`cost`\|`failed`), comunes, `limit` | `ActivityPeriods.activity_requests`, `Rollup.top_errors/2` | read |
-| `requests__live` | Últimos N minutos: resumen en vivo, drivers de costo, inflight | `minutes` (default 15) | `Logs.realtime_summary/2`, `live_cost_drivers/2`, `Limits.Manager.total_inflight/0` | read |
-| `requests__compare_yesterday` | Mismo tramo del día de ayer vs hoy (para "¿vamos bien?") | `timezone` | `Logs.yesterday_same_elapsed_summary/1`, `today_summary/1` | read |
+| `tokengate_requests__list` | Lista filtrada de requests: modelo pedido/respondido, proveedor, estado, costo, latencia, tokens, agente | comunes + `status_code`, `min_cost_usd`, `search`, `cursor`, `limit` (max 200) | `Logs.list_logs/1`, `list_logs_compact/1` | read |
+| `tokengate_requests__get` | Detalle de una request por `id` (+`inserted_at`) | `id`, `inserted_at` | `Logs.get_log/2` | read |
+| `tokengate_requests__top` | Las más caras o las fallidas de la ventana | `mode` (`cost`\|`failed`), comunes, `limit` | `ActivityPeriods.activity_requests`, `Rollup.top_errors/2` | read |
+| `tokengate_requests__live` | Últimos N minutos: resumen en vivo, drivers de costo, inflight | `minutes` (default 15) | `Logs.realtime_summary/2`, `live_cost_drivers/2`, `Limits.Manager.total_inflight/0` | read |
+| `tokengate_requests__compare_yesterday` | Mismo tramo del día de ayer vs hoy (para "¿vamos bien?") | `timezone` | `Logs.yesterday_same_elapsed_summary/1`, `today_summary/1` | read |
 
 Tope duro de 200 filas por llamada: el MCP no es un exportador. Para volumen
 está `StatsExportController` y el CSV del dashboard.
@@ -276,37 +276,37 @@ está `StatsExportController` y el CSV del dashboard.
 
 | Tool | Qué responde | Entradas | Fuente | Tag |
 |---|---|---|---|---|
-| `subjects__list` | Servicios o usuarios con gasto del período, límite mensual, % usado, rpm/conc, router on/off, número de keys | `kind` (`service`\|`user`), comunes | `Budgets.list_service_budgets/0`, `spend_by_user/1`, `Accounts.list_*_page/2` | read |
-| `subjects__get` | Un sujeto por id con sus membresías, límites efectivos y keys (prefijo, estado) | `kind`, `id` | `Accounts.get_service/1`, `get_user/1`, `Accounts.effective_limits/1` | read |
-| `subjects__set_limit` | **Escritura**: fija `monthly_spend_limit_usd` / `unlimited_spend` de service, user o group | `kind`, `id`, `monthly_spend_limit_usd`, `unlimited_spend` | `Accounts.update_service/2`, `admin_update_user/2`, `update_group/2` | write |
-| `topups__list` | Top-ups del período con saldo y consumo | `service_id`/`user_id`, comunes | `Credits` (`list_*`), `Topup` | read |
-| `apikeys__list` | Keys del proxy de un sujeto, con último uso y estado | `kind`, `id` | `Accounts.list_api_keys_for_user_all/1`, `list_api_keys_for_service_all/1` | read |
-| `apikeys__revoke` | **Escritura**: rota la key (revoca + emite nueva; el token nuevo se devuelve una vez) | `api_key_id` | `Accounts.revoke_and_replace_api_key/1` | write |
+| `tokengate_subjects__list` | Servicios o usuarios con gasto del período, límite mensual, % usado, rpm/conc, router on/off, número de keys | `kind` (`service`\|`user`), comunes | `Budgets.list_service_budgets/0`, `spend_by_user/1`, `Accounts.list_*_page/2` | read |
+| `tokengate_subjects__get` | Un sujeto por id con sus membresías, límites efectivos y keys (prefijo, estado) | `kind`, `id` | `Accounts.get_service/1`, `get_user/1`, `Accounts.effective_limits/1` | read |
+| `tokengate_subjects__set_limit` | **Escritura**: fija `monthly_spend_limit_usd` / `unlimited_spend` de service, user o group | `kind`, `id`, `monthly_spend_limit_usd`, `unlimited_spend` | `Accounts.update_service/2`, `admin_update_user/2`, `update_group/2` | write |
+| `tokengate_topups__list` | Top-ups del período con saldo y consumo | `service_id`/`user_id`, comunes | `Credits` (`list_*`), `Topup` | read |
+| `tokengate_apikeys__list` | Keys del proxy de un sujeto, con último uso y estado | `kind`, `id` | `Accounts.list_api_keys_for_user_all/1`, `list_api_keys_for_service_all/1` | read |
+| `tokengate_apikeys__revoke` | **Escritura**: rota la key (revoca + emite nueva; el token nuevo se devuelve una vez) | `api_key_id` | `Accounts.revoke_and_replace_api_key/1` | write |
 
 ### 4.4 Configuración (catálogo y routing)
 
 | Tool | Qué responde | Entradas | Fuente | Tag |
 |---|---|---|---|---|
-| `providers__list` | Proveedores con capabilities, estado del catálogo, nº de credenciales sanas/en error, límites efectivos | `capability` | `Providers.list_providers/0`, `count_error_api_keys/0`, `ProviderLimits.effective_limits/2` | read |
-| `providers__get` | Un proveedor: modelos, rutas, credenciales (prefijo y estado), breaker y salud por credencial | `id` | `Providers.get_provider/1`, `list_api_keys_for_provider/1`, `CircuitBreakerManager.details/1`, `CredentialHealth` | read |
-| `providers__toggle_key` | **Escritura**: habilita/deshabilita una credencial con motivo | `credential_id`, `enabled`, `reason` | `Providers` + `CredentialHealth` | write |
-| `models__list` | Modelos con precio de mercado, proveedores que lo sirven, si está accesible | `search`, `limit` | `Providers.list_models/0`, `MarketPrices` | read |
-| `models__get` | Un modelo: rutas por scope, targets, prioridad, breakdown por proveedor del período | `id`, comunes | `Providers.get_model/1`, `Rollup.breakdown_by_provider_for_model/2` | read |
-| `router__status` | SmartRouter: config activa, versión, presets, baseline, shadow | — | `SmartRouter.Config.get/0`, `Versions` | read |
-| `router__analytics` | Ahorro del router vs directo, por caso de uso y por sujeto; señales de falso ahorro | comunes | `SmartRouter.Analytics.summary/1`, `who_spent_on_what/1`, `false_savings_signals/1` | read |
-| `catalog__state` | Última sincronización del catálogo, proveedores activos/stale, modelos cargados | — | `Providers.catalog_sync_state/0`, `count_catalog_providers/1` | read |
+| `tokengate_providers__list` | Proveedores con capabilities, estado del catálogo, nº de credenciales sanas/en error, límites efectivos | `capability` | `Providers.list_providers/0`, `count_error_api_keys/0`, `ProviderLimits.effective_limits/2` | read |
+| `tokengate_providers__get` | Un proveedor: modelos, rutas, credenciales (prefijo y estado), breaker y salud por credencial | `id` | `Providers.get_provider/1`, `list_api_keys_for_provider/1`, `CircuitBreakerManager.details/1`, `CredentialHealth` | read |
+| `tokengate_providers__toggle_key` | **Escritura**: habilita/deshabilita una credencial con motivo | `credential_id`, `enabled`, `reason` | `Providers` + `CredentialHealth` | write |
+| `tokengate_models__list` | Modelos con precio de mercado, proveedores que lo sirven, si está accesible | `search`, `limit` | `Providers.list_models/0`, `MarketPrices` | read |
+| `tokengate_models__get` | Un modelo: rutas por scope, targets, prioridad, breakdown por proveedor del período | `id`, comunes | `Providers.get_model/1`, `Rollup.breakdown_by_provider_for_model/2` | read |
+| `tokengate_router__status` | SmartRouter: config activa, versión, presets, baseline, shadow | — | `SmartRouter.Config.get/0`, `Versions` | read |
+| `tokengate_router__analytics` | Ahorro del router vs directo, por caso de uso y por sujeto; señales de falso ahorro | comunes | `SmartRouter.Analytics.summary/1`, `who_spent_on_what/1`, `false_savings_signals/1` | read |
+| `tokengate_catalog__state` | Última sincronización del catálogo, proveedores activos/stale, modelos cargados | — | `Providers.catalog_sync_state/0`, `count_catalog_providers/1` | read |
 
 ### 4.5 Mantenimiento
 
 | Tool | Qué hace | Entradas | Fuente | Tag |
 |---|---|---|---|---|
-| `maintenance__status` | Cobertura del rollup (¿hasta qué hora es confiable?), retención vigente, tamaño de particiones, backlog de Oban | — | `Rollup.cost_coverage/1`, `Logs.retention_cutoff/0`, `Oban.check_queue/2` | read |
-| `maintenance__refresh_catalog` | Dispara el refresco del catálogo de proveedores/modelos | — | `Providers.request_catalog_refresh/0` | write |
-| `maintenance__rebuild_rollup` | Re-agrega a mano una ventana del rollup (reparación tras incidente) | `from`, `to` | `Rollup.HourlyAggregate.backfill/3`, `backfill_gap/1` | destructive |
-| `maintenance__purge_logs` | Purga la retención vencida (borra particiones) | `confirm: "PURGE"` | `Logs.Retention` | destructive |
-| `maintenance__reset_counters` | Reinicia contadores mensuales de presupuesto | `confirm: "RESET"` | `Budgets.Manager.reset_monthly_counters/0` | destructive |
-| `maintenance__reset_sticky` | Limpia sesiones sticky del router | `confirm: "RESET"` | `StickyTracker` | destructive |
-| `maintenance__flush_cache` | Invalida `DashboardCache` / `ApiKeyCache` | `target` | `CacheInvalidation` | write |
+| `tokengate_maintenance__status` | Cobertura del rollup (¿hasta qué hora es confiable?), retención vigente, tamaño de particiones, backlog de Oban | — | `Rollup.cost_coverage/1`, `Logs.retention_cutoff/0`, `Oban.check_queue/2` | read |
+| `tokengate_maintenance__refresh_catalog` | Dispara el refresco del catálogo de proveedores/modelos | — | `Providers.request_catalog_refresh/0` | write |
+| `tokengate_maintenance__rebuild_rollup` | Re-agrega a mano una ventana del rollup (reparación tras incidente) | `from`, `to` | `Rollup.HourlyAggregate.backfill/3`, `backfill_gap/1` | destructive |
+| `tokengate_maintenance__purge_logs` | Purga la retención vencida (borra particiones) | `confirm: "PURGE"` | `Logs.Retention` | destructive |
+| `tokengate_maintenance__reset_counters` | Reinicia contadores mensuales de presupuesto | `confirm: "RESET"` | `Budgets.Manager.reset_monthly_counters/0` | destructive |
+| `tokengate_maintenance__reset_sticky` | Limpia sesiones sticky del router | `confirm: "RESET"` | `StickyTracker` | destructive |
+| `tokengate_maintenance__flush_cache` | Invalida `DashboardCache` / `ApiKeyCache` | `target` | `CacheInvalidation` | write |
 
 Cada `destructive` replica la confirmación por frase de `MaintenanceLive` —
 misma frase, mismo texto en el error. Un agente no debe poder purgar logs con
@@ -316,12 +316,12 @@ una llamada que "parecía inofensiva".
 
 | Tool | Qué responde | Fuente | Tag |
 |---|---|---|---|
-| `health__status` | DB, Oban, workers, versión, uptime, MCP habilitado, modo | `Tokengate.Release`, `Oban`, `Application.spec` | read |
-| `health__providers` | Credenciales degradadas, breakers abiertos, última falla por proveedor | `CredentialHealth`, `CircuitBreakerManager`, `credential_health` events | read |
-| `health__queues` | Colas de Oban: ejecutando, pendientes, fallidas, reintentos | `Oban.Job` queries | read |
-| `health__traffic` | Requests/min, error rate, inflight ahora, 5 min y 1 h | `Logs.requests_per_minute/1`, `realtime_summary/2` | read |
-| `alerts__list` | Notificaciones recientes con severidad, estado de entrega y fallos de delivery | `Notifications.list_notifications/1`, `Observability.destination_delivery_stats/1` | read |
-| `audit__list` | Quién cambió qué (incluye `origin: "mcp"`) | `Auditing.list_audit_logs/1` | read |
+| `tokengate_health__status` | DB, Oban, workers, versión, uptime, MCP habilitado, modo | `Tokengate.Release`, `Oban`, `Application.spec` | read |
+| `tokengate_health__providers` | Credenciales degradadas, breakers abiertos, última falla por proveedor | `CredentialHealth`, `CircuitBreakerManager`, `credential_health` events | read |
+| `tokengate_health__queues` | Colas de Oban: ejecutando, pendientes, fallidas, reintentos | `Oban.Job` queries | read |
+| `tokengate_health__traffic` | Requests/min, error rate, inflight ahora, 5 min y 1 h | `Logs.requests_per_minute/1`, `realtime_summary/2` | read |
+| `tokengate_alerts__list` | Notificaciones recientes con severidad, estado de entrega y fallos de delivery | `Notifications.list_notifications/1`, `Observability.destination_delivery_stats/1` | read |
+| `tokengate_audit__list` | Quién cambió qué (incluye `origin: "mcp"`) | `Auditing.list_audit_logs/1` | read |
 
 **Total: 46 tools** — 37 de lectura, 5 de escritura y 4 destructivas. El
 catálogo completo abierto a la vez son ~40 definiciones de schema en el
@@ -352,7 +352,7 @@ gastar un tool call:
 ### 4.8 Prompts
 
 Cuatro plantillas que empaquetan el flujo correcto de tools (evitan que el
-agente improvise el orden y llame `requests__list` para preguntar "cuánto
+agente improvise el orden y llame `tokengate_requests__list` para preguntar "cuánto
 gastamos"):
 
 * `weekly_cost_report` — resumen del período, top spenders, cobertura, budget
@@ -470,9 +470,9 @@ abre por un clic.
 
 | Riesgo | Mitigación |
 |---|---|
-| Un agente en bucle machaca la DB con `analytics__period_bundle` | rate limit por key (120/min), `mcp_call_logs` para detectarlo, y cache compartida (`DashboardCache`) en los agregados caros |
+| Un agente en bucle machaca la DB con `tokengate_analytics__period_bundle` | rate limit por key (120/min), `mcp_call_logs` para detectarlo, y cache compartida (`DashboardCache`) en los agregados caros |
 | Una key `read` filtrada expone la economía de la instalación | keys con expiración default de 90 días, allowlist por tool, IP allowlist opcional, revocación de un clic con "último uso" visible |
-| El agente "arregla" algo con `subjects__set_limit` | `write` es scope separado; `mode: read_only` global lo apaga todo; toda escritura auditada con actor `mcp:<key>`; `destructive` exige frase |
+| El agente "arregla" algo con `tokengate_subjects__set_limit` | `write` es scope separado; `mode: read_only` global lo apaga todo; toda escritura auditada con actor `mcp:<key>`; `destructive` exige frase |
 | El `$0` honesto se lee como "gratis" | `cost_coverage` viaja en cada respuesta de costo; el glossary es un resource obligatorio en el prompt del sistema |
 | Anubis cambia de versión mayor y rompe | versión pinneada; el protocolo se prueba con un smoke test propio (§8) |
 | Carga extra de la pantalla (contar llamadas 24 h) | contador en `mcp_call_logs` con índice `(tool_name, inserted_at)`; si duele, contador ETS en memoria |
@@ -484,13 +484,13 @@ abre por un clic.
 ### F0 — Esqueleto y protocolo (0.5 día)
 
 * `mix.exs`: `{:anubis_mcp, "~> 2.2"}`.
-* `Tokengate.MCP.Server` con **un** tool: `health__status`.
+* `Tokengate.MCP.Server` con **un** tool: `tokengate_health__status`.
 * `forward "/mcp"` + `MCPAuth` aceptando una key fija de `runtime.exs`
   (`TOKENGATE_MCP_BOOTSTRAP_KEY`, solo para dev).
 * Smoke test: `curl` de `initialize`, `tools/list`, `tools/call` contra el
   endpoint en test env, y resolución del detalle de `Plug.Parsers`.
 * **Criterio de cierre:** un `curl` real devuelve la lista con un tool y el
-  resultado de `health__status` con datos de la DB de test.
+  resultado de `tokengate_health__status` con datos de la DB de test.
 
 ### F1 — Gobierno (1 día)
 
@@ -554,7 +554,7 @@ stubs).
    string y fechas ISO-8601 UTC. Sin gráficas, sin markdown: el agente formatea.
 4. **Scope `pii`**: hoy no hay ningún tool que lo use. Si no quieres emails de
    usuarios expuestos a agentes, se deja el scope declarado y sin tools, y el
-   día que haga falta se agrega a `subjects__list` como campo opcional.
+   día que haga falta se agrega a `tokengate_subjects__list` como campo opcional.
 5. **LGPL-3.0 de anubis**: el proyecto es MIT y el enlace en BEAM es dinámico,
    así que no hay obligación de abrir TokenGate. Si en algún momento se
    distribuye un binario cerrado, se revisa entonces.

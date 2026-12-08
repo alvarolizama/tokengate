@@ -4,7 +4,7 @@ defmodule Tokengate.MCP.Resources.ModelsSnapshot do
   price index is loaded.
 
   Readers: `Tokengate.Providers.list_models/0` and
-  `Tokengate.Providers.MarketPrices.get_index/0` — the same pair `models__list`
+  `Tokengate.Providers.MarketPrices.get_index/0` — the same pair `tokengate_models__list`
   answers with, delivered as one resource so an agent can orient itself without
   spending a tool call.
   """

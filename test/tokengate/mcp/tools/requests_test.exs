@@ -93,10 +93,10 @@ defmodule Tokengate.MCP.Tools.RequestsTest do
   defp inside_window, do: DateTime.add(DateTime.utc_now(), -1800, :second)
 
   # ---------------------------------------------------------------------
-  # requests__list
+  # tokengate_requests__list
   # ---------------------------------------------------------------------
 
-  describe "requests__list" do
+  describe "tokengate_requests__list" do
     test "returns the window's rows and the filters the reader applies" do
       {member, _user} = member_fixture()
       service = service_fixture()
@@ -163,10 +163,10 @@ defmodule Tokengate.MCP.Tools.RequestsTest do
   end
 
   # ---------------------------------------------------------------------
-  # requests__get
+  # tokengate_requests__get
   # ---------------------------------------------------------------------
 
-  describe "requests__get" do
+  describe "tokengate_requests__get" do
     test "returns one row by id and refuses an unknown one" do
       {member, _user} = member_fixture()
       log_row = log(member, inside_window(), model_requested: "gpt-4o")
@@ -191,10 +191,10 @@ defmodule Tokengate.MCP.Tools.RequestsTest do
   end
 
   # ---------------------------------------------------------------------
-  # requests__top
+  # tokengate_requests__top
   # ---------------------------------------------------------------------
 
-  describe "requests__top" do
+  describe "tokengate_requests__top" do
     test "ranks the scanned rows by cost and says what it scanned" do
       {member, _user} = member_fixture()
 
@@ -223,10 +223,10 @@ defmodule Tokengate.MCP.Tools.RequestsTest do
   end
 
   # ---------------------------------------------------------------------
-  # requests__live + compare_yesterday
+  # tokengate_requests__live + compare_yesterday
   # ---------------------------------------------------------------------
 
-  describe "requests__live" do
+  describe "tokengate_requests__live" do
     test "answers the last N minutes plus the in-flight count" do
       {member, _user} = member_fixture()
       log(member, DateTime.utc_now() |> DateTime.add(-60, :second) |> DateTime.truncate(:second))
@@ -247,7 +247,7 @@ defmodule Tokengate.MCP.Tools.RequestsTest do
     end
   end
 
-  describe "requests__compare_yesterday" do
+  describe "tokengate_requests__compare_yesterday" do
     test "compares today against the same elapsed stretch of yesterday" do
       {member, _user} = member_fixture()
       today = Periods.start_of_day_utc("Etc/UTC")

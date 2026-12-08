@@ -28,16 +28,16 @@ defmodule Tokengate.MCP.Prompts.IncidentTriage do
     Estamos en un incidente en los últimos #{minutes} minutos (timezone #{tz}).
     Ve de lo general a lo específico, sin saltarte pasos:
 
-    1. `health__traffic` con minutes=#{minutes} — ¿cayó el tráfico o subió el
+    1. `tokengate_health__traffic` con minutes=#{minutes} — ¿cayó el tráfico o subió el
        error? Son incidentes distintos. Mira las DOS ventanas (5 min y la larga).
-    2. `health__providers` — breakers abiertos y credenciales degradadas. Un
+    2. `tokengate_health__providers` — breakers abiertos y credenciales degradadas. Un
        breaker abierto explica la caída mejor que cualquier tasa de error.
-    3. `analytics__errors` con la ventana del incidente — top de errores y costo
+    3. `tokengate_analytics__errors` con la ventana del incidente — top de errores y costo
        desperdiciado.
-    4. `requests__top` con mode="failed" — las requests fallidas concretas.
-    5. `requests__get` sobre la más representativa — el detalle de UNA, no de
+    4. `tokengate_requests__top` con mode="failed" — las requests fallidas concretas.
+    5. `tokengate_requests__get` sobre la más representativa — el detalle de UNA, no de
        todas.
-    6. `maintenance__status` — ¿la cobertura del rollup está sana, o estamos
+    6. `tokengate_maintenance__status` — ¿la cobertura del rollup está sana, o estamos
        leyendo un hueco de datos como si fuera una caída?
 
     Reglas:

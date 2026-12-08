@@ -27,12 +27,12 @@ defmodule Tokengate.MCP.Prompts.BudgetRiskReview do
     text = """
     Revisa el riesgo de presupuesto con timezone #{tz} y umbral #{min_pct} %.
 
-    1. `analytics__budget_risk` con min_pct=#{min_pct} — la lista de sujetos en
+    1. `tokengate_analytics__budget_risk` con min_pct=#{min_pct} — la lista de sujetos en
        riesgo, con `monthly_spend_usd`, `monthly_limit_usd`, `monthly_pct`,
        `remaining_topup_usd` y `has_path?`.
-    2. Para CADA sujeto en riesgo, `subjects__get` con su kind e id — para ver si
+    2. Para CADA sujeto en riesgo, `tokengate_subjects__get` con su kind e id — para ver si
        el límite es propio o heredado del perfil, y cuántas keys tiene.
-    3. `topups__list` de los sujetos sin `has_path?` — para saber si un top-up
+    3. `tokengate_topups__list` de los sujetos sin `has_path?` — para saber si un top-up
        todavía los salva o el próximo request responde 402.
 
     Reglas:
@@ -43,7 +43,7 @@ defmodule Tokengate.MCP.Prompts.BudgetRiskReview do
     * No propongas subir límites sin decir el consumo real del mes y el
       remanente; una recomendación sin esos dos números no sirve.
     * Si hay que actuar, di exactamente qué tool y qué argumentos usarías
-      (`subjects__set_limit`), pero NO lo ejecutes: proponlo.
+      (`tokengate_subjects__set_limit`), pero NO lo ejecutes: proponlo.
     """
 
     {:reply, Response.prompt() |> Response.user_message(text), frame}

@@ -5,7 +5,7 @@ defmodule Tokengate.MCP.Prompts.WeeklyCostReport do
   came before it.
 
   The prompt exists so the agent does not improvise the sequence: asking "how
-  much did we spend" and reaching for `requests__list` is the classic wrong
+  much did we spend" and reaching for `tokengate_requests__list` is the classic wrong
   first move. It names the tools AND the shape of the answer.
   """
 
@@ -38,14 +38,14 @@ defmodule Tokengate.MCP.Prompts.WeeklyCostReport do
     Arma el reporte de costo del período `#{period}` (#{scope}) usando el MCP de
     TokenGate. Sigue este orden y no improvises otro:
 
-    1. `analytics__period_summary` con period=#{period} — KPIs y deltas contra el
+    1. `tokengate_analytics__period_summary` con period=#{period} — KPIs y deltas contra el
        período anterior. Cita el `period_resolved` que responda.
-    2. `analytics__top_spenders` con dimension="service" y dimension="user"
+    2. `tokengate_analytics__top_spenders` con dimension="service" y dimension="user"
        (limit 5) — quién gasta.
-    3. `analytics__cost_coverage` con period=#{period} — qué parte del gasto tiene
+    3. `tokengate_analytics__cost_coverage` con period=#{period} — qué parte del gasto tiene
        precio conocido. Si `unpriced` no es cero, dilo ANTES del total.
-    4. `analytics__budget_risk` — quién está por toparse con su límite.
-    5. `analytics__cost_by_dimension` con dimension="model" — concentración por
+    4. `tokengate_analytics__budget_risk` — quién está por toparse con su límite.
+    5. `tokengate_analytics__cost_by_dimension` con dimension="model" — concentración por
        modelo, solo si hace falta explicar el top.
 
     Reglas del reporte:

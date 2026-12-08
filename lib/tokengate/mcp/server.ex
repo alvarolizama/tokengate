@@ -82,8 +82,9 @@ defmodule Tokengate.MCP.Server do
   alias Tokengate.MCP.Tools.Health.ProvidersTool, as: HealthProviders
 
   # The tool name is the catalog name, not the module's derived name: the
-  # `familia__accion` convention is what groups entries in the client's list.
-  component(Tokengate.MCP.Tools.HealthStatus, name: "health__status")
+  # `tokengate_familia__accion` convention is what groups entries in the
+  # client's list.
+  component(Tokengate.MCP.Tools.HealthStatus, name: "tokengate_health__status")
 
   # Cost and consumption by period — the reason this server exists. Each one is
   # a thin adapter over `StatsQueries`, `Rollup` or `Activity`; none of them
@@ -93,65 +94,65 @@ defmodule Tokengate.MCP.Server do
   # the registry decides what a key is *allowed to see* (the plug answers
   # `tools/list` from it), and this module decides what *can run*. If the two
   # drift, a tool shows up in the list and blows up when called.
-  component(PeriodSummary, name: "analytics__period_summary")
-  component(PeriodBundle, name: "analytics__period_bundle")
-  component(CostByDimension, name: "analytics__cost_by_dimension")
-  component(CostSeries, name: "analytics__cost_series")
-  component(ComparePeriods, name: "analytics__compare_periods")
-  component(Finops, name: "analytics__finops")
-  component(CostCoverageTool, name: "analytics__cost_coverage")
-  component(TopSpenders, name: "analytics__top_spenders")
-  component(BudgetRisk, name: "analytics__budget_risk")
-  component(LoadProfile, name: "analytics__load_profile")
-  component(ErrorsTool, name: "analytics__errors")
-  component(Latency, name: "analytics__latency")
-  component(Efficiency, name: "analytics__efficiency")
-  component(AgentUsageTool, name: "analytics__agent_usage")
+  component(PeriodSummary, name: "tokengate_analytics__period_summary")
+  component(PeriodBundle, name: "tokengate_analytics__period_bundle")
+  component(CostByDimension, name: "tokengate_analytics__cost_by_dimension")
+  component(CostSeries, name: "tokengate_analytics__cost_series")
+  component(ComparePeriods, name: "tokengate_analytics__compare_periods")
+  component(Finops, name: "tokengate_analytics__finops")
+  component(CostCoverageTool, name: "tokengate_analytics__cost_coverage")
+  component(TopSpenders, name: "tokengate_analytics__top_spenders")
+  component(BudgetRisk, name: "tokengate_analytics__budget_risk")
+  component(LoadProfile, name: "tokengate_analytics__load_profile")
+  component(ErrorsTool, name: "tokengate_analytics__errors")
+  component(Latency, name: "tokengate_analytics__latency")
+  component(Efficiency, name: "tokengate_analytics__efficiency")
+  component(AgentUsageTool, name: "tokengate_analytics__agent_usage")
 
   # The evidence family: the rows behind every number above, filtered with the
   # same loader the `/logs` screen uses.
-  component(ListTool, name: "requests__list")
-  component(GetTool, name: "requests__get")
-  component(TopTool, name: "requests__top")
-  component(LiveTool, name: "requests__live")
-  component(CompareYesterday, name: "requests__compare_yesterday")
+  component(ListTool, name: "tokengate_requests__list")
+  component(GetTool, name: "tokengate_requests__get")
+  component(TopTool, name: "tokengate_requests__top")
+  component(LiveTool, name: "tokengate_requests__live")
+  component(CompareYesterday, name: "tokengate_requests__compare_yesterday")
 
   # Subjects, caps and keys. The two write tools sit behind the `write` tag the
   # registry grants — the plug enforces it, these modules never check scope.
-  component(SubjectListTool, name: "subjects__list")
-  component(SubjectGetTool, name: "subjects__get")
-  component(SetLimit, name: "subjects__set_limit")
-  component(TopupsList, name: "topups__list")
-  component(ApiKeysList, name: "apikeys__list")
-  component(ApiKeysRevoke, name: "apikeys__revoke")
+  component(SubjectListTool, name: "tokengate_subjects__list")
+  component(SubjectGetTool, name: "tokengate_subjects__get")
+  component(SetLimit, name: "tokengate_subjects__set_limit")
+  component(TopupsList, name: "tokengate_topups__list")
+  component(ApiKeysList, name: "tokengate_apikeys__list")
+  component(ApiKeysRevoke, name: "tokengate_apikeys__revoke")
 
   # Configuration: the catalog, the models and the router.
-  component(ProvidersList, name: "providers__list")
-  component(ProvidersGet, name: "providers__get")
-  component(ProvidersToggleKey, name: "providers__toggle_key")
-  component(ModelsList, name: "models__list")
-  component(ModelsGet, name: "models__get")
-  component(RouterStatus, name: "router__status")
-  component(RouterAnalytics, name: "router__analytics")
-  component(CatalogState, name: "catalog__state")
+  component(ProvidersList, name: "tokengate_providers__list")
+  component(ProvidersGet, name: "tokengate_providers__get")
+  component(ProvidersToggleKey, name: "tokengate_providers__toggle_key")
+  component(ModelsList, name: "tokengate_models__list")
+  component(ModelsGet, name: "tokengate_models__get")
+  component(RouterStatus, name: "tokengate_router__status")
+  component(RouterAnalytics, name: "tokengate_router__analytics")
+  component(CatalogState, name: "tokengate_catalog__state")
 
   # Maintenance. The four destructive ones declare `confirm:` in the registry
   # and the plug refuses them without the phrase — the tool never sees the
   # unauthorized call.
-  component(Status, name: "maintenance__status")
-  component(RefreshCatalog, name: "maintenance__refresh_catalog")
-  component(RebuildRollup, name: "maintenance__rebuild_rollup")
-  component(PurgeLogs, name: "maintenance__purge_logs")
-  component(ResetCounters, name: "maintenance__reset_counters")
-  component(ResetSticky, name: "maintenance__reset_sticky")
-  component(FlushCache, name: "maintenance__flush_cache")
+  component(Status, name: "tokengate_maintenance__status")
+  component(RefreshCatalog, name: "tokengate_maintenance__refresh_catalog")
+  component(RebuildRollup, name: "tokengate_maintenance__rebuild_rollup")
+  component(PurgeLogs, name: "tokengate_maintenance__purge_logs")
+  component(ResetCounters, name: "tokengate_maintenance__reset_counters")
+  component(ResetSticky, name: "tokengate_maintenance__reset_sticky")
+  component(FlushCache, name: "tokengate_maintenance__flush_cache")
 
   # Health, alerts and audit.
-  component(HealthProviders, name: "health__providers")
-  component(Queues, name: "health__queues")
-  component(Traffic, name: "health__traffic")
-  component(AlertsList, name: "alerts__list")
-  component(AuditList, name: "audit__list")
+  component(HealthProviders, name: "tokengate_health__providers")
+  component(Queues, name: "tokengate_health__queues")
+  component(Traffic, name: "tokengate_health__traffic")
+  component(AlertsList, name: "tokengate_alerts__list")
+  component(AuditList, name: "tokengate_audit__list")
 
   # Resources: orientation that costs no tool call. Each one declares its own
   # `uri:` (and mime type) in the module.
@@ -160,7 +161,7 @@ defmodule Tokengate.MCP.Server do
   component(Tokengate.MCP.Resources.ConfigLimits)
 
   # Prompts: the correct tool SEQUENCE, so the model does not improvise
-  # `requests__list` when someone asks «cuánto gastamos».
+  # `tokengate_requests__list` when someone asks «cuánto gastamos».
   component(Tokengate.MCP.Prompts.WeeklyCostReport)
   component(Tokengate.MCP.Prompts.BudgetRiskReview)
   component(Tokengate.MCP.Prompts.IncidentTriage)

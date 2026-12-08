@@ -4,7 +4,7 @@ defmodule Tokengate.MCP.Tools.Health.ProvidersTool do
 
   Readers: `Tokengate.Routing.CredentialHealth.degraded?/1` and
   `Tokengate.Routing.CircuitBreakerManager.details/1`, both evaluated per
-  credential of every provider — the same pair `health__status` and the
+  credential of every provider — the same pair `tokengate_health__status` and the
   providers table consult. Nothing here is cached or approximated: the breaker
   state lives in memory and this tool reads it there.
   """

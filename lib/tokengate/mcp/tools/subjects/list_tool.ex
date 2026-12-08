@@ -8,9 +8,9 @@ defmodule Tokengate.MCP.Tools.Subjects.ListTool do
   «este servicio está al 92 %» sees the same number that will answer 402.
 
   The spend reported here is the MONTHLY figure debited against the limit, which
-  is what the limit applies to; it is not the period's spend. `subjects__get`
+  is what the limit applies to; it is not the period's spend. `tokengate_subjects__get`
   carries both. Key counts are deliberately not here: they would be one read
-  per row (N+1); `subjects__get` answers them for a single subject.
+  per row (N+1); `tokengate_subjects__get` answers them for a single subject.
   """
 
   use Anubis.Server.Component, type: :tool

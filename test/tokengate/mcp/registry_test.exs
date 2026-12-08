@@ -16,14 +16,14 @@ defmodule Tokengate.MCP.RegistryTest do
       assert length(tools) == 46
     end
 
-    test "names are unique and follow the familia__accion convention" do
+    test "names are unique and follow the tokengate_familia__accion convention" do
       tools = Registry.all()
       names = Enum.map(tools, & &1.name)
 
       assert names == Enum.uniq(names)
 
       for name <- names do
-        assert Regex.match?(~r/^[a-z]+__[a-z0-9_]+$/, name),
+        assert Regex.match?(~r/^tokengate_[a-z]+__[a-z0-9_]+$/, name),
                "bad catalog name: #{name}"
       end
     end
@@ -72,7 +72,7 @@ defmodule Tokengate.MCP.RegistryTest do
       # La regla es de RELACIÓN, no una lista congelada: afirmar los nombres
       # exactos rompe la prueba cada vez que entra una familia nueva.
       assert names != []
-      assert "health__status" in names
+      assert "tokengate_health__status" in names
 
       for tool <- implemented do
         assert is_atom(tool.module)
@@ -88,8 +88,8 @@ defmodule Tokengate.MCP.RegistryTest do
     end
 
     test "get/1 answers nil for unknown names instead of raising" do
-      assert Registry.get("maintenance__flush_cache")
-      assert Registry.get("not__even_close") == nil
+      assert Registry.get("tokengate_maintenance__flush_cache")
+      assert Registry.get("tokengate_not__even_close") == nil
       assert Registry.get(nil) == nil
     end
   end
@@ -125,10 +125,10 @@ defmodule Tokengate.MCP.RegistryTest do
       destructive = Enum.filter(Registry.all(), &Registry.destructive?/1)
 
       assert Enum.map(destructive, & &1.name) == [
-               "maintenance__rebuild_rollup",
-               "maintenance__purge_logs",
-               "maintenance__reset_counters",
-               "maintenance__reset_sticky"
+               "tokengate_maintenance__rebuild_rollup",
+               "tokengate_maintenance__purge_logs",
+               "tokengate_maintenance__reset_counters",
+               "tokengate_maintenance__reset_sticky"
              ]
 
       for tool <- destructive do

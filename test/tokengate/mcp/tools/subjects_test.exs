@@ -1,7 +1,7 @@
 defmodule Tokengate.MCP.Tools.SubjectsTest do
   @moduledoc """
   Contract tests for the `subjects` family: caps come from the same budget
-  snapshot the proxy enforces, `subjects__get` resolves the EFFECTIVE limit
+  snapshot the proxy enforces, `tokengate_subjects__get` resolves the EFFECTIVE limit
   through `Accounts.effective_limits/1`, no credential tool ever returns a
   secret or its verifier, and the write tools really write.
   """
@@ -81,10 +81,10 @@ defmodule Tokengate.MCP.Tools.SubjectsTest do
   end
 
   # ---------------------------------------------------------------------
-  # subjects__list
+  # tokengate_subjects__list
   # ---------------------------------------------------------------------
 
-  describe "subjects__list" do
+  describe "tokengate_subjects__list" do
     test "services come with their monthly cap and spend" do
       service = service_fixture()
       {:ok, _} = Accounts.update_service(service, %{monthly_spend_limit_usd: "100.00"})
@@ -116,10 +116,10 @@ defmodule Tokengate.MCP.Tools.SubjectsTest do
   end
 
   # ---------------------------------------------------------------------
-  # subjects__get
+  # tokengate_subjects__get
   # ---------------------------------------------------------------------
 
-  describe "subjects__get" do
+  describe "tokengate_subjects__get" do
     test "a service answers its effective limits and its keys" do
       service = service_fixture()
       key = api_key_fixture({:service, service})
@@ -160,10 +160,10 @@ defmodule Tokengate.MCP.Tools.SubjectsTest do
   end
 
   # ---------------------------------------------------------------------
-  # subjects__set_limit
+  # tokengate_subjects__set_limit
   # ---------------------------------------------------------------------
 
-  describe "subjects__set_limit" do
+  describe "tokengate_subjects__set_limit" do
     test "writes the cap through the accounts context and echoes the read-back state" do
       service = service_fixture()
 
@@ -219,10 +219,10 @@ defmodule Tokengate.MCP.Tools.SubjectsTest do
   end
 
   # ---------------------------------------------------------------------
-  # topups__list + apikeys
+  # tokengate_topups__list + apikeys
   # ---------------------------------------------------------------------
 
-  describe "topups__list" do
+  describe "tokengate_topups__list" do
     test "lists the subject's top-ups with what is left on each" do
       service = service_fixture()
       {:ok, topup} = Topups.create(%{service_id: service.id, amount_usd: Decimal.new("10.00")})
@@ -238,7 +238,7 @@ defmodule Tokengate.MCP.Tools.SubjectsTest do
     end
   end
 
-  describe "apikeys__list" do
+  describe "tokengate_apikeys__list" do
     test "lists active and revoked keys with prefix only, never the hash" do
       service = service_fixture()
       active = api_key_fixture({:service, service})
@@ -255,7 +255,7 @@ defmodule Tokengate.MCP.Tools.SubjectsTest do
     end
   end
 
-  describe "apikeys__revoke" do
+  describe "tokengate_apikeys__revoke" do
     test "rotates the key and does NOT return the new secret" do
       service = service_fixture()
       key = api_key_fixture({:service, service})

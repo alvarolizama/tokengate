@@ -74,8 +74,8 @@ defmodule TokengateWeb.MCPEndpointTest do
       # El catálogo lo responde el plug desde `Tokengate.MCP.Registry`, no del
       # servidor de anubis: si el registry y las declaraciones de `server.ex` se
       # separan, esta lista es lo primero que lo nota.
-      assert "health__status" in names
-      assert Enum.count(names, &String.starts_with?(&1, "analytics__")) == 14
+      assert "tokengate_health__status" in names
+      assert Enum.count(names, &String.starts_with?(&1, "tokengate_analytics__")) == 14
       assert names == Enum.uniq(names)
       assert Enum.any?(tools, &(&1["inputSchema"]["type"] == "object"))
     end
@@ -90,7 +90,7 @@ defmodule TokengateWeb.MCPEndpointTest do
             "jsonrpc" => "2.0",
             "id" => 4,
             "method" => "tools/call",
-            "params" => %{"name" => "analytics__period_summary", "arguments" => %{}}
+            "params" => %{"name" => "tokengate_analytics__period_summary", "arguments" => %{}}
           },
           @bootstrap,
           session
@@ -108,7 +108,7 @@ defmodule TokengateWeb.MCPEndpointTest do
       assert payload["cost_coverage"] != nil
     end
 
-    test "tools/call runs health__status against the live database", %{conn: conn} do
+    test "tools/call runs tokengate_health__status against the live database", %{conn: conn} do
       init_conn = rpc(conn, initialize_payload())
       session = session_id(init_conn)
 
@@ -119,7 +119,7 @@ defmodule TokengateWeb.MCPEndpointTest do
             "jsonrpc" => "2.0",
             "id" => 3,
             "method" => "tools/call",
-            "params" => %{"name" => "health__status", "arguments" => %{}}
+            "params" => %{"name" => "tokengate_health__status", "arguments" => %{}}
           },
           @bootstrap,
           session
@@ -161,7 +161,7 @@ defmodule TokengateWeb.MCPEndpointTest do
             "jsonrpc" => "2.0",
             "id" => 10,
             "method" => "tools/call",
-            "params" => %{"name" => "health__status", "arguments" => [1, 2]}
+            "params" => %{"name" => "tokengate_health__status", "arguments" => [1, 2]}
           },
           @bootstrap,
           session
@@ -185,7 +185,7 @@ defmodule TokengateWeb.MCPEndpointTest do
               "id" => 11,
               "method" => "tools/call",
               "params" => %{
-                "name" => "analytics__period_summary",
+                "name" => "tokengate_analytics__period_summary",
                 "arguments" => %{"period" => label}
               }
             },

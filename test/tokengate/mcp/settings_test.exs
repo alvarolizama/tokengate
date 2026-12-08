@@ -96,23 +96,24 @@ defmodule Tokengate.MCP.SettingsTest do
 
   describe "per-tool switches" do
     test "missing row inherits tool_default_enabled; explicit row wins", %{user: user} do
-      assert MCP.tool_enabled?("health__status") == MCP.server_settings().tool_default_enabled
+      assert MCP.tool_enabled?("tokengate_health__status") ==
+               MCP.server_settings().tool_default_enabled
 
-      assert {:ok, _} = MCP.set_tool_enabled("health__status", false, user)
-      assert MCP.tool_enabled?("health__status") == false
+      assert {:ok, _} = MCP.set_tool_enabled("tokengate_health__status", false, user)
+      assert MCP.tool_enabled?("tokengate_health__status") == false
 
       entry = hd(Auditing.list_audit_logs(%{action: "mcp_tool.update"}))
-      assert entry.entity_id == "health__status"
+      assert entry.entity_id == "tokengate_health__status"
       assert entry.changes["enabled"] == false
       assert entry.origin == "web"
     end
 
     test "set_tool_enabled upserts without duplicating rows", %{user: user} do
-      {:ok, _} = MCP.set_tool_enabled("audit__list", false, user)
-      {:ok, _} = MCP.set_tool_enabled("audit__list", true, user)
+      {:ok, _} = MCP.set_tool_enabled("tokengate_audit__list", false, user)
+      {:ok, _} = MCP.set_tool_enabled("tokengate_audit__list", true, user)
 
-      assert %{tool_name: "audit__list", enabled: true} =
-               Repo.get_by(ToolSetting, tool_name: "audit__list")
+      assert %{tool_name: "tokengate_audit__list", enabled: true} =
+               Repo.get_by(ToolSetting, tool_name: "tokengate_audit__list")
 
       assert Repo.aggregate(ToolSetting, :count, :id) == 1
     end
@@ -123,7 +124,7 @@ defmodule Tokengate.MCP.SettingsTest do
       {:ok, key, _token} =
         MCP.create_api_key(%{"name" => "tool-writer", "scopes" => ["read"]}, user)
 
-      assert {:ok, setting} = MCP.set_tool_enabled("alerts__list", false, key)
+      assert {:ok, setting} = MCP.set_tool_enabled("tokengate_alerts__list", false, key)
       assert setting.updated_by_user_id == nil
 
       entry = hd(Auditing.list_audit_logs(%{origin: "mcp", action: "mcp_tool.update"}))

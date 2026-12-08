@@ -62,16 +62,19 @@ defmodule Tokengate.MCP.Tools.HealthStatus do
         "ok"
 
       {:error, reason} ->
-        Logger.warning("mcp health__status: database unreachable: #{inspect(reason)}")
+        Logger.warning("mcp tokengate_health__status: database unreachable: #{inspect(reason)}")
         "error"
     end
   rescue
     exception ->
-      Logger.warning("mcp health__status: database check raised: #{Exception.message(exception)}")
+      Logger.warning(
+        "mcp tokengate_health__status: database check raised: #{Exception.message(exception)}"
+      )
+
       "error"
   catch
     :exit, reason ->
-      Logger.warning("mcp health__status: database check exited: #{inspect(reason)}")
+      Logger.warning("mcp tokengate_health__status: database check exited: #{inspect(reason)}")
       "error"
   end
 
@@ -86,11 +89,14 @@ defmodule Tokengate.MCP.Tools.HealthStatus do
     {:ok, counts}
   rescue
     exception ->
-      Logger.warning("mcp health__status: oban query raised: #{Exception.message(exception)}")
+      Logger.warning(
+        "mcp tokengate_health__status: oban query raised: #{Exception.message(exception)}"
+      )
+
       :error
   catch
     :exit, reason ->
-      Logger.warning("mcp health__status: oban query exited: #{inspect(reason)}")
+      Logger.warning("mcp tokengate_health__status: oban query exited: #{inspect(reason)}")
       :error
   end
 

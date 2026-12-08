@@ -73,15 +73,15 @@ defmodule TokengateWeb.MCPToolsTabTest do
     # Y la pantalla pinta el estado REAL: `maintenance` nace apagada en el
     # contexto, así que aquí tiene que salir en `off` y no deducido del default
     # global (que es `true`).
-    assert has_element?(view, "#mcp-tool-toggle-maintenance__purge_logs", "off")
-    assert has_element?(view, "#mcp-tool-toggle-analytics__period_summary", "on")
+    assert has_element?(view, "#mcp-tool-toggle-tokengate_maintenance__purge_logs", "off")
+    assert has_element?(view, "#mcp-tool-toggle-tokengate_analytics__period_summary", "on")
   end
 
   test "apagar un tool lo borra del catálogo que ve el agente (P8)", %{conn: conn} do
     {user, password} = admin_fixture()
     {:ok, _} = MCP.set_server_mode("read_write", user)
 
-    tool = "analytics__period_summary"
+    tool = "tokengate_analytics__period_summary"
 
     # Antes: el agente lo ve y puede llamarlo.
     assert :ok = MCP.tool_visible?(admin_subject(), tool)
@@ -101,7 +101,7 @@ defmodule TokengateWeb.MCPToolsTabTest do
     assert has_element?(view, "#mcp-tool-toggle-#{tool}")
 
     refute MCP.enabled_tools_map() |> Map.get(tool, true)
-    assert Enum.any?(MCP.visible_tools(admin_subject()), &(&1.name == "requests__list"))
+    assert Enum.any?(MCP.visible_tools(admin_subject()), &(&1.name == "tokengate_requests__list"))
 
     # Y volver a encenderlo lo devuelve.
     render_click(view, "toggle_tool", %{"name" => tool})

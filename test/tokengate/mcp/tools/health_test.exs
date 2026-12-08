@@ -62,7 +62,7 @@ defmodule Tokengate.MCP.Tools.HealthTest do
     end
   end
 
-  describe "health__providers" do
+  describe "tokengate_health__providers" do
     test "answers the degraded credentials and the error key count" do
       assert {:ok, payload} = call(ProvidersTool, %{})
       assert is_list(payload["degraded_credentials"])
@@ -71,7 +71,7 @@ defmodule Tokengate.MCP.Tools.HealthTest do
     end
   end
 
-  describe "health__queues" do
+  describe "tokengate_health__queues" do
     test "groups oban jobs by queue and state, with totals" do
       assert {:ok, payload} = call(Queues, %{})
       assert is_list(payload["rows"])
@@ -79,7 +79,7 @@ defmodule Tokengate.MCP.Tools.HealthTest do
     end
   end
 
-  describe "health__traffic" do
+  describe "tokengate_health__traffic" do
     test "answers both horizons and the per-minute series" do
       assert {:ok, payload} = call(Traffic, %{"minutes" => 60})
 
@@ -95,7 +95,7 @@ defmodule Tokengate.MCP.Tools.HealthTest do
     end
   end
 
-  describe "alerts__list" do
+  describe "tokengate_alerts__list" do
     test "answers recent notifications and their delivery stats" do
       assert {:ok, payload} = call(AlertsList, %{})
       assert is_list(payload["notifications"])
@@ -103,7 +103,7 @@ defmodule Tokengate.MCP.Tools.HealthTest do
     end
   end
 
-  describe "audit__list" do
+  describe "tokengate_audit__list" do
     test "answers the audit trail newest first" do
       assert {:ok, payload} = call(AuditList, %{"limit" => 5})
       assert is_list(payload["entries"])

@@ -134,14 +134,19 @@ defmodule TokengateWeb.MCPKeysTabTest do
     |> form("#mcp-key-form", %{
       "key" => %{
         "name" => "after",
-        "tool_allowlist" => "analytics__period_summary, requests__list"
+        "tool_allowlist" => "tokengate_analytics__period_summary, tokengate_requests__list"
       }
     })
     |> render_submit()
 
     [updated] = MCP.list_api_keys()
     assert updated.name == "after"
-    assert updated.tool_allowlist == ["analytics__period_summary", "requests__list"]
+
+    assert updated.tool_allowlist == [
+             "tokengate_analytics__period_summary",
+             "tokengate_requests__list"
+           ]
+
     assert updated.scopes == ["read"]
   end
 end
