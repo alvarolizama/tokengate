@@ -55,6 +55,14 @@ defmodule Tokengate.Auditing do
   """
   def log(actor_or_nil, action, entity_type, entity_id, changes \\ %{}, ctx \\ %{}) do
     {user_id, actor_email, actor_role} = actor_attrs(actor_or_nil)
+
+    # El agente MCP no es un usuario: su actor es la llave que concede la
+    # escritura ("mcp:<key name>"), un valor imposible de cargar desde un
+    # struct User, así que existe como override de ctx (los writes de la UI
+    # siguen pasando el %User{} y no lo tocan).
+    actor_email =
+      Map.get(ctx, :actor_email) || Map.get(ctx, "actor_email") || actor_email
+
     acting_as = Map.get(ctx, :acting_as) || Map.get(ctx, "acting_as")
 
     result =
@@ -190,6 +198,9 @@ defmodule Tokengate.Auditing do
       notification.resend
       settings.reset_all_usage settings.purge_expired_logs
       settings.reset_sticky_sessions settings.catalog_refresh
+      mcp_api_key.create mcp_api_key.update mcp_api_key.revoke
+      mcp_server.update mcp_server.switch
+      mcp_tool.update
     )
   end
 
@@ -199,6 +210,7 @@ defmodule Tokengate.Auditing do
       session user service api_key group group_member topup
       provider credential model destination notification notification_settings
       telegram_link usage sticky_sessions catalog_providers
+      mcp_api_key mcp_settings mcp_tool_setting
     )
   end
 

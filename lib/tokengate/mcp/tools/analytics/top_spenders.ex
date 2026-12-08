@@ -1,0 +1,135 @@
+defmodule Tokengate.MCP.Tools.Analytics.TopSpenders do
+  @moduledoc """
+  Top N spenders of the period along one dimension, each row with its share of
+  the period's total cost and its change against the previous window.
+
+  Same readers as the cost breakdowns (one per dimension, the ones the
+  dashboards already use) read TWICE — the current window and the previous
+  one — so the variation is a comparison between two real reads, never a
+  recomputation. The share is presentation arithmetic over the period total
+  from `StatsQueries.summary/1`.
+  """
+
+  use Anubis.Server.Component, type: :tool
+
+  alias Tokengate.MCP.Tools.Analytics.Common
+  alias Tokengate.Metrics.Activity
+  alias Tokengate.Metrics.StatsQueries
+
+  @dimensions ~w(user group member model provider agent)
+
+  schema do
+    field(:dimension, {:enum, @dimensions}, required: true)
+    field(:limit, :integer, default: 5)
+    field(:period, {:enum, Common.period_labels()}, default: "week")
+    field(:from, :string, description: "ISO-8601 window start (custom period)")
+    field(:to, :string, description: "ISO-8601 window end (custom period)")
+    field(:timezone, :string)
+    field(:service_id, :string)
+    field(:user_ids, {:list, :string})
+    field(:member_ids, {:list, :string})
+    field(:group_id, :string)
+    field(:provider_id, :string)
+  end
+
+  # Identidad con la que cada lector ya agrupa sus filas: la llave con la que
+  # la fila del período anterior se enfrenta a la actual. NO es una
+  # agregación nueva — es la llave que el propio lector trae agrupada.
+  @row_key %{
+    "user" => :user_id,
+    "group" => :group_id,
+    "member" => :group_member_id,
+    "model" => :model_id,
+    "provider" => :provider_id
+  }
+
+  @impl true
+  def execute(params, frame) do
+    case Common.dimension_param(params, :dimension, @dimensions) do
+      {:ok, dimension} ->
+        execute_dimension(dimension, params, frame)
+
+      {:error, message} ->
+        Common.error_reply(message, frame)
+    end
+  end
+
+  defp execute_dimension(dimension, params, frame) do
+    with {:ok, window} <- Common.resolve_window(params) do
+      limit = Common.clamp_limit(Common.integer_param(params, :limit, 5))
+      scopes = summary_scopes(dimension)
+
+      current_rows = Common.breakdown_rows(dimension, window, params)
+      previous_rows = Common.breakdown_rows(dimension, Common.previous_window(window), params)
+
+      # El total de la MISMA ventana/scopes que respondió el ranking: el %
+      # del top compara contra lo que respondió el summary, no contra otra cosa.
+      total_cost = StatsQueries.summary(Common.window_opts(window, scopes)).total_cost_usd
+
+      previous_by_key = Map.new(previous_rows, &{key(dimension, &1), &1})
+
+      ranked =
+        current_rows
+        |> Enum.take(limit)
+        |> Enum.map(fn row ->
+          row_key = key(dimension, row)
+          previous = previous_by_key[row_key]
+
+          %{
+            key: Common.serialize(row_key),
+            row: Map.delete(row, :user_email) |> Map.delete(:user_email),
+            percent_of_period_cost: pct_of_total(row_cost(dimension, row), total_cost),
+            previous_cost_usd: Map.get(previous || %{}, :cost_usd) |> Common.serialize(),
+            cost_change_pct:
+              Activity.delta_pct(row_cost(dimension, row), row_cost(dimension, previous))
+          }
+        end)
+
+      payload = %{
+        period_resolved: Common.period_resolved(window),
+        dimension: dimension,
+        rows: Common.serialize(ranked),
+        period_total_cost_usd: Common.serialize(total_cost),
+        cost_coverage: Common.serialize(Common.cost_coverage(window, scopes))
+      }
+
+      Common.reply(payload, frame)
+    else
+      {:error, message} -> Common.error_reply(message, frame)
+    end
+  end
+
+  # `Common.breakdown_rows/3` lleva las filas de cada dimensión.
+  defp key("agent", row), do: {row.agent_type, row.client_agent}
+  defp key(dimension, row), do: Map.get(row, @row_key[dimension])
+
+  # `row_cost/2` tolera fila previa inexistente: no hay variación sin contraste.
+  defp row_cost(_dimension, nil), do: nil
+  defp row_cost(_dimension, %{cost_usd: cost}), do: cost
+
+  # Scopes para el TOTAL (`StatsQueries.summary/1`): lo que el summary
+  # reconoce. Los scope keys que otros readers ni el filtro de cost_summary
+  # conocen quedan fuera, para no pedir al reader un filtro que no hace.
+  defp summary_scopes("provider"), do: []
+  defp summary_scopes("agent"), do: [:member_ids]
+
+  defp summary_scopes(_dimension),
+    do: [:service_id, :user_ids, :member_ids, :model_id, :provider_id]
+
+  # El % del top es aritmética de presentación: misma ventana, mismo reader y
+  # un Decimal.div sobre el total ya leído. Nada de agrupaciones nuevas.
+  defp pct_of_total(nil, _total), do: nil
+  defp pct_of_total(_cost, nil), do: nil
+
+  defp pct_of_total(cost, total) do
+    if Decimal.equal?(total, Decimal.new(0)) do
+      nil
+    else
+      cost
+      |> Decimal.div(total)
+      |> Decimal.mult(Decimal.new(100))
+      |> Decimal.round(1)
+      |> Decimal.to_float()
+    end
+  end
+end

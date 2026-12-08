@@ -69,8 +69,43 @@ defmodule TokengateWeb.MCPEndpointTest do
       assert json_status(list_conn) == 200
 
       tools = decode_rpc(list_conn)["result"]["tools"]
-      assert Enum.map(tools, & &1["name"]) == ["health__status"]
-      assert hd(tools)["inputSchema"]["type"] == "object"
+      names = Enum.map(tools, & &1["name"])
+
+      # El catálogo lo responde el plug desde `Tokengate.MCP.Registry`, no del
+      # servidor de anubis: si el registry y las declaraciones de `server.ex` se
+      # separan, esta lista es lo primero que lo nota.
+      assert "health__status" in names
+      assert Enum.count(names, &String.starts_with?(&1, "analytics__")) == 14
+      assert names == Enum.uniq(names)
+      assert Enum.any?(tools, &(&1["inputSchema"]["type"] == "object"))
+    end
+
+    test "tools/call runs an analytics tool and answers with cost and coverage", %{conn: conn} do
+      session = session_id(rpc(conn, initialize_payload()))
+
+      call_conn =
+        rpc(
+          conn,
+          %{
+            "jsonrpc" => "2.0",
+            "id" => 4,
+            "method" => "tools/call",
+            "params" => %{"name" => "analytics__period_summary", "arguments" => %{}}
+          },
+          @bootstrap,
+          session
+        )
+
+      assert json_status(call_conn) == 200
+
+      assert %{"result" => %{"content" => [content], "isError" => false}} =
+               decode_rpc(call_conn)
+
+      payload = Jason.decode!(content["text"])
+      assert is_map(payload["summary"])
+      # Un costo sin cobertura es la mentira más fácil de leer, así que la
+      # respuesta del período está obligada a declararla.
+      assert payload["cost_coverage"] != nil
     end
 
     test "tools/call runs health__status against the live database", %{conn: conn} do
@@ -101,6 +136,66 @@ defmodule TokengateWeb.MCPEndpointTest do
       assert is_map(payload["oban"])
       assert is_binary(payload["version"])
       assert is_integer(payload["uptime_seconds"])
+    end
+
+    test "malformed params answer a JSON-RPC error instead of crashing", %{conn: conn} do
+      session = session_id(rpc(conn, initialize_payload()))
+
+      # `params` como cadena: navegarlo a ciegas tiraba el plug con 500.
+      bad_params =
+        rpc(
+          conn,
+          %{"jsonrpc" => "2.0", "id" => 9, "method" => "tools/call", "params" => "nope"},
+          @bootstrap,
+          session
+        )
+
+      assert json_status(bad_params) == 200
+      assert decode_rpc(bad_params)["error"]["message"] =~ "params.name"
+
+      # `arguments` como lista: igual, error del protocolo y no un crash.
+      bad_args =
+        rpc(
+          conn,
+          %{
+            "jsonrpc" => "2.0",
+            "id" => 10,
+            "method" => "tools/call",
+            "params" => %{"name" => "health__status", "arguments" => [1, 2]}
+          },
+          @bootstrap,
+          session
+        )
+
+      assert decode_rpc(bad_args)["error"]["message"] =~ "arguments"
+    end
+
+    test "honors every period label the tools advertise", %{conn: conn} do
+      session = session_id(rpc(conn, initialize_payload()))
+
+      # `month`, `last_month` y `7d` se anuncian en el schema y `Periods` los
+      # resuelve: devolver la ventana de `week` era un número correcto de un
+      # período que nadie pidió, el peor error posible en un tablero de costos.
+      for label <- ["month", "last_month", "7d"] do
+        call =
+          rpc(
+            conn,
+            %{
+              "jsonrpc" => "2.0",
+              "id" => 11,
+              "method" => "tools/call",
+              "params" => %{
+                "name" => "analytics__period_summary",
+                "arguments" => %{"period" => label}
+              }
+            },
+            @bootstrap,
+            session
+          )
+
+        content = hd(decode_rpc(call)["result"]["content"])
+        assert Jason.decode!(content["text"])["period_resolved"]["period"] == label
+      end
     end
 
     test "rejects a request that does not accept application/json", %{conn: conn} do
