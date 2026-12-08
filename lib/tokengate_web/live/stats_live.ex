@@ -1167,6 +1167,7 @@ defmodule TokengateWeb.StatsLive do
     |> run_parallel()
     |> Map.new()
     |> unpack_models_bundle()
+    |> unpack_overview_bundles()
     |> derive_series_labels()
   end
 
@@ -1221,6 +1222,7 @@ defmodule TokengateWeb.StatsLive do
     |> breakdown_tasks(period_opts(params))
     |> run_parallel()
     |> Map.new()
+    |> unpack_overview_bundles()
     |> derive_series_labels()
   end
 
@@ -1756,26 +1758,28 @@ defmodule TokengateWeb.StatsLive do
 
   ## Overview data -----------------------------------------------------------
 
-  # Overview reads ONE activity package per period plus the package of the
-  # period right before it: the totals band, "what changed the most", the
-  # chart with the previous period over it, the consumer tabs and the
-  # providers table all come out of those two calls. The requests table is the
-  # only block with its own read, and it reuses the existing log listing of
-  # `Tokengate.Logs` over the same window.
+  # Overview reads ONE activity package per period plus the series of the
+  # period right before it (`Activity.period_with_previous_series/1`): the
+  # totals band, "what changed the most", the chart with the previous period
+  # over it, the consumer tabs and the providers table all come out of these
+  # calls. The requests table is the only block with its own read, and it
+  # reuses the existing log listing of `Tokengate.Logs` over the same window.
   #
-  # The models and providers dimensions are not in the package (the package
-  # ranks users and services), so both come from `Activity.consumers/2` over
-  # the same window — the same public API Live uses.
-
-  defp index_tasks(params, opts) do
-    previous = Periods.previous_period_bounds(params.period, params.timezone)
-
+  # The users/services halves come inside the package; the models and
+  # providers dimensions do not, so each of the four is read through
+  # `Consumers.fetch_with_previous/2`, which answers the current ranking AND
+  # the previous one from the same two reads — one task per dimension so the
+  # pool still runs them concurrently.
+  defp index_tasks(_params, opts) do
     [
-      fn -> {:activity, Activity.period(opts)} end,
-      fn -> {:previous_activity, Activity.period(previous_activity_opts(opts, previous))} end,
-      fn -> {:activity_models, Activity.consumers(:models, opts)} end,
-      fn -> {:activity_provider_consumers, Activity.consumers(:providers, opts)} end,
-      fn -> {:previous_consumers, previous_consumers(previous, opts)} end,
+      # Each task returns a TWO-element pair, because the results are folded
+      # with `Map.new/1`; the composite values are unpacked by
+      # `unpack_overview_bundles/1` into the assigns the template reads.
+      fn -> {:activity_bundle, Activity.period_with_previous_series(opts)} end,
+      fn -> {:consumers_users, Activity.Consumers.fetch_with_previous(:users, opts)} end,
+      fn -> {:consumers_services, Activity.Consumers.fetch_with_previous(:services, opts)} end,
+      fn -> {:consumers_models, Activity.Consumers.fetch_with_previous(:models, opts)} end,
+      fn -> {:consumers_providers, Activity.Consumers.fetch_with_previous(:providers, opts)} end,
       fn -> {:peak_concurrency, Rollup.peak_concurrency(nil, opts)} end,
       # Cobertura de coste del período (la LECTURA híbrida de Rollup): la
       # card responde cuánto del tráfico del período fue de pago, gratis,
@@ -1790,34 +1794,49 @@ defmodule TokengateWeb.StatsLive do
     ]
   end
 
-  # The previous period's package: only its series is rendered (the chart lays
-  # it over the current one), so its own comparison window is pinned to
-  # itself instead of reading a third, one-period-back window.
-  defp previous_activity_opts(opts, %{from: from, to: to}) do
-    opts
-    |> Keyword.put(:from, from)
-    |> Keyword.put(:to, to)
-    |> Keyword.put(:previous_from, from)
-    |> Keyword.put(:previous_to, to)
+  # Expands the composite values of the Overview bundle into the flat assigns
+  # the template renders (`@activity`, `@previous_activity`, the consumer
+  # tabs and the previous-period rows of the "what changed" table). Both
+  # no-op for every other tab, which never produces these keys.
+  defp unpack_overview_bundles(data) do
+    data
+    |> unpack_activity_bundle()
+    |> unpack_consumers_bundle()
   end
 
-  # The previous period's rankings, without their own comparison window: the
-  # error rate of a consumer moved by comparing these rows with the current
-  # ones, and a baseline of a baseline is not rendered anywhere.
-  defp previous_consumers(%{from: from, to: to}, opts) do
-    previous_opts =
-      opts
-      |> Keyword.put(:from, from)
-      |> Keyword.put(:to, to)
-      |> Keyword.put(:compare, false)
-
-    %{
-      users: Activity.consumers(:users, previous_opts),
-      services: Activity.consumers(:services, previous_opts),
-      models: Activity.consumers(:models, previous_opts),
-      providers: Activity.consumers(:providers, previous_opts)
-    }
+  defp unpack_activity_bundle(%{activity_bundle: {activity, previous_series}} = data) do
+    data
+    |> Map.delete(:activity_bundle)
+    |> Map.put(:activity, activity)
+    # Only the previous period's SERIES is rendered (the chart lays it over
+    # the current one), so the rest stays the empty package instead of
+    # carrying the current period's totals under a previous label.
+    |> Map.put(:previous_activity, %{empty_activity() | series: previous_series})
   end
+
+  defp unpack_activity_bundle(data), do: data
+
+  defp unpack_consumers_bundle(
+         %{
+           consumers_users: {_users, previous_users},
+           consumers_services: {_services, previous_services},
+           consumers_models: {models, previous_models},
+           consumers_providers: {providers, previous_providers}
+         } = data
+       ) do
+    data
+    |> Map.drop([:consumers_users, :consumers_services, :consumers_models, :consumers_providers])
+    |> Map.put(:activity_models, models)
+    |> Map.put(:activity_provider_consumers, providers)
+    |> Map.put(:previous_consumers, %{
+      users: previous_users,
+      services: previous_services,
+      models: previous_models,
+      providers: previous_providers
+    })
+  end
+
+  defp unpack_consumers_bundle(data), do: data
 
   # The requests table reuses the log listing as it is: the period bounds plus
   # the status filter. The classifier's own calls are not served traffic and

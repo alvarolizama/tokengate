@@ -90,6 +90,37 @@ defmodule Tokengate.Metrics.Activity.Now do
     |> Repo.all()
   end
 
+  @doc """
+  The requests a fallback rescued per provider over `[window_from, window_to)`.
+
+  Same traffic rule as `provider_totals/2` — the classifier's own billed rows
+  are not served traffic — but the filter is written so the partial index
+  `request_logs_routed_via_router_inserted_at_idx` (`inserted_at WHERE
+  routed_via_router = true`) can prune everything the router never touched.
+  The rest of the provider figures come from the ranking; this read exists so
+  the fallback count is not a second full sweep of `request_logs` per period
+  view.
+  """
+  @spec provider_fallbacks(DateTime.t(), DateTime.t() | nil) :: %{binary() => non_neg_integer()}
+  def provider_fallbacks(window_from, window_to) do
+    RequestLog
+    |> where([rl], rl.inserted_at >= ^window_from)
+    |> maybe_window_to(window_to)
+    # Literal predicate of the partial index: `router_decision_source IN (…)`
+    # does not imply it, so without this line the planner cannot use it.
+    |> where([rl], rl.routed_via_router == true)
+    |> where([rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
+    |> where([rl], rl.router_decision_source in @fallback_sources)
+    |> where([rl], not is_nil(rl.provider_id))
+    |> group_by([rl], rl.provider_id)
+    |> select([rl], %{
+      provider_id: rl.provider_id,
+      fallback_count: fragment("COUNT(*)::bigint")
+    })
+    |> Repo.all()
+    |> Map.new(&{&1.provider_id, &1.fallback_count})
+  end
+
   defp maybe_window_to(query, nil), do: query
 
   defp maybe_window_to(query, %DateTime{} = window_to),

@@ -52,6 +52,41 @@ defmodule Tokengate.Metrics.Activity.Consumers do
     end
   end
 
+  @doc """
+  Returns `{current_rows, previous_rows}` for one dimension.
+
+  Both halves are ranked and normalized exactly like `fetch/2`, but both
+  rankings come out of this single call, and the current rows come back with
+  the same `previous`/`deltas` that `fetch/2` attaches. This is the path
+  `/stats` uses to paint the consumer tabs, their "what changed" table and the
+  spend-by-provider card without re-scanning the same 30-day window four extra
+  times.
+  """
+  @spec fetch_with_previous(Consumer.dimension(), keyword()) ::
+          {[Consumer.t()], [Consumer.t()]}
+  def fetch_with_previous(dimension, opts) when dimension in @dimensions do
+    from = Keyword.fetch!(opts, :from)
+    to = Keyword.get(opts, :to)
+    limit = Keyword.get(opts, :limit, @default_limit)
+    previous = Period.previous_window(opts, from, to)
+
+    current =
+      dimension
+      |> ranking(from, to, opts)
+      |> normalize(dimension)
+      |> sort_by_cost()
+      |> Enum.take(limit)
+
+    previous_rows =
+      dimension
+      |> ranking(previous.from, previous.to, opts)
+      |> normalize(dimension)
+      |> sort_by_cost()
+      |> Enum.take(limit)
+
+    {attach_previous_rows(current, previous_rows), previous_rows}
+  end
+
   defp ranking(:users, from, to, opts),
     do: StatsQueries.breakdown_by_user(window(opts, from, to))
 
@@ -61,6 +96,11 @@ defmodule Tokengate.Metrics.Activity.Consumers do
   defp ranking(:models, from, to, opts),
     do: StatsQueries.breakdown_by_model(nil, window(opts, from, to))
 
+  # The provider ranking is the expensive one (percentile_cont over the raw
+  # logs). It stays on the raw path on purpose: the hourly rollup has no p95
+  # and no TTFT column, so a rollup-backed provider breakdown would have to
+  # publish rows without those fields — and `Providers.period/1` plus this
+  # ranking share the same row shape.
   defp ranking(:providers, from, to, opts),
     do: Rollup.provider_ranking(nil, window(opts, from, to))
 
@@ -135,11 +175,19 @@ defmodule Tokengate.Metrics.Activity.Consumers do
   end
 
   defp attach_previous(rows, dimension, previous, opts) do
-    by_id =
+    previous_rows =
       previous
       |> then(&ranking(dimension, &1.from, &1.to, opts))
       |> normalize(dimension)
-      |> Map.new(fn row -> {row.id, row} end)
+
+    attach_previous_rows(rows, previous_rows)
+  end
+
+  # Pure half: given both rankings already read, hang each row's previous
+  # figures and its change off it. Shared by `fetch/2` (which reads the
+  # previous window) and `fetch_with_previous/2` (which already has both).
+  defp attach_previous_rows(rows, previous_rows) do
+    by_id = Map.new(previous_rows, fn row -> {row.id, row} end)
 
     Enum.map(rows, fn row ->
       case Map.get(by_id, row.id) do

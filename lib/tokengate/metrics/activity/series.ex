@@ -156,8 +156,8 @@ defmodule Tokengate.Metrics.Activity.Series do
     from = opts |> Keyword.fetch!(:from) |> to_utc()
     to = opts |> Keyword.get(:to, DateTime.utc_now()) |> to_utc()
 
-    case Period.window_source(opts, from, to) do
-      {:rollup, _rollup_from, _bound, _rows} -> :rollup
+    case Period.trusted_span(opts, from, to) do
+      {:rollup, _rollup_from, _bound} -> :rollup
       :raw -> :raw
     end
   end
@@ -202,8 +202,8 @@ defmodule Tokengate.Metrics.Activity.Series do
   # rollup and a raw edge both touch adds up instead of one replacing the
   # other.
   defp period_rows(from, to, interval, opts) do
-    case Period.window_source(opts, from, to) do
-      {:rollup, rollup_from, bound, _rows} ->
+    case Period.trusted_span(opts, from, to) do
+      {:rollup, rollup_from, bound} ->
         (raw_period_rows(from, min_dt(rollup_from, to), interval) ++
            raw_period_rows(max_dt(bound, rollup_from), to, interval) ++
            rollup_period_rows(rollup_from, bound, interval))
@@ -298,6 +298,8 @@ defmodule Tokengate.Metrics.Activity.Series do
   defp rollup_window(query, from, to) do
     query
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> where([m], m.day >= ^DateTime.to_date(from))
+    |> where([m], m.day <= ^DateTime.to_date(to))
     |> where([m], is_nil(m.request_type) or m.request_type != "router_decision")
   end
 

@@ -394,6 +394,35 @@ defmodule Tokengate.Metrics.ActivityTest do
   end
 
   describe "period/1" do
+    # The Overview compares against the window of the SAME LENGTH right before
+    # the period (`Period.previous_window/3`), never a calendar bucket: a 30
+    # day view is the last 30 days and its baseline is the 30 days before
+    # those, glued to the left edge. Pinned here because the whole bundle
+    # (chart overlay, "what changed", spend deltas) reads the same number.
+    test "the comparison window of 30 days is the same span right before it" do
+      now = ~U[2026-12-08 18:30:00Z]
+      %{from: from, to: to} = Periods.period_bounds("30d", "Etc/UTC", now: now)
+
+      previous = Activity.Period.previous_window([from: from, to: to], from, to)
+
+      # Same length, glued to the window and exclusive on its right edge.
+      assert previous.to == from
+
+      assert DateTime.diff(previous.to, previous.from, :second) ==
+               DateTime.diff(to, from, :second)
+
+      # Current + previous tile the whole stretch with no gap and no overlap:
+      # two contiguous windows of the same length.
+      assert DateTime.diff(to, previous.from, :second) ==
+               2 * DateTime.diff(to, from, :second)
+
+      # For a rolling period this is the same answer the calendar helper gave,
+      # so the Overview's baseline did not move when it moved to this helper.
+      calendar = Periods.previous_period_bounds("30d", "Etc/UTC", now: now)
+      assert previous.from == calendar.from
+      assert previous.to == calendar.to
+    end
+
     setup do
       original = Application.get_env(:tokengate, :stats_rollup)
       Application.put_env(:tokengate, :stats_rollup, hybrid: true)
@@ -549,6 +578,46 @@ defmodule Tokengate.Metrics.ActivityTest do
 
       assert [%Consumer{dimension: :models}] = Activity.consumers(:models, from: from, to: now)
     end
+
+    test "fetch_with_previous/2 answers both halves in one call, deltas included" do
+      {member, _group} = group_member_fixture()
+      {:ok, service} = Accounts.create_service(%{name: "activity-fetch-with-previous-svc"})
+      base = floor_to_hour(DateTime.utc_now())
+
+      # Current window: 40h and 30h ago. Previous window: 40h before that.
+      log(member, hours_before(base, 40), cost_usd: "3.000000")
+      log(member, hours_before(base, 30), cost_usd: "1.000000")
+      service_log(service, hours_before(base, 20), cost_usd: "4.000000")
+      log(member, hours_before(base, 88), cost_usd: "2.000000")
+
+      {:ok, _} = HourlyAggregate.aggregate_hours(hours_before(base, 120), hours_before(base, 3))
+
+      opts = [from: hours_before(base, 48), to: base]
+
+      {current, previous} = Activity.Consumers.fetch_with_previous(:users, opts)
+
+      # Same rows, same figures and same change as `fetch/2`, which reads the
+      # previous window on its own.
+      by_id = Map.new(Activity.consumers(:users, opts), &{&1.id, &1})
+
+      assert Map.new(current, &{&1.id, &1.requests}) ==
+               Map.new(by_id, fn {id, row} -> {id, row.requests} end)
+
+      [row] = current
+      assert row.deltas == by_id[row.id].deltas
+      assert row.previous == by_id[row.id].previous
+
+      # The previous half is the raw ranking of the window right before it,
+      # without a comparison of its own.
+      assert [%Consumer{id: id, requests: 1, previous: nil, deltas: nil}] = previous
+      assert id == member.user_id
+
+      # Every dimension answers the same pair shape (the services half is
+      # empty in the previous window on purpose: the log is inside the
+      # current one).
+      assert {[%Consumer{dimension: :services}], []} =
+               Activity.Consumers.fetch_with_previous(:services, opts)
+    end
   end
 
   describe "now/1 with providers" do
@@ -676,9 +745,14 @@ defmodule Tokengate.Metrics.ActivityTest do
         status_code: 500
       )
 
+      # A fallback-rescued row always carries `routed_via_router: true` in
+      # production: both keys are written by the same branch
+      # (`ProxyController.router_log_attrs/4`). The fallback count filters on
+      # it so the partial index on routed rows can prune the window.
       log(member, hours_before(base, 30),
         cost_usd: "1.000000",
         provider_id: provider.id,
+        routed_via_router: true,
         router_decision_source: "fallback_error"
       )
 

@@ -543,6 +543,7 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
   @spec dimensions_populated?(DateTime.t(), DateTime.t()) :: boolean()
   def dimensions_populated?(from, to) do
     RequestMetricsHourly
+    |> where([m], m.day >= ^DateTime.to_date(from) and m.day <= ^DateTime.to_date(to))
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
     |> where([m], is_nil(m.subject_type))
     |> Repo.exists?(timeout: stats_timeout())
@@ -555,6 +556,7 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
   @spec billable_tokens_populated?(DateTime.t(), DateTime.t()) :: boolean()
   def billable_tokens_populated?(from, to) do
     RequestMetricsHourly
+    |> where([m], m.day >= ^DateTime.to_date(from) and m.day <= ^DateTime.to_date(to))
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
     |> where([m], is_nil(m.billable_prompt_tokens))
     |> Repo.exists?(timeout: stats_timeout())

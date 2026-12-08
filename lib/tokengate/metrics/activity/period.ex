@@ -118,14 +118,37 @@ defmodule Tokengate.Metrics.Activity.Period do
   @spec window_source(keyword(), DateTime.t(), DateTime.t() | nil) ::
           {:rollup, DateTime.t(), DateTime.t(), [map()]} | :raw
   def window_source(opts, from, to) do
+    case trusted_span(opts, from, to) do
+      :raw ->
+        :raw
+
+      {:rollup, rollup_from, bound} ->
+        {:rollup, rollup_from, bound, rollup_rows(opts, rollup_from, bound)}
+    end
+  end
+
+  @doc """
+  Where the closed, hour-aligned rollup span of `[from, to)` starts and ends,
+  or `:raw` when the whole window must come from the raw logs.
+
+  This is the decision half of `window_source/3` WITHOUT reading any rows: it
+  asks the exact same coverage guard (`StatsQueries.rollup_trusted?/4`), which
+  is single-flighted per scope/span in `DashboardCache`.
+
+  Series, subject peeks and the caller of `window_totals/3` share this one
+  verdict, so opening `/stats/users/:id` with a 30-day window no longer pays
+  the 8-column `SUM(request_metrics_hourly …)` reconciliation three times just
+  to learn `true` three times.
+  """
+  @spec trusted_span(keyword(), DateTime.t(), DateTime.t() | nil) ::
+          {:rollup, DateTime.t(), DateTime.t()} | :raw
+  def trusted_span(opts, from, to) do
     if StatsQueries.hybrid?(Keyword.put(opts, :from, from)) do
       rollup_from = StatsQueries.ceil_hour(from)
       bound = StatsQueries.rollup_bound(to)
-      rows = rollup_rows(opts, rollup_from, bound)
-      rollup_requests = Enum.sum(Enum.map(rows, & &1.requests))
 
-      if StatsQueries.rollup_trusted?(opts, rollup_from, bound, rollup_requests) do
-        {:rollup, rollup_from, bound, rows}
+      if StatsQueries.rollup_trusted?(opts, rollup_from, bound) do
+        {:rollup, rollup_from, bound}
       else
         :raw
       end
@@ -172,6 +195,7 @@ defmodule Tokengate.Metrics.Activity.Period do
       RequestMetricsHourly
       |> where([m], m.hour_utc >= ^rollup_from and m.hour_utc < ^bound)
       |> where([m], m.day >= ^DateTime.to_date(rollup_from))
+      |> where([m], m.day <= ^DateTime.to_date(bound))
       |> scope_members(member_ids)
       |> scope_users(Keyword.get(opts, :user_ids))
       |> group_by([m], m.subject_type)

@@ -175,6 +175,53 @@ defmodule Tokengate.Metrics.Activity do
   end
 
   @doc """
+  Same as `period/1` plus the **series** of the period right before it, without
+  re-computing the previous period's totals, providers or breakers.
+
+  `/stats/overview` lays the previous period's series over the current one on
+  the chart; it never renders the previous period's totals, attention, or
+  provider table. Before this existed, opening the hub with `?period=30d`
+  launched a complete second bundle (`Activity.period(previous_…)`) over
+  `-60d..-30d` — 5 parallel tasks, including a full provider ranking and a
+  breaker-outage query — just to throw all of it away except `series`.
+  """
+  @spec period_with_previous_series(keyword()) :: {t(), [Series.period_bucket()]}
+  def period_with_previous_series(opts \\ []) do
+    from = Keyword.fetch!(opts, :from)
+    to = Keyword.get(opts, :to)
+    now = default_now()
+    consumers_opts = consumer_window(opts, from, to)
+    previous = Period.previous_window(opts, from, to)
+
+    parts =
+      [
+        {:totals, fn -> Period.totals(opts) end},
+        {:users, fn -> Consumers.fetch(:users, consumers_opts) end},
+        {:services, fn -> Consumers.fetch(:services, consumers_opts) end},
+        {:providers, fn -> Providers.period(from: from, to: to) end},
+        {:series, fn -> Series.fetch_period(from: from, to: to || now) end},
+        {:previous_series, fn -> Series.fetch_period(from: previous.from, to: previous.to) end}
+      ]
+      |> run_parallel()
+
+    bundle = %{
+      mode: :period,
+      window: %{from: from, to: to || now, seconds: nil},
+      generated_at: now,
+      totals: parts.totals.totals,
+      previous: parts.totals.previous,
+      deltas: Delta.between(parts.totals.totals, parts.totals.previous),
+      consumers: %{users: parts.users, services: parts.services},
+      providers: parts.providers,
+      attention: Attention.build(parts.providers, users: parts.users, services: parts.services),
+      series: parts.series,
+      source: parts.totals.source
+    }
+
+    {bundle, parts.previous_series}
+  end
+
+  @doc """
   The same activity package as `period/1`, for ONE subject: a user
   (`{:user, user_id}`) or a service (`{:service, service_id}`).
 

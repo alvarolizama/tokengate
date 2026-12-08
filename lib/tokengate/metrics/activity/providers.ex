@@ -52,6 +52,12 @@ defmodule Tokengate.Metrics.Activity.Providers do
   @doc """
   Providers with served traffic in `[from, to)`: the figures of the provider
   ranking plus the recovered fallbacks of the window.
+
+  The traffic figures come from the provider ranking over `request_logs`,
+  which is the only source that carries p95 and TTFT. The fallbacks are a
+  second, much cheaper read: it only counts the rows the SmartRouter touched
+  (`request_logs_routed_via_router_inserted_at_idx`) instead of re-aggregating
+  every provider column of the window.
   """
   @spec period(keyword()) :: [ActivityProvider.t()]
   def period(opts) do
@@ -63,7 +69,7 @@ defmodule Tokengate.Metrics.Activity.Providers do
       |> then(&Rollup.provider_ranking(nil, &1))
       |> Map.new(&{&1.provider_id, &1})
 
-    fallbacks = Now.provider_totals(from, to) |> Map.new(&{&1.provider_id, &1})
+    fallbacks = Now.provider_fallbacks(from, to)
     by_id = Map.new(catalog(), &{&1.id, &1})
     outages = Period.provider_outages(Map.values(by_id), from, to || default_now())
     {breakers, inflight} = live_state()
@@ -74,7 +80,7 @@ defmodule Tokengate.Metrics.Activity.Providers do
         error_count: row.error_count,
         cost_usd: row.cost_usd,
         avg_latency_ms: row.avg_latency_ms,
-        fallback_count: Map.get(fallbacks[provider_id] || %{}, :fallback_count, 0)
+        fallback_count: Map.get(fallbacks, provider_id, 0)
       }
 
       provider =

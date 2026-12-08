@@ -58,7 +58,6 @@ defmodule Tokengate.Metrics.Activity.Subject do
   alias Tokengate.Metrics.Activity.Period
   alias Tokengate.Metrics.Activity.Totals
   alias Tokengate.Metrics.RequestMetricsHourly
-  alias Tokengate.Metrics.StatsQueries
   alias Tokengate.Providers
   alias Tokengate.Repo
 
@@ -168,19 +167,12 @@ defmodule Tokengate.Metrics.Activity.Subject do
   defp decide(from, to) do
     opts = [from: from, to: to]
 
-    if StatsQueries.hybrid?(opts) do
-      rollup_from = StatsQueries.ceil_hour(from)
-      bound = StatsQueries.rollup_bound(to)
-      rows = rollup_rows(rollup_from, bound)
-      requests = Enum.sum(Enum.map(rows, & &1.requests))
+    case Period.trusted_span(opts, from, to) do
+      {:rollup, rollup_from, bound} ->
+        {:rollup, rollup_from, bound, rollup_rows(rollup_from, bound)}
 
-      if StatsQueries.rollup_trusted?(opts, rollup_from, bound, requests) do
-        {:rollup, rollup_from, bound, rows}
-      else
+      :raw ->
         :raw
-      end
-    else
-      :raw
     end
   end
 
@@ -252,6 +244,7 @@ defmodule Tokengate.Metrics.Activity.Subject do
       RequestMetricsHourly
       |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
       |> where([m], m.day >= ^DateTime.to_date(from))
+      |> where([m], m.day <= ^DateTime.to_date(to))
       |> join(:left, [m], u in User, on: m.user_id == u.id)
       |> join(:left, [m], s in Service, on: m.service_id == s.id)
       |> group_by([m], [m.subject_type, m.user_id, m.service_id, m.model_id])
@@ -356,6 +349,7 @@ defmodule Tokengate.Metrics.Activity.Subject do
     if DateTime.compare(from, to) == :lt do
       RequestMetricsHourly
       |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+      |> where([m], m.day >= ^DateTime.to_date(from) and m.day <= ^DateTime.to_date(to))
       |> where([m], is_nil(m.request_type) or m.request_type != "router_decision")
       |> scope_subject(subject)
       |> group_by([m], fragment("date_trunc('hour', ?)", m.hour_utc))
@@ -377,6 +371,7 @@ defmodule Tokengate.Metrics.Activity.Subject do
     if DateTime.compare(from, to) == :lt do
       RequestMetricsHourly
       |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+      |> where([m], m.day >= ^DateTime.to_date(from) and m.day <= ^DateTime.to_date(to))
       |> where([m], is_nil(m.request_type) or m.request_type != "router_decision")
       |> scope_subject(subject)
       |> group_by([m], fragment("date_trunc('day', ?)", m.hour_utc))
