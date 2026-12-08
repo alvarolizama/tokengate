@@ -238,6 +238,9 @@ defmodule TokengateWeb.Router do
       live "/operations/notifications", NotificationsLive
       live "/operations/audit", AuditLive
       live "/operations/maintenance", MaintenanceLive
+      # El servidor MCP y sus llaves: la consola del operador. Vive en la misma
+      # live_session :admin que las otras cinco: hereda el gate, no lo inventa.
+      live "/operations/mcp", MCPLive
     end
   end
 

@@ -1,0 +1,441 @@
+<Layouts.dashboard
+  flash={@flash}
+  current_scope={@current_user}
+  impersonator={@impersonator}
+  current_path={@current_path}
+>
+  <div class="space-y-6">
+    <.header>
+      {gettext("MCP server")}
+      <:subtitle>
+        {gettext(
+          "The Model Context Protocol surface agents reach at /mcp: turn it on, mint a key, and decide which tools each key can see."
+        )}
+      </:subtitle>
+    </.header>
+
+    <nav class="flex gap-1 border-b border-base-300" id="mcp-tabs">
+      <.link
+        :for={
+          {id, label} <- [
+            {"state", gettext("State")},
+            {"keys", gettext("API keys")},
+            {"tools", gettext("Tools")}
+          ]
+        }
+        patch={~p"/operations/mcp?tab=#{id}"}
+        id={"mcp-tab-#{id}"}
+        class={[
+          "px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors",
+          if(@tab == id,
+            do: "border-primary text-primary",
+            else: "border-transparent text-base-content/60 hover:text-base-content"
+          )
+        ]}
+      >
+        {label}
+      </.link>
+    </nav>
+
+    <%!-- ── Estado ─────────────────────────────────────────────────────── --%>
+    <section :if={@tab == "state"} id="mcp-state" class="space-y-4">
+      <div class="rounded-xl border border-base-300 p-5 space-y-4">
+        <div class="flex items-start justify-between gap-4">
+          <div>
+            <p class="font-medium">{gettext("Server switch")}</p>
+            <p class="text-sm text-base-content/60">
+              {gettext(
+                "While it is off, /mcp answers 503 no matter what the keys say. It is the ceiling; the database can only lower it."
+              )}
+            </p>
+          </div>
+
+          <button
+            id="mcp-toggle-server"
+            phx-click="toggle_server"
+            class={[
+              "shrink-0 inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
+              if(@settings && @settings.enabled,
+                do: "bg-emerald-600 text-white hover:bg-emerald-700",
+                else: "bg-base-200 text-base-content/70 hover:bg-base-300"
+              )
+            ]}
+          >
+            <.icon
+              name={if(@settings && @settings.enabled, do: "hero-bolt", else: "hero-pause")}
+              class="w-4 h-4"
+            />
+            {if(@settings && @settings.enabled, do: gettext("Enabled"), else: gettext("Disabled"))}
+          </button>
+        </div>
+
+        <div :if={@settings} class="grid gap-4 sm:grid-cols-2">
+          <div>
+            <p class="text-sm font-medium mb-1">{gettext("Mode")}</p>
+            <form phx-change="set_mode" id="mcp-mode-form">
+              <select
+                name="mode"
+                class="w-full rounded-lg border border-base-300 bg-base-100 px-3 py-2 text-sm"
+              >
+                <option value="read_only" selected={@settings.mode == "read_only"}>
+                  {gettext("read_only — agents can only read")}
+                </option>
+                <option value="read_write" selected={@settings.mode == "read_write"}>
+                  {gettext("read_write — writes and destructive tools are reachable")}
+                </option>
+              </select>
+            </form>
+            <p class="mt-1 text-xs text-base-content/60">
+              {gettext(
+                "Destructive tools still demand the confirmation phrase, in this mode and any other."
+              )}
+            </p>
+          </div>
+
+          <div>
+            <p class="text-sm font-medium mb-1">{gettext("Endpoint")}</p>
+            <code
+              id="mcp-endpoint"
+              class="block truncate rounded-lg bg-base-200 px-3 py-2 text-sm"
+            >{@endpoint}</code>
+          </div>
+        </div>
+      </div>
+
+      <div class="rounded-xl border border-base-300 p-5 space-y-2">
+        <p class="font-medium">{gettext("Connect a client")}</p>
+        <p class="text-sm text-base-content/60">
+          {gettext(
+            "Paste this into the client's MCP configuration and replace the placeholder with a key below."
+          )}
+        </p>
+        <pre
+          id="mcp-snippet"
+          phx-no-curly-interpolation
+          class="overflow-x-auto rounded-lg bg-base-200 p-3 text-xs leading-relaxed"
+        ><%= snippet(@endpoint) %></pre>
+      </div>
+    </section>
+
+    <%!-- ── Llaves ─────────────────────────────────────────────────────── --%>
+    <section :if={@tab == "keys"} id="mcp-keys" class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-3">
+          <button
+            id="mcp-new-key"
+            phx-click="new_key"
+            class="rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-content hover:opacity-90 transition-opacity"
+          >
+            {gettext("New key")}
+          </button>
+
+          <button
+            id="mcp-toggle-revoked"
+            phx-click="toggle_revoked"
+            class="rounded-lg border border-base-300 px-3 py-2 text-sm hover:bg-base-200 transition-colors"
+          >
+            {if @include_revoked,
+              do: gettext("Hide revoked"),
+              else: gettext("Show revoked")}
+          </button>
+        </div>
+
+        <p class="text-sm text-base-content/60">
+          {ngettext("%{count} key", "%{count} keys", length(@keys), count: length(@keys))}
+        </p>
+      </div>
+
+      <div
+        :if={@keys == []}
+        id="mcp-keys-empty"
+        class="rounded-xl border border-dashed border-base-300 p-8 text-center"
+      >
+        <p class="font-medium">{gettext("No keys yet")}</p>
+        <p class="mt-1 text-sm text-base-content/60">
+          {gettext("Without a key no agent can call a single tool: the endpoint answers 401.")}
+        </p>
+      </div>
+
+      <div :if={@keys != []} class="overflow-x-auto rounded-xl border border-base-300">
+        <table class="w-full text-sm" id="mcp-keys-table">
+          <thead class="bg-base-200 text-left text-xs uppercase tracking-wide text-base-content/60">
+            <tr>
+              <th class="px-4 py-3">{gettext("Name")}</th>
+              <th class="px-4 py-3">{gettext("Prefix")}</th>
+              <th class="px-4 py-3">{gettext("Scopes")}</th>
+              <th class="px-4 py-3">{gettext("Allowlist")}</th>
+              <th class="px-4 py-3">{gettext("State")}</th>
+              <th class="px-4 py-3"></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr :for={key <- @keys} id={"mcp-key-#{key.id}"} class="border-t border-base-300">
+              <td class="px-4 py-3">{key.name}</td>
+              <td class="px-4 py-3 font-mono text-xs">{key.key_prefix}…</td>
+              <td class="px-4 py-3">{Enum.join(key.scopes, ", ")}</td>
+              <td class="px-4 py-3 text-xs">
+                {if key.tool_allowlist in [nil, []],
+                  do: gettext("everything its scopes grant"),
+                  else: Enum.join(key.tool_allowlist, ", ")}
+              </td>
+              <td class="px-4 py-3">
+                <span class={[
+                  "inline-flex rounded-full px-2 py-0.5 text-xs font-medium",
+                  if(key.revoked_at,
+                    do: "bg-base-300 text-base-content/70",
+                    else: "bg-emerald-100 text-emerald-800"
+                  )
+                ]}>
+                  {if key.revoked_at, do: gettext("revoked"), else: gettext("active")}
+                </span>
+              </td>
+              <td class="px-4 py-3 text-right whitespace-nowrap">
+                <button
+                  :if={is_nil(key.revoked_at)}
+                  phx-click="edit_key"
+                  phx-value-id={key.id}
+                  class="text-xs text-primary hover:underline"
+                >
+                  {gettext("Edit")}
+                </button>
+                <button
+                  :if={is_nil(key.revoked_at)}
+                  phx-click="revoke_key"
+                  phx-value-id={key.id}
+                  data-confirm={
+                    gettext("Revoke this key? The agent using it stops working immediately.")
+                  }
+                  class="ml-3 text-xs text-red-600 hover:underline"
+                >
+                  {gettext("Revoke")}
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <%!-- Modal de creación / edición --%>
+      <div
+        :if={@key_form}
+        id="mcp-key-form-modal"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      >
+        <div class="w-full max-w-md rounded-xl bg-base-100 p-5 shadow-xl">
+          <.form
+            :let={f}
+            for={@key_form}
+            id="mcp-key-form"
+            phx-submit={if @editing_key_id == :new, do: "create_key", else: "update_key"}
+            phx-value-id={if @editing_key_id == :new, do: nil, else: @editing_key_id}
+          >
+            <h2 class="text-lg font-semibold">
+              {if @editing_key_id == :new, do: gettext("New key"), else: gettext("Edit key")}
+            </h2>
+
+            <div class="mt-4 space-y-3">
+              <.input field={f[:name]} type="text" label={gettext("Name")} />
+
+              <fieldset :if={@editing_key_id == :new}>
+                <legend class="mb-1 text-sm font-medium">{gettext("Scopes")}</legend>
+                <div class="flex flex-wrap gap-4">
+                  <label
+                    :for={scope <- ~w(read write admin)}
+                    class="flex items-center gap-2 text-sm"
+                  >
+                    <input
+                      type="checkbox"
+                      name="key[scopes][]"
+                      value={scope}
+                      checked={scope in List.wrap(@key_form[:scopes].value || [])}
+                      class="rounded border-base-300"
+                    />
+                    {scope}
+                  </label>
+                </div>
+                <p class="mt-1 text-xs text-base-content/60">
+                  {gettext(
+                    "read ⊂ write ⊂ admin. Scopes are not editable after the key is minted: mint a new one instead."
+                  )}
+                </p>
+              </fieldset>
+
+              <.input
+                field={f[:tool_allowlist]}
+                type="textarea"
+                label={gettext("Tool allowlist (empty = everything the scopes grant)")}
+                value={Enum.join(List.wrap(@key_form[:tool_allowlist].value || []), ", ")}
+              />
+            </div>
+
+            <div class="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                phx-click="cancel_key"
+                class="rounded-lg border border-base-300 px-3 py-2 text-sm"
+              >
+                {gettext("Cancel")}
+              </button>
+              <button
+                type="submit"
+                class="rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-content"
+              >
+                {gettext("Save")}
+              </button>
+            </div>
+          </.form>
+        </div>
+      </div>
+
+      <%!-- El token se muestra UNA vez y el modal no cierra sin acuse --%>
+      <div
+        :if={@created_token}
+        id="mcp-token-modal"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      >
+        <div class="w-full max-w-lg rounded-xl bg-base-100 p-5 shadow-xl">
+          <h2 class="text-lg font-semibold">{gettext("Copy the token now")}</h2>
+          <p class="mt-1 text-sm text-base-content/70">
+            {gettext(
+              "This is the only time it exists outside your clipboard: the server keeps a hash and a prefix, nothing else. If you lose it, mint a new key."
+            )}
+          </p>
+
+          <code
+            id="mcp-created-token"
+            class="mt-4 block overflow-x-auto rounded-lg bg-base-200 p-3 font-mono text-sm"
+          >{@created_token}</code>
+
+          <p class="mt-3 text-sm">
+            {gettext("Key")}: <span class="font-medium">{@created_key && @created_key.name}</span>
+          </p>
+
+          <form phx-submit="ack_token" id="mcp-token-ack" class="mt-4 space-y-3">
+            <label class="flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                name="ack"
+                value="true"
+                class="mt-0.5 rounded border-base-300"
+              />
+              <span>{gettext("I copied the token and I understand it will not be shown again.")}</span>
+            </label>
+
+            <div class="flex justify-end">
+              <button
+                type="submit"
+                id="mcp-token-close"
+                class="rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-content"
+              >
+                {gettext("Close")}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <%!-- ── Tools ──────────────────────────────────────────────────────── --%>
+    <section :if={@tab == "tools"} id="mcp-tools" class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex gap-1 rounded-lg border border-base-300 p-1">
+          <button
+            :for={
+              {id, label} <- [
+                {"all", gettext("All")},
+                {"on", gettext("On")},
+                {"off", gettext("Off")}
+              ]
+            }
+            phx-click="filter_tools"
+            phx-value-filter={id}
+            id={"mcp-filter-#{id}"}
+            class={[
+              "rounded-md px-3 py-1 text-sm transition-colors",
+              if(@tool_filter == id,
+                do: "bg-primary text-primary-content",
+                else: "hover:bg-base-200"
+              )
+            ]}
+          >
+            {label}
+          </button>
+        </div>
+
+        <p class="text-sm text-base-content/60" id="mcp-tools-count">
+          {ngettext("%{count} tool", "%{count} tools", length(@tools), count: length(@tools))} · {Enum.count(
+            @tools,
+            & &1.enabled?
+          )} {gettext("enabled")}
+        </p>
+      </div>
+
+      <p class="rounded-lg bg-base-200 px-3 py-2 text-sm text-base-content/70">
+        {gettext(
+          "A tool switched off does not appear in the agent's tool list and answers «unknown tool» when called: the agent cannot see it at all."
+        )}
+      </p>
+
+      <div
+        :for={family <- families(visible_tools(@tools, @tool_filter))}
+        class="rounded-xl border border-base-300"
+      >
+        <div class="flex items-center justify-between border-b border-base-300 bg-base-200 px-4 py-2">
+          <p class="font-medium capitalize" id={"mcp-family-#{family}"}>{family}</p>
+          <button
+            phx-click="toggle_family"
+            phx-value-family={family}
+            class="text-xs text-primary hover:underline"
+            id={"mcp-family-toggle-#{family}"}
+          >
+            {gettext("Toggle family")}
+          </button>
+        </div>
+
+        <ul>
+          <li
+            :for={
+              tool <- Map.get(tools_by_family(visible_tools(@tools, @tool_filter)), family, [])
+            }
+            id={"mcp-tool-#{tool.name}"}
+            class="flex items-start justify-between gap-4 border-t border-base-300 px-4 py-3 first:border-t-0"
+          >
+            <div class="min-w-0">
+              <p class="truncate font-mono text-sm">{tool.name}</p>
+              <p class="text-xs text-base-content/60">{tool.title}</p>
+              <p class="mt-1 flex flex-wrap gap-1">
+                <span
+                  :for={tag <- tool.tags}
+                  class="inline-flex rounded px-1.5 py-0.5 text-[10px] font-medium uppercase bg-base-200 text-base-content/70"
+                >
+                  {tag}
+                </span>
+                <span
+                  :if={!tool.implemented?}
+                  class="inline-flex rounded px-1.5 py-0.5 text-[10px] font-medium uppercase bg-amber-100 text-amber-800"
+                >
+                  {gettext("no module")}
+                </span>
+              </p>
+            </div>
+
+            <button
+              phx-click="toggle_tool"
+              phx-value-name={tool.name}
+              id={"mcp-tool-toggle-#{tool.name}"}
+              class={[
+                "shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors",
+                if(tool.enabled?,
+                  do: "bg-emerald-100 text-emerald-800 hover:bg-emerald-200",
+                  else: "bg-base-300 text-base-content/60 hover:bg-base-200"
+                )
+              ]}
+            >
+              {if tool.enabled?, do: gettext("on"), else: gettext("off")}
+            </button>
+          </li>
+        </ul>
+      </div>
+    </section>
+  </div>
+</Layouts.dashboard>

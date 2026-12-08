@@ -126,13 +126,36 @@ defmodule Tokengate.MCP do
   # ================================================================
 
   @doc """
-  Per-tool enabled state: an explicit `mcp_tool_settings` row wins; a
-  missing row inherits `tool_default_enabled`. Read through the cache so the
-  toggle bites within the settings TTL, never per-request on the DB.
+  Per-tool enabled state. Three layers, in this order:
+
+  1. an explicit `mcp_tool_settings` row wins — the operator's decision;
+  2. otherwise the family policy below (`maintenance` starts OFF);
+  3. capped by the global `tool_default_enabled` — while it is `false`, a tool
+     with no explicit row is off whatever its family says.
+
+  Read through the cache so the toggle bites within the settings TTL, never
+  per-request on the DB.
   """
   @spec tool_enabled?(binary()) :: boolean()
   def tool_enabled?(tool_name) when is_binary(tool_name) do
-    Map.get(enabled_tools_map(), tool_name, server_settings().tool_default_enabled)
+    case Map.fetch(enabled_tools_map(), tool_name) do
+      {:ok, enabled} -> enabled
+      :error -> server_settings().tool_default_enabled and family_default_enabled?(tool_name)
+    end
+  end
+
+  # `maintenance` es la única familia que nace APAGADA. Purgar logs, re-agregar
+  # el rollup y reiniciar contadores no deben estar a un tool-call de distancia
+  # de un agente que solo estaba leyendo: el operador los prende a conciencia.
+  # El resto nace prendido porque su peor caso es leer de más.
+  @opt_in_families [:maintenance]
+
+  defp family_default_enabled?(tool_name) do
+    case Registry.get(tool_name) do
+      %Registry{family: family} -> family not in @opt_in_families
+      # Un nombre que no está en el catálogo no se enciende por descuido.
+      nil -> false
+    end
   end
 
   @doc "Map of the explicit per-tool decisions the operator wrote."

@@ -95,7 +95,13 @@ defmodule Tokengate.MCP.GobiernoTest do
         })
 
       list = rpc(conn, tools_list_payload(), token: token)
-      assert tools_names(list) == []
+
+      # El scope read+write concede el catálogo entero (26 tools implementadas
+      # hoy); la allowlist lo recorta a UNA. Antes esta aserción era `== []`
+      # porque `requests__list` todavía no tenía módulo y no se anunciaba: la
+      # prueba era válida pero dependía de que el tool faltara, no de la
+      # allowlist. Ahora el tool existe y el recorte se ve en positivo.
+      assert tools_names(list) == ["requests__list"]
 
       # La invocación a una tool que la allowlist esconde responde igual:
       # desconocida, nunca 403.

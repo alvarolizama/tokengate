@@ -459,6 +459,12 @@ defmodule TokengateWeb.Layouts do
                 path={~p"/operations/maintenance"}
                 active={active_path?(@current_path, ~p"/operations/maintenance")}
               />
+              <.nav_link
+                label={gettext("MCP")}
+                icon="hero-server-stack"
+                path={~p"/operations/mcp"}
+                active={active_path?(@current_path, ~p"/operations/mcp")}
+              />
             </.nav_group>
           <% end %>
         </nav>

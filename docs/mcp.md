@@ -194,9 +194,10 @@ key nueva, que es una acción explícita del admin.
 | `enabled` | boolean |
 | `updated_by_user_id`, `updated_at` | |
 
-Fila ausente = `tool_default_enabled`. Tabla en vez de un `map` en settings
-porque el catálogo se edita tool por tool y queremos el `updated_by` de cada
-uno (y el `changes` diff en el audit log sale limpio).
+Fila ausente = la política de familia de `MCP.tool_enabled?/1` (§4.6): `maintenance`
+apagada, el resto prendido, y todo capado por `tool_default_enabled`. Tabla en vez
+de un `map` en settings porque el catálogo se edita tool por tool y queremos el
+`updated_by` de cada uno (y el `changes` diff en el audit log sale limpio).
 
 ### 3.4 `mcp_call_logs` (F5, opcional)
 
@@ -322,11 +323,20 @@ una llamada que "parecía inofensiva".
 | `alerts__list` | Notificaciones recientes con severidad, estado de entrega y fallos de delivery | `Notifications.list_notifications/1`, `Observability.destination_delivery_stats/1` | read |
 | `audit__list` | Quién cambió qué (incluye `origin: "mcp"`) | `Auditing.list_audit_logs/1` | read |
 
-**Total: 44 tools.** El catálogo completo abierto a la vez son ~40 definiciones
-de schema en el `tools/list`, lo que son unos 4-6k tokens de contexto por
-sesión de agente. Eso es aceptable pero no gratis: de ahí que el default de
-`tool_default_enabled` sea `true` solo para `analytics`/`requests`/`health`, y
-`false` para `maintenance` (que el admin prenda a conciencia).
+**Total: 46 tools** — 37 de lectura, 5 de escritura y 4 destructivas. El
+catálogo completo abierto a la vez son ~40 definiciones de schema en el
+`tools/list`, lo que son unos 4-6k tokens de contexto por sesión de agente. Eso
+es aceptable pero no gratis, y de ahí la política de `tool_enabled?/1`:
+
+1. una fila explícita en `mcp_tool_settings` manda (la decisión del operador);
+2. sin fila, **`maintenance` nace apagada** — purgar logs, re-agregar el rollup y
+   reiniciar contadores se prenden a conciencia, aunque el tool sea de lectura;
+3. el resto nace prendido, con `tool_default_enabled` como techo global: mientras
+   esté en `false`, ningún tool sin fila explícita se enciende.
+
+Ojo: el modo (`read_only` de fábrica) es otro techo independiente. Ninguna de las
+cuatro destructivas es alcanzable sin la frase de confirmación, ni siquiera con
+`read_write` y el tool prendido.
 
 ### 4.7 Resources
 
@@ -536,9 +546,10 @@ stubs).
 1. **Nombre del endpoint**: `/mcp` (recomendado, es lo que esperan los clientes)
    vs `/v1/mcp` (consistente con el proxy). Recomiendo `/mcp` para que el
    snippet de conexión sea el estándar de la industria.
-2. **`tool_default_enabled`**: propongo `true` para lectura y `false` para
-   mantenimiento. La alternativa —todo apagado y el admin prende— es más
-   segura pero deja la pantalla inútil el primer día.
+2. **`tool_default_enabled`**: RESUELTO — `true` como techo global, con
+   `maintenance` apagada por política de familia (§4.6) y el resto prendido. La
+   alternativa —todo apagado y el admin prende— es más segura pero deja la
+   pantalla inútil el primer día.
 3. **Tokens de salida**: los tools devuelven JSON plano con `Decimal` como
    string y fechas ISO-8601 UTC. Sin gráficas, sin markdown: el agente formatea.
 4. **Scope `pii`**: hoy no hay ningún tool que lo use. Si no quieres emails de

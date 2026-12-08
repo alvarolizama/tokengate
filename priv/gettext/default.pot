@@ -17,8 +17,8 @@ msgstr ""
 msgid "Actions"
 msgstr ""
 
-#: lib/tokengate_web/components/layouts.ex:784
-#: lib/tokengate_web/components/layouts.ex:799
+#: lib/tokengate_web/components/layouts.ex:790
+#: lib/tokengate_web/components/layouts.ex:805
 #, elixir-autogen, elixir-format
 msgid "Attempting to reconnect"
 msgstr ""
@@ -58,18 +58,18 @@ msgstr ""
 msgid "No monthly budget"
 msgstr ""
 
-#: lib/tokengate_web/components/layouts.ex:791
+#: lib/tokengate_web/components/layouts.ex:797
 #, elixir-autogen, elixir-format
 msgid "Something went wrong!"
 msgstr ""
 
-#: lib/tokengate_web/components/layouts.ex:776
+#: lib/tokengate_web/components/layouts.ex:782
 #, elixir-autogen, elixir-format
 msgid "We can't find the internet"
 msgstr ""
 
 #: lib/tokengate_web/components/core_components.ex:80
-#: lib/tokengate_web/components/layouts.ex:765
+#: lib/tokengate_web/components/layouts.ex:771
 #, elixir-autogen, elixir-format
 msgid "close"
 msgstr ""
@@ -143,7 +143,7 @@ msgstr ""
 msgid "Labs"
 msgstr ""
 
-#: lib/tokengate_web/components/layouts.ex:680
+#: lib/tokengate_web/components/layouts.ex:686
 #, elixir-autogen, elixir-format
 msgid "Language"
 msgstr ""
@@ -244,7 +244,7 @@ msgstr ""
 msgid "Services"
 msgstr ""
 
-#: lib/tokengate_web/components/layouts.ex:597
+#: lib/tokengate_web/components/layouts.ex:603
 #, elixir-autogen, elixir-format
 msgid "Sign out?"
 msgstr ""
@@ -264,7 +264,7 @@ msgstr ""
 msgid "Supervised services"
 msgstr ""
 
-#: lib/tokengate_web/components/layouts.ex:634
+#: lib/tokengate_web/components/layouts.ex:640
 #, elixir-autogen, elixir-format
 msgid "Timezone"
 msgstr ""
@@ -398,6 +398,7 @@ msgstr ""
 #: lib/tokengate_web/live/maintenance_live.ex:568
 #: lib/tokengate_web/live/maintenance_live.ex:624
 #: lib/tokengate_web/live/maintenance_live.ex:663
+#: lib/tokengate_web/live/mcp_live.html.heex:277
 #: lib/tokengate_web/live/model_providers_live.ex:1269
 #: lib/tokengate_web/live/models_live.ex:1742
 #: lib/tokengate_web/live/models_live.ex:1781
@@ -453,6 +454,7 @@ msgstr ""
 #: lib/tokengate_web/live/dashboard_live.html.heex:81
 #: lib/tokengate_web/live/dashboard_live.html.heex:668
 #: lib/tokengate_web/live/group_members_live.ex:1260
+#: lib/tokengate_web/live/mcp_live.html.heex:330
 #: lib/tokengate_web/live/monitoring_live.ex:1925
 #: lib/tokengate_web/live/monitoring_live.ex:1951
 #: lib/tokengate_web/live/notifications_live.ex:970
@@ -561,6 +563,7 @@ msgstr ""
 
 #: lib/tokengate_web/components/provider_keys_section.ex:572
 #: lib/tokengate_web/components/provider_models_section.ex:812
+#: lib/tokengate_web/live/mcp_live.html.heex:68
 #: lib/tokengate_web/live/provider_detail_live.ex:568
 #: lib/tokengate_web/live/providers_live.ex:1041
 #: lib/tokengate_web/live/providers_live.ex:1421
@@ -583,6 +586,7 @@ msgstr ""
 #: lib/tokengate_web/live/groups_live.ex:968
 #: lib/tokengate_web/live/labs_live.ex:475
 #: lib/tokengate_web/live/labs_live.ex:476
+#: lib/tokengate_web/live/mcp_live.html.heex:199
 #: lib/tokengate_web/live/model_providers_live.ex:1119
 #: lib/tokengate_web/live/model_providers_live.ex:1120
 #: lib/tokengate_web/live/models_live.ex:1404
@@ -632,6 +636,7 @@ msgstr ""
 #: lib/tokengate_web/components/service_stats_body.ex:832
 #: lib/tokengate_web/live/dashboard_live.html.heex:322
 #: lib/tokengate_web/live/labs_live.ex:532
+#: lib/tokengate_web/live/mcp_live.html.heex:310
 #: lib/tokengate_web/live/router_live.html.heex:599
 #: lib/tokengate_web/live/supervised_service_stats_live.ex:810
 #, elixir-autogen, elixir-format
@@ -675,6 +680,8 @@ msgstr ""
 #: lib/tokengate_web/controllers/onboarding_html/new.html.heex:24
 #: lib/tokengate_web/live/groups_live.ex:700
 #: lib/tokengate_web/live/labs_live.ex:525
+#: lib/tokengate_web/live/mcp_live.html.heex:163
+#: lib/tokengate_web/live/mcp_live.html.heex:237
 #: lib/tokengate_web/live/observability_live.ex:458
 #: lib/tokengate_web/live/profile_modal.ex:157
 #: lib/tokengate_web/live/providers_live.ex:1239
@@ -790,6 +797,7 @@ msgstr ""
 #: lib/tokengate_web/components/provider_keys_section.ex:654
 #: lib/tokengate_web/components/provider_models_section.ex:1244
 #: lib/tokengate_web/live/groups_live.ex:774
+#: lib/tokengate_web/live/mcp_live.html.heex:283
 #: lib/tokengate_web/live/model_providers_live.ex:1272
 #: lib/tokengate_web/live/models_live.ex:1745
 #: lib/tokengate_web/live/models_live.ex:1784
@@ -933,9 +941,10 @@ msgstr ""
 msgid "A user can have several active keys, each with its own label."
 msgstr ""
 
-#: lib/tokengate_web/components/layouts.ex:582
+#: lib/tokengate_web/components/layouts.ex:588
 #: lib/tokengate_web/components/provider_models_section.ex:486
 #: lib/tokengate_web/components/service_stats_body.ex:312
+#: lib/tokengate_web/live/mcp_live.html.heex:22
 #: lib/tokengate_web/live/users_live.ex:1874
 #, elixir-autogen, elixir-format
 msgid "API keys"
@@ -1071,6 +1080,9 @@ msgstr ""
 
 #: lib/tokengate_web/live/dashboard_live.ex:414
 #: lib/tokengate_web/live/dashboard_live.ex:438
+#: lib/tokengate_web/live/mcp_live.ex:193
+#: lib/tokengate_web/live/mcp_live.ex:236
+#: lib/tokengate_web/live/mcp_live.ex:250
 #: lib/tokengate_web/live/services_live.ex:760
 #: lib/tokengate_web/live/services_live.ex:788
 #: lib/tokengate_web/live/users_live.ex:624
@@ -1080,6 +1092,7 @@ msgstr ""
 msgid "Key not found."
 msgstr ""
 
+#: lib/tokengate_web/live/mcp_live.ex:244
 #: lib/tokengate_web/live/services_live.ex:749
 #, elixir-autogen, elixir-format
 msgid "Key revoked."
@@ -1658,6 +1671,7 @@ msgid "Will be permanently erased:"
 msgstr ""
 
 #: lib/tokengate_web/live/groups_live.ex:40
+#: lib/tokengate_web/live/mcp_live.ex:57
 #: lib/tokengate_web/live/notifications_live.ex:73
 #: lib/tokengate_web/live/observability_live.ex:42
 #: lib/tokengate_web/live/service_members_live.ex:26
@@ -2619,6 +2633,7 @@ msgid "Delivery log"
 msgstr ""
 
 #: lib/tokengate_web/components/provider_models_section.ex:1015
+#: lib/tokengate_web/live/mcp_live.html.heex:68
 #: lib/tokengate_web/live/notifications_live.ex:627
 #: lib/tokengate_web/live/router_live.html.heex:24
 #: lib/tokengate_web/live/router_live.html.heex:254
@@ -2717,6 +2732,7 @@ msgstr ""
 #: lib/tokengate_web/live/dashboard_live.ex:288
 #: lib/tokengate_web/live/groups_live.ex:74
 #: lib/tokengate_web/live/maintenance_live.ex:84
+#: lib/tokengate_web/live/mcp_live.ex:69
 #: lib/tokengate_web/live/monitoring_live.ex:119
 #: lib/tokengate_web/live/notifications_live.ex:85
 #: lib/tokengate_web/live/observability_live.ex:55
@@ -2744,11 +2760,13 @@ msgstr ""
 msgid "Notifications"
 msgstr ""
 
+#: lib/tokengate_web/live/mcp_live.html.heex:347
 #: lib/tokengate_web/live/notifications_live.ex:638
 #, elixir-autogen, elixir-format
 msgid "Off"
 msgstr ""
 
+#: lib/tokengate_web/live/mcp_live.html.heex:346
 #: lib/tokengate_web/live/notifications_live.ex:638
 #, elixir-autogen, elixir-format
 msgid "On"
@@ -4618,7 +4636,7 @@ msgstr ""
 msgid "API keys of %{name}"
 msgstr ""
 
-#: lib/tokengate_web/components/layouts.ex:569
+#: lib/tokengate_web/components/layouts.ex:575
 #, elixir-autogen, elixir-format
 msgid "Account menu"
 msgstr ""
@@ -4638,7 +4656,7 @@ msgstr ""
 msgid "Limit profiles of %{name}"
 msgstr ""
 
-#: lib/tokengate_web/components/layouts.ex:601
+#: lib/tokengate_web/components/layouts.ex:607
 #, elixir-autogen, elixir-format
 msgid "Log out"
 msgstr ""
@@ -4648,7 +4666,7 @@ msgstr ""
 msgid "Menu"
 msgstr ""
 
-#: lib/tokengate_web/components/layouts.ex:575
+#: lib/tokengate_web/components/layouts.ex:581
 #, elixir-autogen, elixir-format
 msgid "Profile"
 msgstr ""
@@ -5187,6 +5205,7 @@ msgstr ""
 #: lib/tokengate_web/components/service_stats_body.ex:513
 #: lib/tokengate_web/components/service_stats_body.ex:520
 #: lib/tokengate_web/live/labs_live.ex:406
+#: lib/tokengate_web/live/mcp_live.html.heex:345
 #: lib/tokengate_web/live/models_live.ex:1195
 #: lib/tokengate_web/live/monitoring_live.ex:1459
 #: lib/tokengate_web/live/monitoring_live.ex:1466
@@ -5458,6 +5477,7 @@ msgid "Real − Estimated (custom): positive = you paid more than estimated"
 msgstr ""
 
 #: lib/tokengate_web/components/keys_panel.ex:254
+#: lib/tokengate_web/live/mcp_live.html.heex:210
 #: lib/tokengate_web/live/topups_live.html.heex:420
 #, elixir-autogen, elixir-format
 msgid "Revoke"
@@ -5551,6 +5571,7 @@ msgstr ""
 msgid "Yesterday"
 msgstr ""
 
+#: lib/tokengate_web/live/mcp_live.html.heex:189
 #: lib/tokengate_web/live/providers_live.ex:1182
 #, elixir-autogen, elixir-format
 msgid "active"
@@ -5574,6 +5595,8 @@ msgid "Create key"
 msgstr ""
 
 #: lib/tokengate_web/components/keys_panel.ex:289
+#: lib/tokengate_web/live/mcp_live.html.heex:129
+#: lib/tokengate_web/live/mcp_live.html.heex:233
 #, elixir-autogen, elixir-format
 msgid "New key"
 msgstr ""
@@ -5956,7 +5979,7 @@ msgstr ""
 msgid "Who did what, to what, and when — 90-day retention"
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:2294
+#: lib/tokengate_web/live/stats_live.ex:2313
 #, elixir-autogen, elixir-format
 msgid "Whole organization"
 msgstr ""
@@ -5966,7 +5989,7 @@ msgstr ""
 msgid "Your name"
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:2296
+#: lib/tokengate_web/live/stats_live.ex:2315
 #, elixir-autogen, elixir-format
 msgid "Your usage"
 msgstr ""
@@ -8220,6 +8243,8 @@ msgstr ""
 
 #: lib/tokengate_web/components/activity_providers.ex:71
 #: lib/tokengate_web/components/activity_providers.ex:165
+#: lib/tokengate_web/live/mcp_live.html.heex:21
+#: lib/tokengate_web/live/mcp_live.html.heex:167
 #: lib/tokengate_web/live/model_providers_live.ex:1080
 #: lib/tokengate_web/live/monitoring_live.ex:1248
 #: lib/tokengate_web/live/router_live.html.heex:428
@@ -8504,6 +8529,7 @@ msgstr ""
 msgid "direct"
 msgstr ""
 
+#: lib/tokengate_web/live/mcp_live.html.heex:369
 #: lib/tokengate_web/live/router_live.html.heex:433
 #: lib/tokengate_web/live/router_live.html.heex:539
 #: lib/tokengate_web/live/router_live.html.heex:839
@@ -11679,4 +11705,220 @@ msgstr ""
 #: lib/tokengate_web/live/stats/models.ex:628
 #, elixir-autogen, elixir-format
 msgid "Unpriced tokens"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:144
+#, elixir-autogen, elixir-format
+msgid "%{count} key"
+msgid_plural "%{count} keys"
+msgstr[0] ""
+msgstr[1] ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:366
+#, elixir-autogen, elixir-format
+msgid "%{count} tool"
+msgid_plural "%{count} tools"
+msgstr[0] ""
+msgstr[1] ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:374
+#, elixir-autogen, elixir-format
+msgid "A tool switched off does not appear in the agent's tool list and answers «unknown tool» when called: the agent cannot see it at all."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:166
+#, elixir-autogen, elixir-format
+msgid "Allowlist"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.ex:261
+#, elixir-autogen, elixir-format
+msgid "Confirma que copiaste el token antes de cerrar."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:106
+#, elixir-autogen, elixir-format
+msgid "Connect a client"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:297
+#, elixir-autogen, elixir-format
+msgid "Copy the token now"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:89
+#, elixir-autogen, elixir-format
+msgid "Destructive tools still demand the confirmation phrase, in this mode and any other."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:233
+#, elixir-autogen, elixir-format
+msgid "Edit key"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:96
+#, elixir-autogen, elixir-format
+msgid "Endpoint"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:138
+#, elixir-autogen, elixir-format
+msgid "Hide revoked"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:321
+#, elixir-autogen, elixir-format
+msgid "I copied the token and I understand it will not be shown again."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.ex:230
+#, elixir-autogen, elixir-format
+msgid "Key updated."
+msgstr ""
+
+#: lib/tokengate_web/components/layouts.ex:463
+#: lib/tokengate_web/live/mcp_live.ex:36
+#, elixir-autogen, elixir-format
+msgid "MCP"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.ex:150
+#, elixir-autogen, elixir-format
+msgid "MCP disabled."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.ex:150
+#, elixir-autogen, elixir-format
+msgid "MCP enabled."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:9
+#, elixir-autogen, elixir-format
+msgid "MCP server"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:74
+#, elixir-autogen, elixir-format
+msgid "Mode"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:153
+#, elixir-autogen, elixir-format
+msgid "No keys yet"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:108
+#, elixir-autogen, elixir-format
+msgid "Paste this into the client's MCP configuration and replace the placeholder with a key below."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:164
+#, elixir-autogen, elixir-format
+msgid "Prefix"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:206
+#, elixir-autogen, elixir-format
+msgid "Revoke this key? The agent using it stops working immediately."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:165
+#: lib/tokengate_web/live/mcp_live.html.heex:240
+#, elixir-autogen, elixir-format
+msgid "Scopes"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:45
+#, elixir-autogen, elixir-format
+msgid "Server switch"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:139
+#, elixir-autogen, elixir-format
+msgid "Show revoked"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.ex:247
+#, elixir-autogen, elixir-format
+msgid "That key was already revoked."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:11
+#, elixir-autogen, elixir-format
+msgid "The Model Context Protocol surface agents reach at /mcp: turn it on, mint a key, and decide which tools each key can see."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:299
+#, elixir-autogen, elixir-format
+msgid "This is the only time it exists outside your clipboard: the server keeps a hash and a prefix, nothing else. If you lose it, mint a new key."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:391
+#, elixir-autogen, elixir-format
+msgid "Toggle family"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:266
+#, elixir-autogen, elixir-format
+msgid "Tool allowlist (empty = everything the scopes grant)"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.ex:282
+#, elixir-autogen, elixir-format
+msgid "Tool not found."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:23
+#, elixir-autogen, elixir-format
+msgid "Tools"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:47
+#, elixir-autogen, elixir-format
+msgid "While it is off, /mcp answers 503 no matter what the keys say. It is the ceiling; the database can only lower it."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:155
+#, elixir-autogen, elixir-format
+msgid "Without a key no agent can call a single tool: the endpoint answers 401."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:178
+#, elixir-autogen, elixir-format
+msgid "everything its scopes grant"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:417
+#, elixir-autogen, elixir-format
+msgid "no module"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:434
+#, elixir-autogen, elixir-format
+msgid "off"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:434
+#, elixir-autogen, elixir-format
+msgid "on"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:257
+#, elixir-autogen, elixir-format
+msgid "read ⊂ write ⊂ admin. Scopes are not editable after the key is minted: mint a new one instead."
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:81
+#, elixir-autogen, elixir-format
+msgid "read_only — agents can only read"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:84
+#, elixir-autogen, elixir-format
+msgid "read_write — writes and destructive tools are reachable"
+msgstr ""
+
+#: lib/tokengate_web/live/mcp_live.html.heex:189
+#, elixir-autogen, elixir-format
+msgid "revoked"
 msgstr ""
