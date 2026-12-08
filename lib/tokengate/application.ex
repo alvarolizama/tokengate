@@ -82,6 +82,10 @@ defmodule Tokengate.Application do
       # hits on a short TTL; see Tokengate.Proxy.ResponseCache.
       Tokengate.Proxy.ResponseCache,
       TokengateWeb.Plugs.LoginRateLimit.TableKeeper,
+      # MCP server: owns the session supervisor and registry for /mcp. The
+      # HTTP surface is the plug the router forwards to; this is the process
+      # that answers the protocol.
+      {Tokengate.MCP.Server, transport: :streamable_http, session_idle_timeout: 600_000},
       TokengateWeb.Endpoint
     ]
 

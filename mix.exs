@@ -63,6 +63,7 @@ defmodule Tokengate.MixProject do
       {:oban, "~> 2.19"},
       {:finch, "~> 0.19"},
       {:bcrypt_elixir, "~> 3.0"},
+      {:anubis_mcp, "~> 2.2"},
       {:telemetry_metrics, "~> 1.0"},
       {:telemetry_poller, "~> 1.0"},
       {:gettext, "~> 1.0"},
