@@ -164,6 +164,30 @@ defmodule TokengateWeb.ProviderModelsDailyLimitTest do
       assert changeset.errors[:daily_limit_amount]
     end
 
+    test "clearing the cap from the form leaves the offer uncapped", %{conn: conn} do
+      provider = create_provider()
+      offer = capped_offer(provider)
+
+      conn = admin_session(conn)
+      {:ok, view, _html} = live(conn, models_path(provider))
+
+      view |> element("#edit-pm-#{offer.id}") |> render_click()
+      render_click(view, "pm_tab", %{"step" => "limits"})
+
+      # "No cap" manda la unidad vacía y el input de millones deja de existir en
+      # el DOM, así que no viaja: el monto anterior tiene que irse con ella.
+      view
+      |> element("#provider-model-form")
+      |> render_submit(%{"provider_model" => %{"daily_limit_unit" => ""}})
+
+      saved = Providers.get_provider_model!(offer.id)
+
+      assert is_nil(saved.daily_limit_unit)
+      assert is_nil(saved.daily_limit_amount)
+      assert is_nil(saved.daily_limit_since)
+      assert Tokengate.Providers.ProviderLimits.daily_limit(saved) == :none
+    end
+
     test "a dollar cap stores the amount as typed", %{conn: conn} do
       provider = create_provider()
       offer = create_offer(provider)

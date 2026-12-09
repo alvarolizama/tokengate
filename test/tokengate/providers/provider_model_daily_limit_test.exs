@@ -36,6 +36,20 @@ defmodule Tokengate.Providers.ProviderModelDailyLimitTest do
     changeset(%{daily_limit_unit: unit, daily_limit_amount: amount})
   end
 
+  # Una fila YA guardada con tope: los obligatorios van puestos porque el
+  # changeset los valida y sin ellos todo falla por la razón equivocada.
+  defp stamped_model(unit, amount) do
+    struct(
+      ProviderModel,
+      Map.merge(base_attrs(), %{
+        provider_id: @provider_id,
+        daily_limit_unit: unit,
+        daily_limit_amount: amount,
+        daily_limit_since: ~U[2026-12-08 14:00:00Z]
+      })
+    )
+  end
+
   defp errors_on(changeset) do
     Ecto.Changeset.traverse_errors(changeset, fn {message, opts} ->
       Regex.replace(~r/%{(\w+)}/, message, fn _, key ->
@@ -45,6 +59,33 @@ defmodule Tokengate.Providers.ProviderModelDailyLimitTest do
   end
 
   describe "daily limit unit and amount (P1)" do
+    test "clearing the unit clears the amount, so 'no cap' is savable" do
+      stamped = stamped_model("tokens", Decimal.new("240000"))
+
+      # "Sin tope" en el form manda la unidad vacía y el input de millones ya no
+      # se renderiza, así que NO viaja: el monto anterior tiene que irse con la
+      # unidad o el par queda a medias y el save falla.
+      cs = ProviderModel.changeset(stamped, %{daily_limit_unit: ""})
+
+      assert cs.valid?
+      assert is_nil(Ecto.Changeset.get_field(cs, :daily_limit_unit))
+      assert is_nil(Ecto.Changeset.get_field(cs, :daily_limit_amount))
+      assert is_nil(Ecto.Changeset.get_field(cs, :daily_limit_since))
+      assert ProviderLimits.daily_limit(Ecto.Changeset.apply_changes(cs)) == :none
+    end
+
+    test "an amount without a unit blames the amount, not the select" do
+      cs =
+        ProviderModel.changeset(%ProviderModel{provider_id: @provider_id}, %{
+          daily_limit_amount: "10"
+        })
+
+      refute cs.valid?
+
+      assert {"needs a unit: pick tokens or usd, or clear it", _opts} =
+               cs.errors[:daily_limit_amount]
+    end
+
     test "a new cap is stamped with the moment it starts counting" do
       cs = daily_limit_changeset("tokens", "280000")
 
@@ -53,12 +94,7 @@ defmodule Tokengate.Providers.ProviderModelDailyLimitTest do
     end
 
     test "re-saving the same cap does not move the start" do
-      stamped = %ProviderModel{
-        provider_id: @provider_id,
-        daily_limit_unit: "tokens",
-        daily_limit_amount: Decimal.new("280000"),
-        daily_limit_since: ~U[2026-12-08 14:00:00Z]
-      }
+      stamped = stamped_model("tokens", Decimal.new("280000"))
 
       # El form manda el par igual que está guardado: nada cambió, así que el
       # arranque tampoco.
@@ -72,12 +108,7 @@ defmodule Tokengate.Providers.ProviderModelDailyLimitTest do
     end
 
     test "changing the amount re-stamps the start" do
-      stamped = %ProviderModel{
-        provider_id: @provider_id,
-        daily_limit_unit: "tokens",
-        daily_limit_amount: Decimal.new("280000"),
-        daily_limit_since: ~U[2026-12-08 14:00:00Z]
-      }
+      stamped = stamped_model("tokens", Decimal.new("280000"))
 
       cs =
         ProviderModel.changeset(stamped, %{
@@ -94,12 +125,7 @@ defmodule Tokengate.Providers.ProviderModelDailyLimitTest do
     end
 
     test "removing the cap clears the start" do
-      stamped = %ProviderModel{
-        provider_id: @provider_id,
-        daily_limit_unit: "tokens",
-        daily_limit_amount: Decimal.new("280000"),
-        daily_limit_since: ~U[2026-12-08 14:00:00Z]
-      }
+      stamped = stamped_model("tokens", Decimal.new("280000"))
 
       cs = ProviderModel.changeset(stamped, %{daily_limit_unit: "", daily_limit_millions: ""})
 
@@ -152,7 +178,7 @@ defmodule Tokengate.Providers.ProviderModelDailyLimitTest do
       changeset = changeset(%{daily_limit_amount: "1000"})
 
       refute changeset.valid?
-      assert %{daily_limit_unit: [_]} = errors_on(changeset)
+      assert %{daily_limit_amount: [_]} = errors_on(changeset)
     end
 
     test "rejects a zero or negative amount in either unit" do

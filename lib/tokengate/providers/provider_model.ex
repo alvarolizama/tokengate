@@ -196,19 +196,32 @@ defmodule Tokengate.Providers.ProviderModel do
   # monto en tokens. Un campo enviado y vacío limpia el tope (mismo contrato que
   # `sticky_ttl_seconds` en la ruta). Con la unidad en dólares el espejo no se
   # toca: ahí el operador escribe el monto tal cual.
+  #
+  # Sin unidad NO hay monto, y eso se aplica SIEMPRE — no sólo cuando llega el
+  # input de millones. Al elegir "sin tope" ese input deja de renderizarse, así
+  # que no viaja en los params: sin este caso, el monto del tope anterior
+  # sobrevivía y la validación lo rechazaba con "must be one of: tokens, usd"
+  # (el par unidad+monto quedaba a medias y no había forma de quitar el tope).
   defp sync_daily_limit_millions(changeset) do
     params = changeset.params || %{}
 
     submitted? =
       Map.has_key?(params, "daily_limit_millions") or Map.has_key?(params, :daily_limit_millions)
 
+    unit = get_field(changeset, :daily_limit_unit)
     millions = get_field(changeset, :daily_limit_millions)
 
     cond do
-      not submitted? ->
+      # "Sin tope" en el form: la unidad VIENE en el cambio y quedó vacía. Ahí
+      # el monto anterior se va con ella (el input de millones ya no se
+      # renderiza, así que no viaja y no hay quien lo limpie).
+      is_nil(unit) and Map.has_key?(changeset.changes, :daily_limit_unit) ->
+        put_change(changeset, :daily_limit_amount, nil)
+
+      unit != "tokens" ->
         changeset
 
-      get_field(changeset, :daily_limit_unit) != "tokens" ->
+      not submitted? ->
         changeset
 
       tokens = millions_to_tokens(millions) ->
@@ -249,6 +262,13 @@ defmodule Tokengate.Providers.ProviderModel do
     cond do
       is_nil(unit) and is_nil(amount) ->
         changeset
+
+      # Un monto sin unidad no es una unidad inválida: es un par a medias, y el
+      # mensaje tiene que decir eso (el viejo "must be one of: tokens, usd"
+      # mandaba a buscar el problema al select cuando el que sobraba era el
+      # monto).
+      is_nil(unit) ->
+        add_error(changeset, :daily_limit_amount, "needs a unit: pick tokens or usd, or clear it")
 
       unit not in daily_limit_units() ->
         add_error(changeset, :daily_limit_unit, "must be one of: %{units}",
