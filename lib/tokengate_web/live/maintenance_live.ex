@@ -161,24 +161,45 @@ defmodule TokengateWeb.MaintenanceLive do
         "cutoff_day" => Date.to_iso8601(result.cutoff_day),
         "retention_days" => result.retention_days,
         "partitions_dropped" => result.partitions_dropped,
+        "partitions_failed" => result.partitions_failed,
         "default_deleted" => result.default[:deleted] || 0,
         "rollup_deleted" => result.rollup[:deleted] || 0
       }
     )
 
-    {:noreply,
-     socket
-     |> assign(:confirm_purge, false)
-     |> assign(:purge_preview, nil)
-     |> put_flash(
-       :info,
-       gettext(
-         "Purged %{partitions} partition(s) and %{rows} rollup row(s) older than %{date}.",
-         partitions: length(result.partitions_dropped),
-         rows: result.rollup[:deleted] || 0,
-         date: Date.to_iso8601(result.cutoff_day)
-       )
-     )}
+    socket =
+      socket
+      |> assign(:confirm_purge, false)
+      |> assign(:purge_preview, nil)
+      |> assign(:purge_retention_days, result.retention_days)
+      |> put_flash(
+        :info,
+        gettext(
+          "Purged %{partitions} partition(s) and %{rows} rollup row(s) older than %{date}.",
+          partitions: length(result.partitions_dropped),
+          rows: result.rollup[:deleted] || 0,
+          date: Date.to_iso8601(result.cutoff_day)
+        )
+      )
+
+    # A partition held by a long read does not drop. Saying "purged" and leaving
+    # the history in place was the confusing part: name the leftovers and say
+    # the purge can be clicked again.
+    socket =
+      if result.partitions_failed > 0 do
+        put_flash(
+          socket,
+          :error,
+          gettext(
+            "%{count} partition(s) could not be dropped — a query was holding them. Click purge again.",
+            count: result.partitions_failed
+          )
+        )
+      else
+        socket
+      end
+
+    {:noreply, socket}
   end
 
   @impl true
@@ -554,6 +575,16 @@ defmodule TokengateWeb.MaintenanceLive do
               <li>
                 <span class="font-mono">{@purge_preview.rollup_rows}</span>
                 {gettext("hourly rollup rows of those days (purged together on purpose)")}
+              </li>
+              <li id="purge-oldest-day">
+                {gettext("oldest day still visible after the purge:")}
+                <span class="font-mono">
+                  <%= if @purge_preview.oldest_visible_day do %>
+                    {Date.to_iso8601(@purge_preview.oldest_visible_day)}
+                  <% else %>
+                    {gettext("nothing left")}
+                  <% end %>
+                </span>
               </li>
             </ul>
 

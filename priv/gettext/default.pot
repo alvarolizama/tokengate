@@ -150,7 +150,7 @@ msgstr ""
 
 #: lib/tokengate_web/components/layouts.ex:476
 #: lib/tokengate_web/live/maintenance_live.ex:29
-#: lib/tokengate_web/live/maintenance_live.ex:279
+#: lib/tokengate_web/live/maintenance_live.ex:300
 #, elixir-autogen, elixir-format
 msgid "Maintenance"
 msgstr ""
@@ -397,9 +397,9 @@ msgstr ""
 #: lib/tokengate_web/live/group_members_live.ex:914
 #: lib/tokengate_web/live/groups_live.ex:771
 #: lib/tokengate_web/live/labs_live.ex:599
-#: lib/tokengate_web/live/maintenance_live.ex:569
-#: lib/tokengate_web/live/maintenance_live.ex:625
-#: lib/tokengate_web/live/maintenance_live.ex:664
+#: lib/tokengate_web/live/maintenance_live.ex:600
+#: lib/tokengate_web/live/maintenance_live.ex:656
+#: lib/tokengate_web/live/maintenance_live.ex:695
 #: lib/tokengate_web/live/mcp_live.html.heex:277
 #: lib/tokengate_web/live/model_providers_live.ex:1279
 #: lib/tokengate_web/live/models_live.ex:1742
@@ -3575,208 +3575,208 @@ msgstr ""
 msgid "Yes"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:653
+#: lib/tokengate_web/live/maintenance_live.ex:684
 #, elixir-autogen, elixir-format
 msgid "API key to provider assignments."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:247
+#: lib/tokengate_web/live/maintenance_live.ex:268
 #, elixir-autogen, elixir-format
 msgid "Catalog refresh queued."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:332
+#: lib/tokengate_web/live/maintenance_live.ex:353
 #, elixir-autogen, elixir-format
 msgid "Caution zone"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:250
+#: lib/tokengate_web/live/maintenance_live.ex:271
 #, elixir-autogen, elixir-format
 msgid "Could not queue the refresh."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:445
+#: lib/tokengate_web/live/maintenance_live.ex:466
 #, elixir-autogen, elixir-format
 msgid "Danger zone"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:345
+#: lib/tokengate_web/live/maintenance_live.ex:366
 #, elixir-autogen, elixir-format
 msgid "Deletes every sticky API key → provider assignment."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:347
+#: lib/tokengate_web/live/maintenance_live.ex:368
 #, elixir-autogen, elixir-format
 msgid "It does not touch models, providers or API keys."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:392
+#: lib/tokengate_web/live/maintenance_live.ex:413
 #, elixir-autogen, elixir-format
 msgid "Last attempt failed:"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:385
+#: lib/tokengate_web/live/maintenance_live.ex:406
 #, elixir-autogen, elixir-format
 msgid "Last update:"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:281
+#: lib/tokengate_web/live/maintenance_live.ex:302
 #, elixir-autogen, elixir-format
 msgid "Manage advanced settings and destructive actions."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:658
+#: lib/tokengate_web/live/maintenance_live.ex:689
 #, elixir-autogen, elixir-format
 msgid "Models, providers and API keys are not affected."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:261
+#: lib/tokengate_web/live/maintenance_live.ex:282
 #, elixir-autogen, elixir-format
 msgid "Provider catalog updated."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:420
+#: lib/tokengate_web/live/maintenance_live.ex:441
 #, elixir-autogen, elixir-format
 msgid "Providers:"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:435
+#: lib/tokengate_web/live/maintenance_live.ex:456
 #, elixir-autogen, elixir-format
 msgid "Refresh now"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:434
+#: lib/tokengate_web/live/maintenance_live.ex:455
 #, elixir-autogen, elixir-format
 msgid "Refreshing…"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:335
+#: lib/tokengate_web/live/maintenance_live.ex:356
 #, elixir-autogen, elixir-format
 msgid "Repeatable or reversible actions: they do not erase data permanently."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:359
+#: lib/tokengate_web/live/maintenance_live.ex:380
 #, elixir-autogen, elixir-format
 msgid "Reset stickies"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:343
+#: lib/tokengate_web/live/maintenance_live.ex:364
 #, elixir-autogen, elixir-format
 msgid "Reset sticky sessions"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:644
+#: lib/tokengate_web/live/maintenance_live.ex:675
 #, elixir-autogen, elixir-format
 msgid "Reset sticky sessions?"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:336
+#: lib/tokengate_web/live/maintenance_live.ex:357
 #, elixir-autogen, elixir-format
 msgid "Review the scope of each one before running it."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:448
+#: lib/tokengate_web/live/maintenance_live.ex:469
 #, elixir-autogen, elixir-format
 msgid "The actions in this section are irreversible. Use them with caution."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:654
+#: lib/tokengate_web/live/maintenance_live.ex:685
 #, elixir-autogen, elixir-format
 msgid "The next requests will be re-routed from scratch,"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:346
+#: lib/tokengate_web/live/maintenance_live.ex:367
 #, elixir-autogen, elixir-format
 msgid "The next requests will be re-routed from scratch."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:348
+#: lib/tokengate_web/live/maintenance_live.ex:369
 #, elixir-autogen, elixir-format
 msgid "There are currently"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:603
+#: lib/tokengate_web/live/maintenance_live.ex:634
 #, elixir-autogen, elixir-format
 msgid "They cannot be recovered."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:652
+#: lib/tokengate_web/live/maintenance_live.ex:683
 #, elixir-autogen, elixir-format
 msgid "This deletes"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:672
+#: lib/tokengate_web/live/maintenance_live.ex:703
 #, elixir-autogen, elixir-format
 msgid "Yes, reset stickies"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:350
+#: lib/tokengate_web/live/maintenance_live.ex:371
 #, elixir-autogen, elixir-format
 msgid "active entries."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:421
+#: lib/tokengate_web/live/maintenance_live.ex:442
 #, elixir-autogen, elixir-format
 msgid "active,"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:653
+#: lib/tokengate_web/live/maintenance_live.ex:684
 #, elixir-autogen, elixir-format
 msgid "all"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:404
+#: lib/tokengate_web/live/maintenance_live.ex:425
 #, elixir-autogen, elixir-format
 msgid "and has"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:404
+#: lib/tokengate_web/live/maintenance_live.ex:425
 #, elixir-autogen, elixir-format
 msgid "changed its base URL"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:414
+#: lib/tokengate_web/live/maintenance_live.ex:435
 #, elixir-autogen, elixir-format
 msgid "credential(s) in use (nothing has been deleted)."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:408
+#: lib/tokengate_web/live/maintenance_live.ex:429
 #, elixir-autogen, elixir-format
 msgid "credential(s) in use."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:381
+#: lib/tokengate_web/live/maintenance_live.ex:402
 #, elixir-autogen, elixir-format
 msgid "custom providers, and deletes nothing: what is no longer upstream is marked as stale."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:378
+#: lib/tokengate_web/live/maintenance_live.ex:399
 #, elixir-autogen, elixir-format
 msgid "docs and logo of the builtins. It does not touch credentials, own models, routing or"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:373
+#: lib/tokengate_web/live/maintenance_live.ex:394
 #, elixir-autogen, elixir-format
 msgid "models.dev catalog"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:412
+#: lib/tokengate_web/live/maintenance_live.ex:433
 #, elixir-autogen, elixir-format
 msgid "no longer appears in models.dev and has"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:526
-#: lib/tokengate_web/live/maintenance_live.ex:599
+#: lib/tokengate_web/live/maintenance_live.ex:547
+#: lib/tokengate_web/live/maintenance_live.ex:630
 #, elixir-autogen, elixir-format
 msgid "permanently"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:422
+#: lib/tokengate_web/live/maintenance_live.ex:443
 #, elixir-autogen, elixir-format
 msgid "stale · Labs:"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:655
+#: lib/tokengate_web/live/maintenance_live.ex:686
 #, elixir-autogen, elixir-format
 msgid "without preserving the cache affinity."
 msgstr ""
@@ -4550,43 +4550,43 @@ msgstr ""
 msgid "Removed for this member (click to restore)"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:526
-#: lib/tokengate_web/live/maintenance_live.ex:599
+#: lib/tokengate_web/live/maintenance_live.ex:547
+#: lib/tokengate_web/live/maintenance_live.ex:630
 #, elixir-autogen, elixir-format
 msgid "Deletes"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:474
+#: lib/tokengate_web/live/maintenance_live.ex:495
 #, elixir-autogen, elixir-format
 msgid "Full reset"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:463
+#: lib/tokengate_web/live/maintenance_live.ex:484
 #, elixir-autogen, elixir-format
 msgid "Keeps users, services, API keys, limit profiles, models with deployments and providers with credentials."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:457
+#: lib/tokengate_web/live/maintenance_live.ex:478
 #, elixir-autogen, elixir-format
 msgid "Leave everything at zero"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:591
+#: lib/tokengate_web/live/maintenance_live.ex:622
 #, elixir-autogen, elixir-format
 msgid "Leave everything at zero?"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:606
+#: lib/tokengate_web/live/maintenance_live.ex:637
 #, elixir-autogen, elixir-format
 msgid "Users, services, API keys, limit profiles, models with deployments and providers with credentials are kept."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:635
+#: lib/tokengate_web/live/maintenance_live.ex:666
 #, elixir-autogen, elixir-format
 msgid "Yes, leave everything at zero"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:600
+#: lib/tokengate_web/live/maintenance_live.ex:631
 #, elixir-autogen, elixir-format
 msgid "all usage history (logs, hourly metrics, budget counters, sticky routes) AND catalog records with no deployment: models without deployments and providers without credentials."
 msgstr ""
@@ -4691,7 +4691,7 @@ msgstr ""
 msgid "Welcome. Your admin account is ready."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:460
+#: lib/tokengate_web/live/maintenance_live.ex:481
 #, elixir-autogen, elixir-format
 msgid "Deletes all usage history (logs, hourly metrics, budget counters and sticky routes), plus catalog records with no deployment: models without deployments and providers without credentials or deployments."
 msgstr ""
@@ -4728,7 +4728,7 @@ msgstr ""
 msgid "provider"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:375
+#: lib/tokengate_web/live/maintenance_live.ex:396
 #, elixir-autogen, elixir-format
 msgid "Downloads the catalog again (providers and labs) and updates name, base URL,"
 msgstr ""
@@ -6121,72 +6121,72 @@ msgstr ""
 msgid "Icon palette"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:531
+#: lib/tokengate_web/live/maintenance_live.ex:552
 #, elixir-autogen, elixir-format
 msgid "(the retention window, %{days} days):"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:492
+#: lib/tokengate_web/live/maintenance_live.ex:513
 #, elixir-autogen, elixir-format
 msgid "Deletes the raw request logs older than the retention window (%{days} days, set by the nightly job's policy), the expired rows ever stranded in the default partition, and the hourly rollup of those same days."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:561
+#: lib/tokengate_web/live/maintenance_live.ex:592
 #, elixir-autogen, elixir-format
 msgid "It cannot be recovered. Budget enforcement, the durable consumption counters and audit logs are NOT touched."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:496
+#: lib/tokengate_web/live/maintenance_live.ex:517
 #, elixir-autogen, elixir-format
 msgid "Keeps users, services, API keys, the month's budgets, the durable consumption counters and audit logs."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:507
+#: lib/tokengate_web/live/maintenance_live.ex:528
 #, elixir-autogen, elixir-format
 msgid "Purge history"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:489
+#: lib/tokengate_web/live/maintenance_live.ex:510
 #, elixir-autogen, elixir-format
 msgid "Purge history past the retention window"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:518
+#: lib/tokengate_web/live/maintenance_live.ex:539
 #, elixir-autogen, elixir-format
 msgid "Purge history past the retention window?"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:175
+#: lib/tokengate_web/live/maintenance_live.ex:177
 #, elixir-autogen, elixir-format
 msgid "Purged %{partitions} partition(s) and %{rows} rollup row(s) older than %{date}."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:582
+#: lib/tokengate_web/live/maintenance_live.ex:613
 #, elixir-autogen, elixir-format
 msgid "Yes, purge expired history"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:527
+#: lib/tokengate_web/live/maintenance_live.ex:548
 #, elixir-autogen, elixir-format
 msgid "everything older than"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:539
+#: lib/tokengate_web/live/maintenance_live.ex:560
 #, elixir-autogen, elixir-format
 msgid "expired daily partition(s)"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:552
+#: lib/tokengate_web/live/maintenance_live.ex:573
 #, elixir-autogen, elixir-format
 msgid "expired rows stranded in the default partition"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:556
+#: lib/tokengate_web/live/maintenance_live.ex:577
 #, elixir-autogen, elixir-format
 msgid "hourly rollup rows of those days (purged together on purpose)"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:548
+#: lib/tokengate_web/live/maintenance_live.ex:569
 #, elixir-autogen, elixir-format
 msgid "rows (partition estimate)"
 msgstr ""
@@ -6625,8 +6625,8 @@ msgstr ""
 msgid "%{count} without monthly budget"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:297
-#: lib/tokengate_web/live/maintenance_live.ex:309
+#: lib/tokengate_web/live/maintenance_live.ex:318
+#: lib/tokengate_web/live/maintenance_live.ex:330
 #, elixir-autogen, elixir-format
 msgid "%{days}d retention"
 msgstr ""
@@ -6672,7 +6672,7 @@ msgstr ""
 msgid "Audit event detail"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:307
+#: lib/tokengate_web/live/maintenance_live.ex:328
 #, elixir-autogen, elixir-format
 msgid "Audit logs"
 msgstr ""
@@ -6715,12 +6715,12 @@ msgstr ""
 msgid "Covered members"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:301
+#: lib/tokengate_web/live/maintenance_live.ex:322
 #, elixir-autogen, elixir-format
 msgid "Daily partitions managed at 00:05 UTC; hourly rollup pruned symmetrically."
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:290
+#: lib/tokengate_web/live/maintenance_live.ex:311
 #, elixir-autogen, elixir-format
 msgid "Daily request log partitions and monthly audit partitions."
 msgstr ""
@@ -6815,7 +6815,7 @@ msgstr ""
 msgid "Origin"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:288
+#: lib/tokengate_web/live/maintenance_live.ex:309
 #, elixir-autogen, elixir-format
 msgid "Partitions and retention"
 msgstr ""
@@ -6845,7 +6845,7 @@ msgstr ""
 msgid "Profiles ≥80%"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:576
+#: lib/tokengate_web/live/maintenance_live.ex:607
 #, elixir-autogen, elixir-format
 msgid "Purging…"
 msgstr ""
@@ -6865,12 +6865,12 @@ msgstr ""
 msgid "Remove this linked chat?"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:295
+#: lib/tokengate_web/live/maintenance_live.ex:316
 #, elixir-autogen, elixir-format
 msgid "Request logs"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:633
+#: lib/tokengate_web/live/maintenance_live.ex:664
 #, elixir-autogen, elixir-format
 msgid "Resetting…"
 msgstr ""
@@ -6891,7 +6891,7 @@ msgstr ""
 msgid "Send test payload"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:226
+#: lib/tokengate_web/live/maintenance_live.ex:247
 #, elixir-autogen, elixir-format
 msgid "Sticky sessions reset."
 msgstr ""
@@ -6911,7 +6911,7 @@ msgstr ""
 msgid "Test webhook failed: %{reason}"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:616
+#: lib/tokengate_web/live/maintenance_live.ex:647
 #, elixir-autogen, elixir-format
 msgid "Type RESET to confirm"
 msgstr ""
@@ -6952,12 +6952,12 @@ msgstr ""
 msgid "err"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:321
+#: lib/tokengate_web/live/maintenance_live.ex:342
 #, elixir-autogen, elixir-format
 msgid "in default"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:314
+#: lib/tokengate_web/live/maintenance_live.ex:335
 #, elixir-autogen, elixir-format
 msgid "monthly partition(s)"
 msgstr ""
@@ -6967,7 +6967,7 @@ msgstr ""
 msgid "no monthly ceiling"
 msgstr ""
 
-#: lib/tokengate_web/live/maintenance_live.ex:316
+#: lib/tokengate_web/live/maintenance_live.ex:337
 #, elixir-autogen, elixir-format
 msgid "oldest:"
 msgstr ""
@@ -12025,4 +12025,19 @@ msgstr ""
 #: lib/tokengate_web/components/provider_models_section.ex:1328
 #, elixir-autogen, elixir-format
 msgid "Start counting from now? The logs stay; only the counter that the cap measures restarts."
+msgstr ""
+
+#: lib/tokengate_web/live/maintenance_live.ex:193
+#, elixir-autogen, elixir-format
+msgid "%{count} partition(s) could not be dropped — a query was holding them. Click purge again."
+msgstr ""
+
+#: lib/tokengate_web/live/maintenance_live.ex:585
+#, elixir-autogen, elixir-format
+msgid "nothing left"
+msgstr ""
+
+#: lib/tokengate_web/live/maintenance_live.ex:580
+#, elixir-autogen, elixir-format
+msgid "oldest day still visible after the purge:"
 msgstr ""

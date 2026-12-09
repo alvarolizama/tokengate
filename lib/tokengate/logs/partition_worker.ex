@@ -118,6 +118,10 @@ defmodule Tokengate.Logs.PartitionWorker do
   # backlog takes.
   @prune_days_per_run 1
 
+  # How long one DROP waits for the partition's lock before giving up and
+  # reporting it (see `drop_partition/1`).
+  @drop_lock_timeout_ms 5_000
+
   @partition_prefix "request_logs_"
 
   @doc """
@@ -339,16 +343,41 @@ defmodule Tokengate.Logs.PartitionWorker do
   def cleanup_old_partitions(days \\ nil) do
     dropped =
       expired_partitions(days)
-      |> Enum.map(fn %{name: name} ->
-        # IF EXISTS: the nightly cron and an operator's manual purge can run
-        # at the same time, and the loser of that race must be a no-op — a
-        # bare DROP TABLE raises `undefined_table` and kills the Oban job
-        # (three attempts, then the run is gone).
-        Repo.query!("DROP TABLE IF EXISTS #{name}")
-        name
+      |> Enum.flat_map(fn %{name: name} ->
+        case drop_partition(name) do
+          :ok ->
+            [name]
+
+          {:error, reason} ->
+            Logger.error("PartitionWorker: could not drop #{name}: #{inspect(reason)}")
+            []
+        end
       end)
 
     {:ok, dropped}
+  end
+
+  # One DROP, on its own, with a bounded wait for the lock.
+  #
+  # `DROP TABLE` needs an ACCESS EXCLUSIVE lock: if a long read (an export, a
+  # dashboard scan) has the partition open, the statement queues behind it. With
+  # no ceiling that wait runs into the DBConnection timeout and RAISES — and the
+  # raise used to take the whole purge with it, so not even the partitions before
+  # it in the list got dropped: the operator clicked purge, everything looked
+  # fine, and the count never moved. A `lock_timeout` turns that into a named
+  # failure for one partition while the rest still go.
+  #
+  # `IF EXISTS` stays: the nightly cron and a manual purge can overlap, and the
+  # loser of that race must be a no-op instead of `undefined_table`.
+  defp drop_partition(name) do
+    Repo.transaction(fn ->
+      Repo.query!("SET LOCAL lock_timeout = '#{@drop_lock_timeout_ms}ms'")
+      Repo.query!("DROP TABLE IF EXISTS #{name}")
+    end)
+
+    :ok
+  rescue
+    error -> {:error, error}
   end
 
   @doc """
@@ -373,7 +402,17 @@ defmodule Tokengate.Logs.PartitionWorker do
     end)
   end
 
-  @doc "The retention cutoff day: `today - days` (`retention_days/0` when nil)."
+  # `:max_days` bounds how many expired days one run deletes: the nightly job
+  # cannot spend an hour on a backlog, but an operator who clicked purge asked
+  # for the backlog and wants it gone, so `Retention.purge/1` passes `:all`.
+  defp prune_budget(days, opts) do
+    case Keyword.get(opts, :max_days, @prune_days_per_run) do
+      :all -> days
+      max when is_integer(max) and max > 0 -> Enum.take(days, max)
+    end
+  end
+
+  # The retention cutoff day: `today - days` (`retention_days/0` when nil).
   @spec cutoff_day(non_neg_integer() | nil) :: Date.t()
   def cutoff_day(days \\ nil), do: Date.add(Date.utc_today(), -(days || retention_days()))
 
@@ -393,7 +432,8 @@ defmodule Tokengate.Logs.PartitionWorker do
   this prune it is the one partition that grows forever and every
   `request_logs` scan pays for it.
 
-  Bounded by `:max_days` (default `#{@prune_days_per_run}` expired day per run):
+  Bounded by `:max_days` (default `#{@prune_days_per_run}` expired day per run,
+  `:all` for an explicit operator purge):
   it is resumable, so a backlog drains over several runs instead of blocking the
   nightly job — and the DROP queued behind it — for as long as it takes.
 
@@ -418,7 +458,7 @@ defmodule Tokengate.Logs.PartitionWorker do
           {days, deleted} =
             min_day
             |> Date.range(last_day)
-            |> Enum.take(Keyword.get(opts, :max_days, @prune_days_per_run))
+            |> prune_budget(opts)
             |> Enum.reduce({0, 0}, fn day, {days, deleted} ->
               case delete_default_day(day) do
                 0 -> {days, deleted}

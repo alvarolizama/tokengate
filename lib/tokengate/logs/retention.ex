@@ -109,8 +109,18 @@ defmodule Tokengate.Logs.Retention do
     days_left = fn -> Date.diff(Date.utc_today(), cutoff) end
 
     {:ok, dropped} = PartitionWorker.cleanup_old_partitions(days_left.())
-    {:ok, default} = PartitionWorker.prune_default_partition(retention_days: days_left.())
+    # `max_days: :all`: el cron nocturno va acotado a un día por corrida, pero
+    # una purga manual es una orden explícita — dejar el default a medias hacía
+    # que el botón "no bajara" aunque las particiones sí se hubieran soltado.
+    {:ok, default} =
+      PartitionWorker.prune_default_partition(retention_days: days_left.(), max_days: :all)
+
     {:ok, rollup} = HourlyAggregate.prune(retention_days: days_left.())
+
+    # What is still expired AFTER the drops: a partition held by a long read does
+    # not drop, and without this number the purge reported success with the
+    # history intact. The operator sees it, and the next click retries it.
+    leftover = PartitionWorker.expired_partitions(days_left.())
 
     # The guard verdicts and the spend maps live 5-60s in the cache: without this
     # the pages would keep serving pre-purge numbers (and a stale "rollup
@@ -127,6 +137,7 @@ defmodule Tokengate.Logs.Retention do
        cutoff_day: cutoff,
        retention_days: days,
        partitions_dropped: dropped,
+       partitions_failed: length(leftover),
        default: default,
        rollup: rollup
      }}
