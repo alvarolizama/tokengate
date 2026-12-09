@@ -1560,6 +1560,42 @@ defmodule Tokengate.Providers do
     end
   end
 
+  @doc """
+  Reinicia el contador del tope diario de una oferta sin borrar nada: el
+  arranque pasa a ser AHORA y el contador se re-siembra, así que la siguiente
+  lectura ya marca cero.
+
+  `request_logs` no se toca — lo consumido hoy se sigue pudiendo auditar; lo que
+  se reinicia es la ventana que mide el tope.
+  """
+  @spec reset_daily_limit_counter(ProviderModel.t()) ::
+          {:ok, ProviderModel.t()} | {:error, Ecto.Changeset.t()}
+  def reset_daily_limit_counter(%ProviderModel{} = provider_model) do
+    case provider_model |> ProviderModel.reset_daily_limit_counter() |> Repo.update() do
+      {:ok, updated} = ok ->
+        reseed_daily_counter(updated)
+        invalidate_catalog(ok)
+
+      error ->
+        error
+    end
+  end
+
+  # El contador ETS se re-siembra solo al ver el `since` cambiado; forzarlo aquí
+  # deja la pantalla en cero de inmediato en vez de en la próxima lectura.
+  defp reseed_daily_counter(provider_model) do
+    case Tokengate.Providers.ProviderLimits.daily_limit(provider_model) do
+      %{unit: unit, since: since} ->
+        # `force: true` es lo que hace que el reinicio sea un reinicio: si el
+        # `since` nuevo cae en el mismo segundo que el viejo, la siembra normal
+        # lo tomaría por una lectura vieja y no tocaría el contador.
+        Tokengate.Limits.TokenBudget.reseed(provider_model.id, unit, since, force: true)
+
+      :none ->
+        :ok
+    end
+  end
+
   @doc "Updates an offer's definition (keys untouched)."
   def update_provider_model(%ProviderModel{} = provider_model, attrs) do
     result =

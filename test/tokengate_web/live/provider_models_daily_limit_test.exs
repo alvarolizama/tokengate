@@ -106,6 +106,44 @@ defmodule TokengateWeb.ProviderModelsDailyLimitTest do
       assert Decimal.equal?(saved.daily_limit_amount, 5_000_000)
     end
 
+    test "the Limits tab offers a counter reset and it moves the start stamp", %{conn: conn} do
+      provider = create_provider()
+      offer = create_offer(provider, %{upstream_model: "gpt-4o-mini-reset"})
+
+      conn = admin_session(conn)
+      {:ok, view, _html} = live(conn, models_path(provider))
+
+      view |> element("#edit-pm-#{offer.id}") |> render_click()
+      render_click(view, "pm_tab", %{"step" => "limits"})
+
+      # Sin tope no hay nada que reiniciar: el botón no está.
+      refute has_element?(view, "#pm-reset-daily-counter")
+
+      # Con tope, sí.
+      view
+      |> element("#provider-model-form")
+      |> render_submit(%{
+        "provider_model" => %{"daily_limit_unit" => "tokens", "daily_limit_millions" => "1"}
+      })
+
+      capped = Providers.get_provider_model!(offer.id)
+
+      view |> element("#edit-pm-#{offer.id}") |> render_click()
+      render_click(view, "pm_tab", %{"step" => "limits"})
+
+      assert has_element?(view, "#pm-reset-daily-counter")
+
+      view |> element("#pm-reset-daily-counter") |> render_click()
+
+      reset = Providers.get_provider_model!(offer.id)
+
+      # El arranque se movió (o se quedó en el mismo segundo) y el tope no cambió.
+      assert DateTime.compare(reset.daily_limit_since, capped.daily_limit_since) in [:gt, :eq]
+      assert reset.daily_limit_unit == "tokens"
+      assert Decimal.equal?(reset.daily_limit_amount, 1_000_000)
+      assert has_element?(view, "#pm-daily-usage")
+    end
+
     test "a fractional cap in millions stores exact tokens", %{conn: conn} do
       provider = create_provider()
       offer = create_offer(provider, %{upstream_model: "gpt-4o-mini-cheap"})

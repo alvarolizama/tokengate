@@ -220,16 +220,27 @@ defmodule Tokengate.Limits.TokenBudget do
   end
 
   @doc """
-  Seeds a counter for `provider_model_id` straight from `request_logs`.
+  Vuelve a sembrar el contador desde la base.
 
-  Public because the drift repair (a request process killed between the hold
-  and the settle leaves a phantom hold) and the tests both need to re-read the
-  durable truth. The DB read happens in the CALLER process, not in the
-  GenServer.
+  Público porque la reparación de drift (un proceso muerto entre el hold y el
+  settle deja un hold fantasma) y las pruebas necesitan releer la verdad durable.
+  La lectura a la base ocurre en el proceso LLAMADOR, no en el GenServer.
+
+  Con `force: true` la siembra pisa lo que haya en ETS aunque el sello y el
+  arranque coincidan: es lo que necesita un reinicio manual del contador, donde
+  el `since` nuevo puede caer en el mismo segundo que el viejo y el
+  anti-clobber lo tomaría por una lectura vieja.
   """
-  @spec reseed(binary(), unit(), DateTime.t() | nil) :: :ok
-  def reseed(provider_model_id, unit, since \\ nil) when unit in @units do
-    seed(key(provider_model_id, unit), provider_model_id, unit, today(), since)
+  @spec reseed(binary(), unit(), DateTime.t() | nil, keyword()) :: :ok
+  def reseed(provider_model_id, unit, since \\ nil, opts \\ []) when unit in @units do
+    seed(
+      key(provider_model_id, unit),
+      provider_model_id,
+      unit,
+      today(),
+      since,
+      Keyword.get(opts, :force, false)
+    )
   end
 
   @doc """
@@ -347,9 +358,9 @@ defmodule Tokengate.Limits.TokenBudget do
     ArgumentError -> false
   end
 
-  defp seed(key, provider_model_id, unit, stamp, since) do
+  defp seed(key, provider_model_id, unit, stamp, since, force \\ false) do
     micro = load_from_db(provider_model_id, unit, since)
-    GenServer.call(__MODULE__, {:seed, key, micro, stamp, since})
+    GenServer.call(__MODULE__, {:seed, key, micro, stamp, since, force})
   end
 
   defp to_micro(:tokens, amount) when is_integer(amount), do: amount
@@ -385,7 +396,7 @@ defmodule Tokengate.Limits.TokenBudget do
   end
 
   @impl true
-  def handle_call({:seed, key, micro, stamp, since}, _from, state) do
+  def handle_call({:seed, key, micro, stamp, since, force}, _from, state) do
     # Anti-clobber: escribir sólo si la clave falta (primera siembra), si su
     # sello es de otro día (re-siembra legítima del rollover) o si el tope se
     # re-estampó (otro `since` ⇒ otro arranque que contar). Un contador VIVO del
@@ -393,16 +404,17 @@ defmodule Tokengate.Limits.TokenBudget do
     # N procesos que ven la clave ausente borrarían con su lectura de DB el
     # consumo que otros ya bumpearon.
     write? =
-      case :ets.lookup(@table, key) do
-        [] ->
-          true
+      force or
+        case :ets.lookup(@table, key) do
+          [] ->
+            true
 
-        [{^key, _consumed, stored_stamp, stored_since}] ->
-          stored_stamp != stamp or stored_since != since
+          [{^key, _consumed, stored_stamp, stored_since}] ->
+            stored_stamp != stamp or stored_since != since
 
-        [{^key, _consumed, _stored_stamp}] ->
-          true
-      end
+          [{^key, _consumed, _stored_stamp}] ->
+            true
+        end
 
     if write?, do: :ets.insert(@table, {key, micro, stamp, since})
 

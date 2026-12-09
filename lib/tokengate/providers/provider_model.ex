@@ -111,6 +111,23 @@ defmodule Tokengate.Providers.ProviderModel do
 
   @reserved_headers ["authorization", "content-type"]
 
+  @doc """
+  Reinicia el contador del tope diario de esta oferta: el arranque pasa a ser
+  AHORA, así que lo consumido hoy deja de contar contra el tope.
+
+  No borra `request_logs` ni toca el histórico: los reportes siguen mostrando
+  todo el consumo. Lo único que cambia es desde cuándo se cuenta.
+  """
+  def reset_daily_limit_counter(%__MODULE__{} = provider_model) do
+    changeset = change(provider_model)
+
+    if get_field(changeset, :daily_limit_unit) do
+      put_change(changeset, :daily_limit_since, DateTime.utc_now() |> DateTime.truncate(:second))
+    else
+      add_error(changeset, :daily_limit_unit, "there is no daily cap to reset")
+    end
+  end
+
   @doc false
   def changeset(provider_model, attrs) do
     provider_model

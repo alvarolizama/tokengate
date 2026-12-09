@@ -142,6 +142,24 @@ defmodule TokengateWeb.ProviderModelsSection do
   """
   @spec handle_event(Phoenix.LiveView.Socket.t(), String.t(), map()) ::
           {:ok, Phoenix.LiveView.Socket.t(), boolean()} | :ignore
+  def handle_event(socket, "pm_reset_daily_counter", _params) do
+    with id when is_binary(id) <- socket.assigns[:pm_editing_id],
+         {:ok, %Providers.ProviderModel{} = provider_model} <- fetch_provider_model(socket, id) do
+      case Tokengate.Providers.reset_daily_limit_counter(provider_model) do
+        {:ok, updated} ->
+          {:ok,
+           socket
+           |> assign(:pm_form, to_form(edit_changeset(updated), as: :provider_model))
+           |> assign(:pm_daily_usage, daily_usage_label(updated)), true}
+
+        {:error, _changeset} ->
+          {:ok, socket, false}
+      end
+    else
+      _no_open_form -> {:ok, socket, false}
+    end
+  end
+
   def handle_event(socket, "pm_new", _params) do
     {:ok, open_new_form(socket), false}
   end
@@ -1297,6 +1315,24 @@ defmodule TokengateWeb.ProviderModelsSection do
               >
                 {gettext("Today:")} {@daily_usage}
               </p>
+
+              <%!-- Reinicia la ventana que mide el tope, NO el histórico: los
+                   logs quedan y se siguen pudiendo auditar. Sirve cuando el
+                   operador quiere dar aire a la oferta sin subirle el cap. --%>
+              <button
+                :if={daily_capped?(@form.data)}
+                type="button"
+                id="pm-reset-daily-counter"
+                phx-click="pm_reset_daily_counter"
+                data-confirm={
+                  gettext(
+                    "Start counting from now? The logs stay; only the counter that the cap measures restarts."
+                  )
+                }
+                class="btn btn-xs btn-ghost mt-3"
+              >
+                {gettext("Reset counter")}
+              </button>
             </div>
           </div>
 
