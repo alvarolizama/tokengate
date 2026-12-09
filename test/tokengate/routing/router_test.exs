@@ -1243,6 +1243,34 @@ defmodule Tokengate.Routing.RouterTest do
       assert second.model_route.id == gated.id
     end
 
+    test "a sticky pin on the other route delays the gated one until it expires" do
+      f = full_setup()
+      gated = extra_route(f.model, f.provider, %{priority: 0, demand_min_requests: 10})
+
+      Tokengate.Limits.Demand.reset()
+
+      hash = "pin-#{System.unique_integer([:positive])}"
+      subject_key = Tokengate.Limits.Demand.subject_key(f.member)
+
+      # Primera request sin demanda: sirve la ruta normal y deja el pin puesto
+      # (3 minutos por defecto).
+      assert {:ok, first} = Router.route(f.model.name, f.member, %{api_key_hash: hash})
+      assert first.model_route.id == f.route.id
+
+      # El sujeto cruza el umbral: la ruta con gate ya es elegible...
+      Tokengate.Limits.Demand.put_usage(f.model.id, subject_key, 11, 0)
+
+      # ...pero el pin manda mientras viva: el gate decide QUIÉN puede, no
+      # QUIÉN gana entre los elegibles.
+      assert {:ok, second} = Router.route(f.model.name, f.member, %{api_key_hash: hash})
+      assert second.model_route.id == f.route.id
+
+      # Al vencer el pin, la ruta con gate (prioridad 0) entra.
+      :ok = StickyTracker.clear(hash, f.model.id)
+      assert {:ok, third} = Router.route(f.model.name, f.member, %{api_key_hash: hash})
+      assert third.model_route.id == gated.id
+    end
+
     test "with no other route the gated one serves anyway (last resort)" do
       f = full_setup()
       Tokengate.Limits.Demand.reset()
