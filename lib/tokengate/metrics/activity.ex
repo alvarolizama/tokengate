@@ -36,6 +36,7 @@ defmodule Tokengate.Metrics.Activity do
   alias Tokengate.Metrics.Activity.Series
   alias Tokengate.Metrics.Activity.Subject
   alias Tokengate.Metrics.Activity.Totals
+  alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.StatsQueries
 
   @now_window_seconds 300
@@ -205,6 +206,64 @@ defmodule Tokengate.Metrics.Activity do
   end
 
   @doc """
+  The Overview provider block in ONE ranking read of the current window:
+  `period_with_previous_series/1`'s bundle plus the previous period's series
+  plus the provider consumers, all fed by a single `Rollup.provider_ranking/2`
+  over `[from, to)`.
+
+  The provider table of the bundle and the "consumers by provider" tab used to
+  launch their own scan of the same window from two parallel tasks — the most
+  expensive raw read Stats has (percentile_cont over the whole period), read
+  twice per load. The ranking is read once here and handed to both halves;
+  the PREVIOUS window's ranking (the "what changed" table) still runs as its
+  own part.
+
+  Returns `{bundle, previous_series, {current_consumers, previous_consumers}}`
+  — the first two elements are exactly `period_with_previous_series/1`'s
+  return, the third the two halves `Consumers.fetch_with_previous(:providers)`
+  would have returned.
+  """
+  @spec overview_with_providers(keyword()) ::
+          {t(), [Series.period_bucket()], {[Activity.Consumer.t()], [Activity.Consumer.t()]}}
+  def overview_with_providers(opts \\ []) do
+    from = Keyword.fetch!(opts, :from)
+    to = Keyword.get(opts, :to)
+    now = default_now()
+    consumers_opts = consumer_window(opts, from, to)
+    previous = Period.previous_window(opts, from, to)
+
+    opts = with_coverage(opts, [{from, to}, {previous.from, previous.to}])
+    coverage = coverage_of(opts)
+
+    ranked = Rollup.provider_ranking(nil, from: from, to: to)
+
+    parts =
+      (period_parts(opts, from, to, now, consumers_opts, ranked) ++
+         [
+           {:previous_series,
+            fn ->
+              Series.fetch_period(
+                from: previous.from,
+                to: previous.to,
+                coverage: coverage
+              )
+            end},
+           {:providers_consumers,
+            fn ->
+              Consumers.fetch_with_previous(
+                :providers,
+                Keyword.put(opts, :current_ranking_rows, ranked)
+              )
+            end}
+         ])
+      |> run_parts()
+
+    bundle = build_period_bundle(parts, from, to || now, now)
+
+    {bundle, Map.get(parts, :previous_series, []), Map.get(parts, :providers_consumers, {[], []})}
+  end
+
+  @doc """
   The same activity package as `period/1`, for ONE subject: a user
   (`{:user, user_id}`) or a service (`{:service, service_id}`).
 
@@ -278,7 +337,9 @@ defmodule Tokengate.Metrics.Activity do
   # once, and handed down as `:coverage`: totals, series and each consumer
   # breakdown read the same answer instead of asking the guard again (each ask
   # that missed could reconcile the whole window against the raw logs).
-  defp period_parts(opts, from, to, now, consumers_opts) do
+  defp period_parts(opts, from, to, now, consumers_opts, ranked \\ nil)
+
+  defp period_parts(opts, from, to, now, consumers_opts, ranked) do
     previous = Period.previous_window(opts, from, to)
     opts = with_coverage(opts, [{from, to}, {previous.from, previous.to}])
     coverage = coverage_of(opts)
@@ -289,7 +350,7 @@ defmodule Tokengate.Metrics.Activity do
        fn -> Consumers.fetch(:users, Keyword.put(consumers_opts, :coverage, coverage)) end},
       {:services,
        fn -> Consumers.fetch(:services, Keyword.put(consumers_opts, :coverage, coverage)) end},
-      {:providers, fn -> Providers.period(from: from, to: to) end},
+      {:providers, fn -> Providers.period(from: from, to: to, ranked: ranked) end},
       {:series, fn -> Series.fetch_period(from: from, to: to || now, coverage: coverage) end}
     ]
   end

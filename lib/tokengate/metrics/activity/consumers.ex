@@ -64,6 +64,14 @@ defmodule Tokengate.Metrics.Activity.Consumers do
   `/stats` uses to paint the consumer tabs, their "what changed" table and the
   spend-by-provider card without re-scanning the same 30-day window four extra
   times.
+
+  Options:
+
+      * `:current_ranking_rows` — ranking rows of the current window already
+        read by the caller (the Overview reads `Rollup.provider_ranking/2`
+        once for the whole provider block). When present, the current ranking
+        is not queried again; the rows must come from the same `[from, to)`
+        and the same ranking function the dimension uses.
   """
   @spec fetch_with_previous(Consumer.dimension(), keyword()) ::
           {[Consumer.t()], [Consumer.t()]}
@@ -74,8 +82,10 @@ defmodule Tokengate.Metrics.Activity.Consumers do
     previous = Period.previous_window(opts, from, to)
 
     current =
-      dimension
-      |> ranking(from, to, opts)
+      case Keyword.get(opts, :current_ranking_rows) do
+        rows when is_list(rows) -> rows
+        _ -> ranking(dimension, from, to, opts)
+      end
       |> normalize(dimension)
       |> sort_by_cost()
       |> Enum.take(limit)

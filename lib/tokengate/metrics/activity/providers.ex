@@ -58,6 +58,13 @@ defmodule Tokengate.Metrics.Activity.Providers do
   second, much cheaper read: it only counts the rows the SmartRouter touched
   (`request_logs_routed_via_router_inserted_at_idx`) instead of re-aggregating
   every provider column of the window.
+
+  Options:
+
+      * `:ranked` — ranking rows of the same window already read by the
+        caller. The Overview reads `Rollup.provider_ranking/2` once for the
+        whole provider block (the table and the consumers tab share it), so
+        when the rows are handed in the ranking is not queried again.
   """
   @spec period(keyword()) :: [ActivityProvider.t()]
   def period(opts) do
@@ -65,8 +72,14 @@ defmodule Tokengate.Metrics.Activity.Providers do
     to = Keyword.get(opts, :to)
 
     ranked =
-      [from: from, to: to]
-      |> then(&Rollup.provider_ranking(nil, &1))
+      case Keyword.get(opts, :ranked) do
+        rows when is_list(rows) ->
+          rows
+
+        _ ->
+          [from: from, to: to]
+          |> then(&Rollup.provider_ranking(nil, &1))
+      end
       |> Map.new(&{&1.provider_id, &1})
 
     fallbacks = Now.provider_fallbacks(from, to)

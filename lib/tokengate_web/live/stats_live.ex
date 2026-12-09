@@ -1835,27 +1835,29 @@ defmodule TokengateWeb.StatsLive do
   ## Overview data -----------------------------------------------------------
 
   # Overview reads ONE activity package per period plus the series of the
-  # period right before it (`Activity.period_with_previous_series/1`): the
+  # period right before it (`Activity.overview_with_providers/1`): the
   # totals band, "what changed the most", the chart with the previous period
   # over it, the consumer tabs and the providers table all come out of these
   # calls. The requests table is the only block with its own read, and it
   # reuses the existing log listing of `Tokengate.Logs` over the same window.
   #
-  # The users/services halves come inside the package; the models and
-  # providers dimensions do not, so each of the four is read through
-  # `Consumers.fetch_with_previous/2`, which answers the current ranking AND
-  # the previous one from the same two reads — one task per dimension so the
-  # pool still runs them concurrently.
+  # The users/services halves come inside the package; the models dimension is
+  # read through `Consumers.fetch_with_previous/2`, which answers the current
+  # ranking AND the previous one from the same two reads. The provider block
+  # (bundle's provider table + consumers tab) is part of the same call: both
+  # halves read `Rollup.provider_ranking/2` over the SAME window, and reading
+  # it from two parallel tasks was the most expensive duplicated scan of the
+  # load — the ranking is read once inside the bundle and handed to the
+  # consumers tab.
   defp index_tasks(_params, opts) do
     [
-      # Each task returns a TWO-element pair, because the results are folded
+      # Each task returns a composite value, because the results are folded
       # with `Map.new/1`; the composite values are unpacked by
       # `unpack_overview_bundles/1` into the assigns the template reads.
-      fn -> {:activity_bundle, Activity.period_with_previous_series(opts)} end,
+      fn -> {:activity_overview, Activity.overview_with_providers(opts)} end,
       fn -> {:consumers_users, Activity.Consumers.fetch_with_previous(:users, opts)} end,
       fn -> {:consumers_services, Activity.Consumers.fetch_with_previous(:services, opts)} end,
       fn -> {:consumers_models, Activity.Consumers.fetch_with_previous(:models, opts)} end,
-      fn -> {:consumers_providers, Activity.Consumers.fetch_with_previous(:providers, opts)} end,
       fn -> {:peak_concurrency, Rollup.peak_concurrency(nil, opts)} end,
       # Cobertura de coste del período (la LECTURA híbrida de Rollup): la
       # card responde cuánto del tráfico del período fue de pago, gratis,
@@ -1876,40 +1878,50 @@ defmodule TokengateWeb.StatsLive do
   # no-op for every other tab, which never produces these keys.
   defp unpack_overview_bundles(data) do
     data
-    |> unpack_activity_bundle()
+    |> unpack_activity_overview()
     |> unpack_consumers_bundle()
   end
 
-  defp unpack_activity_bundle(%{activity_bundle: {activity, previous_series}} = data) do
+  defp unpack_activity_overview(
+         %{
+           activity_overview:
+             {activity, previous_series, {provider_consumers, previous_providers}}
+         } = data
+       ) do
     data
-    |> Map.delete(:activity_bundle)
+    |> Map.delete(:activity_overview)
     |> Map.put(:activity, activity)
     # Only the previous period's SERIES is rendered (the chart lays it over
     # the current one), so the rest stays the empty package instead of
     # carrying the current period's totals under a previous label.
     |> Map.put(:previous_activity, %{empty_activity() | series: previous_series})
+    |> Map.put(:activity_provider_consumers, provider_consumers)
+    |> Map.put(:previous_provider_consumers, previous_providers)
   end
 
-  defp unpack_activity_bundle(data), do: data
+  defp unpack_activity_overview(data), do: data
 
   defp unpack_consumers_bundle(
          %{
            consumers_users: {_users, previous_users},
            consumers_services: {_services, previous_services},
-           consumers_models: {models, previous_models},
-           consumers_providers: {providers, previous_providers}
+           consumers_models: {models, previous_models}
          } = data
        ) do
     data
-    |> Map.drop([:consumers_users, :consumers_services, :consumers_models, :consumers_providers])
+    |> Map.drop([:consumers_users, :consumers_services, :consumers_models])
     |> Map.put(:activity_models, models)
-    |> Map.put(:activity_provider_consumers, providers)
-    |> Map.put(:previous_consumers, %{
-      users: previous_users,
-      services: previous_services,
-      models: previous_models,
-      providers: previous_providers
-    })
+    # The provider consumers ride inside the activity overview
+    # (`unpack_activity_overview/1`), which is what reads their rankings.
+    |> Map.put(
+      :previous_consumers,
+      %{
+        users: previous_users,
+        services: previous_services,
+        models: previous_models,
+        providers: Map.get(data, :previous_provider_consumers, [])
+      }
+    )
   end
 
   defp unpack_consumers_bundle(data), do: data
