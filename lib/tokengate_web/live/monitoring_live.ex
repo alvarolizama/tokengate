@@ -274,8 +274,17 @@ defmodule TokengateWeb.MonitoringLive do
   defp group_id_match?(_log, ""), do: true
   defp group_id_match?(_log, nil), do: true
 
+  # Los otros matchers devuelven booleanos; este devolvía `nil` (y por eso
+  # tronaba) cuando la fila no tenía miembro o el miembro no tenía grupo: una
+  # request de SERVICIO (`group_member` nil) o el payload de `WriteWorker`, que
+  # manda `group: nil` si no preloadeó el grupo. Ese `nil` caía al lado
+  # izquierdo del `and` de `log_matches_filters?/3` → `BadBooleanError` y el
+  # LiveView moría: con el filtro "Limit profile" puesto, bastaba que llegara
+  # UNA request de servicio por `logs:new` para tirar la pantalla. `match?/2`
+  # no exige la llave `:id` (un shape viejo sin id solo no empata, no truena) y
+  # SIEMPRE contesta booleano.
   defp group_id_match?(log, group_id) do
-    log.group_member && log.group_member.group && log.group_member.group.id == group_id
+    match?(%{group: %{id: ^group_id}}, Map.get(log, :group_member))
   end
 
   defp subject_type_match?(_log, ""), do: true

@@ -344,6 +344,70 @@ defmodule TokengateWeb.MonitoringLiveTest do
     refute html =~ "pending-row-#{entry.id}"
   end
 
+  # Regresión: con el filtro "Limit profile" puesto, una fila que NO tiene
+  # miembro (request de servicio) o cuyo miembro no trae grupo llegaba por
+  # `logs:new` y `group_id_match?/2` contestaba `nil` — no `false` — así que
+  # reventaba al lado izquierdo del `and` de `log_matches_filters?/3`
+  # (`BadBooleanError`) y el LiveView se caía a media sesión.
+  test "a service row arriving live does not crash the feed with a limit-profile filter",
+       %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    %{group: group, log: log} = member_with_log()
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/operations/monitoring")
+
+    view
+    |> form("#logs-filter-form", filter: %{group_id: group.id})
+    |> render_change()
+
+    # `WriteWorker.feed_payload/1` shape: el servicio con nombre y SIN miembro.
+    service_row = %{
+      log
+      | id: Ecto.UUID.generate(),
+        subject_type: "service",
+        group_member: nil,
+        service: %{name: "Svc #{unique()}"},
+        model_requested: "svc-only-model-#{unique()}"
+    }
+
+    send(view.pid, {:new_log, service_row})
+    html = render(view)
+
+    # La vista sigue viva con su filtro aplicado y la fila filtrada no entra.
+    assert has_element?(view, "#logs-filter-form")
+    refute html =~ service_row.model_requested
+
+    # Mismo caso por el otro lado: miembro presente pero sin grupo preloaded.
+    member_without_group = %{
+      log
+      | id: Ecto.UUID.generate(),
+        group_member: %{user: %{email: "nogroup-#{unique()}@example.com"}, group: nil},
+        model_requested: "nogroup-model-#{unique()}"
+    }
+
+    send(view.pid, {:new_log, member_without_group})
+    html = render(view)
+
+    assert has_element?(view, "#logs-filter-form")
+    refute html =~ member_without_group.model_requested
+
+    # ...y la fila que SÍ es de ese limit profile sigue pasando el filtro.
+    in_filter = %{
+      log
+      | id: Ecto.UUID.generate(),
+        group_member: %{
+          user: %{email: "inflight-scope@example.com"},
+          group: %{id: group.id, name: group.name}
+        },
+        model_requested: "imgroup-model-#{unique()}",
+        api_key_prefix: "sk-in-filter"
+    }
+
+    send(view.pid, {:new_log, in_filter})
+    assert render(view) =~ in_filter.model_requested
+  end
+
   ## Model filter as select ------------------------------------------------------
 
   test "model filter is a select with models", %{conn: conn} do
