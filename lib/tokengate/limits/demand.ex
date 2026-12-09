@@ -19,6 +19,19 @@ defmodule Tokengate.Limits.Demand do
   La llave es `(ruta, sujeto)`, no la ruta sola: que un pesado califique no
   abre la ruta para los chicos.
 
+  ## Por qué el contador es del MODELO y no de la oferta
+
+  El contador de consumo se lleva por `(modelo, sujeto)`, no por
+  `(oferta, sujeto)`. La razón no es comodidad: con la llave por oferta el gate
+  se cierra solo. Un sujeto sólo calificaría consumiendo esa oferta, y no puede
+  consumirla hasta calificar — el único modo de entrar sería la escotilla (la
+  ruta como último recurso) o que la misma oferta esté montada en otra ruta sin
+  gate. Medido por modelo, el contador crece con el tráfico que el sujeto SÍ
+  hace, y el gate premia a quien ya está consumiendo el modelo.
+
+  El costo de esa decisión: un sujeto puede calificar quemando tokens en otra
+  ruta del mismo modelo. Es a propósito.
+
   ## Tablas
 
   - `:tokengate_demand` — `{:window, model_id, subject_key, minute}` =>
