@@ -2086,8 +2086,8 @@ defmodule Tokengate.Metrics.Rollup do
 
   El sweep corre en Postgres (suma acumulativa sobre los eventos ordenados),
   no en memoria de la BEAM: la versión anterior cargaba `(inserted_at,
-  latency_ms)` de todo el período y ordenaba en Elixir, lo que a 90 días
-  sobre un millón de filas costaba segundos de CPU y cientos de MB por
+  latency_ms)` de todo el período y ordenaba en Elixir, lo que con la ventana
+  completa sobre un millón de filas costaba segundos de CPU y cientos de MB por
   recarga. El resultado es idéntico — incluido el empate a favor de los
   finales (-1) sobre los inicios (+1) en el mismo timestamp.
 

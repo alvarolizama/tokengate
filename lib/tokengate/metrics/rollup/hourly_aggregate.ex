@@ -368,7 +368,7 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
   end
 
   defp log_progress(%{day: day, rows: rows, done: done, total: total}) do
-    # Un día por transacción: en un backfill de 90 días esto es la única
+    # Un día por transacción: en un backfill de la ventana completa esto es la única
     # señal de avance que ve quien lo corre (y de dónde reanudar si corta).
     Logger.info(
       "[rollup backfill] #{day} → #{rows} buckets (#{done}/#{total}, faltan #{total - done})"

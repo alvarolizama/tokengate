@@ -4,7 +4,8 @@ defmodule Tokengate.Metrics.TopupConsumptionCounter do
 
   This is the authority `Tokengate.Credits.Topups.consumed_usd/1` reads. It used
   to sum the raw logs attributed to the top-up, and `request_logs` is pruned at
-  90 days: a non-expiring top-up older than the retention lost its debits and
+  the retention window (`PartitionWorker.retention_days/0`, 60 days): a
+  non-expiring top-up older than that lost its debits and
   its remaining credit grew back, resurrecting money that had already been
   spent (and the `Budgets.Manager` re-seed consolidated the inflated value).
 

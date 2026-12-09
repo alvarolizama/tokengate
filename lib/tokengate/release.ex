@@ -25,9 +25,6 @@ defmodule Tokengate.Release do
 
   @app :tokengate
   @start_timeout 30_000
-  # Same 90 days the RollupWorker prunes at: a rollup older than that is
-  # dropped anyway, so there is nothing beyond it to rebuild.
-  @default_rollup_backfill_days 90
 
   @doc """
   Idempotent first-run setup: create DB if missing → migrate → seed admin.
@@ -120,7 +117,7 @@ defmodule Tokengate.Release do
   and every day of history is its own transaction, so this can run for a long
   time and belongs to a one-off invocation, not to the boot.
 
-      bin/rollup-backfill                                  # últimos 90 días
+      bin/rollup-backfill                                  # la ventana completa (60 días)
       ROLLUP_BACKFILL_DAYS=7 bin/rollup-backfill           # últimos 7 días
       ROLLUP_BACKFILL_FROM=2026-09-01 bin/rollup-backfill  # desde una fecha
 
@@ -132,7 +129,8 @@ defmodule Tokengate.Release do
 
   Env vars: `ROLLUP_BACKFILL_FROM` (`YYYY-MM-DD` = 00:00 UTC, or ISO8601 with
   offset), `ROLLUP_BACKFILL_TO` (default: now), `ROLLUP_BACKFILL_DAYS`
-  (default: #{@default_rollup_backfill_days} — the rollup retention) used when
+  (default: the rollup retention, `HourlyAggregate.retention_days/0` — 60 days
+  today) used when
   `ROLLUP_BACKFILL_FROM` is absent. Explicit `opts` (`:from` / `:to` / `:days`)
   win over the environment; that is what `mix tokengate.rollup.backfill`
   passes.
@@ -174,7 +172,7 @@ defmodule Tokengate.Release do
 
   defp default_backfill_from(opts) do
     days =
-      Keyword.get(opts, :days) || env_int("ROLLUP_BACKFILL_DAYS") || @default_rollup_backfill_days
+      Keyword.get(opts, :days) || env_int("ROLLUP_BACKFILL_DAYS") || default_backfill_days()
 
     Date.utc_today()
     |> Date.add(-days)
@@ -208,6 +206,12 @@ defmodule Tokengate.Release do
       {:ok, dt, _offset} -> DateTime.shift_zone!(dt, "Etc/UTC")
     end
   end
+
+  # Where the backfill stops: the retention. Aggregating past it is work the
+  # nightly prune throws away, and it must not be a literal that drifts from
+  # the window (`HourlyAggregate.retention_days/0` is the one definition the
+  # worker, the readers and this default all read).
+  defp default_backfill_days, do: HourlyAggregate.retention_days()
 
   defp env_int(name) do
     case System.get_env(name) do

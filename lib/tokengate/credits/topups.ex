@@ -7,7 +7,8 @@ defmodule Tokengate.Credits.Topups do
   vence).  A diferencia del modelo viejo, el monto vive en USD y el **consumo se
   mide contra un contador durable** (`topup_consumption_counters`, que el
   trigger de `request_logs` mantiene exacto), no contra una suscripción ni
-  contra los logs crudos — esos se podan a los 90 días y un top-up longevo
+  contra los logs crudos — esos se podan a la ventana de retención
+  (`PartitionWorker.retention_days/0`, 60 días) y un top-up longevo
   resucitaba crédito ya gastado.
 
   ## Orden de drenado
@@ -115,8 +116,9 @@ defmodule Tokengate.Credits.Topups do
   (`topup_consumption_counters`), que el trigger de `request_logs` mantiene
   exacto en la misma transacción del log.
 
-  **Por qué NO se suma sobre los logs**: `request_logs` conserva 90 días
-  (`PartitionWorker`). Un top-up sin expiración más viejo que la retención
+  **Por qué NO se suma sobre los logs**: `request_logs` conserva sólo la
+  ventana de retención (`PartitionWorker.retention_days/0`, 60 días). Un top-up
+  sin expiración más viejo que la retención
   perdía sus débitos con las particiones, su remanente volvía a subir y el
   sujeto recuperaba crédito ya gastado (`remaining_usd/1` → `grants_credit?/2`),
   y encima el re-seed del `Budgets.Manager` consolidaba el valor inflado.

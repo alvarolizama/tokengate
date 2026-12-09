@@ -478,7 +478,8 @@ defmodule TokengateWeb.MaintenanceLive do
             <div class="divider my-2"></div>
 
             <%!-- Purga de historia vencida: la MISMA ventana que el cron diario
-                 (90 días por default), a demanda. No es un reset: no toca
+                 (la ventana de retención, hoy 60 días), a demanda. No es un
+                 reset: no toca
                  usuarios, keys, catálogo, presupuestos del mes ni contadores de
                  consumo — sólo los logs viejos, sus filas varadas en la
                  partición default y el rollup de esos días. --%>

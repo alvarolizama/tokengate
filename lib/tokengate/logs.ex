@@ -912,8 +912,9 @@ defmodule Tokengate.Logs do
 
   ## Retention clamp
 
-  `request_logs` is pruned to `PartitionWorker.retention_days()` (90 by
-  default) by the nightly cron, so a window starting before the cutoff can
+  `request_logs` is pruned to `PartitionWorker.retention_days()` (60 by
+  default, `TOKENGATE_LOGS_RETENTION_DAYS`) by the nightly cron, so a window
+  starting before the cutoff can
   only ever return the surviving part of it. That used to be silent: with no
   `:from` at all, `maybe_from/2` simply drops the date predicate and the
   aggregate runs over whatever partitions are left, presenting "the last N
@@ -1647,7 +1648,7 @@ defmodule Tokengate.Logs do
     # Durable counters first: one row per user per UTC day, so the lifetime
     # total is an index range instead of a GROUP BY over every retained
     # partition — and it keeps meaning "lifetime" after the retention drops old
-    # days (a raw sum silently degrades to "last 90 days").
+    # days (a raw sum silently degrades to whatever the retention still holds).
     if ConsumptionCounters.populated?() do
       ConsumptionCounters.spend_by_subject(:user)
     else
