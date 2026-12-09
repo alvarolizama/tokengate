@@ -69,7 +69,15 @@ defmodule Tokengate.Routing.Router do
   alias Tokengate.Limits.Demand
   alias Tokengate.Providers
   alias Tokengate.Providers.ModelRoute
-  alias Tokengate.Routing.{Cache, Candidates, CircuitBreakerManager, CredentialHealth, Priority}
+
+  alias Tokengate.Routing.{
+    Cache,
+    Candidates,
+    CircuitBreakerManager,
+    CredentialHealth,
+    Priority,
+    StickyTracker
+  }
 
   @type route :: %{
           model: Tokengate.Providers.Model.t(),
@@ -419,7 +427,7 @@ defmodule Tokengate.Routing.Router do
         candidates =
           visible
           |> Enum.reject(&(&1.provider_model.id in excluded_offers))
-          |> demand_filter(model, group_member)
+          |> demand_filter(model, group_member, request_context)
 
         if candidates == [] do
           {:error, :no_available_provider}
@@ -437,7 +445,7 @@ defmodule Tokengate.Routing.Router do
   #
   # Las rutas sin gate pasan siempre y en el mismo orden: `Enum.filter/2`
   # preserva la lista, así que lo único que cambia es cuáles quedan.
-  defp demand_filter(candidates, model, group_member) do
+  defp demand_filter(candidates, model, group_member, request_context) do
     gated = Enum.filter(candidates, &ModelRoute.demand?/1)
 
     if gated == [] do
@@ -455,8 +463,59 @@ defmodule Tokengate.Routing.Router do
           )
         end)
 
-      if eligible == [], do: candidates, else: eligible
+      cond do
+        eligible == [] ->
+          candidates
+
+        true ->
+          release_pin_for_better(eligible, gated, model, request_context)
+          eligible
+      end
     end
+  end
+
+  # Un lease recién dado no cambia nada si el cliente está pegado a otra ruta:
+  # `Priority` prefiere el pin sobre la prioridad, así que la ruta de demanda
+  # esperaría hasta 3 minutos. Cuando la mejor ruta con gate es MEJOR que la
+  # pegada (menor `priority`) se suelta el pin y el switch es inmediato.
+  #
+  # El costo es real y es el que el operador aceptó al ponerle prioridad a la
+  # ruta: se pierde la afinidad de caché de prompt de ese salto. Por eso sólo se
+  # suelta cuando la ruta con gate GANA por prioridad; si la pegada sigue siendo
+  # mejor, no se toca nada.
+  defp release_pin_for_better(eligible, gated, model, request_context) do
+    with hash when is_binary(hash) <- Map.get(request_context, :api_key_hash),
+         pinned_id when is_binary(pinned_id) <- safe_sticky_get(hash, model.id),
+         %ModelRoute{} = pinned <- Enum.find(eligible, &(&1.id == pinned_id)),
+         %ModelRoute{} = best_gated <- best_gated_eligible(gated, eligible),
+         true <- best_gated.priority < pinned.priority do
+      safe_sticky_clear(hash, model.id)
+    else
+      _no_switch -> :ok
+    end
+  end
+
+  defp best_gated_eligible(gated, eligible) do
+    eligible_ids = MapSet.new(eligible, & &1.id)
+
+    gated
+    |> Enum.filter(&MapSet.member?(eligible_ids, &1.id))
+    |> Enum.min_by(& &1.priority, fn -> nil end)
+  end
+
+  # `StickyTracker` puede no estar corriendo (tests aislados): igual que en
+  # `Priority`, un miss es un miss y nunca tumba el ruteo.
+  defp safe_sticky_get(hash, model_id) do
+    StickyTracker.get(hash, model_id)
+  catch
+    :exit, _reason -> nil
+  end
+
+  defp safe_sticky_clear(hash, model_id) do
+    StickyTracker.clear(hash, model_id)
+    :ok
+  catch
+    :exit, _reason -> :ok
   end
 
   # The route list of `model` as `group_member` may see it, cached per scope.
