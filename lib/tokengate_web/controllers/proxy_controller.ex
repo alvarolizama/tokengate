@@ -68,7 +68,6 @@ defmodule TokengateWeb.ProxyController do
   alias Tokengate.Budgets.Manager, as: Budgets
   alias Tokengate.Accounts
   alias Tokengate.Accounts.GroupMember
-  alias Tokengate.Limits.Demand
   alias Tokengate.Limits.Manager, as: Limits
   alias Tokengate.Limits.TokenBudget
   alias Tokengate.Logs.WriteWorker
@@ -1515,7 +1514,6 @@ defmodule TokengateWeb.ProxyController do
     # `after`, so it gets the real consumption stashed alongside.
     Process.put(:tg_budget_actual_cost, cost)
     stash_daily_budget_actual(usage, cost)
-    note_demand_usage(route, member, usage)
 
     Collector.record_request(%{
       model_id: route.model.id,
@@ -1914,29 +1912,6 @@ defmodule TokengateWeb.ProxyController do
   # settle: the same tokens the log row carries (`prompt_tokens` already
   # includes the cache read; `cache_creation` is additive) and the cost actually
   # charged. A gateway cache hit never reaches a finalize, so it consumes nothing.
-  # Alimenta el contador del gate de demanda de ruta: el par (modelo, sujeto)
-  # suma un request y los tokens REALES que reportó el upstream. Se cuenta al
-  # cerrar, no al abrir: lo que el gate mide es consumo, no intención, y así un
-  # fallback no cuenta doble.
-  defp note_demand_usage(route, member, usage) do
-    model_id = route_model_id(route)
-    subject_key = Demand.subject_key(member)
-
-    Demand.note_request(model_id, subject_key)
-
-    Demand.note_tokens(
-      model_id,
-      subject_key,
-      (Map.get(usage, :prompt_tokens) || 0) + (Map.get(usage, :cache_creation_tokens) || 0) +
-        (Map.get(usage, :completion_tokens) || 0)
-    )
-  end
-
-  # El `route` del camino caliente es un mapa con el modelo ya cargado; el de los
-  # helpers es la fila. Las dos formas tienen el mismo id.
-  defp route_model_id(%{model: %{id: id}}), do: id
-  defp route_model_id(%{model_id: id}), do: id
-  defp route_model_id(_route), do: nil
 
   defp stash_daily_budget_actual(usage, cost) do
     Process.put(:tg_daily_budget_actual, %{
@@ -3981,7 +3956,6 @@ defmodule TokengateWeb.ProxyController do
     # `after`, so it gets the real consumption stashed alongside.
     Process.put(:tg_budget_actual_cost, cost)
     stash_daily_budget_actual(usage, cost)
-    note_demand_usage(route, member, usage)
 
     Collector.record_request(%{
       model_id: route.model.id,
@@ -4156,7 +4130,6 @@ defmodule TokengateWeb.ProxyController do
     # `after`, so it gets the real consumption stashed alongside.
     Process.put(:tg_budget_actual_cost, cost)
     stash_daily_budget_actual(usage, cost)
-    note_demand_usage(route, member, usage)
 
     Collector.record_request(%{
       model_id: route.model.id,

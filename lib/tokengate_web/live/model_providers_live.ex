@@ -28,7 +28,6 @@ defmodule TokengateWeb.ModelProvidersLive do
   import TokengateWeb.ModelPicker,
     except: [dom_key: 1, type_endpoint: 1, type_endpoint_pairs: 0]
 
-  alias Tokengate.Limits.Demand
   alias Tokengate.Providers
   alias Tokengate.Providers.{Model, ModelRoute, Pricing, ProviderModel}
   alias Tokengate.Repo
@@ -119,17 +118,6 @@ defmodule TokengateWeb.ModelProvidersLive do
     socket
     |> assign(:routes, routes)
     |> assign(:route_blocks, build_route_blocks(routes, socket.assigns))
-    |> assign(:demand_routes, demand_routes(routes))
-  end
-
-  # Lo que la sección "Rutas por demanda" muestra: sólo las rutas con gate, con
-  # cuántos sujetos tienen lease vivo ahora mismo. Es lectura del ETS, no de la
-  # base: la tabla sale con el estado que hay en este segundo.
-  defp demand_routes(routes) do
-    routes
-    |> Enum.filter(&ModelRoute.demand?/1)
-    |> Enum.sort_by(fn route -> {route.priority, route.id} end)
-    |> Enum.map(fn route -> %{route: route, leases: Demand.active_leases(route.id)} end)
   end
 
   # Un bloque por CONJUNTO de destinos: global (sin destinos) y uno por cada
@@ -853,17 +841,6 @@ defmodule TokengateWeb.ModelProvidersLive do
     "#{pm.upstream_model} · #{offer_price_summary(pm)} · #{state}"
   end
 
-  # El lease es lo que dura la calificación antes de volver a mirar el último
-  # minuto. Sin valor guardado rige el default del gate (5 minutos).
-  defp demand_lease_label(%{demand_lease_seconds: seconds}) when is_integer(seconds) do
-    human_lease(seconds)
-  end
-
-  defp demand_lease_label(_route), do: human_lease(300)
-
-  defp human_lease(seconds) when seconds < 60, do: "#{seconds}s"
-  defp human_lease(seconds), do: "#{div(seconds, 60)} min"
-
   defp provider_name_of(%ProviderModel{provider: %{name: name}}) when is_binary(name), do: name
   defp provider_name_of(_pm), do: "—"
 
@@ -1174,61 +1151,6 @@ defmodule TokengateWeb.ModelProvidersLive do
           </div>
         </div>
 
-        <%!-- Sección propia para las rutas con gate de demanda: son las que
-             reservan la bolsa de una oferta limitada para quien de verdad está
-             consumiendo el modelo. Sólo aparece si hay alguna. --%>
-        <section :if={@demand_routes != []} id="demand-routes" class="mt-5">
-          <header class="flex flex-wrap items-center gap-x-2 gap-y-1 mb-2">
-            <h3 class="text-sm font-semibold">{gettext("Routes by demand")}</h3>
-            <span class="badge badge-sm badge-ghost" id="demand-routes-count">
-              {length(@demand_routes)}
-            </span>
-            <span class="ml-auto text-[11px] text-base-content/40">
-              {gettext("They only serve subjects above the threshold in the last minute.")}
-            </span>
-          </header>
-
-          <div class="overflow-x-auto rounded-box border border-base-300/70 bg-base-100">
-            <.table
-              id={"demand-routes-#{@model.id}"}
-              rows={@demand_routes}
-              row_id={fn row -> "demand-route-#{row.route.id}" end}
-            >
-              <:col :let={row} label={gettext("Offer")}>
-                <span class="text-sm font-medium">{row.route.provider_model.upstream_model}</span>
-                <span class="block text-[11px] text-base-content/50">
-                  {provider_name(row.route)}
-                </span>
-              </:col>
-              <:col :let={row} label={gettext("Order")}>
-                <span class="font-mono text-xs tabular-nums">{row.route.priority}</span>
-              </:col>
-              <:col :let={row} label={gettext("Min requests/min")}>
-                <span class="tabular-nums" id={"demand-min-requests-#{row.route.id}"}>
-                  &gt; {row.route.demand_min_requests}
-                </span>
-              </:col>
-              <:col :let={row} label={gettext("Min tokens/min")}>
-                <span class="tabular-nums" id={"demand-min-tokens-#{row.route.id}"}>
-                  {if row.route.demand_min_tokens,
-                    do: "&gt; #{row.route.demand_min_tokens}",
-                    else: "—"}
-                </span>
-              </:col>
-              <:col :let={row} label={gettext("Lease")}>
-                <span class="tabular-nums">
-                  {demand_lease_label(row.route)}
-                </span>
-              </:col>
-              <:col :let={row} label={gettext("Holding now")}>
-                <span class="badge badge-sm" id={"demand-leases-#{row.route.id}"}>
-                  {row.leases}
-                </span>
-              </:col>
-            </.table>
-          </div>
-        </section>
-
         <.modal
           :if={@route_form}
           id="route-modal"
@@ -1286,44 +1208,6 @@ defmodule TokengateWeb.ModelProvidersLive do
                 label={gettext("Sticky TTL (seconds)")}
                 hint={gettext("Optional: keeps a session on this route for a while.")}
               />
-            </div>
-
-            <%!-- Gate de demanda: la ruta sirve SÓLO a quien trae más de N
-                 requests en el último minuto (y, si se pone, más de X tokens).
-                 Vacío en los tres = la ruta sirve como siempre. --%>
-            <div class="mt-3 rounded-lg border border-base-300/70 bg-base-200/30 p-3">
-              <p class="text-xs font-semibold text-base-content/70 mb-1">
-                {gettext("Demand gate (optional)")}
-              </p>
-              <p class="text-[11px] text-base-content/50 mb-2">
-                {gettext(
-                  "The route only serves subjects above the threshold in the last minute. Empty = no gate. Once a subject qualifies it keeps the route for the lease, then it is re-checked."
-                )}
-              </p>
-
-              <div class="grid sm:grid-cols-3 gap-x-4 gap-y-1">
-                <.input
-                  field={@route_form[:demand_min_requests]}
-                  type="number"
-                  min="1"
-                  label={gettext("Min requests/min")}
-                  placeholder="10"
-                />
-                <.input
-                  field={@route_form[:demand_min_tokens]}
-                  type="number"
-                  min="1"
-                  label={gettext("Min tokens/min")}
-                  placeholder={gettext("no minimum")}
-                />
-                <.input
-                  field={@route_form[:demand_lease_seconds]}
-                  type="number"
-                  min="1"
-                  label={gettext("Lease (seconds)")}
-                  placeholder="300"
-                />
-              </div>
             </div>
 
             <.input field={@route_form[:enabled]} type="checkbox" label={gettext("Route enabled")} />

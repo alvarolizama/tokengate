@@ -38,15 +38,6 @@ defmodule Tokengate.Providers.ModelRoute do
     field :enabled, :boolean, default: true
     field :sticky_ttl_ms, :integer
 
-    # Gate de demanda: la ruta sólo sirve a quien trae más de
-    # `demand_min_requests` requests en el último minuto (y, si está puesto,
-    # más de `demand_min_tokens` tokens). `nil` en `demand_min_requests` = la
-    # ruta no tiene gate y sirve como siempre. Al calificar, el sujeto queda
-    # con un lease de `demand_lease_seconds`; al vencer se re-evalúa el último
-    # minuto en vez de re-evaluar cada request.
-    field :demand_min_requests, :integer
-    field :demand_min_tokens, :integer
-    field :demand_lease_seconds, :integer
     # Mirror in seconds for the form.
     field :sticky_ttl_seconds, :integer, virtual: true
     field :scope, :string, virtual: true, default: "global"
@@ -81,9 +72,6 @@ defmodule Tokengate.Providers.ModelRoute do
       :enabled,
       :sticky_ttl_ms,
       :sticky_ttl_seconds,
-      :demand_min_requests,
-      :demand_min_tokens,
-      :demand_lease_seconds,
       :scope,
       :target_ids,
       :exclusive_to_group_id,
@@ -102,19 +90,9 @@ defmodule Tokengate.Providers.ModelRoute do
       greater_than_or_equal_to: 1,
       less_than_or_equal_to: 24 * 60 * 60
     )
-    |> validate_number(:demand_min_requests,
-      greater_than: 0,
-      less_than_or_equal_to: 100_000
-    )
-    |> validate_number(:demand_min_tokens, greater_than: 0)
-    |> validate_number(:demand_lease_seconds,
-      greater_than: 0,
-      less_than_or_equal_to: 24 * 60 * 60
-    )
     |> normalize_targets()
     |> validate_model_type_match(model_ref, provider_model_ref)
     |> sync_sticky_ttl_fields()
-    |> sync_demand_fields()
     |> foreign_key_constraint(:model_id)
     |> foreign_key_constraint(:provider_model_id)
     |> foreign_key_constraint(:exclusive_to_group_id)
@@ -144,47 +122,6 @@ defmodule Tokengate.Providers.ModelRoute do
 
   @doc "List of valid scopes"
   def scopes, do: @scopes
-
-  @default_demand_min_requests 10
-  @default_demand_lease_seconds 300
-
-  @doc """
-  ¿La ruta tiene gate de demanda? Es la presencia de `demand_min_requests`: sin
-  ella la ruta sirve como siempre y esta funcionalidad no existe para ella.
-  """
-  @spec demand?(map()) :: boolean()
-  def demand?(route) when is_map(route), do: not is_nil(Map.get(route, :demand_min_requests))
-
-  @doc """
-  La condición de demanda, en un mapa listo para el gate, o `nil` si la ruta no
-  tiene una.
-
-    * `:min_requests` — requests en el último minuto que el sujeto debe SUPERAR
-      (la comparación es estricta: `> 10` no incluye 10).
-    * `:min_tokens` — mínimo opcional de tokens en el mismo minuto; `nil` = no
-      aplica.
-    * `:lease_seconds` — lo que dura la calificación antes de volver a mirar.
-  """
-  @spec demand_config(map()) ::
-          nil
-          | %{
-              min_requests: pos_integer(),
-              min_tokens: pos_integer() | nil,
-              lease_seconds: pos_integer()
-            }
-  def demand_config(route) when is_map(route) do
-    requests = Map.get(route, :demand_min_requests)
-
-    if is_nil(requests) do
-      nil
-    else
-      %{
-        min_requests: requests,
-        min_tokens: Map.get(route, :demand_min_tokens),
-        lease_seconds: Map.get(route, :demand_lease_seconds) || @default_demand_lease_seconds
-      }
-    end
-  end
 
   @doc """
   El scope de una ruta, en una sola lectura: `:member`, `:group`, `:service` o
@@ -448,31 +385,5 @@ defmodule Tokengate.Providers.ModelRoute do
     else
       changeset
     end
-  end
-
-  # El gate se prende con la presencia de `demand_min_requests`; los otros dos
-  # campos son opcionales y tienen default. Se rellenan sólo si el gate está
-  # prendido y el campo vino vacío: así "requests = 10" y "lease = 5 min" son el
-  # punto de partida del operador, no un valor invisible que aparece en la base.
-  #
-  # Ojo con el orden: si el operador sólo escribe el mínimo de tokens, el gate
-  # se prende igual y toma el default de requests (10). Es lo que espera: pidió
-  # "al menos estos tokens" y el umbral de requests no puede ser "ninguno".
-  defp sync_demand_fields(changeset) do
-    requests = get_field(changeset, :demand_min_requests)
-    tokens = get_field(changeset, :demand_min_tokens)
-    lease = get_field(changeset, :demand_lease_seconds)
-
-    if is_nil(requests) and is_nil(tokens) do
-      changeset
-    else
-      changeset
-      |> fill_demand_default(:demand_min_requests, requests, @default_demand_min_requests)
-      |> fill_demand_default(:demand_lease_seconds, lease, @default_demand_lease_seconds)
-    end
-  end
-
-  defp fill_demand_default(changeset, field, current, default) do
-    if is_nil(current), do: put_change(changeset, field, default), else: changeset
   end
 end

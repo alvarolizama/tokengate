@@ -66,18 +66,15 @@ defmodule Tokengate.Routing.Router do
   exactly one table, so a key id never matches an offer and vice versa.
   """
 
-  alias Tokengate.Limits.Demand
-  alias Tokengate.Limits.TokenBudget
   alias Tokengate.Providers
-  alias Tokengate.Providers.{ModelRoute, ProviderLimits}
+  alias Tokengate.Providers.ModelRoute
 
   alias Tokengate.Routing.{
     Cache,
     Candidates,
     CircuitBreakerManager,
     CredentialHealth,
-    Priority,
-    StickyTracker
+    Priority
   }
 
   @type route :: %{
@@ -425,10 +422,7 @@ defmodule Tokengate.Routing.Router do
       true ->
         excluded_offers = exclude_provider_model_ids(request_context, opts)
 
-        candidates =
-          visible
-          |> Enum.reject(&(&1.provider_model.id in excluded_offers))
-          |> demand_filter(model, group_member, request_context)
+        candidates = Enum.reject(visible, &(&1.provider_model.id in excluded_offers))
 
         if candidates == [] do
           {:error, :no_available_provider}
@@ -436,116 +430,6 @@ defmodule Tokengate.Routing.Router do
           select_and_build_route(model, candidates, request_context, breaker, opts)
         end
     end
-  end
-
-  # Gate de demanda: una ruta puede pedir que el sujeto traiga más de N
-  # requests (y opcionalmente más de X tokens) en el último minuto para
-  # servirle. Es una reserva de la bolsa de una oferta limitada, no un castigo:
-  # si el filtro deja la lista VACÍA se devuelve la lista original — mejor
-  # servir por la ruta de demanda que dejar al cliente sin ninguna.
-  #
-  # Las rutas sin gate pasan siempre y en el mismo orden: `Enum.filter/2`
-  # preserva la lista, así que lo único que cambia es cuáles quedan.
-  defp demand_filter(candidates, model, group_member, request_context) do
-    gated = Enum.filter(candidates, &ModelRoute.demand?/1)
-
-    if gated == [] do
-      candidates
-    else
-      subject_key = Demand.subject_key(group_member)
-
-      eligible =
-        Enum.filter(candidates, fn route ->
-          cond do
-            not ModelRoute.demand?(route) ->
-              true
-
-            # Una oferta seca no puede servir: no se le da lease a nadie. Si no,
-            # el gate reparte permisos para una ruta que la cascada descarta dos
-            # líneas después (`provider_daily_limit_exhausted`) y la pantalla
-            # muestra "holding" de gente que nunca va a llegar.
-            not demand_servable?(route) ->
-              false
-
-            true ->
-              Demand.eligible?(
-                route.id,
-                model.id,
-                subject_key,
-                ModelRoute.demand_config(route)
-              )
-          end
-        end)
-
-      cond do
-        eligible == [] ->
-          candidates
-
-        true ->
-          release_pin_for_better(eligible, gated, model, request_context)
-          eligible
-      end
-    end
-  end
-
-  # Un lease recién dado no cambia nada si el cliente está pegado a otra ruta:
-  # `Priority` prefiere el pin sobre la prioridad, así que la ruta de demanda
-  # esperaría hasta 3 minutos. Cuando la mejor ruta con gate es MEJOR que la
-  # pegada (menor `priority`) se suelta el pin y el switch es inmediato.
-  #
-  # El costo es real y es el que el operador aceptó al ponerle prioridad a la
-  # ruta: se pierde la afinidad de caché de prompt de ese salto. Por eso sólo se
-  # suelta cuando la ruta con gate GANA por prioridad; si la pegada sigue siendo
-  # mejor, no se toca nada.
-  defp release_pin_for_better(eligible, gated, model, request_context) do
-    with hash when is_binary(hash) <- Map.get(request_context, :api_key_hash),
-         pinned_id when is_binary(pinned_id) <- safe_sticky_get(hash, model.id),
-         %ModelRoute{} = pinned <- Enum.find(eligible, &(&1.id == pinned_id)),
-         %ModelRoute{} = best_gated <- best_gated_eligible(gated, eligible),
-         true <- best_gated.priority < pinned.priority do
-      safe_sticky_clear(hash, model.id)
-    else
-      _no_switch -> :ok
-    end
-  end
-
-  # ¿La oferta de esta ruta puede servir hoy? Es el mismo contador del tope
-  # diario: si ya se lo comió, la cascada la va a descartar igual, así que el
-  # gate no debe repartir leases para ella. ETS puro: no toca la base.
-  defp demand_servable?(route) do
-    case Map.get(route, :provider_model) do
-      %{id: id} = provider_model ->
-        case ProviderLimits.daily_limit(provider_model) do
-          :none -> true
-          limit -> not TokenBudget.status(id, limit).exhausted?
-        end
-
-      _not_loaded ->
-        true
-    end
-  end
-
-  defp best_gated_eligible(gated, eligible) do
-    eligible_ids = MapSet.new(eligible, & &1.id)
-
-    gated
-    |> Enum.filter(&MapSet.member?(eligible_ids, &1.id))
-    |> Enum.min_by(& &1.priority, fn -> nil end)
-  end
-
-  # `StickyTracker` puede no estar corriendo (tests aislados): igual que en
-  # `Priority`, un miss es un miss y nunca tumba el ruteo.
-  defp safe_sticky_get(hash, model_id) do
-    StickyTracker.get(hash, model_id)
-  catch
-    :exit, _reason -> nil
-  end
-
-  defp safe_sticky_clear(hash, model_id) do
-    StickyTracker.clear(hash, model_id)
-    :ok
-  catch
-    :exit, _reason -> :ok
   end
 
   # The route list of `model` as `group_member` may see it, cached per scope.
