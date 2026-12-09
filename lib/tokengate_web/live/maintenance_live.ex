@@ -588,6 +588,18 @@ defmodule TokengateWeb.MaintenanceLive do
               </li>
             </ul>
 
+            <%= if @purge_preview.partition_count == 0 and @purge_preview.default_expired_rows == 0 and @purge_preview.rollup_rows == 0 do %>
+              <%!-- Con cero vencidos el botón queda deshabilitado y no decía por qué:
+                   se lee como "no me deja purgar" cuando en realidad ya no hay nada
+                   más viejo que la ventana. --%>
+              <p class="text-xs text-base-content/60" id="purge-nothing-to-do">
+                {gettext(
+                  "Nothing is older than the retention window: there is nothing to purge. Request logs keep %{days} days.",
+                  days: @purge_preview.retention_days
+                )}
+              </p>
+            <% end %>
+
             <p>
               {gettext(
                 "It cannot be recovered. Budget enforcement, the durable consumption counters and audit logs are NOT touched."
