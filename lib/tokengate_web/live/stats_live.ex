@@ -199,6 +199,7 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:provider_id, nil)
       |> assign(:stats_loading, true)
       |> assign(:load_error, false)
+      |> assign(:load_error_detail, nil)
       |> assign(:counters_error, false)
       |> assign(:per_page, 10)
       |> assign(:shown_counts, %{})
@@ -904,6 +905,7 @@ defmodule TokengateWeb.StatsLive do
               |> assign(bundle)
               |> assign(:stats_loading, false)
               |> assign(:load_error, false)
+              |> assign(:load_error_detail, nil)
 
             :miss ->
               socket
@@ -923,6 +925,7 @@ defmodule TokengateWeb.StatsLive do
             socket
             |> assign(:stats_loading, false)
             |> assign(:load_error, false)
+            |> assign(:load_error_detail, nil)
             |> assign(empty_structural_assigns(:router))
             |> assign(bundle)
 
@@ -945,6 +948,7 @@ defmodule TokengateWeb.StatsLive do
             socket
             |> assign(:stats_loading, false)
             |> assign(:load_error, false)
+            |> assign(:load_error_detail, nil)
             |> assign(empty_structural_assigns(params.live_action))
             |> assign(apply_sorting(bundle, socket.assigns.sorts))
 
@@ -1030,6 +1034,7 @@ defmodule TokengateWeb.StatsLive do
      socket
      |> assign(:stats_loading, false)
      |> assign(:load_error, failure != nil)
+     |> assign(:load_error_detail, describe_failure(failure))
      |> assign(incoming)
      |> assign(apply_sorting(data, socket.assigns.sorts))}
   end
@@ -1044,7 +1049,8 @@ defmodule TokengateWeb.StatsLive do
     {:noreply,
      socket
      |> assign(:stats_loading, false)
-     |> assign(:load_error, true)}
+     |> assign(:load_error, true)
+     |> assign(:load_error_detail, describe_failure(reason))}
   end
 
   # Los contadores del Resumen llegan en su propia tarea y se aplican solos:
@@ -1064,6 +1070,32 @@ defmodule TokengateWeb.StatsLive do
     Logger.warning("stats counters load failed: #{inspect(reason)}")
 
     {:noreply, assign(socket, counters_error: true)}
+  end
+
+  # Lo que la pantalla dice del fallo. El motivo ya se logueaba, pero el aviso
+  # era genérico: con "no cargó" no se sabe si fue el paquete de consumidores,
+  # una consulta que se pasó del timeout o el guard de cobertura, y sin acceso a
+  # los logs de producción el operador no tiene con qué reportarlo.
+  defp describe_failure(nil), do: nil
+
+  defp describe_failure(%{__exception__: true} = exception) do
+    exception |> Exception.message() |> truncate_detail()
+  end
+
+  defp describe_failure({kind, reason}) when kind in [:error, :throw, :exit] do
+    "#{kind}: #{inspect(reason)}" |> truncate_detail()
+  end
+
+  defp describe_failure(reason), do: reason |> inspect() |> truncate_detail()
+
+  defp truncate_detail(text) do
+    text = to_string(text)
+
+    if String.length(text) > 200 do
+      String.slice(text, 0, 200) <> "…"
+    else
+      text
+    end
   end
 
   defp log_part_failed(label, reason) do

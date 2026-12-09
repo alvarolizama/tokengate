@@ -114,6 +114,9 @@ defmodule Tokengate.Metrics.ActivityBundleFailureTest do
 
       assert socket.assigns.load_error == true
       assert socket.assigns.stats_loading == false
+      # El aviso dice QUÉ se cayó: sin esto el operador sólo puede reportar
+      # "no cargó", y en producción no hay logs a la mano.
+      assert socket.assigns.load_error_detail == "boom"
       # The part that answered was merged in...
       assert socket.assigns.series == [:fresh]
       # ...and the one that died still shows the previous period.
@@ -127,6 +130,7 @@ defmodule Tokengate.Metrics.ActivityBundleFailureTest do
                StatsLive.handle_async(:stats_data, {:ok, %{series: [:fresh]}}, socket)
 
       assert socket.assigns.load_error == false
+      assert socket.assigns.load_error_detail == nil
       assert socket.assigns.series == [:fresh]
     end
   end

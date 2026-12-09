@@ -184,8 +184,16 @@
         role="alert"
       >
         <.icon name="hero-exclamation-triangle" class="w-5 h-5 shrink-0" />
-        <span>
+        <span class="min-w-0">
           {gettext("Could not load this period. What you see may be out of date.")}
+          <%= if assigns[:load_error_detail] do %>
+            <span
+              class="block font-mono text-xs opacity-70 break-words"
+              id="stats-load-error-detail"
+            >
+              {@load_error_detail}
+            </span>
+          <% end %>
         </span>
         <button type="button" class="btn btn-xs btn-outline ml-auto shrink-0" phx-click="refresh">
           <.icon name="hero-arrow-path" class="w-3.5 h-3.5" /> {gettext("Retry")}
