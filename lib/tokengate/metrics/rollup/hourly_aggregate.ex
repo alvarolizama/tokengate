@@ -279,6 +279,12 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
       Repo.query!(insert_sql, [from, to], log: false)
     end)
 
+    # The rows of this window just changed: every coverage stamp covering them
+    # is now a claim about data that no longer exists. Dropping them makes the
+    # next reader re-verify (and re-stamp) instead of trusting a stale verdict —
+    # see `Tokengate.Metrics.RollupWatermark.forget/2`.
+    Tokengate.Metrics.RollupWatermark.forget(from, to)
+
     {:ok, rows_written} = count_rows(from, to)
     {:ok, rows_written}
   end

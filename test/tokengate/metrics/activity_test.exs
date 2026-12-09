@@ -384,8 +384,11 @@ defmodule Tokengate.Metrics.ActivityTest do
       assert Decimal.equal?(rolled.by_subject[:user].cost_usd, Decimal.new("1.000000"))
 
       # Removing the rollup sends the same window back to the raw logs, which
-      # answer with the same buckets.
+      # answer with the same buckets. The stamps go with it: a coverage stamp is
+      # a claim about these rows, and `HourlyAggregate` would have dropped it in
+      # the same breath (see `RollupWatermark.forget/2`).
       Repo.delete_all(RequestMetricsHourly)
+      Tokengate.Metrics.RollupWatermark.forget(from, to)
 
       untrusted_series = Series.fetch_period(opts)
       assert Series.period_source(opts) == :raw

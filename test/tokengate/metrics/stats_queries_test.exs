@@ -1285,7 +1285,7 @@ defmodule Tokengate.Metrics.StatsQueriesTest do
       :ok
     end
 
-    test "one reconciliation COUNT per (scope, closed window) and TTL" do
+    test "one coverage probe per (scope, closed window) and TTL" do
       {member, _group} = group_member_fixture()
       log_request(member.id, hours_ago(48))
       {:ok, _} = HourlyAggregate.aggregate_hours(hours_ago(72), hours_ago(3))
@@ -1309,7 +1309,7 @@ defmodule Tokengate.Metrics.StatsQueriesTest do
       assert count == 1
     end
 
-    test "the verdict is keyed by scope: a different filter re-runs the reconciliation" do
+    test "the probe is keyed by scope: a different filter re-probes" do
       {member, _group} = group_member_fixture()
       log_request(member.id, hours_ago(48))
       {:ok, _} = HourlyAggregate.aggregate_hours(hours_ago(72), hours_ago(3))
@@ -1327,10 +1327,15 @@ defmodule Tokengate.Metrics.StatsQueriesTest do
     end
   end
 
-  # Counts the `request_logs` COUNT queries the coverage guard issues within
-  # `fun`. The guard's reconciliation is the only plain `SELECT count(...)`
-  # over that table in these reads: `Logs.cost_summary` also projects a
-  # `count(id)`, but inside a SUM/AVG row.
+  # Counts the guard's coverage probes inside `fun`.
+  #
+  # Before the watermarks this counted a plain `SELECT count(...)` over
+  # `request_logs` (the span reconciliation). The reconciliation is now two
+  # grouped passes that only run for hours without a stamp, and the probe every
+  # read pays is the `rollup_watermarks` primary-key range read — so that is
+  # what these tests count. The intent they protect is the same: one probe per
+  # (scope, closed window) inside the TTL, and a fresh one when the scope
+  # changes.
   defp count_queries(fun) do
     parent = self()
     ref = make_ref()
@@ -1342,8 +1347,8 @@ defmodule Tokengate.Metrics.StatsQueriesTest do
       fn _event, _measurements, metadata, _config ->
         sql = metadata[:query] || ""
 
-        if String.starts_with?(String.trim_leading(sql), "SELECT count(") and
-             String.contains?(sql, "request_logs") do
+        if String.starts_with?(String.trim_leading(sql), "SELECT") and
+             String.contains?(sql, "rollup_watermarks") do
           send(parent, {ref, :guard_count})
         end
       end,

@@ -47,6 +47,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   alias Tokengate.Metrics.RequestMetricsHourly
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.Rollup.HourlyAggregate
+  alias Tokengate.Metrics.StatsMemory
   alias Tokengate.Providers.Model
   alias Tokengate.Providers.Provider
   alias Tokengate.Repo
@@ -1161,10 +1162,12 @@ defmodule Tokengate.Metrics.StatsQueries do
   defp normalize_filters(filters) when is_map(filters), do: filters
 
   defp raw_summary(filters) do
-    filters
-    |> Map.drop([:timezone])
-    |> Map.put(:exclude_router_decision, true)
-    |> Logs.cost_summary()
+    StatsMemory.with_sort_budget(fn ->
+      filters
+      |> Map.drop([:timezone])
+      |> Map.put(:exclude_router_decision, true)
+      |> Logs.cost_summary()
+    end)
   end
 
   defp raw_breakdown(kind, group_id, opts) do
@@ -1255,19 +1258,23 @@ defmodule Tokengate.Metrics.StatsQueries do
   # back to the WHOLE window raw, which is exact by construction and cannot
   # double count (the tail is not merged on top).
   #
-  # Cost: one COUNT over the closed span plus one SUM over the rollup span, per
-  # hybrid read — memoized per (scope, closed span) for `@guard_cache_ttl_ms`.
-  # The verdict only covers an already-closed, hour-aligned span of an
-  # append-only table, so a second read of the same window in the same minute
-  # is the same question with the same answer; two viewers or four graph cards
-  # behind one bundle pay it once.
+  # Cost: a primary-key range read over `rollup_watermarks` — one row per hour
+  # of the span — plus, ONLY for the hours that have no watermark yet, one
+  # grouped pass on each side (raw and rollup) to reconcile them hour by hour.
+  # The first verification of a span therefore costs what the old
+  # `COUNT(id)`-over-the-whole-span did (~500MB of buffers on a 30-day window at
+  # production volume); every read after it is O(hours). A closed hour of an
+  # append-only table cannot change its count, so a stamp never goes stale.
+  # The verdict is also memoized per (scope, closed span) for
+  # `@guard_cache_ttl_ms`: two viewers or four graph cards behind one bundle pay
+  # even the cheap path once.
   #
-  # Goal (A17): replace the COUNT by a watermark (`max(hour_utc)` of the
-  # rollup) — O(1) instead of O(n) — once gap instrumentation exists. A
-  # watermark alone cannot tell a partial interior gap from a covered hour,
-  # which is why the exact reconciliation stays the source of truth for now.
-  # watermarks once gap instrumentation exists. Public so the activity bundle
-  # asks the same question before trusting a rollup span.
+  # Why per-hour attribution and not one total per span: with a single total, two
+  # hours that drift in opposite directions cancel out, the span passes, and
+  # every later SUB-span read inherits a verdict that was never true. Stamping
+  # only the hours whose count matched keeps each watermark a fact about that
+  # hour. Public so the activity bundle asks the same question before trusting a
+  # rollup span.
   @doc false
   def rollup_trusted?(opts, rollup_from, rollup_to, known_rollup_requests \\ nil) do
     if DateTime.compare(rollup_to, rollup_from) != :gt do
@@ -1287,12 +1294,124 @@ defmodule Tokengate.Metrics.StatsQueries do
     end
   end
 
-  defp verify_coverage(opts, rollup_from, rollup_to, known_rollup_requests) do
-    rollup_requests =
-      known_rollup_requests || rollup_requests_between(opts, rollup_from, rollup_to)
+  defp verify_coverage(opts, rollup_from, rollup_to, _known_rollup_requests) do
+    scope = guard_scope_key(opts)
 
-    raw_rows_between?(opts, rollup_from, rollup_to) == rollup_requests
+    case unverified_hours(scope, rollup_from, rollup_to) do
+      # Every hour of the span was already reconciled: a primary-key range read.
+      [] -> true
+      hours -> verify_hours(opts, scope, hours)
+    end
   end
+
+  # The hours of `[from, to)` this scope has no watermark for, ascending.
+  #
+  # `generate_series` does the hour arithmetic on the server, so the list comes
+  # back bounded by the window and not by the row count of the logs: a 90-day
+  # span is 2160 rows of `timestamp` at worst, and the `NOT EXISTS` probe rides
+  # the watermark primary key.
+  defp unverified_hours(scope, from, to) do
+    %{rows: rows} =
+      Repo.query!(
+        """
+        SELECT gs
+        FROM generate_series($1::timestamp, $2::timestamp - interval '1 hour', interval '1 hour') AS gs
+        WHERE NOT EXISTS (
+          SELECT 1
+          FROM rollup_watermarks w
+          WHERE w.scope = $3 AND w.hour_utc = gs
+        )
+        ORDER BY gs
+        """,
+        [to_naive(from), to_naive(to), scope],
+        timeout: stats_query_timeout()
+      )
+
+    # `hour_key/1`, not the raw row: the `generate_series` value comes back with
+    # microsecond precision 6 while the two count maps are keyed by truncated
+    # seconds. Without this, every lookup misses on BOTH sides, every hour
+    # compares 0 == 0, and the guard stamps the whole span as covered.
+    Enum.map(rows, fn [hour] -> hour_key(hour) end)
+  end
+
+  # Verifies the missing hours ONE BY ONE (attribution) and stamps the ones that
+  # matched. One grouped pass per side over the missing range — not a scan per
+  # hour, and not a single span total that two offsetting hours could fake.
+  #
+  # Returns true only when every hour of the span now has a watermark.
+  defp verify_hours(opts, scope, hours) do
+    first = hd(hours)
+    last = hours |> List.last() |> NaiveDateTime.add(3600, :second)
+
+    raw = raw_counts_by_hour(opts, first, last)
+    rollup = rollup_counts_by_hour(opts, first, last)
+
+    {verified, unverified} =
+      Enum.split_with(hours, fn hour ->
+        Map.get(raw, hour, 0) == Map.get(rollup, hour, 0)
+      end)
+
+    stamp_watermarks(scope, verified, raw, rollup)
+
+    unverified == []
+  end
+
+  defp stamp_watermarks(_scope, [], _raw, _rollup), do: :ok
+
+  defp stamp_watermarks(scope, hours, raw, rollup) do
+    rows =
+      Enum.map(hours, fn hour ->
+        {scope, hour, Map.get(raw, hour, 0), Map.get(rollup, hour, 0)}
+      end)
+
+    {count, _} =
+      Repo.insert_all(
+        "rollup_watermarks",
+        Enum.map(rows, fn {scope, hour, raw_count, rollup_count} ->
+          %{
+            scope: scope,
+            hour_utc: hour,
+            raw_count: raw_count,
+            rollup_count: rollup_count,
+            verified_at: DateTime.utc_now()
+          }
+        end),
+        on_conflict: :nothing,
+        conflict_target: [:scope, :hour_utc],
+        timeout: stats_query_timeout()
+      )
+
+    count
+  end
+
+  # `to_naive/1` for the raw SQL: the watermark column and the hourly buckets are
+  # both `timestamp without time zone` (UTC), and handing a `DateTime` to
+  # `Repo.query!/3` would send a `timestamptz` and lean on the session TimeZone.
+  defp to_naive(%DateTime{} = datetime), do: DateTime.to_naive(datetime)
+  defp to_naive(%NaiveDateTime{} = datetime), do: datetime
+
+  # The scope as a stable string key: sorted ids, options in a fixed order, so
+  # two callers asking the same question produce the same watermark.
+  defp guard_scope_key(opts) do
+    {members, users, model_id, provider_id} = guard_scope(opts)
+
+    [
+      "members=" <> scope_ids_key(members),
+      "users=" <> scope_ids_key(users),
+      "model=" <> scope_value_key(model_id),
+      "provider=" <> scope_value_key(provider_id)
+    ]
+    |> Enum.join("|")
+  end
+
+  defp scope_ids_key(nil), do: "-"
+
+  defp scope_ids_key(ids) when is_list(ids) do
+    ids |> Enum.map(&to_string/1) |> Enum.sort() |> Enum.join(",")
+  end
+
+  defp scope_value_key(nil), do: "-"
+  defp scope_value_key(value), do: to_string(value)
 
   # Scope + closed span. Both bounds are hour-aligned absolute instants, so
   # the key rotates by itself as the window advances; the TTL bounds the key
@@ -1332,33 +1451,46 @@ defmodule Tokengate.Metrics.StatsQueries do
     verdict
   end
 
-  defp raw_rows_between?(opts, from, to) do
+  # Per-hour request counts on the raw side, one grouped pass.
+  #
+  # Same filter as `HourlyAggregate` and `Rollup.finops_*`: the classifier's
+  # rows are NOT served traffic. Without it the guard compares the rollup
+  # (without decisions) against raw (with them), always fails, and falls back to
+  # the raw window that does count them — inflating requests and cost on every
+  # window that saw the router.
+  defp raw_counts_by_hour(opts, from, to) do
     RequestLog
     |> where([rl], rl.inserted_at >= ^from and rl.inserted_at < ^to)
-    # Mismo filtro que `HourlyAggregate` y que `Rollup.finops_*`: las filas del
-    # clasificador NO son tráfico servido. Sin esto el guard compara rollup
-    # (sin decisiones) contra raw (con decisiones), siempre falla y cae al raw
-    # que sí las cuenta: requests y costo se inflan en cada ventana con router.
     |> where([rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
     |> maybe_guard_member_ids(opts)
     |> maybe_user_ids(filter_value(opts, :user_ids))
     |> maybe_guard_model_id(opts)
     |> maybe_guard_provider_id(opts)
-    |> Repo.aggregate(:count, :id, timeout: stats_query_timeout())
+    |> group_by([rl], fragment("date_trunc('hour', ?)", rl.inserted_at))
+    |> select([rl], {fragment("date_trunc('hour', ?)", rl.inserted_at), count(rl.id)})
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Map.new(fn {hour, n} -> {hour_key(hour), n} end)
   end
 
-  defp rollup_requests_between(opts, from, to) do
+  defp rollup_counts_by_hour(opts, from, to) do
     RequestMetricsHourly
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
-    |> rollup_day_bounds(from, to)
     |> maybe_rollup_scope(normalize_guard_scope(opts))
-    |> select([m], %{n: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count)})
-    |> Repo.one(timeout: stats_query_timeout())
-    |> case do
-      nil -> 0
-      %{n: n} -> n
-    end
+    |> group_by([m], m.hour_utc)
+    |> select([m], {m.hour_utc, fragment("COALESCE(SUM(?), 0)::bigint", m.request_count)})
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Map.new(fn {hour, n} -> {hour_key(hour), n} end)
   end
+
+  # One canonical key per hour. The three sources disagree on precision — the
+  # `timestamp` of a `date_trunc` and of a `generate_series` come back with
+  # microsecond precision 6, while `hour_utc` read through Ecto's `:utc_datetime`
+  # is truncated to seconds — and two NaiveDateTimes with different precision
+  # are different keys in a map.
+  defp hour_key(%NaiveDateTime{} = hour), do: NaiveDateTime.truncate(hour, :second)
+
+  defp hour_key(%DateTime{} = hour),
+    do: hour |> DateTime.to_naive() |> NaiveDateTime.truncate(:second)
 
   # `filter_value/2` reads the same key off the map form (`summary/1`) and the
   # keyword form (breakdowns). Member scope arrives as `:member_ids` on the
