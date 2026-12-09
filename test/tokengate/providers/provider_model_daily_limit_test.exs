@@ -45,6 +45,68 @@ defmodule Tokengate.Providers.ProviderModelDailyLimitTest do
   end
 
   describe "daily limit unit and amount (P1)" do
+    test "a new cap is stamped with the moment it starts counting" do
+      cs = daily_limit_changeset("tokens", "280000")
+
+      assert cs.valid?
+      assert %DateTime{} = Ecto.Changeset.get_field(cs, :daily_limit_since)
+    end
+
+    test "re-saving the same cap does not move the start" do
+      stamped = %ProviderModel{
+        provider_id: @provider_id,
+        daily_limit_unit: "tokens",
+        daily_limit_amount: Decimal.new("280000"),
+        daily_limit_since: ~U[2026-12-08 14:00:00Z]
+      }
+
+      # El form manda el par igual que está guardado: nada cambió, así que el
+      # arranque tampoco.
+      cs =
+        ProviderModel.changeset(stamped, %{
+          daily_limit_unit: "tokens",
+          daily_limit_amount: "280000"
+        })
+
+      refute Map.has_key?(cs.changes, :daily_limit_since)
+    end
+
+    test "changing the amount re-stamps the start" do
+      stamped = %ProviderModel{
+        provider_id: @provider_id,
+        daily_limit_unit: "tokens",
+        daily_limit_amount: Decimal.new("280000"),
+        daily_limit_since: ~U[2026-12-08 14:00:00Z]
+      }
+
+      cs =
+        ProviderModel.changeset(stamped, %{
+          daily_limit_unit: "tokens",
+          daily_limit_amount: "500000"
+        })
+
+      assert %DateTime{} = Ecto.Changeset.get_field(cs, :daily_limit_since)
+
+      assert DateTime.compare(
+               Ecto.Changeset.get_field(cs, :daily_limit_since),
+               ~U[2026-12-08 14:00:00Z]
+             ) == :gt
+    end
+
+    test "removing the cap clears the start" do
+      stamped = %ProviderModel{
+        provider_id: @provider_id,
+        daily_limit_unit: "tokens",
+        daily_limit_amount: Decimal.new("280000"),
+        daily_limit_since: ~U[2026-12-08 14:00:00Z]
+      }
+
+      cs = ProviderModel.changeset(stamped, %{daily_limit_unit: "", daily_limit_millions: ""})
+
+      assert is_nil(Ecto.Changeset.get_field(cs, :daily_limit_since))
+      assert ProviderLimits.daily_limit(%ProviderModel{daily_limit_unit: nil}) == :none
+    end
+
     test "an offer without a daily limit is valid and stays uncapped" do
       changeset = changeset(%{})
 
@@ -129,7 +191,7 @@ defmodule Tokengate.Providers.ProviderModelDailyLimitTest do
         daily_limit_amount: Decimal.new("5000000")
       }
 
-      assert ProviderLimits.daily_limit(offer) == %{unit: :tokens, amount: 5_000_000}
+      assert ProviderLimits.daily_limit(offer) == %{unit: :tokens, amount: 5_000_000, since: nil}
     end
 
     test "a dollar cap resolves to a Decimal amount" do
@@ -161,7 +223,8 @@ defmodule Tokengate.Providers.ProviderModelDailyLimitTest do
 
       assert ProviderLimits.effective_limits(provider, offer).daily_limit == %{
                unit: :tokens,
-               amount: 10
+               amount: 10,
+               since: nil
              }
 
       assert ProviderLimits.effective_limits(provider, other_offer).daily_limit == :none
@@ -171,7 +234,7 @@ defmodule Tokengate.Providers.ProviderModelDailyLimitTest do
       assert ProviderLimits.daily_limit(%{
                daily_limit_unit: "tokens",
                daily_limit_amount: 42
-             }) == %{unit: :tokens, amount: 42}
+             }) == %{unit: :tokens, amount: 42, since: nil}
     end
   end
 end

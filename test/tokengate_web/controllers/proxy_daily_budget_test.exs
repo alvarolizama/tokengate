@@ -16,6 +16,7 @@ defmodule TokengateWeb.ProxyDailyBudgetTest do
 
   alias Tokengate.{Accounts, Providers, Repo}
   alias Tokengate.Limits.TokenBudget
+  alias Tokengate.Providers.ProviderLimits
   alias Tokengate.Logs.RequestLog
   alias Tokengate.Proxy.ResponseCache
   alias Tokengate.ProxyUpstreamMock, as: ProviderPlug
@@ -145,10 +146,14 @@ defmodule TokengateWeb.ProxyDailyBudgetTest do
     )
   end
 
-  defp fill_offer!(provider_model_id, unit, amount) do
-    limit = %{unit: unit, amount: amount}
-    {:ok, hold} = TokenBudget.reserve(provider_model_id, limit, amount)
-    :ok = TokenBudget.settle(hold, amount)
+  # Llena el contador de la oferta hasta su tope. El tope se lee DE LA FILA
+  # (unidad + monto + `since`): un límite armado a mano con otro `since` hace que
+  # el gate re-siembre el contador al verlo cambiado, y la oferta volvería a
+  # servir.
+  defp fill_offer!(provider_model_id) do
+    limit = provider_model_id |> Providers.get_provider_model!() |> ProviderLimits.daily_limit()
+    {:ok, hold} = TokenBudget.reserve(provider_model_id, limit, limit.amount)
+    :ok = TokenBudget.settle(hold, limit.amount)
   end
 
   describe "offer exhausted mid-cascade (P8)" do
@@ -214,7 +219,7 @@ defmodule TokengateWeb.ProxyDailyBudgetTest do
       %{token: token, model: model, offers: [offer]} =
         proxy_fixture([%{daily_limit_unit: "tokens", daily_limit_amount: "1"}])
 
-      fill_offer!(offer.provider_model.id, :tokens, 1)
+      fill_offer!(offer.provider_model.id)
 
       conn = conn |> authed_conn(token) |> post(~p"/v1/chat/completions", chat_body(model, 1))
 

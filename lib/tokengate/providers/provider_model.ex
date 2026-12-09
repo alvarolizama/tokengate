@@ -67,6 +67,14 @@ defmodule Tokengate.Providers.ProviderModel do
     field :daily_limit_unit, :string
     field :daily_limit_amount, :decimal
 
+    # Desde cuándo cuenta el tope: lo estampa el changeset cada vez que cambia
+    # la unidad o el monto. El contador siembra desde `max(00:00 UTC, esto)`, así
+    # que topar una oferta que ya quemó 4M hoy significa "de aquí en adelante,
+    # 280k" y no "estás 14× arriba hasta medianoche". El día sigue reabriendo a
+    # las 00:00 UTC. `nil` = cuenta desde el inicio del día (comportamiento
+    # viejo, para filas anteriores a la columna).
+    field :daily_limit_since, :utc_datetime
+
     # Per-upstream request overrides (defaults are no-ops).
     field :extra_body, :map, default: %{}
     field :omit_body_fields, {:array, :string}, default: []
@@ -156,6 +164,7 @@ defmodule Tokengate.Providers.ProviderModel do
     |> normalize_daily_limit_unit()
     |> sync_daily_limit_millions()
     |> validate_daily_limit()
+    |> stamp_daily_limit_since()
     |> sync_override_fields()
     |> foreign_key_constraint(:provider_id)
     |> unique_constraint(:upstream_model,
@@ -257,6 +266,23 @@ defmodule Tokengate.Providers.ProviderModel do
 
       true ->
         changeset
+    end
+  end
+
+  # El tope empieza a contar cuando el operador lo guarda, no cuando arrancó el
+  # día: topar una oferta que ya quemó 4M hoy con 280k la bloquearía al instante
+  # por consumo que no tenía tope. Cada cambio de unidad o monto re-estampa el
+  # arranque (y quitarlo lo limpia). El corte sigue siendo la medianoche UTC.
+  defp stamp_daily_limit_since(changeset) do
+    if Enum.any?([:daily_limit_unit, :daily_limit_amount], &Map.has_key?(changeset.changes, &1)) do
+      since =
+        if get_field(changeset, :daily_limit_unit) do
+          DateTime.utc_now() |> DateTime.truncate(:second)
+        end
+
+      put_change(changeset, :daily_limit_since, since)
+    else
+      changeset
     end
   end
 

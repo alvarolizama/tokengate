@@ -91,9 +91,9 @@ defmodule Tokengate.Limits.TokenBudget do
 
   def reserve(nil, _limit, _requested), do: {:ok, %{kind: :none}}
 
-  def reserve(provider_model_id, %{unit: unit, amount: limit_amount}, requested)
+  def reserve(provider_model_id, %{unit: unit, amount: limit_amount} = limit, requested)
       when unit in @units do
-    ensure_loaded(provider_model_id, unit)
+    ensure_loaded(provider_model_id, unit, Map.get(limit, :since))
 
     limit_micro = to_micro(unit, limit_amount)
     requested_micro = to_micro(unit, requested)
@@ -166,9 +166,9 @@ defmodule Tokengate.Limits.TokenBudget do
   Consumption of the offer today, in its own unit: tokens as an integer,
   dollars as a `Decimal`.
   """
-  @spec used_today(binary(), unit()) :: non_neg_integer() | Decimal.t()
-  def used_today(provider_model_id, unit) when unit in @units do
-    ensure_loaded(provider_model_id, unit)
+  @spec used_today(binary(), unit(), DateTime.t() | nil) :: non_neg_integer() | Decimal.t()
+  def used_today(provider_model_id, unit, since \\ nil) when unit in @units do
+    ensure_loaded(provider_model_id, unit, since)
     from_micro(unit, read(provider_model_id, unit))
   end
 
@@ -184,8 +184,8 @@ defmodule Tokengate.Limits.TokenBudget do
   @spec status(binary(), limit()) :: map()
   def status(_provider_model_id, :none), do: uncapped_status()
 
-  def status(provider_model_id, %{unit: unit, amount: limit}) do
-    used = used_today(provider_model_id, unit)
+  def status(provider_model_id, %{unit: unit, amount: limit} = daily_limit) do
+    used = used_today(provider_model_id, unit, Map.get(daily_limit, :since))
     limit_micro = to_micro(unit, limit)
     used_micro = to_micro(unit, used)
 
@@ -227,9 +227,9 @@ defmodule Tokengate.Limits.TokenBudget do
   durable truth. The DB read happens in the CALLER process, not in the
   GenServer.
   """
-  @spec reseed(binary(), unit()) :: :ok
-  def reseed(provider_model_id, unit) when unit in @units do
-    seed(key(provider_model_id, unit), provider_model_id, unit, today())
+  @spec reseed(binary(), unit(), DateTime.t() | nil) :: :ok
+  def reseed(provider_model_id, unit, since \\ nil) when unit in @units do
+    seed(key(provider_model_id, unit), provider_model_id, unit, today(), since)
   end
 
   @doc """
@@ -237,8 +237,8 @@ defmodule Tokengate.Limits.TokenBudget do
   micro units (tokens as-is, dollars in micro-USD). Used by `reseed/2` and by
   the tests that pin the SQL.
   """
-  @spec load_from_db(binary(), unit()) :: non_neg_integer()
-  def load_from_db(provider_model_id, unit) when unit in @units do
+  @spec load_from_db(binary(), unit(), DateTime.t() | nil) :: non_neg_integer()
+  def load_from_db(provider_model_id, unit, since \\ nil) when unit in @units do
     # El parámetro se manda como uuid DUMPEADO (16 bytes): Postgrex mira el tipo
     # de la columna, y con un string le pasa la representación de texto y
     # explota en el encode. Un id que no es uuid no tiene contador posible.
@@ -247,7 +247,7 @@ defmodule Tokengate.Limits.TokenBudget do
         Repo.query!(
           "SELECT COALESCE(SUM(#{measure_sql(unit)}), 0) " <>
             "FROM request_logs WHERE provider_model_id = $1 AND inserted_at >= $2::timestamptz",
-          [dumped_id, utc_day_start()]
+          [dumped_id, count_floor(since)]
         )
 
       to_micro(unit, value)
@@ -255,6 +255,17 @@ defmodule Tokengate.Limits.TokenBudget do
       _not_a_uuid -> 0
     end
   end
+
+  # Desde dónde se cuenta: el inicio del día UTC, o el momento en que el tope se
+  # guardó si es posterior. Un `since` anterior a la medianoche no puede correr
+  # la ventana hacia atrás (el día se resetea a las 00:00 UTC igual).
+  defp count_floor(nil), do: utc_day_start()
+
+  defp count_floor(%DateTime{} = since) do
+    if DateTime.compare(since, utc_day_start()) == :gt, do: since, else: utc_day_start()
+  end
+
+  defp count_floor(_other), do: utc_day_start()
 
   # ---------------------------------------------------------------------------
   # Internals
@@ -269,10 +280,12 @@ defmodule Tokengate.Limits.TokenBudget do
 
   defp utc_day_start, do: DateTime.new!(today(), ~T[00:00:00])
 
-  # Reads the counter, seeding it when it is absent or when its stamp is not
-  # today (rollover). `:missing_table` is fail-open: there is nothing to count
-  # against, so the offer keeps serving while the table comes back.
-  defp ensure_loaded(provider_model_id, unit) do
+  # Reads the counter, seeding it when it is absent, when its stamp is not today
+  # (rollover) or when the offer's cap was re-stamped (`since` changed: a new
+  # cap starts counting from its own moment, not from the day's). `:missing_table`
+  # is fail-open: there is nothing to count against, so the offer keeps serving
+  # while the table comes back.
+  defp ensure_loaded(provider_model_id, unit, since) do
     stamp = today()
 
     case lookup(key(provider_model_id, unit)) do
@@ -280,18 +293,21 @@ defmodule Tokengate.Limits.TokenBudget do
         ensure_table()
         :ok
 
-      {_consumed, ^stamp} ->
+      {_consumed, ^stamp, stored_since} when stored_since == since ->
         :ok
 
       _absent_or_stale ->
-        seed(key(provider_model_id, unit), provider_model_id, unit, stamp)
+        seed(key(provider_model_id, unit), provider_model_id, unit, stamp, since)
     end
   end
 
   defp lookup(key) do
     case :ets.lookup(@table, key) do
       [] -> :absent
-      [{^key, consumed, stamp}] -> {consumed, stamp}
+      [{^key, consumed, stamp, since}] -> {consumed, stamp, since}
+      # Objeto de 3-tuplas de una versión anterior del nodo (hot upgrade): se
+      # trata como ausente y la siembra lo reescribe con la forma nueva.
+      [{^key, _consumed, _stamp}] -> :absent
     end
   rescue
     ArgumentError -> :missing_table
@@ -311,7 +327,7 @@ defmodule Tokengate.Limits.TokenBudget do
   # duplicate release can produce.
   defp bump(provider_model_id, unit, inc) when is_integer(inc) do
     key = key(provider_model_id, unit)
-    default = {key, 0, today()}
+    default = {key, 0, today(), nil}
 
     case :ets.update_counter(@table, key, {2, inc}, default) do
       negative when negative < 0 ->
@@ -331,9 +347,9 @@ defmodule Tokengate.Limits.TokenBudget do
     ArgumentError -> false
   end
 
-  defp seed(key, provider_model_id, unit, stamp) do
-    micro = load_from_db(provider_model_id, unit)
-    GenServer.call(__MODULE__, {:seed, key, micro, stamp})
+  defp seed(key, provider_model_id, unit, stamp, since) do
+    micro = load_from_db(provider_model_id, unit, since)
+    GenServer.call(__MODULE__, {:seed, key, micro, stamp, since})
   end
 
   defp to_micro(:tokens, amount) when is_integer(amount), do: amount
@@ -369,19 +385,26 @@ defmodule Tokengate.Limits.TokenBudget do
   end
 
   @impl true
-  def handle_call({:seed, key, micro, stamp}, _from, state) do
-    # Anti-clobber: escribir sólo si la clave falta (primera siembra) o si su
-    # sello es de otro día (re-siembra legítima del rollover). Un contador VIVO
-    # del día en curso gana sobre la semilla perezosa — si no, N procesos que
-    # ven la clave ausente borrarían con su lectura de DB el consumo que otros
-    # ya bumpearon.
+  def handle_call({:seed, key, micro, stamp, since}, _from, state) do
+    # Anti-clobber: escribir sólo si la clave falta (primera siembra), si su
+    # sello es de otro día (re-siembra legítima del rollover) o si el tope se
+    # re-estampó (otro `since` ⇒ otro arranque que contar). Un contador VIVO del
+    # día en curso y del mismo arranque gana sobre la semilla perezosa — si no,
+    # N procesos que ven la clave ausente borrarían con su lectura de DB el
+    # consumo que otros ya bumpearon.
     write? =
       case :ets.lookup(@table, key) do
-        [] -> true
-        [{^key, _consumed, stored_stamp}] -> stored_stamp != stamp
+        [] ->
+          true
+
+        [{^key, _consumed, stored_stamp, stored_since}] ->
+          stored_stamp != stamp or stored_since != since
+
+        [{^key, _consumed, _stored_stamp}] ->
+          true
       end
 
-    if write?, do: :ets.insert(@table, {key, micro, stamp})
+    if write?, do: :ets.insert(@table, {key, micro, stamp, since})
 
     {:reply, :ok, state}
   end

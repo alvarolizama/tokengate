@@ -77,7 +77,61 @@ defmodule Tokengate.Limits.TokenBudgetTest do
 
   defp stale!(provider_model_id, unit, consumed_micro) do
     yesterday = Date.add(Date.utc_today(), -1)
-    :ets.insert(@table, {{provider_model_id, unit}, consumed_micro, yesterday})
+    :ets.insert(@table, {{provider_model_id, unit}, consumed_micro, yesterday, nil})
+  end
+
+  describe "cap set mid-day (P13)" do
+    test "counts only from the moment the cap was saved, not the whole day" do
+      offer = offer_id()
+      since = DateTime.utc_now() |> DateTime.truncate(:second)
+      limit = %{unit: :tokens, amount: 1_000, since: since}
+
+      # Consumo de hoy ANTES de que el tope existiera: no puede contar contra
+      # él, o topar una oferta con 4M ya quemados la bloquearía al instante.
+      log!(offer, %{
+        prompt_tokens: 5_000,
+        completion_tokens: 0,
+        inserted_at: DateTime.add(since, -60, :second)
+      })
+
+      # El arranque manda: la siembra desde la base no ve ese consumo.
+      assert TokenBudget.load_from_db(offer, :tokens, since) == 0
+
+      status = TokenBudget.status(offer, limit)
+      assert status.used == 0
+      refute status.exhausted?
+
+      # Lo que llega después del arranque sí cuenta: se reserva y se liquida
+      # como en el camino real.
+      assert {:ok, hold} = TokenBudget.reserve(offer, limit, 900)
+      :ok = TokenBudget.settle(hold, 900)
+
+      status = TokenBudget.status(offer, limit)
+      assert status.used == 900
+      refute status.exhausted?
+
+      # El gate rechaza cuando el contador YA está en el techo antes de la
+      # request (un hold mayor al remanente pasa a propósito: lo corrige el
+      # settle). Se llena hasta el tope y ahí sí se niega.
+      assert {:ok, hold} = TokenBudget.reserve(offer, limit, 100)
+      :ok = TokenBudget.settle(hold, 100)
+
+      status = TokenBudget.status(offer, limit)
+      assert status.used == 1_000
+      assert status.exhausted?
+      assert {:error, :exhausted} = TokenBudget.reserve(offer, limit, 1)
+    end
+
+    test "without a start stamp the whole UTC day counts (old behaviour)" do
+      offer = offer_id()
+
+      log!(offer, %{prompt_tokens: 5_000, completion_tokens: 0})
+
+      assert TokenBudget.used_today(offer, :tokens) == 5_000
+
+      assert {:error, :exhausted} =
+               TokenBudget.reserve(offer, %{unit: :tokens, amount: 1_000}, 10)
+    end
   end
 
   # ---------------------------------------------------------------------------

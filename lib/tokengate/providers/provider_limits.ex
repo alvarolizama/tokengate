@@ -64,12 +64,17 @@ defmodule Tokengate.Providers.ProviderLimits do
 
   @type daily_limit ::
           :none
-          | %{unit: :tokens, amount: non_neg_integer()}
-          | %{unit: :usd, amount: Decimal.t()}
+          | %{unit: :tokens, amount: non_neg_integer(), since: DateTime.t() | nil}
+          | %{unit: :usd, amount: Decimal.t(), since: DateTime.t() | nil}
 
   @doc """
   Daily consumption cap of one offer, in its own unit: tokens as an integer,
   dollars as a `Decimal`. `:none` means the offer has no cap.
+
+  `:since` is when the cap started counting (`provider_models.daily_limit_since`,
+  stamped on every change of unit or amount). The counter seeds from
+  `max(00:00 UTC, since)`, so capping an offer that already burned a lot today
+  does not block it retroactively. `nil` means "since the start of the day".
 
   A row with a unit but no amount (or the other way round) is `:none` here
   instead of raising: the changeset and the DB CHECK reject that shape, so a
@@ -78,29 +83,41 @@ defmodule Tokengate.Providers.ProviderLimits do
   """
   @spec daily_limit(map() | nil) :: daily_limit()
   def daily_limit(provider_model \\ nil) do
+    since = limit_value(provider_model, :daily_limit_since)
+
     case limit_value(provider_model, :daily_limit_unit) do
-      "tokens" -> daily_limit_entry(:tokens, limit_value(provider_model, :daily_limit_amount))
-      "usd" -> daily_limit_entry(:usd, limit_value(provider_model, :daily_limit_amount))
-      _unit -> :none
+      "tokens" ->
+        daily_limit_entry(:tokens, limit_value(provider_model, :daily_limit_amount), since)
+
+      "usd" ->
+        daily_limit_entry(:usd, limit_value(provider_model, :daily_limit_amount), since)
+
+      _unit ->
+        :none
     end
   end
 
-  defp daily_limit_entry(:tokens, amount) do
+  defp daily_limit_entry(:tokens, amount, since) do
     case token_count(amount) do
-      tokens when is_integer(tokens) and tokens > 0 -> %{unit: :tokens, amount: tokens}
-      _none -> :none
+      tokens when is_integer(tokens) and tokens > 0 ->
+        %{unit: :tokens, amount: tokens, since: since}
+
+      _none ->
+        :none
     end
   end
 
-  defp daily_limit_entry(:usd, %Decimal{} = amount) do
-    if Decimal.compare(amount, 0) == :gt, do: %{unit: :usd, amount: amount}, else: :none
+  defp daily_limit_entry(:usd, %Decimal{} = amount, since) do
+    if Decimal.compare(amount, 0) == :gt,
+      do: %{unit: :usd, amount: amount, since: since},
+      else: :none
   end
 
-  defp daily_limit_entry(:usd, amount) when is_number(amount) and amount > 0 do
-    %{unit: :usd, amount: Decimal.new(to_string(amount))}
+  defp daily_limit_entry(:usd, amount, since) when is_number(amount) and amount > 0 do
+    %{unit: :usd, amount: Decimal.new(to_string(amount)), since: since}
   end
 
-  defp daily_limit_entry(_unit, _amount), do: :none
+  defp daily_limit_entry(_unit, _amount, _since), do: :none
 
   defp token_count(%Decimal{} = amount), do: amount |> Decimal.round(0) |> Decimal.to_integer()
   defp token_count(amount) when is_integer(amount), do: amount
