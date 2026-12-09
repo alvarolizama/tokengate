@@ -1133,4 +1133,127 @@ defmodule Tokengate.Routing.RouterTest do
       assert StickyTracker.get(hash, f.model.id) == f.route.id
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Gate de demanda: una ruta reservada a quien trae más de N requests/minuto
+  # ---------------------------------------------------------------------------
+
+  describe "demand gate" do
+    # Monta una oferta extra del mismo modelo, con su propia key activa.
+    defp extra_route(model, provider, attrs) do
+      key = api_key_fixture(provider, %{status: "active"})
+      unique = System.unique_integer([:positive])
+
+      {:ok, provider_model} =
+        Providers.create_provider_model(
+          %{
+            provider_id: provider.id,
+            upstream_model: "extra-#{unique}",
+            model_type: model.model_type,
+            use_default_api_key: false,
+            enabled: true
+          },
+          [key.id]
+        )
+
+      {:ok, route} =
+        Providers.create_route(%{
+          model_id: model.id,
+          provider_model_id: provider_model.id,
+          priority: Map.get(attrs, :priority, 9),
+          enabled: true,
+          demand_min_requests: Map.get(attrs, :demand_min_requests),
+          demand_min_tokens: Map.get(attrs, :demand_min_tokens),
+          demand_lease_seconds: Map.get(attrs, :demand_lease_seconds)
+        })
+
+      Tokengate.Routing.Cache.invalidate_all()
+      route
+    end
+
+    test "a subject below the threshold skips the gated route" do
+      f = full_setup()
+      gated = extra_route(f.model, f.provider, %{priority: 0, demand_min_requests: 10})
+
+      Tokengate.Limits.Demand.reset()
+
+      # Prioridad 0 (la más alta) pero sin tráfico: no califica, así que sirve
+      # la otra ruta del modelo.
+      assert {:ok, route} = Router.route(f.model.name, f.member)
+      assert route.model_route.id == f.route.id
+      refute route.model_route.id == gated.id
+    end
+
+    test "a subject above the threshold gets the gated route" do
+      f = full_setup()
+      gated = extra_route(f.model, f.provider, %{priority: 0, demand_min_requests: 10})
+
+      Tokengate.Limits.Demand.reset()
+
+      Tokengate.Limits.Demand.put_usage(
+        f.model.id,
+        Tokengate.Limits.Demand.subject_key(f.member),
+        11,
+        0
+      )
+
+      assert {:ok, route} = Router.route(f.model.name, f.member)
+      assert route.model_route.id == gated.id
+    end
+
+    test "the token floor also has to be crossed" do
+      f = full_setup()
+
+      gated =
+        extra_route(f.model, f.provider, %{
+          priority: 0,
+          demand_min_requests: 2,
+          demand_min_tokens: 10_000
+        })
+
+      Tokengate.Limits.Demand.reset()
+
+      # Muchas requests, pocos tokens.
+      Tokengate.Limits.Demand.put_usage(
+        f.model.id,
+        Tokengate.Limits.Demand.subject_key(f.member),
+        50,
+        900
+      )
+
+      assert {:ok, route} = Router.route(f.model.name, f.member)
+      assert route.model_route.id == f.route.id
+      refute route.model_route.id == gated.id
+    end
+
+    test "the lease keeps the route on after the counter dries up" do
+      f = full_setup()
+      gated = extra_route(f.model, f.provider, %{priority: 0, demand_min_requests: 10})
+
+      Tokengate.Limits.Demand.reset()
+      subject_key = Tokengate.Limits.Demand.subject_key(f.member)
+
+      Tokengate.Limits.Demand.put_usage(f.model.id, subject_key, 11, 0)
+      assert {:ok, first} = Router.route(f.model.name, f.member)
+      assert first.model_route.id == gated.id
+
+      # El minuto se vació, pero el lease sigue vivo: la ruta continúa sirviendo.
+      Tokengate.Limits.Demand.put_usage(f.model.id, subject_key, 0, 0)
+      assert {:ok, second} = Router.route(f.model.name, f.member)
+      assert second.model_route.id == gated.id
+    end
+
+    test "with no other route the gated one serves anyway (last resort)" do
+      f = full_setup()
+      Tokengate.Limits.Demand.reset()
+
+      # La ÚNICA ruta del modelo lleva el gate y el sujeto no califica: mejor
+      # servir que dejar al cliente sin nada.
+      {:ok, _} = Providers.update_route(f.route, %{demand_min_requests: 10})
+      Tokengate.Routing.Cache.invalidate_all()
+
+      assert {:ok, route} = Router.route(f.model.name, f.member)
+      assert route.model_route.id == f.route.id
+    end
+  end
 end

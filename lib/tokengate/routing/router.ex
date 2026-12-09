@@ -66,6 +66,7 @@ defmodule Tokengate.Routing.Router do
   exactly one table, so a key id never matches an offer and vice versa.
   """
 
+  alias Tokengate.Limits.Demand
   alias Tokengate.Providers
   alias Tokengate.Providers.ModelRoute
   alias Tokengate.Routing.{Cache, Candidates, CircuitBreakerManager, CredentialHealth, Priority}
@@ -416,13 +417,45 @@ defmodule Tokengate.Routing.Router do
         excluded_offers = exclude_provider_model_ids(request_context, opts)
 
         candidates =
-          Enum.reject(visible, &(&1.provider_model.id in excluded_offers))
+          visible
+          |> Enum.reject(&(&1.provider_model.id in excluded_offers))
+          |> demand_filter(model, group_member)
 
         if candidates == [] do
           {:error, :no_available_provider}
         else
           select_and_build_route(model, candidates, request_context, breaker, opts)
         end
+    end
+  end
+
+  # Gate de demanda: una ruta puede pedir que el sujeto traiga más de N
+  # requests (y opcionalmente más de X tokens) en el último minuto para
+  # servirle. Es una reserva de la bolsa de una oferta limitada, no un castigo:
+  # si el filtro deja la lista VACÍA se devuelve la lista original — mejor
+  # servir por la ruta de demanda que dejar al cliente sin ninguna.
+  #
+  # Las rutas sin gate pasan siempre y en el mismo orden: `Enum.filter/2`
+  # preserva la lista, así que lo único que cambia es cuáles quedan.
+  defp demand_filter(candidates, model, group_member) do
+    gated = Enum.filter(candidates, &ModelRoute.demand?/1)
+
+    if gated == [] do
+      candidates
+    else
+      subject_key = Demand.subject_key(group_member)
+
+      eligible =
+        Enum.filter(candidates, fn route ->
+          Demand.eligible?(
+            route.id,
+            model.id,
+            subject_key,
+            ModelRoute.demand_config(route)
+          )
+        end)
+
+      if eligible == [], do: candidates, else: eligible
     end
   end
 
