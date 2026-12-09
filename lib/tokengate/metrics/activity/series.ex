@@ -400,6 +400,10 @@ defmodule Tokengate.Metrics.Activity.Series do
   defp normalize_subject(nil), do: :user
   defp normalize_subject("user"), do: :user
   defp normalize_subject("service"), do: :service
+  # A value outside the vocabulary (the column has no check constraint and the
+  # writer copies whatever the proxy sent) used to raise `FunctionClauseError`
+  # and kill the whole activity part. Unknown is user traffic, like NULL.
+  defp normalize_subject(_other), do: :user
 
   # Canonical map key for a minute bucket. Postgres returns `date_trunc` with
   # microsecond precision `{0, 6}` while the zero-fill builds `{0, 0}`, and

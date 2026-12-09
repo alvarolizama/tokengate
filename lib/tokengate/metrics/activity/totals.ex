@@ -113,4 +113,14 @@ defmodule Tokengate.Metrics.Activity.Totals do
   defp normalize_subject(nil), do: :user
   defp normalize_subject("user"), do: :user
   defp normalize_subject("service"), do: :service
+
+  # `subject_type` is `varchar(255) NOT NULL DEFAULT 'user'` with NO check
+  # constraint, and the writer copies whatever the proxy hands it
+  # (`args["subject_type"] || "user"`), so the column can hold a value outside
+  # the vocabulary. The split is binary and ONE such row used to raise
+  # `FunctionClauseError` inside the bundle — taking the whole activity part,
+  # and with it the totals, the chart, "what changed" and the tabs, while the
+  # KPI cards kept rendering (they never group by subject). Unknown values are
+  # counted as user traffic, which is what the column defaults to.
+  defp normalize_subject(_other), do: :user
 end
