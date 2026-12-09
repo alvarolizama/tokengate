@@ -106,6 +106,64 @@ defmodule TokengateWeb.ProviderModelsDailyLimitTest do
       assert Decimal.equal?(saved.daily_limit_amount, 5_000_000)
     end
 
+    test "a fractional cap in millions stores exact tokens", %{conn: conn} do
+      provider = create_provider()
+      offer = create_offer(provider, %{upstream_model: "gpt-4o-mini-cheap"})
+
+      conn = admin_session(conn)
+      {:ok, view, _html} = live(conn, models_path(provider))
+
+      view |> element("#edit-pm-#{offer.id}") |> render_click()
+      render_click(view, "pm_tab", %{"step" => "limits"})
+
+      # 0.28 millones = 280 000 tokens: el caso real de una oferta barata.
+      view
+      |> element("#provider-model-form")
+      |> render_submit(%{
+        "provider_model" => %{"daily_limit_unit" => "tokens", "daily_limit_millions" => "0.28"}
+      })
+
+      saved = Providers.get_provider_model!(offer.id)
+      assert saved.daily_limit_unit == "tokens"
+      assert Decimal.equal?(saved.daily_limit_amount, 280_000)
+      refute Decimal.equal?(saved.daily_limit_amount, 0)
+    end
+
+    test "reopening the form shows the fractional cap it was saved with", %{conn: conn} do
+      provider = create_provider()
+      offer = create_offer(provider, %{daily_limit_unit: "tokens", daily_limit_amount: "280000"})
+
+      conn = admin_session(conn)
+      {:ok, view, _html} = live(conn, models_path(provider))
+
+      view |> element("#edit-pm-#{offer.id}") |> render_click()
+      render_click(view, "pm_tab", %{"step" => "limits"})
+
+      # El espejo del form no puede redondear a entero: 280 000 tokens es
+      # `0.28` millones, y guardar un 0 aquí habría borrado el tope.
+      html = view |> element("#provider-model-form") |> render()
+
+      assert html =~ "pm-daily-limit-millions"
+      assert html =~ ~s(value="0.28")
+    end
+
+    test "a cap below one token is rejected instead of becoming unlimited" do
+      provider = create_provider()
+
+      # 0.0000001 millones = 0.1 tokens → redondea a 0. Rechazar es la
+      # respuesta correcta: aceptar `nil` habría quitado el tope en silencio.
+      assert {:error, changeset} =
+               Providers.create_provider_model(%{
+                 provider_id: provider.id,
+                 upstream_model: "tiny-#{unique()}",
+                 model_type: "llm",
+                 daily_limit_unit: "tokens",
+                 daily_limit_millions: "0.0000001"
+               })
+
+      assert changeset.errors[:daily_limit_amount]
+    end
+
     test "a dollar cap stores the amount as typed", %{conn: conn} do
       provider = create_provider()
       offer = create_offer(provider)

@@ -524,8 +524,11 @@ defmodule TokengateWeb.ProviderModelsSection do
 
   # El espejo del form sólo aplica a tokens: es lo que el operador escribe en
   # millones. Un tope en dólares se edita tal cual, y sin tope el campo va vacío.
+  # `normalize` y no `round`: desde que el campo acepta decimales, redondear a
+  # entero al reabrir el form convertía un tope de 280 000 tokens en `0`, y
+  # guardar ese 0 habría borrado el tope.
   defp daily_limit_millions("tokens", %Decimal{} = amount),
-    do: amount |> Decimal.div(1_000_000) |> Decimal.round(0) |> Decimal.to_integer()
+    do: amount |> Decimal.div(1_000_000) |> Decimal.normalize()
 
   defp daily_limit_millions(_unit, _amount), do: nil
 
@@ -1267,11 +1270,12 @@ defmodule TokengateWeb.ProviderModelsSection do
                   :if={daily_unit(@form) == "tokens"}
                   field={@form[:daily_limit_millions]}
                   type="number"
-                  min="1"
+                  step="any"
+                  min="0.000001"
                   label={gettext("Tokens per day (millions)")}
                   id="pm-daily-limit-millions"
                   placeholder="5"
-                  hint={gettext("5 = 5 000 000 tokens")}
+                  hint={gettext("5 = 5 000 000 tokens · 0.28 = 280 000")}
                 />
 
                 <.input

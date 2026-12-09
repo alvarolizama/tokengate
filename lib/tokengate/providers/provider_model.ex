@@ -72,10 +72,13 @@ defmodule Tokengate.Providers.ProviderModel do
     field :omit_body_fields, {:array, :string}, default: []
     field :omit_headers, {:array, :string}, default: []
 
-    # Form mirror of the token cap: the operator types MILLIONS (5 = 5M tokens)
-    # and the changeset writes `daily_limit_amount` in tokens. Only the token
-    # unit uses it; the dollar unit types the amount directly.
-    field :daily_limit_millions, :integer, virtual: true
+    # Form mirror of the token cap: the operator types MILLIONS (5 = 5M tokens,
+    # 0.28 = 280 000) and the changeset writes `daily_limit_amount` in tokens.
+    # Decimal, not integer: a cheap offer's cap is often a few hundred thousand
+    # tokens, and with an integer field the browser plus `cast/3` rejected
+    # `.28`, so the only way to cap 280k was to round it to 0 or 1 million.
+    # Only the token unit uses it; the dollar unit types the amount directly.
+    field :daily_limit_millions, :decimal, virtual: true
 
     field :extra_body_json, :string, virtual: true
     field :omit_body_fields_csv, :string, virtual: true
@@ -199,15 +202,32 @@ defmodule Tokengate.Providers.ProviderModel do
       get_field(changeset, :daily_limit_unit) != "tokens" ->
         changeset
 
-      is_integer(millions) and millions > 0 ->
-        # `put_change/3` NO castea: el campo es `:decimal`, así que el valor
-        # tiene que entrar ya como Decimal o la validación (y el dump) truenan.
-        put_change(changeset, :daily_limit_amount, Decimal.new(millions * 1_000_000))
+      tokens = millions_to_tokens(millions) ->
+        put_change(changeset, :daily_limit_amount, tokens)
 
       true ->
         put_change(changeset, :daily_limit_amount, nil)
     end
   end
+
+  # Millions → tokens, rounded to whole tokens: `5` → 5 000 000, `0.28` →
+  # 280 000. Returns `nil` when the value is absent, zero or negative, which is
+  # what keeps the caller's "an empty field clears the cap" contract.
+  #
+  # The rounding is at the token boundary on purpose: 0.0000001 million is a
+  # tenth of a token, and rounding it to 0 leaves the cap at zero so
+  # `validate_daily_limit/1` rejects it — turning a cap into "unlimited" (what
+  # `nil` means here) would be the wrong way to answer a typo.
+  defp millions_to_tokens(%Decimal{} = millions) do
+    if Decimal.compare(millions, 0) == :gt do
+      millions |> Decimal.mult(1_000_000) |> Decimal.round(0)
+    end
+  end
+
+  defp millions_to_tokens(millions) when is_integer(millions) and millions > 0,
+    do: Decimal.new(millions * 1_000_000)
+
+  defp millions_to_tokens(_millions), do: nil
 
   # El tope diario es un par: unidad + monto. Sin unidad no hay monto, con
   # unidad el monto es obligatorio y positivo, y en tokens además entero (el
