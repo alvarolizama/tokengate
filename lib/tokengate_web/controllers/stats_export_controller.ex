@@ -206,9 +206,30 @@ defmodule TokengateWeb.StatsExportController do
             conn
         end
 
-      {:mem, rows, row_fun} ->
-        write_rows(conn, rows, row_fun)
+      {:mem, source, row_fun} ->
+        case materialize(source) do
+          {:ok, rows} ->
+            write_rows(conn, rows, row_fun)
+
+          {:error, message} ->
+            # The status and the header are already on the wire, so this cannot
+            # become an error page: it goes out as a CSV comment on the last
+            # line. A file that says it is incomplete beats one that pretends to
+            # be whole.
+            Logger.error("stats export failed before writing rows: #{message}")
+            chunk_line(conn, ["# export incompleto: " <> message])
+        end
     end
+  end
+
+  # A source is either the rows themselves or a closure that produces them.
+  # Closures are what lets the heavy reads start AFTER the response is open.
+  defp materialize(rows) when is_list(rows), do: {:ok, rows}
+
+  defp materialize(fun) when is_function(fun, 0) do
+    {:ok, fun.()}
+  rescue
+    error -> {:error, Exception.message(error)}
   end
 
   defp write_rows(conn, rows, row_fun) do
@@ -432,16 +453,21 @@ defmodule TokengateWeb.StatsExportController do
   # package's period providers (error rate, average latency, fallbacks and
   # breaker opens) and the requests from the same `Logs.list_logs/1` read the
   # requests card uses. Nothing here aggregates on its own.
+  # The rows are computed LAZILY: the status, the filename and the header row go
+  # out before the first query runs. The Overview bundle is the heaviest read of
+  # the app — building it first meant the socket said nothing for as long as it
+  # took (the browser showed no download, and a gateway in front gave up first).
   defp build_overview_csv(_params, opts, timezone, period) do
-    activity = Activity.period(opts)
-    consumers = overview_consumers(opts)
-    requests = overview_requests(opts)
+    rows = fn ->
+      activity = Activity.period(opts)
+      consumers = overview_consumers(opts)
+      requests = overview_requests(opts)
 
-    rows =
       overview_total_rows(activity) ++
         overview_consumer_rows(consumers) ++
         overview_provider_rows(activity.providers) ++
         overview_request_rows(requests)
+    end
 
     {export_filename("estadisticas_resumen", period, timezone), @overview_header,
      {:mem, rows, &row_to_csv_overview/2}}
@@ -534,13 +560,7 @@ defmodule TokengateWeb.StatsExportController do
   # and with its previous period attached (`Activity.consumers/2`). They fan
   # out with the bundle's concurrency budget.
   defp overview_consumers(opts) do
-    [:users, :services, :models, :providers]
-    |> Task.async_stream(fn dimension -> {dimension, Activity.consumers(dimension, opts)} end,
-      max_concurrency: 3,
-      timeout: :infinity,
-      on_timeout: :kill_task
-    )
-    |> Map.new(fn {:ok, {dimension, rows}} -> {dimension, rows} end)
+    run_parts([:users, :services, :models, :providers], &Activity.consumers(&1, opts))
   end
 
   defp overview_consumer_rows(consumers) do
@@ -603,22 +623,65 @@ defmodule TokengateWeb.StatsExportController do
   defp overview_requests(opts) do
     filters = %{from: opts[:from], to: opts[:to]}
 
-    [
-      {:cost, fn -> Logs.list_logs(Map.put(filters, :limit, @overview_requests_limit)) end},
-      {:errors,
-       fn ->
-         Logs.list_logs(
-           Map.merge(filters, %{status_class: "errors", limit: @overview_failed_limit})
-         )
-       end}
-    ]
-    |> Task.async_stream(fn {key, read} -> {key, read.()} end,
-      max_concurrency: 3,
+    run_parts(
+      [
+        {:cost, fn -> Logs.list_logs(Map.put(filters, :limit, @overview_requests_limit)) end},
+        {:errors,
+         fn ->
+           Logs.list_logs(
+             Map.merge(filters, %{status_class: "errors", limit: @overview_failed_limit})
+           )
+         end}
+      ],
+      fn {_key, read} -> read.() end
+    )
+  end
+
+  # Runs one read per part and keeps what came back.
+  #
+  # A part that raises inside its task used to surface as `{:exit, reason}` and
+  # blow up the `Map.new/2` that collected the results — the same crash the 30d
+  # load had on the screen. Here it turned the whole CSV into a 500 in the
+  # controller. The failing part is logged and left out; the rest of the file
+  # still ships, and `stream_csv/4` says so in the last line.
+  @doc false
+  def run_parts(parts, fun, opts \\ []) do
+    parts
+    |> Task.async_stream(
+      fn part ->
+        try do
+          {:ok, part, fun.(part)}
+        catch
+          kind, reason -> {:part_failed, part, kind, reason}
+        end
+      end,
+      max_concurrency: Keyword.get(opts, :max_concurrency, 3),
       timeout: :infinity,
       on_timeout: :kill_task
     )
-    |> Map.new(fn {:ok, {key, rows}} -> {key, rows} end)
+    |> Enum.reduce(%{}, fn
+      {:ok, {:ok, part, value}}, acc ->
+        Map.put(acc, part_key(part), value)
+
+      {:ok, {:part_failed, part, kind, reason}}, acc ->
+        Logger.error(
+          "stats export: part #{inspect(part_key(part))} failed (#{kind}): #{inspect(reason)}"
+        )
+
+        acc
+
+      {:exit, reason}, acc ->
+        Logger.error("stats export: a part exited: #{inspect(reason)}")
+        acc
+    end)
   end
+
+  # A part is either its own key (`:users`) or `{key, work}`, for the reads whose
+  # argument is a closure the key does not carry (`{:cost, fn -> ... end}`). The
+  # map is always keyed by the KEY: keying it by the tuple silently produced a
+  # map that `overview_request_rows/1` could not read.
+  defp part_key({key, _work}), do: key
+  defp part_key(part), do: part
 
   defp overview_request_rows(%{cost: cost_rows, errors: error_rows}) do
     cost =

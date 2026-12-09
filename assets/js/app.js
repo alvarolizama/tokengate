@@ -27,6 +27,44 @@ import topbar from "../vendor/topbar"
 
 const csrfToken = document.querySelector("meta[name='csrf-token']").getAttribute("content")
 
+// Los CSV de /stats los arma el servidor y el navegador no muestra nada hasta
+// que llega el primer byte: el botón parecía muerto mientras corrían las
+// consultas del período (30d tardaba, y la gente volvía a picarle). Un
+// `data-export` en el link basta para que el clic tenga consecuencia visible,
+// sin tocar cada plantilla: se marca el link y se le pega un aviso al lado.
+// El estado se limpia sólo: la página NO se descarga, así que no hay unload que
+// lo borre.
+const exportFeedback = {
+  pendingClass: "opacity-60 pointer-events-none",
+  timeoutMs: 25000,
+
+  start(link) {
+    if (link.dataset.exportPending === "true") return
+    link.dataset.exportPending = "true"
+    link.classList.add(exportFeedback.pendingClass)
+
+    const note = document.createElement("span")
+    note.dataset.exportNote = "true"
+    note.className = "text-xs text-base-content/60 ml-2"
+    note.textContent = link.dataset.exportNoteText || "Generando…"
+    link.insertAdjacentElement("afterend", note)
+
+    setTimeout(() => exportFeedback.clear(link), exportFeedback.timeoutMs)
+  },
+
+  clear(link) {
+    link.dataset.exportPending = "false"
+    link.classList.remove(exportFeedback.pendingClass)
+    const note = link.nextElementSibling
+    if (note && note.dataset.exportNote === "true") note.remove()
+  },
+}
+
+window.addEventListener("click", e => {
+  const link = e.target instanceof Element ? e.target.closest('a[href^="/stats/export"]') : null
+  if (link) exportFeedback.start(link)
+})
+
 // Drag-and-drop reordering of model_providers within an alias table.
 // Native HTML5 DnD on <tr data-id> rows; on drop, pushes the new order so
 // the server normalizes priorities 1..N.
