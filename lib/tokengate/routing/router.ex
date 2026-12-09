@@ -67,8 +67,9 @@ defmodule Tokengate.Routing.Router do
   """
 
   alias Tokengate.Limits.Demand
+  alias Tokengate.Limits.TokenBudget
   alias Tokengate.Providers
-  alias Tokengate.Providers.ModelRoute
+  alias Tokengate.Providers.{ModelRoute, ProviderLimits}
 
   alias Tokengate.Routing.{
     Cache,
@@ -455,12 +456,25 @@ defmodule Tokengate.Routing.Router do
 
       eligible =
         Enum.filter(candidates, fn route ->
-          Demand.eligible?(
-            route.id,
-            model.id,
-            subject_key,
-            ModelRoute.demand_config(route)
-          )
+          cond do
+            not ModelRoute.demand?(route) ->
+              true
+
+            # Una oferta seca no puede servir: no se le da lease a nadie. Si no,
+            # el gate reparte permisos para una ruta que la cascada descarta dos
+            # líneas después (`provider_daily_limit_exhausted`) y la pantalla
+            # muestra "holding" de gente que nunca va a llegar.
+            not demand_servable?(route) ->
+              false
+
+            true ->
+              Demand.eligible?(
+                route.id,
+                model.id,
+                subject_key,
+                ModelRoute.demand_config(route)
+              )
+          end
         end)
 
       cond do
@@ -492,6 +506,22 @@ defmodule Tokengate.Routing.Router do
       safe_sticky_clear(hash, model.id)
     else
       _no_switch -> :ok
+    end
+  end
+
+  # ¿La oferta de esta ruta puede servir hoy? Es el mismo contador del tope
+  # diario: si ya se lo comió, la cascada la va a descartar igual, así que el
+  # gate no debe repartir leases para ella. ETS puro: no toca la base.
+  defp demand_servable?(route) do
+    case Map.get(route, :provider_model) do
+      %{id: id} = provider_model ->
+        case ProviderLimits.daily_limit(provider_model) do
+          :none -> true
+          limit -> not TokenBudget.status(id, limit).exhausted?
+        end
+
+      _not_loaded ->
+        true
     end
   end
 

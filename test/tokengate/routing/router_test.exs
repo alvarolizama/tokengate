@@ -1288,6 +1288,35 @@ defmodule Tokengate.Routing.RouterTest do
       assert StickyTracker.get(hash, f.model.id) == f.route.id
     end
 
+    test "a gated route whose offer burned its daily cap grants no lease" do
+      f = full_setup()
+      gated = extra_route(f.model, f.provider, %{priority: 0, demand_min_requests: 10})
+
+      Tokengate.Limits.Demand.reset()
+
+      # La oferta con gate se queda con un tope chico y ya lo gastó: la cascada
+      # la va a descartar, así que el gate no debe repartir permisos para ella.
+      offer = Providers.get_provider_model!(gated.provider_model_id)
+
+      {:ok, offer} =
+        Providers.update_provider_model(offer, %{
+          daily_limit_unit: "tokens",
+          daily_limit_amount: "1000"
+        })
+
+      limit = Tokengate.Providers.ProviderLimits.daily_limit(offer)
+      {:ok, hold} = Tokengate.Limits.TokenBudget.reserve(offer.id, limit, 1_000)
+      :ok = Tokengate.Limits.TokenBudget.settle(hold, 1_000)
+      assert Tokengate.Limits.TokenBudget.status(offer.id, limit).exhausted?
+
+      subject_key = Tokengate.Limits.Demand.subject_key(f.member)
+      Tokengate.Limits.Demand.put_usage(f.model.id, subject_key, 11, 0)
+
+      assert {:ok, route} = Router.route(f.model.name, f.member)
+      assert route.model_route.id == f.route.id
+      refute Tokengate.Limits.Demand.lease?(gated.id, subject_key)
+    end
+
     test "with no other route the gated one serves anyway (last resort)" do
       f = full_setup()
       Tokengate.Limits.Demand.reset()
