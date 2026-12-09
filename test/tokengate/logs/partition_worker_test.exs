@@ -152,7 +152,11 @@ defmodule Tokengate.Logs.PartitionWorkerTest do
 
       assert rows_in_default_between(expired_a, Date.add(expired_b, 1)) == 2_000
 
-      assert {:ok, %{days: 2, deleted: 2_000}} = PartitionWorker.prune_default_partition()
+      # `max_days` sube el tope por corrida: el default es UNA día para que el
+      # job nocturno no se quede colgado drenando un backlog (ver
+      # `partition_worker_decoupling_test.exs`); aquí se piden los dos.
+      assert {:ok, %{days: 2, deleted: 2_000}} =
+               PartitionWorker.prune_default_partition(max_days: 2)
 
       # Expired days are gone from BOTH the default partition and the parent.
       assert rows_in_default_between(expired_a, Date.add(expired_b, 1)) == 0

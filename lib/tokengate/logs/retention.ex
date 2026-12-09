@@ -7,7 +7,7 @@ defmodule Tokengate.Logs.Retention do
 
     * the **cutoff** is `today - retention_days`, and it lives in
       `Tokengate.Logs.PartitionWorker.cutoff_day/1` (runtime-configurable through
-      `config :tokengate, :logs_retention_days`, default 90). The nightly cron and
+      `config :tokengate, :logs_retention_days`, default 60). The nightly cron and
       this module share it, so "purge now" and "what the cron does at 00:05" can
       never disagree about the boundary.
     * `preview/1` is READ-ONLY: it reports what a purge would delete (partitions

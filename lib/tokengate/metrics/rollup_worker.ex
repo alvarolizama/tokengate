@@ -57,12 +57,10 @@ defmodule Tokengate.Metrics.RollupWorker do
   use GenServer
 
   require Logger
+  alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.Rollup.HourlyAggregate
 
   @interval_ms 60_000
-  # The readers serve the rollup only for hours that closed at least 3h ago
-  # (`StatsQueries` raw tail); a bigger lag is a real gap.
-  @heal_after_hours 3
   @max_backoff_ms 15 * 60 * 1000
   @telemetry_event [:tokengate, :rollup, :refresh]
 
@@ -129,7 +127,7 @@ defmodule Tokengate.Metrics.RollupWorker do
     state = %{
       enabled?: Keyword.get(config, :enabled, true) != false,
       interval_ms: Keyword.get(config, :interval_ms, @interval_ms),
-      heal_after_hours: Keyword.get(config, :heal_after_hours, @heal_after_hours),
+      heal_after_hours: Keyword.get(config, :heal_after_hours, Rollup.reader_tail_hours()),
       retention_days: Keyword.get(config, :retention_days),
       # Injectable for the failure-path test; defaults to the real aggregation.
       refresh_fun: Keyword.get(config, :refresh_fun, &HourlyAggregate.aggregate_hours/2),
@@ -285,15 +283,30 @@ defmodule Tokengate.Metrics.RollupWorker do
     end
   end
 
-  # The readers ignore the rollup for anything newer than 3h, so the tail the
-  # worker must keep TRUE for them is the last closed hour (plus the open one,
-  # whose partial bucket makes the hour flip instantaneous). 3-4h every 60s
-  # was write amplification nobody read.
+  @doc """
+  The range one tail refresh re-aggregates: from the readers' cutoff to now.
+
+  It starts EXACTLY where the readers stop (`Rollup.reader_tail_floor/1`), and
+  that is the invariant, not a coincidence: the writer must never rewrite an
+  hour the readers serve from the rollup, because `RollupWatermark.forget/2`
+  drops that hour's coverage stamp and the next load would reconcile it against
+  the raw logs again. Deriving both sides from one definition is what keeps the
+  guarantee when the constant moves.
+  """
+  @spec refresh_range(DateTime.t()) :: {DateTime.t(), DateTime.t()}
+  def refresh_range(now \\ DateTime.utc_now()) do
+    now = DateTime.truncate(now, :second)
+    {Rollup.reader_tail_floor(now), now}
+  end
+
+  # The readers ignore the rollup for anything at or past the tail floor, so the
+  # refresh covers exactly those hours: the boundary bucket included, which is
+  # what makes the flip instantaneous when it becomes readable.
   defp safe_refresh_tail(state) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
-    from = now |> floor_hour() |> DateTime.add(-3600, :second)
+    {from, to} = refresh_range(now)
 
-    case state.refresh_fun.(from, now) do
+    case state.refresh_fun.(from, to) do
       {:ok, rows} when is_integer(rows) -> {:ok, rows}
       other -> {:error, {:unexpected_refresh_result, other}}
     end
@@ -410,6 +423,4 @@ defmodule Tokengate.Metrics.RollupWorker do
       Logger.error("RollupWorker: prune crashed: #{inspect(e)}")
       :error
   end
-
-  defp floor_hour(%DateTime{} = dt), do: %{dt | minute: 0, second: 0, microsecond: {0, 0}}
 end

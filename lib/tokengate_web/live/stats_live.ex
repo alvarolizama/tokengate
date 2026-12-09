@@ -1013,14 +1013,25 @@ defmodule TokengateWeb.StatsLive do
 
   @impl true
   def handle_async(:stats_data, {:ok, data}, socket) do
-    socket =
-      socket
-      |> assign(:stats_loading, false)
-      |> assign(:load_error, false)
-      |> assign(empty_structural_assigns(socket.assigns.live_action))
-      |> assign(apply_sorting(data, socket.assigns.sorts))
+    {failure, data} = Map.pop(data, :stats_part_failed)
+    if failure, do: log_part_failed("stats data load", failure)
 
-    {:noreply, socket}
+    # Carga parcial: no se resetean los defaults, así que todo assign que la
+    # parte caída no reemplazó conserva lo que ya estaba en pantalla (el período
+    # anterior). En una carga limpia se rearma el default como antes.
+    incoming =
+      if failure do
+        data
+      else
+        Map.merge(empty_structural_assigns(socket.assigns.live_action), data)
+      end
+
+    {:noreply,
+     socket
+     |> assign(:stats_loading, false)
+     |> assign(:load_error, failure != nil)
+     |> assign(incoming)
+     |> assign(apply_sorting(data, socket.assigns.sorts))}
   end
 
   # La tarea murió con una query real explotada: el motivo original ya está
@@ -1040,7 +1051,10 @@ defmodule TokengateWeb.StatsLive do
   # no tocan `stats_loading` (quien la apaga es la parte estructural, que es
   # la pesada) ni pisan el resto de los assigns.
   def handle_async(:stats_counters, {:ok, data}, socket) do
-    {:noreply, socket |> assign(data) |> assign(counters_error: false)}
+    {failure, data} = Map.pop(data, :stats_part_failed)
+    if failure, do: log_part_failed("stats counters load", failure)
+
+    {:noreply, socket |> assign(data) |> assign(counters_error: failure != nil)}
   end
 
   # Los KPIs reventaron: el usuario veía ceros sin explicación. Mismo trato
@@ -1050,6 +1064,11 @@ defmodule TokengateWeb.StatsLive do
     Logger.warning("stats counters load failed: #{inspect(reason)}")
 
     {:noreply, assign(socket, counters_error: true)}
+  end
+
+  defp log_part_failed(label, reason) do
+    require Logger
+    Logger.warning("#{label} failed for one part: #{inspect(reason)}")
   end
 
   # `logs:new` broadcast — route by tab:
@@ -1209,11 +1228,18 @@ defmodule TokengateWeb.StatsLive do
   # deltas de los KPI). Son los dos agregados livianos del bundle y lo único
   # que se re-ejecuta en cada recarga por `logs:new`.
   defp compute_counter_assigns(params) do
-    params
-    |> counter_tasks(period_opts(params))
-    |> run_parallel()
-    |> Map.new()
-    |> merge_prev_metrics()
+    # El centinela se saca antes de mezclar los deltas (que necesitan las dos
+    # mitades) y vuelve a entrar después, para que `handle_async/3` lo vea.
+    {failure, data} =
+      params
+      |> counter_tasks(period_opts(params))
+      |> run_parallel()
+      |> Map.new()
+      |> Map.pop(:stats_part_failed)
+
+    data = merge_prev_metrics(data)
+
+    if failure, do: Map.put(data, :stats_part_failed, failure), else: data
   end
 
   # Agregados estructurales del Resumen: describen el período, no el tráfico
@@ -1437,24 +1463,35 @@ defmodule TokengateWeb.StatsLive do
   # Queries share the Repo pool, so wall time is pool rounds, not the sum of
   # every query — this is what makes period switching feel fast.
   #
-  # Si una query explota (timeout de los scans crudos de 30d, DST, lo que
-  # sea), se RE-ELEVA el motivo original: antes el {:exit, ...} no matcheaba
-  # `{:ok, result}` y moría con FunctionClauseError — el log enmascaraba el
-  # error real. handle_async ya sabe manejar {:exit, ...}: lo loguea y deja
-  # los datos del periodo anterior visibles.
+  # Una consulta que explota NO tumba la carga: el crash se atrapa DENTRO de la
+  # tarea, porque el `{:exit, reason}` de `Task.async_stream` viaja sin la clave
+  # de la parte (la produce el cuerpo de la función) y antes se convertía en un
+  # `exit` que mataba el LiveView entero — el navegador reconectaba y volvía a
+  # pedir el mismo bundle que acababa de morir. La parte fallida se reporta con
+  # el centinela `:stats_part_failed`, que `handle_async/3` sabe leer: queda el
+  # período anterior en pantalla más el aviso.
   defp run_parallel(fun_list) do
     fun_list
     # max_concurrency: 3 — lanzar 5+ escaneos fríos en paralelo contra un
     # pool de 10 los hace competir por conexiones y page cache: el 15s de
     # DBConnection incluye la espera en cola, no solo la ejecución.
-    |> Task.async_stream(fn fun -> fun.() end,
+    |> Task.async_stream(fn fun -> run_part(fun) end,
       timeout: :infinity,
       max_concurrency: 3
     )
     |> Enum.map(fn
-      {:ok, result} -> result
-      {:exit, reason} -> exit({:stats_query_failed, reason})
+      {:ok, {:ok, result}} -> result
+      {:ok, {:error, reason}} -> {:stats_part_failed, reason}
+      {:exit, reason} -> {:stats_part_failed, reason}
     end)
+  end
+
+  defp run_part(fun) do
+    {:ok, fun.()}
+  rescue
+    exception -> {:error, exception}
+  catch
+    kind, reason -> {:error, {kind, reason}}
   end
 
   defp summary_to_metrics(summary) do

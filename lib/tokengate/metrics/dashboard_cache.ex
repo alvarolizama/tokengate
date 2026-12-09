@@ -158,6 +158,26 @@ defmodule Tokengate.Metrics.DashboardCache do
     :ok
   end
 
+  @doc """
+  Deletes every entry whose KEY matches `predicate`, and returns how many.
+
+  Used by the rollup writer to drop the coverage verdicts of the spans it just
+  rewrote: a verdict is a claim about specific hours, so a long TTL stays safe
+  only if rewriting those hours drops it instead of waiting for the clock.
+  Reads keys only — never the cached values.
+  """
+  @spec invalidate_matching((term() -> boolean())) :: non_neg_integer()
+  def invalidate_matching(predicate) when is_function(predicate, 1) do
+    if :ets.whereis(@table) == :undefined do
+      0
+    else
+      @table
+      |> :ets.select([{{:"$1", :_, :_}, [], [:"$1"]}])
+      |> Enum.filter(predicate)
+      |> Enum.count(fn key -> :ets.delete(@table, key) end)
+    end
+  end
+
   @doc "Invalidates all cache entries."
   @spec invalidate_all() :: :ok
   def invalidate_all do

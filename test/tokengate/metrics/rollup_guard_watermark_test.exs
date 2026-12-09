@@ -103,7 +103,7 @@ defmodule Tokengate.Metrics.RollupGuardWatermarkTest do
     assert stamps() == 4
   end
 
-  test "an hour the rollup does not cover keeps the span untrusted and is not stamped" do
+  test "an hour the rollup does not cover is stamped AS a mismatch and the span stays untrusted" do
     {from, to} = window()
     {_user, member} = user_and_member()
 
@@ -115,9 +115,17 @@ defmodule Tokengate.Metrics.RollupGuardWatermarkTest do
 
     refute StatsQueries.rollup_trusted?([from: from, to: to], from, to)
 
-    # Las otras tres horas sí cuadran y quedan selladas: el guard no pierde el
-    # trabajo hecho por una hora mala.
-    assert stamps() == 3
+    # Las CUATRO horas quedan selladas — las tres que cuadran y la que no. El
+    # sello de la mala guarda los DOS conteos, así que la próxima pregunta
+    # contesta `false` desde `rollup_watermarks` sin volver a contar nada: sin
+    # ese memo negativo, una sola hora rota re-escaneaba la ventana en cada
+    # carga. Un sello con conteos distintos nunca se lee como "cubierta".
+    assert stamps() == 4
+
+    %{rows: [[mismatched]]} =
+      Repo.query!("SELECT count(*) FROM rollup_watermarks WHERE raw_count <> rollup_count")
+
+    assert Decimal.equal?(mismatched, 1)
   end
 
   test "a scope's watermarks never vouch for another scope" do

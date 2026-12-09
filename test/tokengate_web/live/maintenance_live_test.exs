@@ -252,7 +252,15 @@ defmodule TokengateWeb.SettingsLiveTest do
       view |> element("#purge-expired-btn") |> render_click()
 
       assert has_element?(view, "#confirm-purge-modal")
-      assert has_element?(view, "#purge-cutoff", Date.to_iso8601(Date.add(Date.utc_today(), -90)))
+
+      assert has_element?(
+               view,
+               "#purge-cutoff",
+               Date.to_iso8601(
+                 Date.add(Date.utc_today(), -Tokengate.Logs.PartitionWorker.retention_days())
+               )
+             )
+
       # El preview lista la partición vencida por su nombre.
       assert has_element?(
                view,
@@ -291,9 +299,12 @@ defmodule TokengateWeb.SettingsLiveTest do
       # El audit guarda los conteos reales: la partición del fixture está entre
       # las dropeadas (junto a la partición inicial hardcodeada de la migración,
       # también vencida en este entorno).
-      assert %{"retention_days" => 90, "partitions_dropped" => dropped} = audit
+      assert %{"retention_days" => days, "partitions_dropped" => dropped} = audit
+      assert days == Tokengate.Logs.PartitionWorker.retention_days()
       assert name in dropped
-      assert Date.from_iso8601!(audit["cutoff_day"]) == Date.add(Date.utc_today(), -90)
+
+      assert Date.from_iso8601!(audit["cutoff_day"]) ==
+               Date.add(Date.utc_today(), -Tokengate.Logs.PartitionWorker.retention_days())
     end
 
     test "la purga no toca los contadores de consumo ni el mes en curso", %{conn: conn} do

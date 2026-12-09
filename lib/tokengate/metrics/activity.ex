@@ -35,6 +35,8 @@ defmodule Tokengate.Metrics.Activity do
   alias Tokengate.Metrics.Activity.Providers
   alias Tokengate.Metrics.Activity.Series
   alias Tokengate.Metrics.Activity.Subject
+  alias Tokengate.Metrics.Activity.Totals
+  alias Tokengate.Metrics.StatsQueries
 
   @now_window_seconds 300
   @consumers_limit 10
@@ -73,7 +75,8 @@ defmodule Tokengate.Metrics.Activity do
           providers: [Activity.Provider.t()],
           attention: [Activity.Alert.t()],
           series: [Activity.Series.bucket() | Activity.Series.period_bucket()],
-          source: :raw | :rollup | nil
+          source: :raw | :rollup | nil,
+          failed: [{atom(), term()}]
         }
 
   @doc """
@@ -106,20 +109,26 @@ defmodule Tokengate.Metrics.Activity do
         {:providers, fn -> Providers.now(window_seconds: window_seconds, now: now) end},
         {:series, fn -> Series.fetch(now: now, minutes: @series_minutes) end}
       ]
-      |> run_parallel()
+      |> run_parts()
+
+    totals = Map.get(parts, :totals, %{totals: Totals.empty(), previous: Totals.empty()})
+    users = Map.get(parts, :users, [])
+    services = Map.get(parts, :services, [])
+    providers = Map.get(parts, :providers, [])
 
     %{
       mode: :now,
       window: %{from: from, to: now, seconds: window_seconds},
       generated_at: now,
-      totals: parts.totals.totals,
-      previous: parts.totals.previous,
-      deltas: Delta.between(parts.totals.totals, parts.totals.previous),
-      consumers: %{users: parts.users, services: parts.services},
-      providers: parts.providers,
-      attention: Attention.build(parts.providers, users: parts.users, services: parts.services),
-      series: parts.series,
-      source: :raw
+      totals: totals.totals,
+      previous: totals.previous,
+      deltas: Delta.between(totals.totals, totals.previous),
+      consumers: %{users: users, services: services},
+      providers: providers,
+      attention: Attention.build(providers, users: users, services: services),
+      series: Map.get(parts, :series, []),
+      source: :raw,
+      failed: Map.get(parts, :failed, [])
     }
   end
 
@@ -150,28 +159,10 @@ defmodule Tokengate.Metrics.Activity do
     consumers_opts = consumer_window(opts, from, to)
 
     parts =
-      [
-        {:totals, fn -> Period.totals(opts) end},
-        {:users, fn -> Consumers.fetch(:users, consumers_opts) end},
-        {:services, fn -> Consumers.fetch(:services, consumers_opts) end},
-        {:providers, fn -> Providers.period(from: from, to: to) end},
-        {:series, fn -> Series.fetch_period(from: from, to: to || now) end}
-      ]
-      |> run_parallel()
+      period_parts(opts, from, to, now, consumers_opts)
+      |> run_parts()
 
-    %{
-      mode: :period,
-      window: %{from: from, to: to || now, seconds: nil},
-      generated_at: now,
-      totals: parts.totals.totals,
-      previous: parts.totals.previous,
-      deltas: Delta.between(parts.totals.totals, parts.totals.previous),
-      consumers: %{users: parts.users, services: parts.services},
-      providers: parts.providers,
-      attention: Attention.build(parts.providers, users: parts.users, services: parts.services),
-      series: parts.series,
-      source: parts.totals.source
-    }
+    build_period_bundle(parts, from, to || now, now)
   end
 
   @doc """
@@ -193,32 +184,24 @@ defmodule Tokengate.Metrics.Activity do
     consumers_opts = consumer_window(opts, from, to)
     previous = Period.previous_window(opts, from, to)
 
+    opts = with_coverage(opts, [{from, to}, {previous.from, previous.to}])
+    coverage = coverage_of(opts)
+
     parts =
-      [
-        {:totals, fn -> Period.totals(opts) end},
-        {:users, fn -> Consumers.fetch(:users, consumers_opts) end},
-        {:services, fn -> Consumers.fetch(:services, consumers_opts) end},
-        {:providers, fn -> Providers.period(from: from, to: to) end},
-        {:series, fn -> Series.fetch_period(from: from, to: to || now) end},
-        {:previous_series, fn -> Series.fetch_period(from: previous.from, to: previous.to) end}
-      ]
-      |> run_parallel()
+      (period_parts(opts, from, to, now, consumers_opts) ++
+         [
+           {:previous_series,
+            fn ->
+              Series.fetch_period(
+                from: previous.from,
+                to: previous.to,
+                coverage: coverage
+              )
+            end}
+         ])
+      |> run_parts()
 
-    bundle = %{
-      mode: :period,
-      window: %{from: from, to: to || now, seconds: nil},
-      generated_at: now,
-      totals: parts.totals.totals,
-      previous: parts.totals.previous,
-      deltas: Delta.between(parts.totals.totals, parts.totals.previous),
-      consumers: %{users: parts.users, services: parts.services},
-      providers: parts.providers,
-      attention: Attention.build(parts.providers, users: parts.users, services: parts.services),
-      series: parts.series,
-      source: parts.totals.source
-    }
-
-    {bundle, parts.previous_series}
+    {build_period_bundle(parts, from, to || now, now), Map.get(parts, :previous_series, [])}
   end
 
   @doc """
@@ -289,14 +272,111 @@ defmodule Tokengate.Metrics.Activity do
     if DateTime.compare(a, b) == :gt, do: a, else: b
   end
 
-  defp run_parallel(jobs) do
-    jobs
-    |> Task.async_stream(fn {key, job} -> {key, job.()} end,
+  # The period bundle's jobs, in the order they used to be written inline.
+  #
+  # The rollup-coverage verdict of every span of the bundle is resolved HERE,
+  # once, and handed down as `:coverage`: totals, series and each consumer
+  # breakdown read the same answer instead of asking the guard again (each ask
+  # that missed could reconcile the whole window against the raw logs).
+  defp period_parts(opts, from, to, now, consumers_opts) do
+    previous = Period.previous_window(opts, from, to)
+    opts = with_coverage(opts, [{from, to}, {previous.from, previous.to}])
+    coverage = coverage_of(opts)
+
+    [
+      {:totals, fn -> Period.totals(opts) end},
+      {:users,
+       fn -> Consumers.fetch(:users, Keyword.put(consumers_opts, :coverage, coverage)) end},
+      {:services,
+       fn -> Consumers.fetch(:services, Keyword.put(consumers_opts, :coverage, coverage)) end},
+      {:providers, fn -> Providers.period(from: from, to: to) end},
+      {:series, fn -> Series.fetch_period(from: from, to: to || now, coverage: coverage) end}
+    ]
+  end
+
+  # Idempotent: a bundle that already resolved its coverage keeps that map, so
+  # wrapping it twice does not ask the guard twice.
+  defp with_coverage(opts, windows) do
+    if Keyword.has_key?(opts, :coverage) do
+      opts
+    else
+      Keyword.put(opts, :coverage, StatsQueries.resolve_coverage(opts, windows))
+    end
+  end
+
+  defp coverage_of(opts), do: Keyword.get(opts, :coverage, %{})
+
+  @doc """
+  Runs the bundle's jobs with bounded concurrency and keeps the key of a part
+  that dies.
+
+  A job that raises, throws or exits is caught INSIDE the task, because
+  `Task.async_stream/3` reports a dead task as a bare `{:exit, reason}` — the
+  key is gone by then, and the previous version of this function turned that
+  into a `FunctionClauseError` in the caller. The failed part is left out of the
+  map and named in `:failed`, so the screen renders the parts that answered
+  instead of dying whole.
+  """
+  @spec run_parts([{atom(), (-> term())}]) :: map()
+  def run_parts(parts) do
+    parts
+    |> Task.async_stream(fn {key, job} -> {key, run_job(job)} end,
       max_concurrency: @max_concurrency,
       timeout: :infinity,
       on_timeout: :kill_task
     )
-    |> Map.new(fn {:ok, {key, value}} -> {key, value} end)
+    |> Enum.reduce(%{failed: []}, fn
+      {:ok, {key, {:ok, value}}}, acc -> Map.put(acc, key, value)
+      {:ok, {key, {:error, reason}}}, acc -> add_failure(acc, key, reason)
+      # Only reachable on an external kill (the stream has no timeout of its
+      # own), where even the key is lost.
+      {:exit, reason}, acc -> add_failure(acc, :unknown, reason)
+    end)
+    |> Map.update!(:failed, &Enum.reverse/1)
+  end
+
+  defp add_failure(acc, key, reason), do: Map.update!(acc, :failed, &[{key, reason} | &1])
+
+  defp run_job(job) do
+    {:ok, job.()}
+  rescue
+    exception -> {:error, exception}
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
+  @doc """
+  Assembles the period bundle out of the parts that answered.
+
+  A part missing from `parts` (see `run_parts/1`) is replaced by an empty
+  value — zeroed totals, empty lists, an empty series — and `:source` becomes
+  `nil` when the totals are the ones missing, because then nobody can say
+  whether the window was served from the rollup or from the raw logs. The
+  failed parts travel in the bundle as `:failed`.
+  """
+  @spec build_period_bundle(map(), DateTime.t(), DateTime.t(), DateTime.t()) :: t()
+  def build_period_bundle(parts, from, to, now) do
+    totals = Map.get(parts, :totals)
+    users = Map.get(parts, :users, [])
+    services = Map.get(parts, :services, [])
+    providers = Map.get(parts, :providers, [])
+    current = if totals, do: totals.totals, else: Totals.empty()
+    previous = if totals, do: totals.previous, else: Totals.empty()
+
+    %{
+      mode: :period,
+      window: %{from: from, to: to, seconds: nil},
+      generated_at: now,
+      totals: current,
+      previous: previous,
+      deltas: Delta.between(current, previous),
+      consumers: %{users: users, services: services},
+      providers: providers,
+      attention: Attention.build(providers, users: users, services: services),
+      series: Map.get(parts, :series, []),
+      source: if(totals, do: totals.source, else: nil),
+      failed: Map.get(parts, :failed, [])
+    }
   end
 
   defp default_now, do: DateTime.utc_now() |> DateTime.truncate(:second)

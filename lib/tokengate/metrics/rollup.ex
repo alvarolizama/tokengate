@@ -39,7 +39,29 @@ defmodule Tokengate.Metrics.Rollup do
   # Coverage guard for the FinOps hybrid reads: buckets inside the last
   # `@rollup_tail_hours` are still being re-aggregated by the worker, so the
   # rollup half stops there (same bound as `StatsQueries`' hybrid split).
+  #
+  # This is THE definition of the boundary between the two halves — the readers
+  # stop at `reader_tail_floor/0` and the writer's refresh starts there. They
+  # used to carry two separate `3`s in two modules and agreed only by luck: had
+  # either moved, the refresh would have started rewriting hours the readers
+  # serve from the rollup, dropping their coverage stamps every minute.
   @rollup_tail_hours 3
+
+  @doc "Hours of raw tail the rollup does not answer for, at the very top of the window."
+  @spec reader_tail_hours() :: pos_integer()
+  def reader_tail_hours, do: @rollup_tail_hours
+
+  @doc """
+  First UTC hour of the raw tail: the readers serve the rollup STRICTLY before
+  this instant, and the writer's refresh starts exactly here.
+  """
+  @spec reader_tail_floor(DateTime.t()) :: DateTime.t()
+  def reader_tail_floor(now \\ DateTime.utc_now()) do
+    now
+    |> DateTime.add(-reader_tail_hours() * 3600, :second)
+    |> DateTime.truncate(:second)
+    |> floor_hour()
+  end
 
   # TTL of the FinOps rollup-coverage verdict, same rationale (and value) as
   # `StatsQueries.@guard_cache_ttl_ms`.

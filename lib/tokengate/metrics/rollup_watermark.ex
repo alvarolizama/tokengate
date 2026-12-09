@@ -18,6 +18,7 @@ defmodule Tokengate.Metrics.RollupWatermark do
 
   import Ecto.Query
 
+  alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Repo
 
   @primary_key false
@@ -49,8 +50,31 @@ defmodule Tokengate.Metrics.RollupWatermark do
         )
       )
 
+    invalidate_verdicts(naive(from), naive(to))
+
     count
   end
+
+  # A cached coverage verdict about a span that OVERLAPS the rewritten range is
+  # a claim about rows that no longer exist, so it goes too. Verdicts of spans
+  # that END before the range survive — those are the closed windows a period
+  # bundle reads, and the writer never touches their hours, which is what makes
+  # the guard cache's long TTL safe.
+  defp invalidate_verdicts(from, to) do
+    if DashboardCache.available?() do
+      DashboardCache.invalidate_matching(fn
+        {:stats_rollup_guard, _scope, span_from, span_to} ->
+          overlaps?(naive(span_from), naive(span_to), from, to)
+
+        _ ->
+          false
+      end)
+    end
+  end
+
+  # Half-open ranges: touching at the boundary is not overlapping.
+  defp overlaps?(a_from, a_to, b_from, b_to),
+    do: NaiveDateTime.compare(a_from, b_to) == :lt and NaiveDateTime.compare(b_from, a_to) == :lt
 
   defp naive(%DateTime{} = datetime), do: DateTime.to_naive(datetime)
   defp naive(%NaiveDateTime{} = datetime), do: datetime

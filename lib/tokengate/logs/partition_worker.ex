@@ -103,7 +103,7 @@ defmodule Tokengate.Logs.PartitionWorker do
   alias Tokengate.Repo
 
   @lookahead_days 3
-  @retention_days 90
+  @retention_days 60
   # Safety cap: never process more than this many days of default-partition
   # backfill in a single run (a pathological backlog shouldn't wedge cron).
   @backfill_day_cap 2_000
@@ -111,6 +111,12 @@ defmodule Tokengate.Logs.PartitionWorker do
   # can hold millions of rows; one statement per day would hold a table lock
   # for as long as it takes to write all those dead tuples.
   @prune_batch_rows 50_000
+
+  # Expired days the default-partition prune handles per run. Bounded on
+  # purpose: the prune is resumable, so a backlog is drained over several nights
+  # instead of holding one job (and the DROP queued behind it) for as long as the
+  # backlog takes.
+  @prune_days_per_run 1
 
   @partition_prefix "request_logs_"
 
@@ -130,12 +136,58 @@ defmodule Tokengate.Logs.PartitionWorker do
 
   @impl true
   def perform(_job) do
-    ensure_upcoming_partitions(@lookahead_days)
-    backfill_default_partitions(retention_days: retention_days())
-    prune_default_partition(retention_days: retention_days())
-    cleanup_old_partitions(retention_days())
-    prune_shadow_evaluations(retention_days())
+    # Each step is isolated, and the DROP of the expired partitions runs SECOND —
+    # right behind the cheap ensure — instead of LAST. It is the step that keeps
+    # the partition count bounded, and it used to sit behind a prune of the
+    # default partition with no bound of its own: a slow or failing prune skipped
+    # the DROP for as long as the problem lasted, and an instance at 90 days of
+    # retention ended up carrying 144 partitions.
+    run_steps(maintenance_steps())
     :ok
+  end
+
+  @doc """
+  The nightly plan, in execution order. Exposed so the order itself is testable:
+  `cleanup_old_partitions/1` must come before the prune of the default
+  partition, never after it.
+  """
+  @spec maintenance_steps() :: [{atom(), (-> term())}]
+  def maintenance_steps do
+    [
+      {:ensure_upcoming_partitions, fn -> ensure_upcoming_partitions(@lookahead_days) end},
+      {:cleanup_old_partitions, fn -> cleanup_old_partitions(retention_days()) end},
+      {:backfill_default_partitions,
+       fn -> backfill_default_partitions(retention_days: retention_days()) end},
+      {:prune_default_partition,
+       fn -> prune_default_partition(retention_days: retention_days()) end},
+      {:prune_shadow_evaluations, fn -> prune_shadow_evaluations(retention_days()) end}
+    ]
+  end
+
+  @doc """
+  Runs maintenance steps in order, each one isolated from the others.
+
+  Returns `%{step => :ok | {:error, reason}}`. A step that raises or throws is
+  logged and the following ones still run: one broken step must not cancel the
+  rest of the nightly maintenance, which is what used to leave the expired
+  partitions in place.
+  """
+  @spec run_steps([{atom(), (-> term())}]) :: %{optional(atom()) => :ok | {:error, term()}}
+  def run_steps(steps) do
+    Map.new(steps, fn {name, fun} -> {name, run_step(name, fun)} end)
+  end
+
+  defp run_step(name, fun) do
+    _ = fun.()
+    :ok
+  rescue
+    exception ->
+      Logger.error("PartitionWorker: #{name} failed: #{inspect(exception)}")
+      {:error, exception}
+  catch
+    kind, reason ->
+      Logger.error("PartitionWorker: #{name} failed: #{inspect({kind, reason})}")
+      {:error, {kind, reason}}
   end
 
   # ---------------------------------------------------------------------------
@@ -341,6 +393,10 @@ defmodule Tokengate.Logs.PartitionWorker do
   this prune it is the one partition that grows forever and every
   `request_logs` scan pays for it.
 
+  Bounded by `:max_days` (default `#{@prune_days_per_run}` expired day per run):
+  it is resumable, so a backlog drains over several runs instead of blocking the
+  nightly job — and the DROP queued behind it — for as long as it takes.
+
   Returns `{:ok, %{days: n, deleted: n}}`.
   """
   @spec prune_default_partition(keyword()) ::
@@ -362,7 +418,7 @@ defmodule Tokengate.Logs.PartitionWorker do
           {days, deleted} =
             min_day
             |> Date.range(last_day)
-            |> Enum.take(@backfill_day_cap)
+            |> Enum.take(Keyword.get(opts, :max_days, @prune_days_per_run))
             |> Enum.reduce({0, 0}, fn day, {days, deleted} ->
               case delete_default_day(day) do
                 0 -> {days, deleted}

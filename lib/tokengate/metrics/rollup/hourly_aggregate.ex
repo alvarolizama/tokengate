@@ -44,7 +44,7 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
   # (`Tokengate.Logs.PartitionWorker.retention_days/0`): the rollup and the raw
   # table age out together, or the hybrid reads would serve a rollup window the
   # raw side no longer has.
-  @retention_days 90
+  @retention_days 60
 
   # The readers serve the rollup only for hours that closed at least
   # `@reader_tail_hours` ago (see `Tokengate.Metrics.StatsQueries`); raw rows

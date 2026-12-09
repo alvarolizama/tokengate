@@ -18,7 +18,10 @@ defmodule Tokengate.Metrics.Activity.Consumers do
 
   @dimensions [:users, :services, :models, :providers]
   @default_limit 10
-  @scope_keys [:member_ids, :user_ids, :group_member_ids]
+  # `:coverage` rides along: the bundle resolves the rollup-coverage verdict of
+  # each span ONCE and every ranking below reads it instead of asking the guard
+  # again.
+  @scope_keys [:member_ids, :user_ids, :group_member_ids, :coverage]
 
   @doc """
   Top consumers of `[from, to)` for `dimension`, sorted by cost, each one with

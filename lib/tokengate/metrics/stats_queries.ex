@@ -7,7 +7,7 @@ defmodule Tokengate.Metrics.StatsQueries do
 
   ## Why hybrid
 
-  The rollup worker re-aggregates the last `@tail_hours` (3) hours every 60s,
+  The rollup worker re-aggregates the raw tail (`Rollup.reader_tail_hours/0`) every 60s,
   so hours older than that are trustworthy; the tail of the window — anything
   after `now - 3h` — may not be in the rollup yet. Queries here split the
   requested `[from, to]` window at `rollup_cutoff = now - 3h`:
@@ -61,14 +61,17 @@ defmodule Tokengate.Metrics.StatsQueries do
 
   # Same refresh window the RollupWorker re-aggregates every tick — anything
   # older is immutable in practice (request_logs is append-only).
-  @tail_hours 3
 
   # TTL of the rollup-coverage verdict. The span it describes is CLOSED and
   # `request_logs` is append-only, so the only thing that can change the
   # answer mid-TTL is someone repairing the rollup (backfill). 60s keeps that
   # window short while removing the repeated COUNT from every viewer's read —
   # see `rollup_trusted?/4`.
-  @guard_cache_ttl_ms 60_000
+  # TTL of a coverage verdict. It has to be LONGER than the rollup worker's
+  # 60s refresh cycle, or the cache never serves and every load re-asks; what
+  # keeps it safe is `RollupWatermark.forget/2`, which drops the verdicts of the
+  # spans it rewrites instead of waiting for this to expire.
+  @guard_cache_ttl_ms 300_000
 
   # ---------------------------------------------------------------------
   # Summary
@@ -184,9 +187,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   # El corte fresco alineado a la hora: los buckets >= este instante se
   # leen de request_logs. Alinear evita el solape/descubrimiento del bucket
   # que contiene el corte cuando éste cae a media hora.
-  defp tail_floor do
-    DateTime.add(DateTime.utc_now(), -@tail_hours * 3600, :second) |> floor_hour()
-  end
+  defp tail_floor, do: Rollup.reader_tail_floor()
 
   defp floor_hour(%DateTime{} = dt),
     do: %{dt | minute: 0, second: 0, microsecond: {0, 0}}
@@ -1277,6 +1278,33 @@ defmodule Tokengate.Metrics.StatsQueries do
   # rollup span.
   @doc false
   def rollup_trusted?(opts, rollup_from, rollup_to, known_rollup_requests \\ nil) do
+    case pre_resolved_coverage(opts, rollup_from, rollup_to) do
+      {:ok, verdict} ->
+        # The bundle already answered this span: no reconciliation, no cache.
+        emit_coverage_ask(false, rollup_from, rollup_to)
+        verdict
+
+      :miss ->
+        verdict = ask_coverage(opts, rollup_from, rollup_to, known_rollup_requests)
+        emit_coverage_ask(true, rollup_from, rollup_to)
+        verdict
+    end
+  end
+
+  # The verdict a bundle resolved ONCE for this exact span
+  # (`resolve_coverage/2`), or `:miss` when this caller has to ask. The map is
+  # keyed by the guard's own span, so a caller whose window is different cannot
+  # inherit an answer that was never about it.
+  defp pre_resolved_coverage(opts, from, to) do
+    with %{} = resolved <- coverage_opt(opts),
+         {:ok, verdict} <- Map.fetch(resolved, {from, to}) do
+      {:ok, verdict}
+    else
+      _ -> :miss
+    end
+  end
+
+  defp ask_coverage(opts, rollup_from, rollup_to, known_rollup_requests) do
     if DateTime.compare(rollup_to, rollup_from) != :gt do
       true
     else
@@ -1294,44 +1322,119 @@ defmodule Tokengate.Metrics.StatsQueries do
     end
   end
 
+  @coverage_event [:tokengate, :metrics, :rollup_coverage]
+  # Emitted only when a reconciliation actually runs, with how many hours it
+  # looked at and how many grouped passes that took. Two loads of the same span
+  # must emit it once.
+  @reconcile_event [:tokengate, :metrics, :rollup_coverage_reconcile]
+
+  # Instrumentation only: `asked: false` is a section that reused the bundle's
+  # verdict, `asked: true` is a real reconciliation. One load should emit two
+  # `asked: true` (one per span) and a `false` for every section that consumed
+  # them.
+  defp emit_coverage_ask(asked?, from, to) do
+    :telemetry.execute(@coverage_event, %{count: 1}, %{span: {from, to}, asked: asked?})
+  end
+
+  @doc """
+  Resolves the coverage of every window of a bundle ONCE and returns the map a
+  caller hands down as `:coverage`.
+
+  A 30-day bundle used to ask the guard once per section — twice for the totals
+  (current and previous window), twice for the series and once more for every
+  consumer breakdown — and each ask that missed could fall back to reconciling
+  the whole span against the raw logs. With the map resolved here, every
+  section reads the same verdict and the guard answers once per window.
+
+  Windows outside the hybrid regime are left out: they never reach the guard.
+  """
+  @spec resolve_coverage(keyword() | map(), [{DateTime.t(), DateTime.t() | nil}]) :: map()
+  def resolve_coverage(opts, windows) do
+    base =
+      opts
+      |> coverage_opt_list()
+      |> Keyword.delete(:coverage)
+
+    Enum.reduce(windows, %{}, fn {from, to}, acc ->
+      if hybrid?(Keyword.put(base, :from, from)) do
+        rollup_from = ceil_hour(from)
+        bound = rollup_bound(to)
+        Map.put(acc, {rollup_from, bound}, rollup_trusted?(base, rollup_from, bound))
+      else
+        acc
+      end
+    end)
+  end
+
+  defp coverage_opt(opts) when is_list(opts), do: Keyword.get(opts, :coverage)
+  defp coverage_opt(opts) when is_map(opts), do: Map.get(opts, :coverage)
+
+  defp coverage_opt_list(opts) when is_list(opts), do: opts
+  defp coverage_opt_list(opts) when is_map(opts), do: Map.to_list(opts)
+
   defp verify_coverage(opts, rollup_from, rollup_to, _known_rollup_requests) do
     scope = guard_scope_key(opts)
+    stamps = span_stamps(scope, rollup_from, rollup_to)
 
-    case unverified_hours(scope, rollup_from, rollup_to) do
-      # Every hour of the span was already reconciled: a primary-key range read.
-      [] -> true
-      hours -> verify_hours(opts, scope, hours)
+    cond do
+      # A stamped mismatch is a fact about a closed hour, exactly like a stamp
+      # that matched: looking again cannot change it, and `forget/2` drops the
+      # stamp the moment the rollup rows of that hour are rewritten.
+      Enum.any?(stamps, fn {_hour, matches?} -> not matches? end) ->
+        false
+
+      true ->
+        case missing_hours(stamps, rollup_from, rollup_to) do
+          # Every hour of the span was already reconciled: a primary-key read.
+          [] -> true
+          hours -> verify_hours(opts, scope, hours)
+        end
     end
+  end
+
+  # The stamps of the span in ONE primary-key range read: `{hour, matched?}`.
+  #
+  # The two questions the guard asks about a closed span — "is any hour stamped
+  # as a disagreement?" and "which hours have no stamp yet?" — used to be two
+  # separate passes over this table, so every verification paid the probe twice.
+  # The row already carries both counts, so one read answers both.
+  defp span_stamps(scope, from, to) do
+    %{rows: rows} =
+      Repo.query!(
+        """
+        SELECT hour_utc, raw_count, rollup_count
+        FROM rollup_watermarks
+        WHERE scope = $1 AND hour_utc >= $2 AND hour_utc < $3
+        """,
+        [scope, to_naive(from), to_naive(to)],
+        timeout: stats_query_timeout()
+      )
+
+    Map.new(rows, fn [hour, raw, rollup] -> {hour_key(hour), raw == rollup} end)
   end
 
   # The hours of `[from, to)` this scope has no watermark for, ascending.
   #
-  # `generate_series` does the hour arithmetic on the server, so the list comes
-  # back bounded by the window and not by the row count of the logs: a 90-day
-  # span is 2160 rows of `timestamp` at worst, and the `NOT EXISTS` probe rides
-  # the watermark primary key.
-  defp unverified_hours(scope, from, to) do
-    %{rows: rows} =
-      Repo.query!(
-        """
-        SELECT gs
-        FROM generate_series($1::timestamp, $2::timestamp - interval '1 hour', interval '1 hour') AS gs
-        WHERE NOT EXISTS (
-          SELECT 1
-          FROM rollup_watermarks w
-          WHERE w.scope = $3 AND w.hour_utc = gs
-        )
-        ORDER BY gs
-        """,
-        [to_naive(from), to_naive(to), scope],
-        timeout: stats_query_timeout()
-      )
+  # The hour arithmetic now happens here and not in a `generate_series` on the
+  # server: the span is bounded by the guard's own window (2160 hours for a
+  # 90-day read, and the rollup bound keeps it well under that), which is the
+  # same bound the series had.
+  defp missing_hours(stamps, from, to) do
+    from
+    |> hours_until(to)
+    # `hour_key/1`, not the raw value: the timestamps the two count maps are
+    # keyed by are truncated to seconds. Without this, every lookup misses on
+    # BOTH sides, every hour compares 0 == 0, and the guard stamps the whole
+    # span as covered.
+    |> Enum.reject(&Map.has_key?(stamps, &1))
+  end
 
-    # `hour_key/1`, not the raw row: the `generate_series` value comes back with
-    # microsecond precision 6 while the two count maps are keyed by truncated
-    # seconds. Without this, every lookup misses on BOTH sides, every hour
-    # compares 0 == 0, and the guard stamps the whole span as covered.
-    Enum.map(rows, fn [hour] -> hour_key(hour) end)
+  defp hours_until(from, to, acc \\ []) do
+    if DateTime.compare(from, to) == :lt do
+      hours_until(DateTime.add(from, 3600, :second), to, [hour_key(from) | acc])
+    else
+      Enum.reverse(acc)
+    end
   end
 
   # Verifies the missing hours ONE BY ONE (attribution) and stamps the ones that
@@ -1340,23 +1443,50 @@ defmodule Tokengate.Metrics.StatsQueries do
   #
   # Returns true only when every hour of the span now has a watermark.
   defp verify_hours(opts, scope, hours) do
-    first = hd(hours)
-    last = hours |> List.last() |> NaiveDateTime.add(3600, :second)
+    runs = contiguous_runs(hours)
 
-    raw = raw_counts_by_hour(opts, first, last)
-    rollup = rollup_counts_by_hour(opts, first, last)
+    unverified =
+      Enum.reduce(runs, [], fn run, acc ->
+        first = hd(run)
+        last = run |> List.last() |> NaiveDateTime.add(3600, :second)
 
-    {verified, unverified} =
-      Enum.split_with(hours, fn hour ->
-        Map.get(raw, hour, 0) == Map.get(rollup, hour, 0)
+        raw = raw_counts_by_hour(opts, first, last)
+        rollup = rollup_counts_by_hour(opts, first, last)
+
+        # EVERY hour is stamped, the matching ones AND the mismatching ones: the
+        # row already carries both counts, so a disagreement is recorded as the
+        # fact it is and `mismatched_hours?/3` answers `false` from the table on
+        # the next ask. Stamping only the good hours is what made a single bad
+        # hour re-scan the span on every load.
+        stamp_watermarks(scope, run, raw, rollup)
+
+        Enum.reject(run, fn hour -> Map.get(raw, hour, 0) == Map.get(rollup, hour, 0) end) ++ acc
       end)
 
-    stamp_watermarks(scope, verified, raw, rollup)
+    :telemetry.execute(
+      @reconcile_event,
+      %{hours: length(hours), scans: length(runs)},
+      %{}
+    )
 
     unverified == []
   end
 
-  defp stamp_watermarks(_scope, [], _raw, _rollup), do: :ok
+  # Ascending hours folded into the runs where each hour follows the previous
+  # one. The scan is bounded to each run: two unverified hours far apart used to
+  # make ONE grouped pass cover everything between them.
+  defp contiguous_runs([first | rest]) do
+    {runs, current} =
+      Enum.reduce(rest, {[], [first]}, fn hour, {runs, [previous | _] = current} ->
+        if NaiveDateTime.diff(hour, previous, :second) == 3600 do
+          {runs, [hour | current]}
+        else
+          {[Enum.reverse(current) | runs], [hour]}
+        end
+      end)
+
+    Enum.reverse([Enum.reverse(current) | runs])
+  end
 
   defp stamp_watermarks(scope, hours, raw, rollup) do
     rows =
@@ -2104,7 +2234,12 @@ defmodule Tokengate.Metrics.StatsQueries do
     :provider_id,
     :sort_by,
     :limit,
-    :metric
+    :metric,
+    # Pass-through, not a filter: the pre-resolved coverage verdict a bundle
+    # hands down. Leaving it out of the allowlist made every caller that passes
+    # it fail `rollup_scope?` and drop silently to the raw path — the whole
+    # window re-scanned with no error anywhere.
+    :coverage
   ]
 
   defp rollup_scope?(filters) when is_map(filters),
@@ -2120,8 +2255,5 @@ defmodule Tokengate.Metrics.StatsQueries do
     Application.get_env(:tokengate, :stats_rollup, hybrid: true)[:hybrid] != false
   end
 
-  defp tail_from do
-    DateTime.add(DateTime.utc_now(), -@tail_hours * 3600, :second)
-    |> DateTime.truncate(:second)
-  end
+  defp tail_from, do: Rollup.reader_tail_floor()
 end

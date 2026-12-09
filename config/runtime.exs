@@ -8,6 +8,20 @@ import Config
 # The block below contains prod specific runtime configuration.
 
 # ---------------------------------------------------------------------------
+# Retención de logs, en días. 60 es el PISO, no un gusto: el selector `30d` de
+# /stats compara contra la ventana anterior, que llega a ~60 días atrás
+# (`Periods.previous_period_bounds/2`), así que por debajo de eso el delta
+# compara contra una ventana recortada y sale "correcto a la vista, equivocado"
+# — lo avisa `@min_retention_days` en `application.ex`. El default bajó de 90 a
+# 60: el rollup y las particiones diarias envejecen juntos con el MISMO corte
+# (`PartitionWorker.retention_days/0`), y 90 días cargaban ~95 particiones para
+# un delta que solo necesita 60.
+# ---------------------------------------------------------------------------
+config :tokengate,
+       :logs_retention_days,
+       String.to_integer(System.get_env("TOKENGATE_LOGS_RETENTION_DAYS", "60"))
+
+# ---------------------------------------------------------------------------
 # Circuit breaker (global — applies to all provider credentials)
 # ---------------------------------------------------------------------------
 config :tokengate, :circuit_breaker,

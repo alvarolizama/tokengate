@@ -231,11 +231,18 @@ defmodule Tokengate.Metrics.RollupWindowAlignmentTest do
       assert {:ok, %{rows: 0}} = RollupWorker.refresh_now(:w10_tail_worker)
       assert_received {:refresh_window, from, to}
 
-      # The window is the last closed hour plus the open one — not the 3-4h the
-      # old worker rewrote every 60s and nobody read (readers switch to raw
-      # inside the 3h tail).
-      assert from == DateTime.add(floor_hour(to), -3600, :second)
-      assert DateTime.diff(to, from, :second) <= 2 * 3600
+      # The window is EXACTLY what the readers leave unserved, derived from the
+      # one definition both sides share (`refresh_range/1`), not from a literal:
+      # the writer must never rewrite an hour a load stamps and trusts, because
+      # `RollupWatermark.forget/2` drops that hour's coverage stamp and the next
+      # load reconciles it against the raw logs again.
+      assert {from, to} == RollupWorker.refresh_range(to)
+      assert from == Rollup.reader_tail_floor(to)
+      # `from` is floored to the hour and `to` is the live instant, so the
+      # window is the tail plus the fraction of an hour already elapsed.
+      assert DateTime.diff(to, from, :second) in (Rollup.reader_tail_hours() * 3600)..((Rollup.reader_tail_hours() +
+                                                                                          1) *
+                                                                                         3600)
     end
 
     test "a failing cycle increments the counter, emits the error metric and backs off" do
