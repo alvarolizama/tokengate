@@ -1760,33 +1760,66 @@ defmodule Tokengate.Logs do
       `DashboardCache` (5s TTL), so N operators cost ONE scan per TTL. The
       per-service dimension belongs to the rollup only if `service_id` gets a
       column there (routed to the rollup phase, not invented here).
+    * `:only_ids` — the caller's own subject list (the page's service ids).
+      The aggregate is filtered to them instead of grouping every service.
+      Same numbers for a page that only renders those ids, and it is the one
+      knob that makes the cold-start fallback (counters not filled yet) cost
+      the page, not the whole table: `request_logs_service_inserted_idx` is
+      an index scan per partition instead of a sequential aggregate.
   """
   @spec total_spend_by_service(keyword() | map()) :: %{term() => Decimal.t()}
   def total_spend_by_service(opts \\ []) do
     {from, to} = spend_window(opts)
+    only_ids = only_ids(opts)
 
     # Lifetime (the "Total spend" column) comes from the durable counters: the
     # service axis has no rollup dimension, so this used to be a grouped scan of
     # every retained partition. An explicit window stays raw — the counters are
     # day-granular and a mid-day bound would over-include.
-    if is_nil(from) and is_nil(to) and ConsumptionCounters.populated?() do
-      ConsumptionCounters.spend_by_subject(:service)
-    else
-      RequestLog
-      |> where([rl], not is_nil(rl.service_id))
-      |> maybe_spend_from(from)
-      |> maybe_spend_to(to)
-      |> group_by([rl], rl.service_id)
-      |> select(
-        [rl],
-        {rl.service_id, fragment("COALESCE(SUM(?::numeric), 0)", rl.provider_cost_usd)}
-      )
-      # Full-partition-spanning aggregate over a growing table: needs the
-      # analytics budget, not the default 15s.
-      |> Repo.all(timeout: stats_timeout())
-      |> Map.new(fn {service_id, cost} -> {service_id, Decimal.new(to_string(cost))} end)
+    cond do
+      # An explicit empty subject list asks for nothing: never pay a query.
+      only_ids == [] ->
+        %{}
+
+      is_nil(from) and is_nil(to) and ConsumptionCounters.populated?() ->
+        ConsumptionCounters.spend_by_subject(:service)
+        |> take_only_ids(only_ids)
+
+      true ->
+        RequestLog
+        |> where([rl], not is_nil(rl.service_id))
+        |> maybe_only_ids(only_ids)
+        |> maybe_spend_from(from)
+        |> maybe_spend_to(to)
+        |> group_by([rl], rl.service_id)
+        |> select(
+          [rl],
+          {rl.service_id, fragment("COALESCE(SUM(?::numeric), 0)", rl.provider_cost_usd)}
+        )
+        # Full-partition-spanning aggregate over a growing table: needs the
+        # analytics budget, not the default 15s.
+        |> Repo.all(timeout: stats_timeout())
+        |> Map.new(fn {service_id, cost} -> {service_id, Decimal.new(to_string(cost))} end)
     end
   end
+
+  # `:only_ids` narrows the aggregate to the subjects the caller renders.
+  # `nil` (the default) means "every service".
+  defp only_ids(opts) when is_list(opts), do: only_ids(Map.new(opts))
+
+  defp only_ids(opts) when is_map(opts) do
+    case Map.get(opts, :only_ids) || Map.get(opts, "only_ids") do
+      nil -> nil
+      ids when is_list(ids) -> Enum.uniq(ids)
+      other -> raise ArgumentError, ":only_ids must be a list, got: #{inspect(other)}"
+    end
+  end
+
+  defp maybe_only_ids(query, nil), do: query
+  defp maybe_only_ids(query, ids), do: where(query, [rl], rl.service_id in ^ids)
+
+  defp take_only_ids(spend, nil), do: spend
+  defp take_only_ids(spend, ids), do: Map.take(spend, ids)
 
   defp spend_window(opts) when is_list(opts), do: spend_window(Map.new(opts))
 

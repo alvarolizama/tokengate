@@ -88,7 +88,13 @@ defmodule TokengateWeb.KeysPanel do
   attr :subject_kind, :string, required: true, doc: ~s("user" | "service")
   attr :subject_id, :string, required: true
   attr :keys, :list, required: true
-  attr :spend, :map, default: %{}
+
+  attr :spend, :map,
+    default: nil,
+    doc:
+      "Consumo por clave (`%{key_id => %{requests: _, cost_usd: _}}`). `nil` " <>
+        "omite la línea de uso (el panel de servicios no la carga)."
+
   attr :new_token, :string, default: nil
   attr :create_event, :string, required: true
   attr :revoke_event, :string, required: true
@@ -216,8 +222,10 @@ defmodule TokengateWeb.KeysPanel do
               </span>
             </div>
             <div class="text-xs font-mono text-base-content/50">
-              {key.key_prefix}•••• <% spend = Map.get(@spend, key.id) %>
-              <span class="ml-2 text-base-content/40">
+              {key.key_prefix}•••• <% spend = @spend && Map.get(@spend, key.id) %>
+              <%!-- Línea de uso opt-in: el panel de servicios no carga consumo
+                    por clave (`@spend` nil), así que no renderiza nada aquí. --%>
+              <span :if={@spend} class="ml-2 text-base-content/40">
                 {if spend,
                   do: "#{spend.requests} req · $#{fmt_money(spend.cost_usd)}",
                   else: gettext("no usage")}

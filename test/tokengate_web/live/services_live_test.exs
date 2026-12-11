@@ -503,6 +503,29 @@ defmodule TokengateWeb.ServicesLiveTest do
       assert has_element?(view, "#new-key-form")
     end
 
+    test "el panel de claves no agrega consumo por clave (sin línea de uso)", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      service = service_fixture()
+      k1 = create_service_key(service, "ci")
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/access/services")
+
+      # Abrir el panel leía 60 días de `request_logs` por clave
+      # (`Accounts.spend_by_api_key/2`) para pintar una línea de texto por fila.
+      sql = with_sql_log(fn -> view |> element("#keys-#{service.id}") |> render_click() end)
+
+      refute source_queries?(sql, "request_logs")
+
+      assert has_element?(view, "#service-keys-modal")
+      assert has_element?(view, "#key-#{k1.id}", "ci")
+      # Ni cifras de uso ni el «sin consumo» / «no usage» del panel de
+      # usuarios: la fila es el prefijo y la etiqueta, nada más.
+      refute has_element?(view, "#key-#{k1.id}", "req ·")
+      refute has_element?(view, "#key-#{k1.id}", "sin consumo")
+      refute has_element?(view, "#key-#{k1.id}", "no usage")
+    end
+
     test "crear una clave con etiqueta no toca las existentes", %{conn: conn} do
       %{user: admin, password: password} = register("admin")
       service = service_fixture()

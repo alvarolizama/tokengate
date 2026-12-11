@@ -834,6 +834,32 @@ defmodule Tokengate.LogsTest do
       assert Logs.total_spend_by_service(from: "no-es-fecha")[service.id] ==
                Map.fetch!(lifetime, service.id)
     end
+
+    test ":only_ids acota el agregado a los sujetos de la página" do
+      page = service_fixture()
+      other = service_fixture()
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      service_log_fixture(page, %{provider_cost_usd: "0.400000", inserted_at: now})
+      service_log_fixture(other, %{provider_cost_usd: "0.900000", inserted_at: now})
+
+      lifetime = Logs.total_spend_by_service()
+      scoped = Logs.total_spend_by_service(only_ids: [page.id])
+
+      # El número pedido es el mismo; lo que no pertenece a la página no viaja.
+      assert Map.keys(scoped) == [page.id]
+      assert Decimal.equal?(Map.fetch!(scoped, page.id), Map.fetch!(lifetime, page.id))
+
+      # La ventana explícita (camino crudo) filtra igual.
+      from = DateTime.add(now, -3600, :second)
+
+      assert Map.keys(Logs.total_spend_by_service(from: from, only_ids: [page.id])) == [
+               page.id
+             ]
+
+      # Página vacía: ni sujetos ni query.
+      assert Logs.total_spend_by_service(only_ids: []) == %{}
+    end
   end
 
   # ---------------------------------------------------------------------------

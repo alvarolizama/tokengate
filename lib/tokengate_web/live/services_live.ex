@@ -63,7 +63,6 @@ defmodule TokengateWeb.ServicesLive do
         |> assign(:keys_service_id, nil)
         |> assign(:keys_service_name, nil)
         |> assign(:keys, [])
-        |> assign(:keys_spend, %{})
         |> assign(:keys_by_service, %{})
         |> assign(:editing_key_id, nil)
         |> assign(:delete_target_id, nil)
@@ -189,11 +188,15 @@ defmodule TokengateWeb.ServicesLive do
     # Lifetime total: it walks every retained partition (Merge Append over ~90
     # of them), so it gets the 60s TTL its Users twin already uses — lifetime
     # spend barely moves in 5 seconds and this is the page's most expensive
-    # scan.
+    # scan. Scoped to the page's own ids (`:only_ids`) and keyed by them: the
+    # column only ever reads the 30 visible rows, so grouping every service
+    # (the cold-start fallback, when the counters have no rows yet) is work the
+    # page throws away. The cached map holds only the page's ids, hence the
+    # page in the key.
     total_spend =
       DashboardCache.fetch_or_compute(
-        {:services_total_spend},
-        fn -> Logs.total_spend_by_service() end,
+        {:services_total_spend, Enum.sort(service_ids)},
+        fn -> Logs.total_spend_by_service(only_ids: service_ids) end,
         ttl: 60_000
       )
 
@@ -710,7 +713,6 @@ defmodule TokengateWeb.ServicesLive do
      |> assign(:keys_service_id, nil)
      |> assign(:keys_service_name, nil)
      |> assign(:keys, [])
-     |> assign(:keys_spend, %{})
      |> assign(:new_token, nil)
      |> assign(:editing_key_id, nil)}
   end
@@ -1088,17 +1090,16 @@ defmodule TokengateWeb.ServicesLive do
     end
   end
 
-  # Keys activas del servicio + consumo por key, cargadas solo al abrir el panel.
-  # Revoked keys are soft-deleted: only active keys render (attribution survives
-  # in the DB, but revoked rows are never listed in the panel). The window is
-  # all the retained history: `request_logs` keeps nothing older.
+  # Keys activas del servicio, cargadas solo al abrir el panel. Revoked keys
+  # are soft-deleted: only active keys render (attribution survives in the DB,
+  # but revoked rows are never listed in the panel).
+  #
+  # No consumption line here: `Accounts.spend_by_api_key/2` aggregated 60 days
+  # of `request_logs` per key (heap fetch per row, cost scaling with the key's
+  # traffic) to feed one text line per row. The panel renders without it.
   defp load_service_keys(socket, service_id) do
-    keys = Accounts.list_api_keys_for_service(service_id)
-    spend = Accounts.spend_by_api_key(Enum.map(keys, & &1.id), Logs.retention_cutoff())
-
     socket
-    |> assign(:keys, keys)
-    |> assign(:keys_spend, spend)
+    |> assign(:keys, Accounts.list_api_keys_for_service(service_id))
   end
 
   # Surgical refresh of the row's Keys badge (F1). A key action only changes the
@@ -1492,7 +1493,6 @@ defmodule TokengateWeb.ServicesLive do
             subject_kind="service"
             subject_id={@keys_service_id}
             keys={@keys}
-            spend={@keys_spend}
             new_token={@new_token}
             create_event="create_service_key"
             revoke_event="revoke_service_key"
