@@ -58,6 +58,7 @@ defmodule TokengateWeb.ServicesLive do
         |> require_admin_hook()
         |> assign(:form, nil)
         |> assign(:editing_service_id, nil)
+        |> assign(:editing_service, nil)
         |> assign(:new_token, nil)
         |> assign(:keys_service_id, nil)
         |> assign(:keys_service_name, nil)
@@ -203,8 +204,8 @@ defmodule TokengateWeb.ServicesLive do
     |> assign(:monthly_spend_by_service, monthly_spend)
     |> assign(:service_credit, credit_map)
     |> assign(:total_spend_by_service, total_spend)
-    |> assign(:supervisors_map, build_supervisors_map(service_ids))
-    |> assign(:keys_by_service, Accounts.count_active_api_keys_by_service(service_ids))
+    |> assign(:supervisors_map, supervisors_by_service(service_ids))
+    |> assign(:keys_by_service, keys_by_service_counts(service_ids))
     |> assign(:page, page.page)
     |> assign(:total_count, page.total)
     |> assign(:total_pages, page.total_pages)
@@ -314,6 +315,83 @@ defmodule TokengateWeb.ServicesLive do
         )
       )
       |> Enum.group_by(& &1.service_id)
+    end
+  end
+
+  # Active-key count per service, cached 5s per service id — the same TTL and
+  # the same two-stage shape as `service_credit/1`: the page's ids are checked
+  # one by one in the cache and only the misses go to Postgres, in ONE batched
+  # query. Before this, every warm reload (search keystroke, sort, page change)
+  # re-ran the whole `GROUP BY service_id` count for ids whose answer had not
+  # moved.
+  #
+  # A service with no active keys is cached as `0` but kept OUT of the returned
+  # map: the assign only ever carries services that do have keys (the shape the
+  # `count_active_api_keys_by_service/1` map had), so the table renders the same
+  # badge and the same `Map.keys/1` set.
+  defp keys_by_service_counts([]), do: %{}
+
+  defp keys_by_service_counts(service_ids) do
+    {hits, missed} =
+      Enum.reduce(service_ids, {%{}, []}, fn service_id, {hits, missed} ->
+        case DashboardCache.fetch({:service_active_keys, service_id}) do
+          {:ok, 0} -> {hits, missed}
+          {:ok, count} -> {Map.put(hits, service_id, count), missed}
+          :miss -> {hits, [service_id | missed]}
+        end
+      end)
+
+    case missed do
+      [] ->
+        hits
+
+      missed ->
+        computed = Accounts.count_active_api_keys_by_service(Enum.reverse(missed))
+
+        Enum.each(missed, fn service_id ->
+          DashboardCache.put(
+            {:service_active_keys, service_id},
+            Map.get(computed, service_id, 0),
+            @credit_ttl_ms
+          )
+        end)
+
+        Map.merge(hits, computed)
+    end
+  end
+
+  # Supervisor rows (with `:user` preloaded) per service, cached 5s per service
+  # id. Same batched-miss fill as the key counts: a warm page reads ETS and
+  # never touches `service_supervisors`, a cold one pays a single query.
+  defp supervisors_by_service([]), do: %{}
+
+  defp supervisors_by_service(service_ids) do
+    {hits, missed} =
+      Enum.reduce(service_ids, {%{}, []}, fn service_id, {hits, missed} ->
+        case DashboardCache.fetch({:service_supervisors, service_id}) do
+          {:ok, []} -> {hits, missed}
+          {:ok, supervisors} -> {Map.put(hits, service_id, supervisors), missed}
+          :miss -> {hits, [service_id | missed]}
+        end
+      end)
+
+    case missed do
+      [] ->
+        hits
+
+      missed ->
+        missed = Enum.reverse(missed)
+        computed = build_supervisors_map(missed)
+
+        Enum.each(missed, fn service_id ->
+          DashboardCache.put(
+            {:service_supervisors, service_id},
+            Map.get(computed, service_id, []),
+            @credit_ttl_ms
+          )
+        end)
+
+        Map.merge(hits, computed)
     end
   end
 
@@ -475,14 +553,16 @@ defmodule TokengateWeb.ServicesLive do
     {:noreply,
      socket
      |> assign(:form, to_form(changeset, as: :service))
-     |> assign(:editing_service_id, :new)}
+     |> assign(:editing_service_id, :new)
+     |> assign(:editing_service, nil)}
   end
 
   def handle_event("cancel_form", _params, socket) do
     {:noreply,
      socket
      |> assign(:form, nil)
-     |> assign(:editing_service_id, nil)}
+     |> assign(:editing_service_id, nil)
+     |> assign(:editing_service, nil)}
   end
 
   def handle_event("edit_service", %{"id" => service_id}, socket) do
@@ -493,7 +573,11 @@ defmodule TokengateWeb.ServicesLive do
       {:noreply,
        socket
        |> assign(:form, to_form(changeset, as: :service))
-       |> assign(:editing_service_id, service.id)}
+       |> assign(:editing_service_id, service.id)
+       # The row is read ONCE, when the modal opens: `validate_service/2` builds
+       # every keystroke's changeset from this struct instead of re-reading the
+       # service per key.
+       |> assign(:editing_service, service)}
     else
       _ -> {:noreply, put_flash(socket, :error, gettext("Service not found."))}
     end
@@ -504,15 +588,12 @@ defmodule TokengateWeb.ServicesLive do
   def handle_event("validate_service", %{"service" => service_params}, socket) do
     changeset =
       case socket.assigns.editing_service_id do
-        :new ->
-          Accounts.change_service(%Service{}, service_params)
-
-        id when is_binary(id) ->
-          (Accounts.get_service(id) || %Service{})
-          |> Accounts.change_service(service_params)
-
-        _ ->
+        nil ->
           nil
+
+        _new_or_existing ->
+          (socket.assigns[:editing_service] || %Service{})
+          |> Accounts.change_service(service_params)
       end
 
     if changeset do
@@ -663,7 +744,7 @@ defmodule TokengateWeb.ServicesLive do
            |> assign(:new_token, token)
            |> put_flash(:info, gettext("Key created. Copy it now: it is not shown again."))
            |> load_service_keys(service_id)
-           |> load_services()}
+           |> refresh_keys_badge(service_id)}
 
         {:error, _changeset} ->
           {:noreply, put_flash(socket, :error, gettext("Could not create the key."))}
@@ -748,7 +829,7 @@ defmodule TokengateWeb.ServicesLive do
        |> assign(:editing_key_id, nil)
        |> put_flash(:info, gettext("Key revoked."))
        |> load_service_keys(service_id)
-       |> load_services()}
+       |> refresh_keys_badge(service_id)}
     else
       {:error, :not_active} ->
         {:noreply, put_flash(socket, :error, gettext("That key is no longer active."))}
@@ -782,7 +863,7 @@ defmodule TokengateWeb.ServicesLive do
        |> put_flash(:info, gettext("Key deleted. Its historical consumption is preserved."))
        |> assign(:editing_key_id, nil)
        |> load_service_keys(service_id)
-       |> load_services()}
+       |> refresh_keys_badge(service_id)}
     else
       _ ->
         {:noreply, put_flash(socket, :error, gettext("Key not found."))}
@@ -872,7 +953,7 @@ defmodule TokengateWeb.ServicesLive do
        |> put_flash(:info, gettext("Supervisor added."))
        |> assign(:supervisor_search_results, [])
        |> assign(:supervisor_search_query, "")
-       |> load_services()}
+       |> refresh_supervisors_badge(service_id)}
     else
       _ ->
         {:noreply, put_flash(socket, :error, gettext("Could not add the supervisor."))}
@@ -894,7 +975,7 @@ defmodule TokengateWeb.ServicesLive do
       {:noreply,
        socket
        |> put_flash(:info, gettext("Supervisor removed."))
-       |> load_services()}
+       |> refresh_supervisors_badge(service_id)}
     else
       _ ->
         {:noreply, put_flash(socket, :error, gettext("Could not remove the supervisor."))}
@@ -1020,6 +1101,76 @@ defmodule TokengateWeb.ServicesLive do
     |> assign(:keys_spend, spend)
   end
 
+  # Surgical refresh of the row's Keys badge (F1). A key action only changes the
+  # count of the service it touched; `load_services/1` used to re-page the table
+  # and recompute the 30d stats, credit and lifetime spend of all 30 visible rows
+  # just to repaint that one badge.
+  #
+  # The count comes from the keys already in assigns (`load_service_keys/2` runs
+  # first), so this adds no query. The cache entry is rewritten too: a later
+  # page load inside the TTL must not be served the pre-action count.
+  defp refresh_keys_badge(socket, service_id) do
+    count = length(socket.assigns.keys)
+
+    keys_by_service =
+      if count > 0 do
+        Map.put(socket.assigns.keys_by_service, service_id, count)
+      else
+        Map.delete(socket.assigns.keys_by_service, service_id)
+      end
+
+    DashboardCache.put({:service_active_keys, service_id}, count, @credit_ttl_ms)
+
+    socket
+    |> assign(:keys_by_service, keys_by_service)
+    |> restream_service_row(service_id)
+    |> maybe_reload_no_keys_page()
+  end
+
+  # The services table is a LiveView stream (`phx-update="stream"`): assigning
+  # `:keys_by_service`/`:supervisors_map` alone never repaints the rows — only
+  # `stream_insert` does. Re-inserting the page's own `%Service{}` struct (no
+  # query) refreshes the row's badges in place, the same pattern groups_live
+  # uses after updating its granted-models map.
+  defp restream_service_row(socket, service_id) do
+    case Enum.find(socket.assigns.all_services, &(&1.id == service_id)) do
+      nil -> socket
+      service -> stream_insert(socket, :services, service)
+    end
+  end
+
+  # The `no_keys` filter decides row MEMBERSHIP by key count: a row that just won
+  # or lost its last key has to enter or leave the listing, and that moves the
+  # total and the page slice — only the paged load can resolve it. Under every
+  # other filter the row set is unchanged, so the badge is all that refreshes.
+  defp maybe_reload_no_keys_page(socket) do
+    if socket.assigns.filter_status == "no_keys" do
+      load_services(socket)
+    else
+      socket
+    end
+  end
+
+  # Surgical refresh of the row's supervisor count (F1): one query for the ONE
+  # service instead of a whole page load. The rows carry `:user` preloaded
+  # because the detail modal renders the chip with the supervisor's name.
+  defp refresh_supervisors_badge(socket, service_id) do
+    supervisors = Accounts.service_supervisors(service_id)
+
+    DashboardCache.put({:service_supervisors, service_id}, supervisors, @credit_ttl_ms)
+
+    supervisors_map =
+      if supervisors == [] do
+        Map.delete(socket.assigns.supervisors_map, service_id)
+      else
+        Map.put(socket.assigns.supervisors_map, service_id, supervisors)
+      end
+
+    socket
+    |> assign(:supervisors_map, supervisors_map)
+    |> restream_service_row(service_id)
+  end
+
   defp save_service(socket, :new, service_params) do
     case Accounts.create_service(service_params) do
       {:ok, service} ->
@@ -1030,6 +1181,7 @@ defmodule TokengateWeb.ServicesLive do
          |> put_flash(:info, gettext("Service created."))
          |> assign(:form, nil)
          |> assign(:editing_service_id, nil)
+         |> assign(:editing_service, nil)
          |> load_services()}
 
       {:error, changeset} ->
@@ -1060,6 +1212,7 @@ defmodule TokengateWeb.ServicesLive do
            |> put_flash(:info, gettext("Service updated."))
            |> assign(:form, nil)
            |> assign(:editing_service_id, nil)
+           |> assign(:editing_service, nil)
            |> load_services()}
 
         {:error, changeset} ->

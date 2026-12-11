@@ -128,6 +128,9 @@ defmodule Tokengate.CreditsCountersParityTest do
     with_counters = Credits.spend_and_limit_by_subjects([{:user, user.id}])
 
     Repo.delete_all(ConsumptionCounter)
+    # Borrar las filas a mano no es el backfill, así que el memo del veredicto
+    # se suelta explícitamente (`populated?/0` está memoizado por TTL).
+    ConsumptionCounters.forget_populated?()
     refute ConsumptionCounters.populated?()
 
     from_logs = Credits.spend_and_limit_by_subjects([{:user, user.id}])

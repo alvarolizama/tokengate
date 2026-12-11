@@ -195,6 +195,9 @@ defmodule Tokengate.CreditsTest do
       # Contadores vacíos (deploy sin backfill): la lectura vuelve a los logs.
       Repo.delete_all(ConsumptionCounter)
       refute ConsumptionCounters.populated?()
+      # `populated?/0` quedó memoizado por la lectura anterior; se suelta para
+      # que `summaries/1` vuelva a preguntar y el conteo de queries sea real.
+      ConsumptionCounters.forget_populated?()
 
       counts =
         count_queries(~w(request_logs consumption_counters), fn -> Credits.summaries([member]) end)

@@ -17,6 +17,9 @@ defmodule Tokengate.Metrics.ConsumptionCounters do
       aggregate computed with a query over the logs, exact in integer micro-USD.
     * `topup_mismatches/1` — the same comparison for the money table
       (`topup_consumption_counters`), which drives `remaining_usd`.
+    * `populated?/0` — the guard every reader consults before trusting the
+      counters. Its verdict is memoized for 15s and `backfill/0` drops it, so
+      a page load pays one `EXISTS` instead of one per consultation.
 
   The log sum is the reference: `provider_cost_usd` is `numeric(12,6)`, so
   `ROUND(usd * 1_000_000)` per row is lossless and the two sides must match to
@@ -29,8 +32,17 @@ defmodule Tokengate.Metrics.ConsumptionCounters do
 
   import Ecto.Query
 
+  alias Tokengate.Cache
   alias Tokengate.Metrics.ConsumptionCounter
   alias Tokengate.Repo
+
+  # Tagged key in the shared `Tokengate.Cache` table (see its moduledoc: keys
+  # are tuples so two datasets never get confused in one scan).
+  @populated_key {:consumption_counters, :populated?}
+  # Short on purpose: the verdict is a claim about a table, not about money.
+  # 15s bounds how long a hot backfill takes to be seen by a node that missed
+  # the invalidation, and keeps the read deduplication inside one page load.
+  @populated_ttl_ms :timer.seconds(15)
 
   @doc """
   Total spend per subject, straight from the durable counters.
@@ -98,9 +110,36 @@ defmodule Tokengate.Metrics.ConsumptionCounters do
   True when the counters hold at least one row — the guard the readers use
   before trusting them (a deployment that has not backfilled yet keeps reading
   the raw aggregates).
+
+  The verdict is memoized for `@populated_ttl_ms`: one page load consults this
+  guard several times (the services credit context asks it once per axis and
+  the totals ask it again), while the answer only changes when the counters are
+  backfilled — so re-running the `EXISTS` per consultation is pure waste. A
+  cold or vanished memo still runs the query (fail-open; the cache is an
+  optimization, never a dependency), and `backfill/0` drops the entry so the
+  switch to the counters happens on the write that makes them authoritative.
   """
   def populated? do
-    Repo.exists?(from c in ConsumptionCounter, select: 1, limit: 1)
+    Cache.fetch(@populated_key, populated_ttl_ms(), fn ->
+      Repo.exists?(from c in ConsumptionCounter, select: 1, limit: 1)
+    end)
+  end
+
+  @doc """
+  Drops the memoized `populated?/0` verdict.
+
+  `backfill/0` calls it (that write is what flips the verdict). Also the escape
+  hatch for anything that empties `consumption_counters` behind the context'
+  back — a test truncating the table, a manual rollback.
+  """
+  def forget_populated? do
+    Cache.invalidate(@populated_key)
+  end
+
+  # Test hook: a `0` TTL makes every read run the `EXISTS` (the stale-memo
+  # path) without sleeping for the real window.
+  defp populated_ttl_ms do
+    Application.get_env(:tokengate, :consumption_counters_populated_ttl_ms, @populated_ttl_ms)
   end
 
   @doc "micro-USD → USD, same 6 decimals `numeric(12,6)` stores."
@@ -118,17 +157,30 @@ defmodule Tokengate.Metrics.ConsumptionCounters do
   trigger bump the snapshot missed survives. All three statements share one
   transaction: either every axis is written or none is.
 
+  This is the write that flips `populated?/0`, so the memoized verdict is
+  dropped afterwards — the next reader (same node or, through
+  `Tokengate.CacheInvalidation`, any node) trusts the counters immediately.
+
   Returns `{:ok, %{user_rows: n, service_rows: n, topup_rows: n}}` with the
   number of buckets written per axis.
   """
   def backfill do
-    Repo.transaction(fn ->
-      user_rows = Repo.query!(user_backfill_sql()).num_rows
-      service_rows = Repo.query!(service_backfill_sql()).num_rows
-      topup_rows = Repo.query!(topup_backfill_sql()).num_rows
+    result =
+      Repo.transaction(fn ->
+        user_rows = Repo.query!(user_backfill_sql()).num_rows
+        service_rows = Repo.query!(service_backfill_sql()).num_rows
+        topup_rows = Repo.query!(topup_backfill_sql()).num_rows
 
-      %{user_rows: user_rows, service_rows: service_rows, topup_rows: topup_rows}
-    end)
+        %{user_rows: user_rows, service_rows: service_rows, topup_rows: topup_rows}
+      end)
+
+    # Outside the transaction on purpose: an ETS invalidation must never be
+    # able to roll the backfill back. Dropping it after a failed transaction is
+    # harmless (the verdict did not change; the next read just repeats the
+    # `EXISTS`).
+    forget_populated?()
+
+    result
   end
 
   @doc """

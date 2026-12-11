@@ -310,6 +310,64 @@ defmodule Tokengate.Metrics.DashboardCacheTest do
     end
   end
 
+  # The services listing caches its two per-row badges (active key count and
+  # supervisor rows) as ONE entry per service id, so a warm reload reads ETS
+  # instead of re-running the `GROUP BY service_id` count and the
+  # `service_supervisors` preload for the whole page.
+  describe "per-service badge entries (services listing)" do
+    test "one service's invalidate leaves the other services' entries intact" do
+      s1 = {:service_active_keys, "s1"}
+      s2 = {:service_active_keys, "s2"}
+
+      :ok = DashboardCache.put(s1, 3, 5_000)
+      :ok = DashboardCache.put(s2, 0, 5_000)
+
+      # A key action on s1 must not cost the rest of the page a re-query.
+      :ok = DashboardCache.invalidate(s1)
+
+      assert DashboardCache.fetch(s1) == :miss
+      assert DashboardCache.fetch(s2) == {:ok, 0}
+    end
+
+    test "a cached zero is a hit, so services without keys never re-query" do
+      key = {:service_active_keys, "no-keys-service"}
+      :ok = DashboardCache.put(key, 0, 5_000)
+
+      call_count = :counters.new(1, [:atomics])
+
+      compute = fn ->
+        :counters.add(call_count, 1, 1)
+        0
+      end
+
+      assert DashboardCache.fetch_or_compute(key, compute) == 0
+      assert :counters.get(call_count, 1) == 0
+    end
+
+    test "an aged badge entry misses, so the next load recounts instead of sticking" do
+      key = {:service_active_keys, "stale"}
+      :ok = DashboardCache.put(key, 7, 5_000)
+
+      expired_deadline = System.monotonic_time(:millisecond) - 1
+      :ets.insert(:tokengate_dashboard_cache, {key, 7, expired_deadline})
+
+      assert DashboardCache.fetch(key) == :miss
+
+      # The post-action recount writes the fresh value back.
+      :ok = DashboardCache.put(key, 8, 5_000)
+      assert DashboardCache.fetch(key) == {:ok, 8}
+    end
+
+    test "supervisor rows are cached per service id as a plain list" do
+      key = {:service_supervisors, "s1"}
+      rows = [%{user_id: "u1", user: %{name: "Ada"}}]
+
+      :ok = DashboardCache.put(key, rows, 5_000)
+
+      assert DashboardCache.fetch(key) == {:ok, rows}
+    end
+  end
+
   defp wait_until(fun, tries \\ 100)
 
   defp wait_until(_fun, 0), do: flunk("condition never became true")

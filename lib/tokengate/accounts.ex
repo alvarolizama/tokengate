@@ -1615,12 +1615,23 @@ defmodule Tokengate.Accounts do
     )
   end
 
-  @doc "Lista las keys activas de un servicio (N keys con label); las ocultas no cuentan."
+  # Campos que el panel de claves (`TokengateWeb.KeysPanel`) renderiza: id (los
+  # handlers), label, key_prefix y status. `key_hash` viajaba en cada fila sin
+  # que ninguna superficie de lectura lo usara — superficie de secreto y ancho
+  # de fila de más. La limpieza de sticky, que sí necesita el hash, tiene su
+  # propia lectura (`active_service_key_hashes/1`).
+  @doc """
+  Lista las keys activas de un servicio (N keys con label); las ocultas no cuentan.
+
+  Selecciona sólo los campos que el panel renderiza (`id`, `label`, `key_prefix`,
+  `status`); el resto de la struct queda `nil` a propósito.
+  """
   def list_api_keys_for_service(service_id) do
     Repo.all(
       from ak in ApiKey,
         where: ak.service_id == ^service_id and ak.status == "active" and is_nil(ak.hidden_at),
-        order_by: [desc: ak.inserted_at]
+        order_by: [desc: ak.inserted_at],
+        select: struct(ak, [:id, :label, :key_prefix, :status])
     )
   end
 
@@ -1780,11 +1791,20 @@ defmodule Tokengate.Accounts do
   """
   def clear_service_sticky_routes(service_id) when is_binary(service_id) do
     service_id
-    |> list_api_keys_for_service()
-    |> Enum.map(& &1.key_hash)
+    |> active_service_key_hashes()
     |> then(&Tokengate.Routing.StickyTracker.clear_all_for_api_key_hashes/1)
 
     :ok
+  end
+
+  # `list_api_keys_for_service/1` no selecciona `key_hash` (el panel no lo
+  # renderiza), y limpiar la stickiness necesita exactamente ese hash.
+  defp active_service_key_hashes(service_id) do
+    Repo.all(
+      from ak in ApiKey,
+        where: ak.service_id == ^service_id and ak.status == "active" and is_nil(ak.hidden_at),
+        select: ak.key_hash
+    )
   end
 
   # ---------------------------------------------------------------------------

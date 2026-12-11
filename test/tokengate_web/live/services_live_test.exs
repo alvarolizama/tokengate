@@ -559,7 +559,9 @@ defmodule TokengateWeb.ServicesLiveTest do
 
       replacement = Enum.find(active, &(&1.id != k2.id))
       assert replacement.label == "revocar"
-      assert replacement.key_hash != k1.key_hash
+      # `list_api_keys_for_service/1` no selecciona `key_hash` (el panel no lo
+      # renderiza), así que el hash nuevo se lee por id.
+      assert Accounts.get_api_key(replacement.id).key_hash != k1.key_hash
       assert has_element?(view, "#new-key-token")
     end
 
@@ -1115,5 +1117,267 @@ defmodule TokengateWeb.ServicesLiveTest do
              })
 
     assert audit.changes["changes"]["router_enabled"] == "true"
+  end
+
+  # --------------------------------------------------------------------------
+  # F1 — surgical badge refresh: a key/supervisor action repaints ONE row
+  # --------------------------------------------------------------------------
+  #
+  # Every one of these handlers used to end with `load_services()`, which
+  # re-paged the table and recomputed the 30d stats, credit and lifetime spend
+  # of all 30 visible rows just to move one badge. The invariant these tests
+  # pin is: the badge changes, and the paged listing query (`FROM "services"`
+  # with LIMIT/OFFSET) does NOT run.
+  describe "F1 — refresco quirúrgico de badges" do
+    defp service_key!(service, label) do
+      {_token, key_hash, key_prefix} = Accounts.generate_api_key_material()
+
+      {:ok, key} =
+        Accounts.create_api_key(%{
+          "subject_type" => "service",
+          "service_id" => service.id,
+          "key_hash" => key_hash,
+          "key_prefix" => key_prefix,
+          "label" => label
+        })
+
+      key
+    end
+
+    test "crear una clave sube el badge sin re-paginar la tabla", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      service = service_fixture()
+      other = service_fixture()
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/access/services")
+
+      assert has_element?(view, "#keys-#{service.id}", "0 claves")
+
+      view |> element("#keys-#{service.id}") |> render_click()
+
+      sql =
+        with_sql_log(fn ->
+          view |> form("#new-key-form", %{key: %{label: "ci"}}) |> render_submit()
+        end)
+
+      assert has_element?(view, "#keys-#{service.id}", "1 claves")
+      assert has_element?(view, "#keys-#{other.id}", "0 claves")
+      refute Enum.any?(sql, &page_query?/1)
+
+      # The row is still the same stream item, not a re-streamed table.
+      assert has_element?(view, "#service-#{service.id}")
+    end
+
+    test "ocultar una clave baja el badge sin re-paginar la tabla", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      service = service_fixture()
+      k1 = service_key!(service, "efímera")
+      _k2 = service_key!(service, "estable")
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/access/services")
+
+      assert has_element?(view, "#keys-#{service.id}", "2 claves")
+
+      view |> element("#keys-#{service.id}") |> render_click()
+
+      sql = with_sql_log(fn -> view |> element("#hide-key-#{k1.id}") |> render_click() end)
+
+      assert has_element?(view, "#keys-#{service.id}", "1 claves")
+      refute Enum.any?(sql, &page_query?/1)
+    end
+
+    # The one case where the row SET changes: the `no_keys` filter decides
+    # membership by key count, so the page reloads (same listing as before).
+    test "bajo el filtro sin claves, crear una clave saca la fila del listado", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      service = service_fixture()
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/access/services?filter=no_keys")
+
+      assert has_element?(view, "#service-#{service.id}")
+
+      view |> element("#keys-#{service.id}") |> render_click()
+      view |> form("#new-key-form", %{key: %{label: "primera"}}) |> render_submit()
+
+      refute has_element?(view, "#service-#{service.id}")
+    end
+
+    test "revocar una clave mantiene el conteo y no re-pagina la tabla", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      service = service_fixture()
+      k1 = service_key!(service, "revocar")
+      _k2 = service_key!(service, "seguir")
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/access/services")
+
+      assert has_element?(view, "#keys-#{service.id}", "2 claves")
+
+      view |> element("#keys-#{service.id}") |> render_click()
+
+      # Revoke = issue a replacement, so the ACTIVE count does not move.
+      sql = with_sql_log(fn -> view |> element("#revoke-key-#{k1.id}") |> render_click() end)
+
+      assert has_element?(view, "#keys-#{service.id}", "2 claves")
+      refute Enum.any?(sql, &page_query?/1)
+    end
+
+    test "añadir y quitar supervisor mueven el badge de miembros sin re-paginar", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      service = service_fixture()
+      %{user: supervisor} = register("user")
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/access/services")
+
+      assert has_element?(view, "#members-link-#{service.id}", "0")
+
+      # The supervisor controls live in the detail modal.
+      view |> element("#detail-#{service.id}") |> render_click()
+
+      sql =
+        with_sql_log(fn ->
+          render_hook(view, "add_supervisor", %{
+            "service-id" => service.id,
+            "user-id" => supervisor.id
+          })
+        end)
+
+      assert has_element?(view, "#members-link-#{service.id}", "1")
+      # The chip renders from the surgically refreshed map (name preloaded).
+      assert has_element?(view, "#supervisor-#{supervisor.id}", supervisor.name)
+      refute Enum.any?(sql, &page_query?/1)
+
+      sql =
+        with_sql_log(fn ->
+          render_hook(view, "remove_supervisor", %{
+            "service-id" => service.id,
+            "user-id" => supervisor.id
+          })
+        end)
+
+      assert has_element?(view, "#members-link-#{service.id}", "0")
+      refute has_element?(view, "#supervisor-#{supervisor.id}")
+      refute Enum.any?(sql, &page_query?/1)
+    end
+
+    # P2 — the edit modal read the row from Postgres on EVERY keystroke.
+    test "el modal de edición no vuelve a leer el servicio por tecla", %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      service = service_fixture()
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/access/services")
+
+      # Opening the modal reads the row exactly once.
+      open_sql = with_sql_log(fn -> view |> element("#edit-#{service.id}") |> render_click() end)
+      assert source_queries?(open_sql, "services")
+      assert has_element?(view, "#service-form-modal")
+
+      typed =
+        with_sql_log(fn ->
+          view
+          |> form("#service-form", %{service: %{name: "Renombrado #{unique()}"}})
+          |> render_change()
+        end)
+
+      # No `FROM "services"` at all: the changeset is built from the struct the
+      # modal was opened with.
+      refute source_queries?(typed, "services")
+      assert has_element?(view, "#service-form-modal")
+
+      # And the form still saves from that same cached struct.
+      new_name = "Guardado #{unique()}"
+
+      view
+      |> form("#service-form", %{service: %{name: new_name}})
+      |> render_submit()
+
+      assert Accounts.get_service(service.id).name == new_name
+      refute has_element?(view, "#service-form-modal")
+    end
+
+    # P3 — keys_by_service / supervisors_map respect the 5s DashboardCache TTL:
+    # a warm reload (sort) reads ETS and never re-queries those two tables.
+    test "keys_by_service y supervisors_map se sirven del cache en una recarga tibia",
+         %{conn: conn} do
+      %{user: admin, password: password} = register("admin")
+      service = service_fixture()
+      _key = service_key!(service, "cacheada")
+      {:ok, _} = Accounts.add_service_supervisor(service.id, admin.id)
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/access/services")
+
+      assert has_element?(view, "#keys-#{service.id}", "1 claves")
+      assert has_element?(view, "#members-link-#{service.id}", "1")
+
+      # Both per-service entries landed in the cache during the first load.
+      assert {:ok, 1} = Tokengate.Metrics.DashboardCache.fetch({:service_active_keys, service.id})
+
+      assert {:ok, [cached_supervisor]} =
+               Tokengate.Metrics.DashboardCache.fetch({:service_supervisors, service.id})
+
+      assert cached_supervisor.user_id == admin.id
+      assert cached_supervisor.user.id == admin.id
+
+      # Warm reload: same page, same ids — the two maps come from the cache.
+      sql =
+        with_sql_log(fn ->
+          view |> element("th button[phx-value-field='name']") |> render_click()
+        end)
+
+      refute source_queries?(sql, "service_supervisors")
+      refute source_queries?(sql, "api_keys")
+      # The paged listing itself still runs once (that is the load, not the maps).
+      assert Enum.count(sql, &page_query?/1) == 1
+    end
+  end
+
+  ## SQL capture ---------------------------------------------------------------
+  #
+  # `load_services/1` is identified by its own listing query: Ecto reports the
+  # table it reads in `metadata[:source]` ("services") and the query carries the
+  # LIMIT/OFFSET page slice. Counting real queries (instead of reaching into
+  # assigns) is what makes "load_services did not run" a fact.
+
+  defp with_sql_log(fun) do
+    parent = self()
+    handler_id = {__MODULE__, make_ref()}
+
+    :telemetry.attach(
+      handler_id,
+      [:tokengate, :repo, :query],
+      fn _event, _measurements, metadata, _config ->
+        send(parent, {:sql, metadata[:source], metadata.query})
+      end,
+      nil
+    )
+
+    try do
+      fun.()
+      drain_sql([])
+    after
+      :telemetry.detach(handler_id)
+    end
+  end
+
+  defp drain_sql(acc) do
+    receive do
+      {:sql, source, query} -> drain_sql([{source, query} | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  defp page_query?({source, query}) do
+    source == "services" and String.contains?(query, "LIMIT")
+  end
+
+  defp source_queries?(sql_log, source) do
+    Enum.any?(sql_log, fn {sql_source, _query} -> sql_source == source end)
   end
 end

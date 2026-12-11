@@ -209,9 +209,10 @@ defmodule Tokengate.Credits do
     users = for {:user, id} <- subjects, do: id
     services = for {:service, id} <- subjects, do: id
     only_limit = Keyword.get(opts, :only_limit, false)
+    populated? = counters_populated?(users, services)
 
-    user_spend = spend_grouped_users(users, only_limit)
-    service_spend = spend_grouped_services(services, only_limit)
+    user_spend = spend_grouped_users(users, only_limit, populated?)
+    service_spend = spend_grouped_services(services, only_limit, populated?)
 
     Map.new(subjects, fn
       {:user, id} = subject -> {subject, Map.get(user_spend, id, Decimal.new(0))}
@@ -228,9 +229,10 @@ defmodule Tokengate.Credits do
   def spend_and_limit_by_subjects(subjects) when is_list(subjects) do
     users = for {:user, id} <- subjects, do: id
     services = for {:service, id} <- subjects, do: id
+    populated? = counters_populated?(users, services)
 
-    {user_spend, user_limit} = spend_and_limit_grouped_users(users)
-    {svc_spend, svc_limit} = spend_and_limit_grouped_services(services)
+    {user_spend, user_limit} = spend_and_limit_grouped_users(users, populated?)
+    {svc_spend, svc_limit} = spend_and_limit_grouped_services(services, populated?)
 
     spend =
       Map.new(subjects, fn
@@ -248,22 +250,24 @@ defmodule Tokengate.Credits do
   end
 
   defp spend_and_limit_for_subject({:user, id}) do
-    {spend, limit} = spend_and_limit_grouped_users([id])
+    {spend, limit} = spend_and_limit_grouped_users([id], counters_populated?())
     {Map.get(spend, id, Decimal.new(0)), Map.get(limit, id, Decimal.new(0))}
   end
 
   defp spend_and_limit_for_subject({:service, id}) do
-    {spend, limit} = spend_and_limit_grouped_services([id])
+    {spend, limit} = spend_and_limit_grouped_services([id], counters_populated?())
     {Map.get(spend, id, Decimal.new(0)), Map.get(limit, id, Decimal.new(0))}
   end
 
-  defp spend_and_limit_grouped_users([]), do: {%{}, %{}}
+  defp spend_and_limit_grouped_users([], _populated?), do: {%{}, %{}}
 
-  defp spend_and_limit_grouped_users(user_ids), do: spend_and_limit(:user, user_ids)
+  defp spend_and_limit_grouped_users(user_ids, populated?),
+    do: spend_and_limit(:user, user_ids, populated?)
 
-  defp spend_and_limit_grouped_services([]), do: {%{}, %{}}
+  defp spend_and_limit_grouped_services([], _populated?), do: {%{}, %{}}
 
-  defp spend_and_limit_grouped_services(service_ids), do: spend_and_limit(:service, service_ids)
+  defp spend_and_limit_grouped_services(service_ids, populated?),
+    do: spend_and_limit(:service, service_ids, populated?)
 
   # ---------------------------------------------------------------------------
   # Lectura del mes en curso por sujeto
@@ -285,8 +289,24 @@ defmodule Tokengate.Credits do
   # es el mismo guard que ya usa `Logs.total_spend_by_user/0`.
   # ---------------------------------------------------------------------------
 
-  defp spend_and_limit(kind, scope) do
-    if ConsumptionCounters.populated?() do
+  # El veredicto de los contadores se resuelve UNA vez por lectura y se pasa
+  # hacia abajo: la página de servicios pregunta por las dos mitades (usuarios y
+  # servicios) y antes pagaba un `EXISTS` idéntico por cada una. Sin sujetos no
+  # hay nada que agregar, así que tampoco se pregunta (una lista vacía no debe
+  # costar una query).
+  #
+  # `ConsumptionCounters.populated?/0` memoiza su veredicto con TTL corto, así
+  # que incluso los caminos que preguntan por su cuenta (una llamada suelta a
+  # `spend_by_subjects/2`) no repiten el `EXISTS` dentro de la misma carga.
+  defp counters_populated? do
+    ConsumptionCounters.populated?()
+  end
+
+  defp counters_populated?([], []), do: false
+  defp counters_populated?(_users, _services), do: counters_populated?()
+
+  defp spend_and_limit(kind, scope, populated?) do
+    if populated? do
       spend_and_limit_from_counters(kind, scope)
     else
       spend_and_limit_from_logs(kind, scope)
@@ -373,21 +393,21 @@ defmodule Tokengate.Credits do
     "Etc/UTC" |> Tokengate.Periods.start_of_month_utc() |> DateTime.to_date()
   end
 
-  defp spend_grouped_users([], _only_limit), do: %{}
+  defp spend_grouped_users([], _only_limit, _populated?), do: %{}
 
-  defp spend_grouped_users(user_ids, only_limit) do
+  defp spend_grouped_users(user_ids, only_limit, populated?) do
     # Lectura directa de la columna del sujeto, **idéntica** a la de servicios:
     # el sufijo tiene que quedarse sin `join`. El usuario ya no depende de que
     # la membresía (`group_members`, que el cambio de sub borra en cascada)
     # siga existiendo para poder agregarse.
-    {spend, limit_spend} = spend_and_limit(:user, user_ids)
+    {spend, limit_spend} = spend_and_limit(:user, user_ids, populated?)
     if only_limit, do: limit_spend, else: spend
   end
 
-  defp spend_grouped_services([], _only_limit), do: %{}
+  defp spend_grouped_services([], _only_limit, _populated?), do: %{}
 
-  defp spend_grouped_services(service_ids, only_limit) do
-    {spend, limit_spend} = spend_and_limit(:service, service_ids)
+  defp spend_grouped_services(service_ids, only_limit, populated?) do
+    {spend, limit_spend} = spend_and_limit(:service, service_ids, populated?)
     if only_limit, do: limit_spend, else: spend
   end
 
@@ -471,7 +491,7 @@ defmodule Tokengate.Credits do
   # top-up). Same grouping, same window, one pass — from the durable counters
   # (one row per user per day) instead of every retained partition of the month.
   defp spend_grouped_all_users_with_limit do
-    spend_and_limit(:user, :all)
+    spend_and_limit(:user, :all, counters_populated?())
   end
 
   # Every user with a live top-up, resolved through `Topups` (the single
