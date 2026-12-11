@@ -48,6 +48,13 @@ defmodule Tokengate.Credits do
   defp stats_timeout,
     do: Application.get_env(:tokengate, :stats_query_timeout_ms, @stats_timeout)
 
+  # Caller-supplied per-read timeout (a page that must degrade fast) overrides
+  # the module default; `nil` keeps the analytics timeout. The default is left
+  # untouched on purpose: `@stats_timeout` is shared by the Users page and the
+  # nightly budgets read, which still want the long budget.
+  defp stats_timeout(nil), do: stats_timeout()
+  defp stats_timeout(ms) when is_integer(ms), do: ms
+
   alias Tokengate.Logs.RequestLog
   alias Tokengate.Repo
 
@@ -226,13 +233,14 @@ defmodule Tokengate.Credits do
 
   Returns `%{spend: %{subject => Decimal.t()}, limit_spend: %{subject => Decimal.t()}}`.
   """
-  def spend_and_limit_by_subjects(subjects) when is_list(subjects) do
+  def spend_and_limit_by_subjects(subjects, opts \\ []) when is_list(subjects) do
     users = for {:user, id} <- subjects, do: id
     services = for {:service, id} <- subjects, do: id
     populated? = counters_populated?(users, services)
+    timeout = Keyword.get(opts, :timeout)
 
-    {user_spend, user_limit} = spend_and_limit_grouped_users(users, populated?)
-    {svc_spend, svc_limit} = spend_and_limit_grouped_services(services, populated?)
+    {user_spend, user_limit} = spend_and_limit_grouped_users(users, populated?, timeout)
+    {svc_spend, svc_limit} = spend_and_limit_grouped_services(services, populated?, timeout)
 
     spend =
       Map.new(subjects, fn
@@ -250,24 +258,24 @@ defmodule Tokengate.Credits do
   end
 
   defp spend_and_limit_for_subject({:user, id}) do
-    {spend, limit} = spend_and_limit_grouped_users([id], counters_populated?())
+    {spend, limit} = spend_and_limit_grouped_users([id], counters_populated?(), nil)
     {Map.get(spend, id, Decimal.new(0)), Map.get(limit, id, Decimal.new(0))}
   end
 
   defp spend_and_limit_for_subject({:service, id}) do
-    {spend, limit} = spend_and_limit_grouped_services([id], counters_populated?())
+    {spend, limit} = spend_and_limit_grouped_services([id], counters_populated?(), nil)
     {Map.get(spend, id, Decimal.new(0)), Map.get(limit, id, Decimal.new(0))}
   end
 
-  defp spend_and_limit_grouped_users([], _populated?), do: {%{}, %{}}
+  defp spend_and_limit_grouped_users([], _populated?, _timeout), do: {%{}, %{}}
 
-  defp spend_and_limit_grouped_users(user_ids, populated?),
-    do: spend_and_limit(:user, user_ids, populated?)
+  defp spend_and_limit_grouped_users(user_ids, populated?, timeout),
+    do: spend_and_limit(:user, user_ids, populated?, timeout)
 
-  defp spend_and_limit_grouped_services([], _populated?), do: {%{}, %{}}
+  defp spend_and_limit_grouped_services([], _populated?, _timeout), do: {%{}, %{}}
 
-  defp spend_and_limit_grouped_services(service_ids, populated?),
-    do: spend_and_limit(:service, service_ids, populated?)
+  defp spend_and_limit_grouped_services(service_ids, populated?, timeout),
+    do: spend_and_limit(:service, service_ids, populated?, timeout)
 
   # ---------------------------------------------------------------------------
   # Lectura del mes en curso por sujeto
@@ -305,17 +313,17 @@ defmodule Tokengate.Credits do
   defp counters_populated?([], []), do: false
   defp counters_populated?(_users, _services), do: counters_populated?()
 
-  defp spend_and_limit(kind, scope, populated?) do
+  defp spend_and_limit(kind, scope, populated?, timeout \\ nil) do
     if populated? do
-      spend_and_limit_from_counters(kind, scope)
+      spend_and_limit_from_counters(kind, scope, timeout)
     else
-      spend_and_limit_from_logs(kind, scope)
+      spend_and_limit_from_logs(kind, scope, timeout)
     end
   end
 
   # `scope` es la lista de ids del sujeto, o `:all` para todo el que tenga
   # bucket en el mes (el agregado org-wide de los listados).
-  defp spend_and_limit_from_counters(kind, scope) do
+  defp spend_and_limit_from_counters(kind, scope, timeout) do
     column = subject_field(kind)
     from_day = month_start_date()
 
@@ -335,7 +343,7 @@ defmodule Tokengate.Credits do
       end
 
     query
-    |> Repo.all(timeout: stats_timeout())
+    |> Repo.all(timeout: stats_timeout(timeout))
     |> Enum.reduce({%{}, %{}}, fn {id, spent_micro, limit_micro}, {spend, limit_spend} ->
       {Map.put(spend, id, ConsumptionCounters.micro_to_usd(spent_micro)),
        Map.put(limit_spend, id, ConsumptionCounters.micro_to_usd(limit_micro))}
@@ -347,7 +355,7 @@ defmodule Tokengate.Credits do
   # que se reconcilian los contadores. El agregado que `spend_grouped_users/2`
   # ya no usa sigue viviendo aquí, así que las dos rutas comparten una sola
   # definición de la ventana y del filtro.
-  defp spend_and_limit_from_logs(kind, scope) when kind in [:user, :service] do
+  defp spend_and_limit_from_logs(kind, scope, timeout) when kind in [:user, :service] do
     column = subject_field(kind)
 
     query =
@@ -372,7 +380,7 @@ defmodule Tokengate.Credits do
        )}
     )
     # `since(nil)` spans every partition: give it the analytics timeout.
-    |> Repo.all(timeout: stats_timeout())
+    |> Repo.all(timeout: stats_timeout(timeout))
     |> collect_spend_and_limit()
   end
 
@@ -628,9 +636,9 @@ defmodule Tokengate.Credits do
   @doc """
   Resumen de los servicios en lote, indexado por `service_id`.
   """
-  def service_summaries(services) when is_list(services) do
+  def service_summaries(services, opts \\ []) when is_list(services) do
     subjects = Enum.map(services, &{:service, &1.id})
-    %{spend: spend, limit_spend: limit_spend} = spend_and_limit_by_subjects(subjects)
+    %{spend: spend, limit_spend: limit_spend} = spend_and_limit_by_subjects(subjects, opts)
     topups = Topups.summaries(subjects)
 
     Map.new(services, fn service ->

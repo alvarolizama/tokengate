@@ -44,6 +44,13 @@ defmodule Tokengate.Metrics.ConsumptionCounters do
   # the invalidation, and keeps the read deduplication inside one page load.
   @populated_ttl_ms :timer.seconds(15)
 
+  # `spend_by_subject/1` is one index range over the counters, but it runs on
+  # the page load path and once carried NO timeout, so it silently fell back to
+  # DBConnection's 15s default — non-obvious and easy to drift. Pin it so the
+  # read is deterministic: the page's lifetime-total column must answer (or
+  # fail) on a known budget instead of whatever the connection default is.
+  @spend_by_subject_timeout_ms 15_000
+
   @doc """
   Total spend per subject, straight from the durable counters.
 
@@ -61,7 +68,8 @@ defmodule Tokengate.Metrics.ConsumptionCounters do
         where: not is_nil(field(c, ^field)),
         group_by: field(c, ^field),
         select: {field(c, ^field), fragment("COALESCE(SUM(?), 0)::bigint", c.spend_micro)}
-      )
+      ),
+      timeout: @spend_by_subject_timeout_ms
     )
     |> Map.new(fn {id, micro} -> {id, micro_to_usd(micro)} end)
   end
