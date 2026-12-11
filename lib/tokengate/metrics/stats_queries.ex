@@ -137,6 +137,67 @@ defmodule Tokengate.Metrics.StatsQueries do
     end
   end
 
+  @doc """
+  Per-provider metrics for the provider detail page
+  (`TokengateWeb.StatsLive` `provider_metrics/2`).
+
+  The served fields (cost, tokens, requests, errors, latency, TPS) answer
+  with the same hybrid machinery as `summary/1`: the closed, hour-aligned
+  part of the window comes from `request_metrics_hourly` behind the coverage
+  guard, and only the raw edges are aggregated.
+
+  `avg_ttft_ms` is the one field that keeps a WHOLE-window raw read: the
+  rollup has no TTFT column, and the merge can only average the raw edges'
+  samples, so a tail-only average would silently drop the closed hours'
+  samples. That scan persists — it is the one window sweep this read keeps.
+
+  Semantics note: this read answers SERVED traffic, like every other hybrid
+  Stats read. The rollup filters the classifier's own billed call
+  (`request_type = 'router_decision'`) out of request_count, tokens and
+  latency — only `decision_count`/`decision_cost_micro` keep it, and no
+  measure keeps its tokens or latency — so a decision-inclusive hybrid is
+  impossible. The raw TTFT overlay does NOT exclude decisions (the same
+  filters `Logs.cost_summary/1` answers today), so `avg_ttft_ms` never
+  moves. On traffic without router decisions every field equals
+  `Logs.cost_summary/1`, which `provider_metrics_parity_test.exs` pins.
+  """
+  @spec provider_metrics(binary(), keyword()) :: map()
+  def provider_metrics(provider_id, opts) do
+    from = Keyword.fetch!(opts, :from)
+    to = Keyword.get(opts, :to)
+
+    summary(%{provider_id: provider_id, from: from, to: to})
+    |> Map.merge(raw_provider_ttft(provider_id, from, to))
+  end
+
+  # Whole-window raw TTFT — the one scan this read keeps. No decision
+  # exclusion: `avg_ttft_ms` must keep meaning "the mean over every sample
+  # the window measured", exactly what `cost_summary/1` answers today.
+  defp raw_provider_ttft(provider_id, from, to) do
+    result =
+      RequestLog
+      |> where([rl], rl.provider_id == ^provider_id)
+      |> where([rl], rl.inserted_at >= ^from)
+      |> maybe_to(to)
+      |> select([rl], %{
+        ttft_count: fragment("COUNT(ttft_ms)"),
+        avg_ttft_ms: fragment("AVG(ttft_ms)")
+      })
+      |> Repo.one()
+
+    %{ttft_count: result.ttft_count, avg_ttft_ms: avg_to_float(result.avg_ttft_ms)}
+  end
+
+  # Same conversion `Logs.cost_summary/1` applies to its averages
+  # (`avg_to_float/1` is private there): Postgres AVG returns numeric, the
+  # maps publish plain floats rounded to one decimal.
+  defp avg_to_float(nil), do: nil
+
+  defp avg_to_float(%Decimal{} = d), do: d |> Decimal.to_float() |> Float.round(1)
+
+  defp avg_to_float(n) when is_float(n), do: Float.round(n, 1)
+  defp avg_to_float(n) when is_integer(n), do: Float.round(n / 1, 1)
+
   # Fin de la parte rollup: la ventana acotada al corte fresco y alineada a
   # la hora — los buckets se leen con `<` (ver `maybe_rollup_to`), así que
   # el bucket que arranca exactamente en `bound` queda para el lado crudo.

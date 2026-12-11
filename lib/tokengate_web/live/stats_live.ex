@@ -2144,9 +2144,11 @@ defmodule TokengateWeb.StatsLive do
 
   # Costo y tokens del proveedor en el período. La confiabilidad (tier, score,
   # p95, fallos) NO se recalcula acá: sale de la fila del ranking, que es la
-  # misma que pinta la tabla de proveedores.
+  # misma que pinta la tabla de proveedores. Lectura híbrida de tráfico
+  # servido (rollup tras el guard de cobertura + bordes crudos) con overlay
+  # crudo de TTFT de ventana completa — ver `StatsQueries.provider_metrics/2`.
   defp provider_metrics(provider_id, opts) do
-    Logs.cost_summary(%{provider_id: provider_id, from: opts[:from], to: opts[:to]})
+    StatsQueries.provider_metrics(provider_id, from: opts[:from], to: opts[:to])
   end
 
   defp empty_provider_metrics do

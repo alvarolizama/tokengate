@@ -21,6 +21,8 @@ defmodule Tokengate.Logs do
   alias Tokengate.Accounts.GroupMember
   alias Tokengate.Metrics.ConsumptionCounters
   alias Tokengate.Metrics.RequestMetricsHourly
+  alias Tokengate.Metrics.Rollup.HourlyAggregate
+  alias Tokengate.Metrics.StatsQueries
 
   @default_limit 50
   @max_limit 500
@@ -1742,28 +1744,39 @@ defmodule Tokengate.Logs do
 
   @doc """
   Per-service total spend. Returns `%{service_id => Decimal.t()}` — the sum of
-  `provider_cost_usd` (the real cost) from `request_logs` grouped by service.
+  `provider_cost_usd` (the real cost) grouped by service.
   Used by the admin services page for the "Gasto total" column.
 
-  ## Why there is no rollup half here
+  ## Sources
 
-  `total_spend_by_user/0` is hybrid because `request_metrics_hourly` carries
-  `user_id`. It does NOT carry `service_id` (its dimensions are
-  user/member/model/provider), so a per-service aggregate CANNOT be served
-  from the rollup — any "hybrid" on this axis would silently under-count. The
-  raw grouped scan stays, bounded by two things:
+    * No window (the lifetime "Total spend" column): the durable consumption
+      counters when they are populated — one row per service per UTC day, an
+      index range instead of a GROUP BY over every retained partition, and it
+      keeps meaning "lifetime" after the retention drops old days. Until the
+      counters are backfilled, the read falls back to the raw grouped scan.
+    * An explicit `:from`/`:to` window: hybrid — the closed, hour-aligned part
+      of the window is served from `request_metrics_hourly`, which carries the
+      `service_id` dimension (migration 20261205061633) and every measure this
+      aggregate sums; only the raw edges (the partial first hour plus the
+      fresh tail) come from `request_logs`. The rollup half is only used when
+      the coverage guard (`StatsQueries.rollup_trusted?/4`) vouches for the
+      span and none of its buckets predates the FinOps dimensions
+      (`HourlyAggregate.dimensions_populated?/2`); otherwise the WHOLE window
+      is read raw, the same numbers this reader has always published. Integer
+      `cost_micro` sums are exact here: `provider_cost_usd` is `numeric(12,6)`,
+      so `ROUND(usd * 1_000_000)` loses nothing.
+
+  The raw scan stays bounded by:
 
     * `:from` / `:to` — an explicit window. A caller that only renders a
       recent window pays only for that window's partitions; without them the
       read spans the retained history, which is what the column means.
     * the caller's shared cache. `services_live` reads this through
-      `DashboardCache` (5s TTL), so N operators cost ONE scan per TTL. The
-      per-service dimension belongs to the rollup only if `service_id` gets a
-      column there (routed to the rollup phase, not invented here).
+      `DashboardCache` (5s TTL), so N operators cost ONE scan per TTL.
     * `:only_ids` — the caller's own subject list (the page's service ids).
-      The aggregate is filtered to them instead of grouping every service.
-      Same numbers for a page that only renders those ids, and it is the one
-      knob that makes the cold-start fallback (counters not filled yet) cost
+      Both halves filter to them instead of grouping every service. Same
+      numbers for a page that only renders those ids, and it is the one knob
+      that makes the cold-start fallback (counters not filled yet) cost
       the page, not the whole table: `request_logs_service_inserted_idx` is
       an index scan per partition instead of a sequential aggregate.
   """
@@ -1772,36 +1785,151 @@ defmodule Tokengate.Logs do
     {from, to} = spend_window(opts)
     only_ids = only_ids(opts)
 
-    # Lifetime (the "Total spend" column) comes from the durable counters: the
-    # service axis has no rollup dimension, so this used to be a grouped scan of
-    # every retained partition. An explicit window stays raw — the counters are
-    # day-granular and a mid-day bound would over-include.
     cond do
       # An explicit empty subject list asks for nothing: never pay a query.
       only_ids == [] ->
         %{}
 
+      # Lifetime (the "Total spend" column) comes from the durable counters:
+      # one row per service per UTC day. They cannot answer a mid-day bound,
+      # so an explicit window skips them.
       is_nil(from) and is_nil(to) and ConsumptionCounters.populated?() ->
         ConsumptionCounters.spend_by_subject(:service)
         |> take_only_ids(only_ids)
 
       true ->
-        RequestLog
-        |> where([rl], not is_nil(rl.service_id))
-        |> maybe_only_ids(only_ids)
-        |> maybe_spend_from(from)
-        |> maybe_spend_to(to)
-        |> group_by([rl], rl.service_id)
-        |> select(
-          [rl],
-          {rl.service_id, fragment("COALESCE(SUM(?::numeric), 0)", rl.provider_cost_usd)}
-        )
-        # Full-partition-spanning aggregate over a growing table: needs the
-        # analytics budget, not the default 15s.
-        |> Repo.all(timeout: stats_timeout())
-        |> Map.new(fn {service_id, cost} -> {service_id, Decimal.new(to_string(cost))} end)
+        windowed_spend_by_service(from, to, only_ids)
     end
   end
+
+  # An explicit window is served hybrid: the closed, hour-aligned part from
+  # the rollup, the raw edges from request_logs. Without a `:from` there is
+  # nothing to partition — the lifetime read stays raw (the counters branch
+  # above owns it once they are populated).
+  defp windowed_spend_by_service(from, to, only_ids) do
+    case service_spend_rollup_span(from, to) do
+      nil ->
+        raw_spend_by_service(from, to, only_ids)
+
+      {rollup_from, rollup_to} ->
+        rollup = rollup_spend_by_service(rollup_from, rollup_to, only_ids)
+
+        # Same raw-edge partition as `Rollup.breakdown_by_service/1` and
+        # `StatsQueries`: the partial first hour (when `from` does not fall
+        # on an hour boundary) plus everything from the rollup bound on —
+        # disjoint, together the requested window.
+        start_edge =
+          if DateTime.compare(rollup_from, from) == :gt do
+            raw_spend_by_service_edge(from, rollup_from, only_ids)
+          else
+            %{}
+          end
+
+        tail_edge = raw_spend_by_service_tail(rollup_to, to, only_ids)
+
+        rollup
+        |> merge_spend_maps(start_edge)
+        |> merge_spend_maps(tail_edge)
+    end
+  end
+
+  # One closed, hour-aligned span the rollup may answer for the per-service
+  # spend window, or nil when the whole window stays raw. Same gates,
+  # cheapest first, as `Rollup.service_rollup_span/3`:
+  #
+  #   1. the hybrid reads are on (`:stats_rollup`);
+  #   2. the window has a `:from` (without one there is nothing to partition);
+  #   3. the span is non-empty (a whole-hour window at least);
+  #   4. every bucket of the span carries the FinOps dimensions — a bucket
+  #      written before `service_id` existed (its `subject_type` is NULL:
+  #      the same migration added both) lumps the service traffic into one
+  #      NULL bucket whose count the coverage guard would still pass, so the
+  #      per-service sums would silently lose their closed hours;
+  #   5. the coverage guard vouches for the span (the SAME
+  #      `StatsQueries.rollup_trusted?/4` the other hybrid reads ask,
+  #      watermarks included — reused, not rebuilt here).
+  defp service_spend_rollup_span(from, to) do
+    if rollup_hybrid?() and is_struct(from, DateTime) do
+      rollup_from = StatsQueries.ceil_hour(from)
+      rollup_to = StatsQueries.rollup_bound(to)
+
+      if DateTime.compare(rollup_to, rollup_from) == :gt and
+           HourlyAggregate.dimensions_populated?(rollup_from, rollup_to) and
+           StatsQueries.rollup_trusted?([], rollup_from, rollup_to) do
+        {rollup_from, rollup_to}
+      end
+    end
+  end
+
+  # The raw half: one grouped query over `request_logs`, in the shape the
+  # reader has always published. Runs over the WHOLE window when the rollup
+  # does not cover the closed part, and over the raw edges when it does —
+  # the same aggregation either way, so the fallback is exact by construction.
+  defp raw_spend_by_service(from, to, only_ids) do
+    base_service_spend_query(only_ids)
+    |> maybe_spend_from(from)
+    |> maybe_spend_to(to)
+    |> spend_by_service_rows()
+  end
+
+  # Partial first hour: [from, rollup_from). Half-open so a sub-second
+  # timestamp before the rollup span can never fall between the two halves.
+  defp raw_spend_by_service_edge(from, rollup_from, only_ids) do
+    base_service_spend_query(only_ids)
+    |> where([rl], rl.inserted_at >= ^from and rl.inserted_at < ^rollup_from)
+    |> spend_by_service_rows()
+  end
+
+  # Fresh tail: [rollup_to, to] — the window's own upper bound keeps the
+  # reader's inclusive `<=` semantics.
+  defp raw_spend_by_service_tail(rollup_to, to, only_ids) do
+    base_service_spend_query(only_ids)
+    |> where([rl], rl.inserted_at >= ^rollup_to)
+    |> maybe_spend_to(to)
+    |> spend_by_service_rows()
+  end
+
+  defp base_service_spend_query(only_ids) do
+    RequestLog
+    |> where([rl], not is_nil(rl.service_id))
+    |> maybe_only_ids(only_ids)
+  end
+
+  defp spend_by_service_rows(query) do
+    query
+    |> group_by([rl], rl.service_id)
+    |> select(
+      [rl],
+      {rl.service_id, fragment("COALESCE(SUM(?::numeric), 0)", rl.provider_cost_usd)}
+    )
+    # Full-partition-spanning aggregate over a growing table: needs the
+    # analytics budget, not the default 15s.
+    |> Repo.all(timeout: stats_timeout())
+    |> Map.new(fn {service_id, cost} -> {service_id, Decimal.new(to_string(cost))} end)
+  end
+
+  # Rollup half: buckets strictly before the bound are complete (the worker
+  # re-aggregates the tail every minute), so `hour_utc < bound` never reads a
+  # partially-written bucket. Buckets with a NULL `service_id` (legacy
+  # traffic with no service dimension) are excluded — the raw half excludes
+  # them the same way, so both halves aggregate the same rows.
+  defp rollup_spend_by_service(rollup_from, rollup_to, only_ids) do
+    # `day` is the leading column of every rollup index: with it the read
+    # stays on the rollup's own index instead of seq-scanning the table.
+    RequestMetricsHourly
+    |> where([m], not is_nil(m.service_id))
+    |> maybe_rollup_only_ids(only_ids)
+    |> where([m], m.hour_utc >= ^rollup_from and m.hour_utc < ^rollup_to)
+    |> where([m], m.day >= ^DateTime.to_date(rollup_from))
+    |> where([m], m.day <= ^DateTime.to_date(rollup_to))
+    |> group_by([m], m.service_id)
+    |> select([m], {m.service_id, fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro)})
+    |> Repo.all(timeout: stats_timeout())
+    |> Map.new(fn {service_id, micro} -> {service_id, micro_to_usd(micro)} end)
+  end
+
+  defp maybe_rollup_only_ids(query, nil), do: query
+  defp maybe_rollup_only_ids(query, ids), do: where(query, [m], m.service_id in ^ids)
 
   # `:only_ids` narrows the aggregate to the subjects the caller renders.
   # `nil` (the default) means "every service".
