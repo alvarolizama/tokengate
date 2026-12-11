@@ -4601,8 +4601,8 @@ defmodule Tokengate.Metrics.Rollup do
   #
   # The rollup half is only used when `finops_rollup_span/2` vouches for it
   # (see `finops_rollup_covered?/3`): the span is fully covered, reconciles
-  # row-for-row with the raw side (the exact check `StatsQueries` applies to
-  # its hybrid reads) and holds no bucket written before the FinOps
+  # hour by hour with the raw side (the per-hour stamps the FinOps guard
+  # shares with `StatsQueries`) and holds no bucket written before the FinOps
   # dimensions existed (`subject_type IS NULL`).
 
   # One closed, hour-aligned span the rollup may answer, or `nil` when the
@@ -4637,10 +4637,15 @@ defmodule Tokengate.Metrics.Rollup do
   #   1. no bucket inside the span predates the FinOps dimensions (a NULL
   #      `subject_type` bucket cannot be attributed to a subject kind or a
   #      service, so it would silently under-report a user/service slice);
-  #   2. the rollup's request_count for the span equals the raw count —
-  #      the same reconciliation `StatsQueries.rollup_trusted?/4` uses, which
-  #      catches a missing interior hour, a partial tail bucket and a deleted
-  #      raw day in one comparison.
+  #   2. the span reconciles BY HOUR against the raw logs, decided from the
+  #      per-hour stamps in `rollup_watermarks` — the same reconciliation
+  #      `StatsQueries.rollup_trusted?/4` uses, but over the FinOps guard's
+  #      OWN stamp scope. A stamped disagreement answers `false` straight
+  #      from the table; only hours with no stamp yet are counted, one hour
+  #      at a time, with the served-rows predicate. The old whole-span
+  #      count is gone: two hours drifting in opposite directions (+1/-1)
+  #      used to cancel out and pass the span, while the per-hour verdict
+  #      catches each of them and falls back to the raw window.
   #
   # The verdict is memoized for `@finops_guard_ttl_ms`: the span is closed
   # and hour-aligned, so the answer cannot change except by a repair run.
@@ -4654,11 +4659,99 @@ defmodule Tokengate.Metrics.Rollup do
       :miss ->
         verdict =
           rollup_stale_dimension_count(opts, from, to) == 0 and
-            rollup_served_count(opts, from, to) == raw_served_count(opts, from, to)
+            finops_span_reconciles?(opts, from, to)
 
         cache_finops_verdict(key, verdict)
         verdict
     end
+  end
+
+  # Per-hour reconciliation of the closed span, over the FinOps guard's OWN
+  # stamp scope (the Stats guard keeps its own scope string, so neither guard
+  # ever answers from the other's stamps):
+  #
+  #   * an hour stamped as a disagreement is a fact about a closed hour —
+  #     `false` straight from the table, no recount;
+  #   * hours with no stamp yet are counted ONE BY ONE — raw side under the
+  #     FinOps filters and the served-rows predicate, rollup side under the
+  #     FinOps rollup scope — and stamped, matching or not, so the next ask
+  #     of the same span never counts `request_logs` again.
+  defp finops_span_reconciles?(opts, from, to) do
+    scope = finops_stamp_scope(opts)
+    stamps = StatsQueries.span_stamps(scope, from, to)
+
+    if Enum.any?(stamps, fn {_hour, matched?} -> not matched? end) do
+      false
+    else
+      case StatsQueries.missing_hours(stamps, from, to) do
+        [] ->
+          true
+
+        hours ->
+          StatsQueries.verify_hours(
+            scope,
+            hours,
+            fn first, last -> finops_raw_counts_by_hour(opts, first, last) end,
+            fn first, last -> finops_rollup_counts_by_hour(opts, first, last) end
+          )
+      end
+    end
+  end
+
+  # The stamps live under a scope string of the guard's own, distinct from
+  # `StatsQueries.guard_scope_key/1`'s shape: FinOps carries the `service_id`
+  # dimension the Stats guard does not filter, so the two scopes must never
+  # collide even when every filter is unset.
+  defp finops_stamp_scope(opts) do
+    {service, user, model, provider, members, users} = finops_guard_scope(opts)
+
+    [
+      "service=" <> stamp_scope_value(service),
+      "user=" <> stamp_scope_value(user),
+      "model=" <> stamp_scope_value(model),
+      "provider=" <> stamp_scope_value(provider),
+      "member=" <> stamp_scope_ids(members),
+      "users=" <> stamp_scope_ids(users)
+    ]
+    |> Enum.join("|")
+  end
+
+  defp stamp_scope_value(nil), do: "-"
+  defp stamp_scope_value(value), do: to_string(value)
+
+  defp stamp_scope_ids(nil), do: "-"
+
+  defp stamp_scope_ids(ids) when is_list(ids),
+    do: ids |> Enum.map(&to_string/1) |> Enum.sort() |> Enum.join(",")
+
+  defp stamp_scope_ids(id), do: stamp_scope_ids(List.wrap(id))
+
+  # Per-hour raw counts in the FinOps scope, ONE grouped pass per contiguous
+  # run of unverified hours. Same predicate `HourlyAggregate` applies: the
+  # classifier's own billed call is not served traffic, so it does not enter
+  # the reconciliation (this is what the old whole-span `raw_served_count/3`
+  # counted; the predicate does not change, only its reach).
+  defp finops_raw_counts_by_hour(opts, from, to) do
+    RequestLog
+    |> where([rl], rl.inserted_at >= ^from and rl.inserted_at < ^to)
+    |> where([rl], fragment("COALESCE(?, '') <> 'router_decision'", rl.request_type))
+    |> finops_scope(opts)
+    |> group_by([rl], fragment("date_trunc('hour', ?)", rl.inserted_at))
+    |> select([rl], {fragment("date_trunc('hour', ?)", rl.inserted_at), count(rl.id)})
+    |> Repo.all(timeout: stats_timeout())
+    |> Map.new(fn {hour, n} -> {StatsQueries.hour_key(hour), n} end)
+  end
+
+  # Per-hour rollup counts in the FinOps rollup scope: SUM(request_count) per
+  # hour, the same measure the old whole-span `rollup_served_count/3` summed.
+  defp finops_rollup_counts_by_hour(opts, from, to) do
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> finops_rollup_scope(opts)
+    |> group_by([m], m.hour_utc)
+    |> select([m], {m.hour_utc, fragment("COALESCE(SUM(?), 0)::bigint", m.request_count)})
+    |> Repo.all(timeout: stats_timeout())
+    |> Map.new(fn {hour, n} -> {StatsQueries.hour_key(hour), n} end)
   end
 
   defp finops_guard_scope(opts) do
@@ -4701,28 +4794,6 @@ defmodule Tokengate.Metrics.Rollup do
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
     |> where([m], is_nil(m.subject_type) or is_nil(m.billable_prompt_tokens))
     |> finops_rollup_scope(opts)
-    |> Repo.aggregate(:count, :id, timeout: stats_timeout())
-  end
-
-  defp rollup_served_count(opts, from, to) do
-    RequestMetricsHourly
-    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
-    |> finops_rollup_scope(opts)
-    |> select([m], %{n: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count)})
-    |> Repo.one(timeout: stats_timeout())
-    |> case do
-      nil -> 0
-      %{n: n} -> n
-    end
-  end
-
-  # Same predicate `HourlyAggregate` applies: the classifier's own billed
-  # call is not served traffic, so it does not enter the reconciliation.
-  defp raw_served_count(opts, from, to) do
-    RequestLog
-    |> where([rl], rl.inserted_at >= ^from and rl.inserted_at < ^to)
-    |> where([rl], fragment("COALESCE(?, '') <> 'router_decision'", rl.request_type))
-    |> finops_scope(opts)
     |> Repo.aggregate(:count, :id, timeout: stats_timeout())
   end
 

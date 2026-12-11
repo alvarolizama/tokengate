@@ -56,14 +56,19 @@ defmodule Tokengate.Metrics.RollupWatermark do
   end
 
   # A cached coverage verdict about a span that OVERLAPS the rewritten range is
-  # a claim about rows that no longer exist, so it goes too. Verdicts of spans
-  # that END before the range survive — those are the closed windows a period
-  # bundle reads, and the writer never touches their hours, which is what makes
-  # the guard cache's long TTL safe.
+  # a claim about rows that no longer exist, so it goes too — for BOTH guards:
+  # the Stats guard's `{:stats_rollup_guard, ...}` verdicts and the FinOps
+  # guard's `{:finops_rollup_guard, ...}` ones. The verdicts of spans that END
+  # before the range survive — those are the closed windows a period bundle
+  # reads, and the writer never touches their hours, which is what makes the
+  # guard caches' long TTLs safe.
   defp invalidate_verdicts(from, to) do
     if DashboardCache.available?() do
       DashboardCache.invalidate_matching(fn
         {:stats_rollup_guard, _scope, span_from, span_to} ->
+          overlaps?(naive(span_from), naive(span_to), from, to)
+
+        {:finops_rollup_guard, _scope, span_from, span_to} ->
           overlaps?(naive(span_from), naive(span_to), from, to)
 
         _ ->
