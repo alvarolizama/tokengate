@@ -24,6 +24,8 @@ defmodule TokengateWeb.ServicesLive do
   alias Tokengate.Providers.{Model, ServiceModel}
   alias Tokengate.Repo
 
+  require Logger
+
   @sort_columns ~w(name limit requests monthly_spend total_spend inserted_at)a
 
   # Page size for the table: the slice asked from Postgres and the ONLY set the
@@ -32,9 +34,28 @@ defmodule TokengateWeb.ServicesLive do
   # aggregated over every one of them on each load.
   @per_page 30
 
-  # Per-service credit TTL: a warm page (search keystroke, sort, page change) is
-  # pure hits; a cold one pays a single batched load.
-  @credit_ttl_ms 5_000
+  # Per-page read TTL: a warm page (search keystroke, sort, page change) is
+  # pure hits; a cold one pays a single batched load. Raised from 5s: at 5s
+  # almost every re-entry was cold, and the data it guards (a 30d window, a
+  # UTC-month cap, a key/supervisor badge) tolerates 20s of staleness far better
+  # than it tolerates re-running the scan on every keystroke. The mutate paths
+  # (`refresh_keys_badge/2`, `refresh_supervisors_badge/2`,
+  # `toggle_service_model/3`) rewrite their own cache entry, so 20s never shows
+  # a pre-action badge.
+  @credit_ttl_ms 20_000
+
+  # granted_models was the ONE reading of the listing that ran on every warm
+  # load (stats/credit/keys/supervisors already hit the cache). 5s per page-id
+  # set, the same single-flight contract as the stats cache: the warm path drops
+  # from 3 queries to 2.
+  @granted_models_ttl_ms 5_000
+
+  # Upper bound for a single page read. The 30d aggregate used to wait up to
+  # 120s on one connection; with a 10-connection pool shared with the daily
+  # proxy traffic, one slow read that long is what turned the GET into a 500.
+  # 20s leaves room for the pool queue on a healthy scan and bounds the degraded
+  # render instead of blowing the request budget.
+  @page_read_timeout_ms 20_000
 
   # The subset of `Service.changeset/2`'s `@permitted` fields worth recording
   # in `service.update`; auditing anything else logs keys the row never stores.
@@ -84,6 +105,8 @@ defmodule TokengateWeb.ServicesLive do
         |> assign(:total_count, 0)
         |> assign(:total_pages, 1)
         |> assign(:loaded?, false)
+        |> assign(:services_load_error, false)
+        |> assign(:services_failed_labels, [])
 
       {:ok, socket}
     end
@@ -138,78 +161,224 @@ defmodule TokengateWeb.ServicesLive do
 
   ## Data loading ---------------------------------------------------------
 
-  # Loads ONE page of services (and the per-row data ONLY for that page) and
-  # re-streams it. Search, count, ordering and the page slice are resolved in
-  # Postgres: before, the whole table (up to 500 rows) came into the BEAM and
-  # stats/credit/supervisors/keys were computed for every service, not just the
-  # ones on screen.
+  # Loads ONE page of services and the per-row data ONLY for that page, then
+  # re-streams it. Every read runs as an INDEPENDENT part under `run_part/1`:
+  # one dead read (a pool-queue timeout, an instance restart) degrades its OWN
+  # column to an empty map plus a discreet notice, instead of raising in the GET
+  # and taking the whole LiveView down — the same contract `/stats` already
+  # gives the operator (`StatsLive.run_parallel/1`).
+  #
+  # The page slice is the prerequisite: every other read is keyed by its ids, so
+  # it runs first (protected too). The remaining reads fan out with a bounded
+  # concurrency (3) against the shared pool.
   defp load_services(socket) do
-    page =
-      Accounts.list_services_page(
-        search: socket.assigns[:search_query] || "",
-        filter: socket.assigns[:filter_status] || "all",
-        page: socket.assigns.page,
-        per_page: socket.assigns.per_page,
-        sort_field: socket.assigns.sort_field,
-        sort_direction: socket.assigns.sort_direction
-      )
-
-    services = page.entries
-    service_ids = Enum.map(services, & &1.id)
-
-    granted_models =
-      from(sma in ServiceModel,
-        where: sma.service_id in ^service_ids,
-        select: {sma.service_id, sma.model_id}
-      )
-      |> Repo.all()
-      |> Enum.group_by(fn {service_id, _} -> service_id end, fn {_, model_id} -> model_id end)
+    params = %{
+      search: socket.assigns[:search_query] || "",
+      filter: socket.assigns[:filter_status] || "all",
+      page: socket.assigns.page,
+      per_page: socket.assigns.per_page,
+      sort_field: socket.assigns.sort_field,
+      sort_direction: socket.assigns.sort_direction
+    }
 
     timezone = socket.assigns[:timezone] || "Etc/UTC"
 
-    # The 30d aggregate is the only heavy query of the listing without a cache
-    # of its own: without this it re-ran on every keystroke, sort and page
-    # change. Keyed by the page's ids (sorted) + timezone, 5s TTL — the same
-    # contract as the spend/credit maps below.
-    stats =
-      DashboardCache.fetch_or_compute(
-        {:services_stats_30d, Enum.sort(service_ids), timezone},
-        fn -> service_stats(service_ids, timezone) end,
-        ttl: @credit_ttl_ms
-      )
+    case run_part(fn -> Accounts.list_services_page(params) end) do
+      {:ok, page} ->
+        services = page.entries
+        service_ids = Enum.map(services, & &1.id)
 
-    # Per-service credit + monthly spend — derived from one batched Credits
-    # read (cached 5s per service in DashboardCache) instead of an extra
-    # whole-table `Budgets.spend_by_service/0` scan.
-    credit_map = service_credit(services)
+        parts = [
+          {:granted_models, fn -> granted_models_for(service_ids) end},
+          {:service_stats, fn -> services_stats(service_ids, timezone) end},
+          {:service_credit, fn -> service_credit(services) end},
+          {:total_spend_by_service, fn -> total_spend_by_service() end},
+          {:supervisors_map, fn -> supervisors_by_service(service_ids) end},
+          {:keys_by_service, fn -> keys_by_service_counts(service_ids) end}
+        ]
 
-    monthly_spend =
-      Map.new(credit_map, fn {service_id, credit} -> {service_id, credit.spend_usd} end)
+        {computed, failed} = run_page_parts(parts)
 
-    # Lifetime total: it walks every retained partition (Merge Append over ~90
-    # of them), so it gets the 60s TTL its Users twin already uses — lifetime
-    # spend barely moves in 5 seconds and this is the page's most expensive
-    # scan.
-    total_spend =
-      DashboardCache.fetch_or_compute(
-        {:services_total_spend},
-        fn -> Logs.total_spend_by_service() end,
-        ttl: 60_000
-      )
+        # A failed read leaves its own map empty, so its column renders as
+        # "—"/$0.00 instead of the process dying. credit and the monthly-spend
+        # column are coupled: if credit failed, both stay empty rather than
+        # pretending the spend is zero.
+        credit_map = Map.get(computed, :service_credit, %{})
 
-    socket
-    |> assign(:all_services, services)
-    |> assign(:granted_models, granted_models)
-    |> assign(:service_stats, stats)
-    |> assign(:monthly_spend_by_service, monthly_spend)
-    |> assign(:service_credit, credit_map)
-    |> assign(:total_spend_by_service, total_spend)
-    |> assign(:supervisors_map, supervisors_by_service(service_ids))
-    |> assign(:keys_by_service, keys_by_service_counts(service_ids))
-    |> assign(:page, page.page)
-    |> assign(:total_count, page.total)
-    |> assign(:total_pages, page.total_pages)
-    |> stream_services()
+        page_assigns =
+          %{
+            granted_models: %{},
+            service_stats: %{},
+            service_credit: %{},
+            total_spend_by_service: %{},
+            supervisors_map: %{},
+            keys_by_service: %{}
+          }
+          |> Map.merge(computed)
+          |> Map.put(
+            :monthly_spend_by_service,
+            Map.new(credit_map, fn {service_id, credit} -> {service_id, credit.spend_usd} end)
+          )
+
+        socket
+        |> assign(page_assigns)
+        |> notify_degraded(failed)
+        |> assign(:all_services, services)
+        |> assign(:page, page.page)
+        |> assign(:total_count, page.total)
+        |> assign(:total_pages, page.total_pages)
+        |> stream_services()
+
+      {:error, reason} ->
+        # The listing itself is down: there is no page to render. Degrade to an
+        # empty table with the notice instead of a 500 on the GET.
+        socket
+        |> assign(:all_services, [])
+        |> assign(:granted_models, %{})
+        |> assign(:service_stats, %{})
+        |> assign(:service_credit, %{})
+        |> assign(:monthly_spend_by_service, %{})
+        |> assign(:total_spend_by_service, %{})
+        |> assign(:supervisors_map, %{})
+        |> assign(:keys_by_service, %{})
+        |> assign(:total_count, 0)
+        |> assign(:total_pages, 1)
+        |> notify_degraded([{:listing, reason}])
+        |> stream_services()
+    end
+  end
+
+  # Runs the per-page parts concurrently and partitions the outcomes: successes
+  # become assigns, failures become the discreet notice. `run_part/1` already
+  # catches every raise/throw/exit inside a part, so an `{:exit, _}` here only
+  # happens if the task itself is killed externally.
+  defp run_page_parts(parts) do
+    parts
+    |> Task.async_stream(fn {key, fun} -> {key, run_part(fun)} end,
+      timeout: :infinity,
+      max_concurrency: 3
+    )
+    |> Enum.reduce({%{}, []}, fn
+      {:ok, {key, {:ok, value}}}, {computed, failed} ->
+        {Map.put(computed, key, value), failed}
+
+      {:ok, {key, {:error, reason}}}, {computed, failed} ->
+        {computed, [{key, reason} | failed]}
+
+      {:exit, reason}, {computed, failed} ->
+        {computed, [{:unknown, reason} | failed]}
+    end)
+    |> then(fn {computed, failed} -> {computed, Enum.reverse(failed)} end)
+  end
+
+  # Turns the failed-part list into the banner state: no failures clear it, any
+  # failure names the affected columns and logs the real reason.
+  defp notify_degraded(socket, []),
+    do: assign(socket, services_load_error: false, services_failed_labels: [])
+
+  defp notify_degraded(socket, failed) do
+    Enum.each(failed, fn {key, reason} ->
+      Logger.warning("services page part #{inspect(key)} failed: #{inspect(reason)}")
+    end)
+
+    labels =
+      failed
+      |> Enum.map(fn {key, _reason} -> failing_part_label(key) end)
+      |> Enum.uniq()
+
+    assign(socket, services_load_error: true, services_failed_labels: labels)
+  end
+
+  defp failing_part_label(:granted_models), do: gettext("models")
+  defp failing_part_label(:service_stats), do: gettext("30-day requests")
+  defp failing_part_label(:service_credit), do: gettext("monthly cap")
+  defp failing_part_label(:total_spend_by_service), do: gettext("total spend")
+  defp failing_part_label(:supervisors_map), do: gettext("supervisors")
+  defp failing_part_label(:keys_by_service), do: gettext("keys")
+  defp failing_part_label(:listing), do: gettext("the services list")
+  defp failing_part_label(_), do: gettext("data")
+
+  # Una lectura que explota NO tumba la carga de la página: el crash se atrapa
+  # DENTRO de la tarea y se reporta como `{:error, reason}`, que
+  # `run_page_parts/1` degrada a columna vacía + aviso. Mismo contrato que
+  # `StatsLive.run_part/1`.
+  #
+  # Una conexión que murió por una orden del administrador de la base
+  # (`admin_shutdown` 57P01) no es un query roto: es la instancia
+  # reiniciándose. El query nunca corrió, así que reintentarlo una vez es
+  # barato y evita pintar el aviso por un evento de infraestructura.
+  # `cannot_connect_now` (57P03) es el mismo caso desde el otro lado.
+  @transient_db_codes [:admin_shutdown, :cannot_connect_now, :connection_failure]
+  @part_attempts 2
+  @retry_backoff_ms 150
+
+  @doc false
+  def run_part(fun), do: attempt_part(fun, @part_attempts)
+
+  defp attempt_part(fun, attempts_left) do
+    {:ok, fun.()}
+  rescue
+    exception ->
+      if attempts_left > 1 and transient_db_error?(exception) do
+        Process.sleep(@retry_backoff_ms)
+        attempt_part(fun, attempts_left - 1)
+      else
+        {:error, exception}
+      end
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
+  defp transient_db_error?(%Postgrex.Error{postgres: %{code: code}}),
+    do: code in @transient_db_codes
+
+  defp transient_db_error?(_other), do: false
+
+  # The page's 30d aggregate, cached 20s per page-id set + timezone. Single-
+  # flight via `DashboardCache`: N viewers of the same page cost ONE scan per
+  # window instead of one each.
+  defp services_stats([], _timezone), do: %{}
+
+  defp services_stats(service_ids, timezone) do
+    DashboardCache.fetch_or_compute(
+      {:services_stats_30d, Enum.sort(service_ids), timezone},
+      fn -> service_stats(service_ids, timezone) end,
+      ttl: @credit_ttl_ms
+    )
+  end
+
+  # Lifetime total: it walks every retained partition (Merge Append over ~90 of
+  # them), so it keeps the 60s TTL its Users twin already uses — lifetime spend
+  # barely moves in seconds and this is the page's most expensive scan.
+  defp total_spend_by_service do
+    DashboardCache.fetch_or_compute(
+      {:services_total_spend},
+      fn -> Logs.total_spend_by_service() end,
+      ttl: 60_000
+    )
+  end
+
+  # Granted models for the page's services, cached 5s per page-id set. This was
+  # the only listing read that ran on EVERY warm load, so caching it drops the
+  # warm path from 3 queries to 2. `toggle_service_model/3` rewrites the entry,
+  # so a 5s window never serves a pre-toggle count.
+  defp granted_models_for([]), do: %{}
+
+  defp granted_models_for(service_ids) do
+    DashboardCache.fetch_or_compute(
+      {:services_granted_models, Enum.sort(service_ids)},
+      fn -> load_granted_models(service_ids) end,
+      ttl: @granted_models_ttl_ms
+    )
+  end
+
+  defp load_granted_models(service_ids) do
+    from(sma in ServiceModel,
+      where: sma.service_id in ^service_ids,
+      select: {sma.service_id, sma.model_id}
+    )
+    |> Repo.all()
+    |> Enum.group_by(fn {service_id, _} -> service_id end, fn {_, model_id} -> model_id end)
   end
 
   # Each service's cap + debited consumption (the same consumed/cap pair the
@@ -236,7 +405,7 @@ defmodule TokengateWeb.ServicesLive do
 
       missed ->
         missed = Enum.reverse(missed)
-        computed = Credits.service_summaries(missed)
+        computed = Credits.service_summaries(missed, timeout: @page_read_timeout_ms)
         keys = Map.new(missed, fn service -> {service.id, service_credit_key(service)} end)
 
         Enum.each(computed, fn {service_id, credit} ->
@@ -257,8 +426,6 @@ defmodule TokengateWeb.ServicesLive do
   # `request_logs (service_id, inserted_at)` is what makes this cheap.
   # `avg_latency_ms` is gone: no surface renders it, and the repo rule is to
   # select only the columns that are used.
-  defp service_stats([], _timezone), do: %{}
-
   defp service_stats(service_ids, timezone) do
     thirty_days_ago = Tokengate.Periods.period_bounds("30d", timezone).from
 
@@ -274,7 +441,7 @@ defmodule TokengateWeb.ServicesLive do
         total_output_tokens: sum(l.completion_tokens)
       }
     )
-    |> Repo.all(timeout: 120_000)
+    |> Repo.all(timeout: @page_read_timeout_ms)
     |> Map.new(fn s -> {s.service_id, s} end)
   end
 
@@ -1078,6 +1245,14 @@ defmodule TokengateWeb.ServicesLive do
             |> Enum.group_by(fn {sid, _} -> sid end, fn {_, mid} -> mid end)
           end
 
+        # Keep the cache consistent with this surgical refresh: a page load
+        # inside the TTL must not be served the pre-toggle granted models.
+        DashboardCache.put(
+          {:services_granted_models, Enum.sort(page_service_ids)},
+          granted_models,
+          @granted_models_ttl_ms
+        )
+
         {:noreply,
          socket
          |> put_flash(:info, gettext("Models updated."))
@@ -1390,6 +1565,23 @@ defmodule TokengateWeb.ServicesLive do
           >
             {label}
           </button>
+        </div>
+
+        <%!-- Degraded load: one read failed but the page still renders. Every
+             failed part shows its column empty ("—"/$0.00); this says which. --%>
+        <div
+          :if={@services_load_error}
+          id="services-degraded-notice"
+          role="status"
+          class="flex items-start gap-2 rounded-lg border border-amber-300/70 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+        >
+          <.icon name="hero-exclamation-triangle" class="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            {gettext(
+              "Some data could not be loaded right now (%{parts}). Those columns are shown empty and will retry on the next reload; the rest of the page is up to date.",
+              parts: Enum.join(@services_failed_labels, ", ")
+            )}
+          </span>
         </div>
 
         <%!-- Service form (create / edit) — modal --%>

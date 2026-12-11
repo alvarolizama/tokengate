@@ -206,4 +206,29 @@ defmodule Tokengate.CreditsTest do
       assert counts == %{"request_logs" => 1, "consumption_counters" => 1}
     end
   end
+
+  describe "service_summaries/2" do
+    test "accepts a per-read :timeout option and returns the same shape as the default" do
+      {:ok, group} = Accounts.create_group(%{name: "Svc Credits #{unique()}"})
+
+      {:ok, service} =
+        Accounts.create_service(%{
+          name: "Svc #{unique()}",
+          group_id: group.id,
+          monthly_budget_usd: "50.00",
+          concurrency_limit: 5,
+          rpm_limit: 60
+        })
+
+      # The /access/services page passes the page-scoped budget so a slow read
+      # degrades in ~20s instead of the analytics 120s. The option must not
+      # change the result, only the timeout the counters/logs query runs under.
+      default = Credits.service_summaries([service])
+      timed = Credits.service_summaries([service], timeout: 20_000)
+
+      assert Map.has_key?(default, service.id)
+      assert timed == default
+      assert %{spend_usd: %Decimal{}} = timed[service.id]
+    end
+  end
 end
