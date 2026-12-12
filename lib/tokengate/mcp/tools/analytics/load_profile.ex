@@ -4,7 +4,7 @@ defmodule Tokengate.MCP.Tools.Analytics.LoadProfile do
   busiest hours and minutes, and the per-minute request series of the last N
   minutes.
 
-  Readers: `Rollup.peak_concurrency/2`, `Rollup.busiest_hours/2`,
+  Readers: `Rollup.peak_concurrency/2`, `StatsQueries.busiest_hours/2`,
   `Rollup.busiest_minutes/2` and `Logs.requests_per_minute/1`. The per-minute
   series is a LIVE read (last `minutes` from now, not from the resolved
   window) — the response says so, porque es la única forma en que el lector
@@ -16,6 +16,7 @@ defmodule Tokengate.MCP.Tools.Analytics.LoadProfile do
   alias Tokengate.Logs
   alias Tokengate.MCP.Tools.Analytics.Common
   alias Tokengate.Metrics.Rollup
+  alias Tokengate.Metrics.StatsQueries
 
   @period_labels Common.period_labels()
 
@@ -44,7 +45,7 @@ defmodule Tokengate.MCP.Tools.Analytics.LoadProfile do
           period_resolved: Common.period_resolved(window),
           # pico de in-flight estimado (sweep line del lector).
           peak_concurrency: Common.serialize(Rollup.peak_concurrency(group_id, opts)),
-          busiest_hours: Common.serialize(Rollup.busiest_hours(group_id, opts)),
+          busiest_hours: Common.serialize(StatsQueries.busiest_hours(group_id, opts)),
           busiest_minutes: Common.serialize(Rollup.busiest_minutes(group_id, opts)),
           # Estas dos series traen `cost_usd`: sin cobertura, un cero se lee
           # como "no costó nada" cuando puede ser "no está valorizado".

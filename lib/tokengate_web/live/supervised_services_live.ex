@@ -33,7 +33,7 @@ defmodule TokengateWeb.SupervisedServicesLive do
 
   alias Tokengate.Accounts
   alias Tokengate.Metrics.DashboardCache
-  alias Tokengate.Metrics.Rollup
+  alias Tokengate.Metrics.StatsQueries
   alias Tokengate.Periods
   alias Tokengate.Providers
   alias TokengateWeb.StatsHelpers, as: Stats
@@ -167,7 +167,7 @@ defmodule TokengateWeb.SupervisedServicesLive do
       DashboardCache.fetch_or_compute(
         {:supervised_services_summary, user.id, socket.assigns.period, timezone,
          Enum.sort(service_ids)},
-        fn -> Rollup.service_summaries(service_ids, from: bounds.from, to: bounds.to) end
+        fn -> StatsQueries.service_summaries(service_ids, from: bounds.from, to: bounds.to) end
       )
 
     socket

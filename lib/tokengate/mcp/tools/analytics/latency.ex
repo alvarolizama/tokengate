@@ -3,7 +3,7 @@ defmodule Tokengate.MCP.Tools.Analytics.Latency do
   Latency and throughput of the period: per-provider p95 latency, average TTFT
   and average latency (from `Rollup.provider_ranking/2`, whose p95 is the
   ordered-set percentile the stats screens use), per-model TPS and market
-  prices (`Rollup.breakdown_by_model/2`), and the day's p95 so far
+  prices (`StatsQueries.breakdown_by_model/2`), and the day's p95 so far
   (`Logs.today_p95_latency_ms/1` — a TODAY-scoped read by contract, which the
   response marks).
 
@@ -18,6 +18,7 @@ defmodule Tokengate.MCP.Tools.Analytics.Latency do
   alias Tokengate.Logs
   alias Tokengate.MCP.Tools.Analytics.Common
   alias Tokengate.Metrics.Rollup
+  alias Tokengate.Metrics.StatsQueries
 
   @period_labels Common.period_labels()
 
@@ -38,7 +39,7 @@ defmodule Tokengate.MCP.Tools.Analytics.Latency do
       opts = Common.window_opts(window) ++ [limit: limit]
 
       providers = Rollup.provider_ranking(group_id, opts)
-      models = Rollup.breakdown_by_model(group_id, opts)
+      models = StatsQueries.breakdown_by_model(group_id, opts)
 
       Common.reply(
         %{

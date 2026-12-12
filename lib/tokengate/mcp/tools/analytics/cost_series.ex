@@ -11,17 +11,20 @@ defmodule Tokengate.MCP.Tools.Analytics.CostSeries do
 
   Readers, one per shape — nothing aggregated here:
 
-    * `granularity: "hour"` -> `Rollup.hourly_series/2` (local hour buckets in
-      the asked timezone). Honors `group_id` ONLY: `member_ids`, `model_id`,
-      `service_id` and `provider_id` are rejected with an explicit error —
-      the reader has no such filters, and a filter it silently drops would
-      answer with numbers that look scoped and are not.
+    * `granularity: "hour"` -> `StatsQueries.hourly_series/1` (local hour
+      buckets in the asked timezone; the closed hours come from the hourly
+      rollup behind the coverage guard and only the raw edges are aggregated,
+      same row shape as the raw reader). Honors `group_id` ONLY: `member_ids`,
+      `model_id`, `service_id` and `provider_id` are rejected with an explicit
+      error — `group_id` already travels translated into the same member
+      population, and the readers have no filters for the rest; a filter they
+      silently dropped would answer with numbers that look scoped and are not.
     * `granularity: "day"` -> `StatsQueries.daily_series_by_provider/1` (one
       row per day x provider; the provider is the only stacking the readers
       have at day level). Honors `member_ids`/`user_ids` (`group_id` via
       translation into member ids); `model_id`, `service_id` and
       `provider_id` are rejected — neither half of the reader filters them.
-    * `stack_by: "model"` -> `Rollup.usage_by_model_provider_stacked/1` — a
+    * `stack_by: "model"` -> `StatsQueries.usage_by_model_provider_stacked/1` — a
       period composition (one row per model, provider segments), because the
       readers have no per-bucket model x provider series; `granularity` does
       not apply to this shape and the response says so (`granularity_applies`).
@@ -35,7 +38,6 @@ defmodule Tokengate.MCP.Tools.Analytics.CostSeries do
   use Anubis.Server.Component, type: :tool
 
   alias Tokengate.MCP.Tools.Analytics.Common
-  alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.StatsQueries
 
   @granularities ~w(hour day)
@@ -97,13 +99,12 @@ defmodule Tokengate.MCP.Tools.Analytics.CostSeries do
         if granularity == "day" do
           daily_by_provider(window, scopes)
         else
-          # `group_id` directo: el lector horario filtra por los miembros
-          # vivos del grupo (INNER JOIN a group_members) — la MISMA población
-          # que la traducción member_ids que recibe la cobertura. La lista de
+          # Población traducida: la serie horaria híbrida sólo filtra por
+          # `member_ids`/`user_ids`, así que `group_id` viaja como la MISMA
+          # lista de membresías vivas que ya recibe la cobertura. La lista de
           # memberships explícita ya fue rechazada: no hay segunda población.
-          Rollup.hourly_series(
-            scopes.group_id,
-            Common.scope_opts(window, scopes, []) ++ [timezone: window.timezone]
+          StatsQueries.hourly_series(
+            Common.scope_opts(window, scopes, [:member_ids]) ++ [timezone: window.timezone]
           )
         end
 
@@ -163,7 +164,7 @@ defmodule Tokengate.MCP.Tools.Analytics.CostSeries do
     case Common.assert_scopes_declared(params, @composition_honored, "stack_by \"model\"") do
       :ok ->
         rows =
-          Rollup.usage_by_model_provider_stacked(
+          StatsQueries.usage_by_model_provider_stacked(
             Common.scope_opts(window, scopes, [:member_ids])
             |> Keyword.put(:sort_by, :cost)
           )

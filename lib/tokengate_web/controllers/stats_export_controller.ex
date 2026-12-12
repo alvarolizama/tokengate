@@ -299,7 +299,7 @@ defmodule TokengateWeb.StatsExportController do
 
       is_nil(group_id) && not org_reader?(user) ->
         # Sin `group_id` el export es la tabla completa
-        # (`Rollup.breakdown_by_group/1`), que agrega org-wide sin filtrar por
+        # (`StatsQueries.breakdown_by_group/1`), que agrega org-wide sin filtrar por
         # `member_ids` — la MISMA razón por la que el hub no le pinta el
         # desglose de perfiles a un no-admin.
         {:error, :forbidden}
@@ -406,7 +406,7 @@ defmodule TokengateWeb.StatsExportController do
     end
   end
 
-  # Detalle de un proveedor: los modelos que sirve (`Rollup.breakdown_by_model/1`
+  # Detalle de un proveedor: los modelos que sirve (`StatsQueries.breakdown_by_model/1`
   # filtrado por proveedor — la misma tabla del hub). La sección es
   # admin-only en el hub; el export no baja el resto.
   defp build_csv(user, "provider", params, opts, timezone, period) do
@@ -773,7 +773,7 @@ defmodule TokengateWeb.StatsExportController do
   end
 
   defp build_provider_detail_csv(provider_id, opts, timezone, period) do
-    rows = Rollup.breakdown_by_model(nil, Keyword.put(opts, :provider_id, provider_id))
+    rows = StatsQueries.breakdown_by_model(nil, Keyword.put(opts, :provider_id, provider_id))
 
     header = ~w(modelo requests costo_usd tokens_in tokens_out tps)
 
@@ -1567,7 +1567,7 @@ defmodule TokengateWeb.StatsExportController do
   ## Scoping helpers (mirror StatsLive) ----------------------------------
 
   defp load_group_breakdown(user, opts) do
-    if Accounts.org_reader?(user), do: Rollup.breakdown_by_group(opts), else: []
+    if Accounts.org_reader?(user), do: StatsQueries.breakdown_by_group(opts), else: []
   end
 
   # The period vocabulary lives in `Tokengate.Periods` (the one source): a

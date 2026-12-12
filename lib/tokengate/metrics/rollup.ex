@@ -2990,13 +2990,25 @@ defmodule Tokengate.Metrics.Rollup do
         request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
         error_count: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
         total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms),
-        latency_count: fragment("COALESCE(SUM(?), 0)::bigint", m.latency_count)
+        latency_count: fragment("COALESCE(SUM(?), 0)::bigint", m.latency_count),
+        # Additive TTFT measures. They count EVERY sample of the bucket, the
+        # classifier's own call included, so this count is the real sample
+        # count behind `avg_ttft_ms`. A bucket written before the columns
+        # existed sums as NULL/0 — callers ask
+        # `HourlyAggregate.ttft_populated?/2` before trusting them.
+        ttft_count: fragment("COALESCE(SUM(?), 0)::bigint", m.ttft_count),
+        ttft_ms_total: fragment("COALESCE(SUM(?), 0)::bigint", m.ttft_ms_total)
       })
       |> Repo.one(timeout: stats_timeout())
 
     avg_latency_ms =
       if result.latency_count > 0,
         do: Float.round(result.total_latency_ms / result.latency_count, 1),
+        else: nil
+
+    avg_ttft_ms =
+      if result.ttft_count > 0,
+        do: Float.round(result.ttft_ms_total / result.ttft_count, 1),
         else: nil
 
     %{
@@ -3009,13 +3021,16 @@ defmodule Tokengate.Metrics.Rollup do
       error_count: result.error_count,
       total_latency_ms: result.total_latency_ms,
       # Sample counts either side of a hybrid merge: see
-      # `StatsQueries.merge_summaries/2`. The rollup has no TTFT column, so its
-      # ttft sample count is a real zero (not a missing key).
+      # `StatsQueries.merge_summaries/2`. The TTFT measures are additive, so
+      # the count is the real number of samples the closed span measured and
+      # the mean below is the same weighted mean `Logs.cost_summary/1`
+      # publishes for the same rows.
       latency_count: result.latency_count,
-      ttft_count: 0,
+      ttft_count: result.ttft_count,
+      ttft_ms_total: result.ttft_ms_total,
       avg_latency_ms: avg_latency_ms,
       avg_tps: compute_tps(result.total_completion_tokens, result.total_latency_ms),
-      avg_ttft_ms: nil
+      avg_ttft_ms: avg_ttft_ms
     }
   end
 
@@ -3514,6 +3529,10 @@ defmodule Tokengate.Metrics.Rollup do
         prompt_tokens: row.prompt_tokens,
         completion_tokens: row.completion_tokens,
         cache_read_tokens: row.cache_read_tokens,
+        # Published so a hybrid merge can RE-derive `avg_tps` from the summed
+        # inputs; a merge that only saw the average had to drop it (an average
+        # cannot be re-summed) and the merged row answered `nil`.
+        total_latency_ms: row.total_latency_ms,
         avg_tps: compute_tps(row.completion_tokens, row.total_latency_ms)
       }
     end)
@@ -4111,86 +4130,112 @@ defmodule Tokengate.Metrics.Rollup do
   """
   @spec efficiency_summary(keyword()) :: map()
   def efficiency_summary(opts \\ []) do
+    opts |> efficiency_measures() |> build_efficiency_summary()
+  end
+
+  @doc """
+  The ADDITIVE measures of `efficiency_summary/1`: ONE bounded pass over
+  `request_logs` (bounded by `Logs.ensure_window!/2`) answering the counters
+  and money sums the published map is built from — errors and their cost,
+  recovered fallbacks, local cache hits, thinking requests and their cost and
+  completion tokens, and the human-versus-service split by `subject_type`.
+
+  Public so `Tokengate.Metrics.StatsQueries.efficiency_summary/1` can sum it per
+  arm of a hybrid window (the closed span from the rollup plus the raw edges)
+  and hand the total to `build_efficiency_summary/1` — the money stays the
+  `Decimal` sum of `provider_cost_usd` the published map carries, so summing
+  two arms is `Decimal.add/2` key by key.
+  """
+  @spec efficiency_measures(keyword()) :: map()
+  def efficiency_measures(opts \\ []) do
     opts_map = Map.new(opts) |> Logs.ensure_window!("Rollup.efficiency_summary/1")
     from = Map.get(opts_map, :from)
     to = Map.get(opts_map, :to)
 
-    row =
-      RequestLog
-      |> maybe_from(from)
-      |> maybe_to(to)
-      |> maybe_member_ids(Map.get(opts_map, :member_ids))
-      |> maybe_user_ids(Map.get(opts_map, :user_ids))
-      |> maybe_model_id(Map.get(opts_map, :model_id))
-      |> select([rl], %{
-        total_requests: count(rl.id),
-        total_cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
-        error_requests: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
-        error_cost_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ? >= 400), 0)",
-            rl.provider_cost_usd,
-            rl.status_code
-          ),
-        fallback_recovered_count:
-          fragment(
-            "COUNT(*) FILTER (WHERE ? = 200 AND ? IS NOT NULL AND ? <> 200)",
-            rl.status_code,
-            rl.provider_status_code,
-            rl.provider_status_code
-          ),
-        local_cache_hits: fragment("COUNT(*) FILTER (WHERE ? = true)", rl.cache_hit),
-        think_requests:
-          fragment(
-            "COUNT(*) FILTER (WHERE ? = true OR ? IS NOT NULL)",
-            rl.think,
-            rl.effort_applied
-          ),
-        think_cost_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ? = true OR ? IS NOT NULL), 0)",
-            rl.provider_cost_usd,
-            rl.think,
-            rl.effort_applied
-          ),
-        think_completion_tokens:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ? = true OR ? IS NOT NULL), 0)::bigint",
-            rl.completion_tokens,
-            rl.think,
-            rl.effort_applied
-          ),
-        human_requests: fragment("COUNT(*) FILTER (WHERE ? = 'user')", rl.subject_type),
-        human_cost_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ? = 'user'), 0)",
-            rl.provider_cost_usd,
-            rl.subject_type
-          ),
-        service_requests: fragment("COUNT(*) FILTER (WHERE ? = 'service')", rl.subject_type),
-        service_cost_usd:
-          fragment(
-            "COALESCE(SUM(?) FILTER (WHERE ? = 'service'), 0)",
-            rl.provider_cost_usd,
-            rl.subject_type
-          )
-      })
-      |> Repo.one(timeout: stats_timeout())
+    RequestLog
+    |> maybe_from(from)
+    |> maybe_to(to)
+    |> maybe_member_ids(Map.get(opts_map, :member_ids))
+    |> maybe_user_ids(Map.get(opts_map, :user_ids))
+    |> maybe_model_id(Map.get(opts_map, :model_id))
+    |> select([rl], %{
+      total_requests: count(rl.id),
+      total_cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
+      error_requests: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
+      error_cost_usd:
+        fragment(
+          "COALESCE(SUM(?) FILTER (WHERE ? >= 400), 0)",
+          rl.provider_cost_usd,
+          rl.status_code
+        ),
+      fallback_recovered_count:
+        fragment(
+          "COUNT(*) FILTER (WHERE ? = 200 AND ? IS NOT NULL AND ? <> 200)",
+          rl.status_code,
+          rl.provider_status_code,
+          rl.provider_status_code
+        ),
+      local_cache_hits: fragment("COUNT(*) FILTER (WHERE ? = true)", rl.cache_hit),
+      think_requests:
+        fragment(
+          "COUNT(*) FILTER (WHERE ? = true OR ? IS NOT NULL)",
+          rl.think,
+          rl.effort_applied
+        ),
+      think_cost_usd:
+        fragment(
+          "COALESCE(SUM(?) FILTER (WHERE ? = true OR ? IS NOT NULL), 0)",
+          rl.provider_cost_usd,
+          rl.think,
+          rl.effort_applied
+        ),
+      think_completion_tokens:
+        fragment(
+          "COALESCE(SUM(?) FILTER (WHERE ? = true OR ? IS NOT NULL), 0)::bigint",
+          rl.completion_tokens,
+          rl.think,
+          rl.effort_applied
+        ),
+      human_requests: fragment("COUNT(*) FILTER (WHERE ? = 'user')", rl.subject_type),
+      human_cost_usd:
+        fragment(
+          "COALESCE(SUM(?) FILTER (WHERE ? = 'user'), 0)",
+          rl.provider_cost_usd,
+          rl.subject_type
+        ),
+      service_requests: fragment("COUNT(*) FILTER (WHERE ? = 'service')", rl.subject_type),
+      service_cost_usd:
+        fragment(
+          "COALESCE(SUM(?) FILTER (WHERE ? = 'service'), 0)",
+          rl.provider_cost_usd,
+          rl.subject_type
+        )
+    })
+    |> Repo.one(timeout: stats_timeout())
+  end
 
+  @doc """
+  Builds the map `efficiency_summary/1` publishes from its additive measures
+  (`efficiency_measures/1` or the sum of several of its arms). Pure, so the raw
+  and the hybrid path publish the same shape — every derived `Decimal` is built
+  here, once.
+  """
+  @spec build_efficiency_summary(map()) :: map()
+  def build_efficiency_summary(measures) do
     %{
-      total_requests: row.total_requests || 0,
-      total_cost_usd: Decimal.new(to_string(row.total_cost_usd || 0)),
-      error_requests: row.error_requests || 0,
-      error_cost_usd: Decimal.new(to_string(row.error_cost_usd || 0)),
-      fallback_recovered_count: row.fallback_recovered_count || 0,
-      local_cache_hits: row.local_cache_hits || 0,
-      think_requests: row.think_requests || 0,
-      think_cost_usd: Decimal.new(to_string(row.think_cost_usd || 0)),
-      think_completion_tokens: row.think_completion_tokens || 0,
-      human_requests: row.human_requests || 0,
-      human_cost_usd: Decimal.new(to_string(row.human_cost_usd || 0)),
-      service_requests: row.service_requests || 0,
-      service_cost_usd: Decimal.new(to_string(row.service_cost_usd || 0))
+      total_requests: measures[:total_requests] || 0,
+      total_cost_usd: Decimal.new(to_string(measures[:total_cost_usd] || 0)),
+      error_requests: measures[:error_requests] || 0,
+      error_cost_usd: Decimal.new(to_string(measures[:error_cost_usd] || 0)),
+      fallback_recovered_count: measures[:fallback_recovered_count] || 0,
+      local_cache_hits: measures[:local_cache_hits] || 0,
+      think_requests: measures[:think_requests] || 0,
+      think_cost_usd: Decimal.new(to_string(measures[:think_cost_usd] || 0)),
+      think_completion_tokens: measures[:think_completion_tokens] || 0,
+      human_requests: measures[:human_requests] || 0,
+      human_cost_usd: Decimal.new(to_string(measures[:human_cost_usd] || 0)),
+      service_requests: measures[:service_requests] || 0,
+      service_cost_usd: Decimal.new(to_string(measures[:service_cost_usd] || 0))
     }
   end
 
