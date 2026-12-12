@@ -682,21 +682,22 @@ defmodule TokengateWeb.ProvidersLiveTest do
       Regex.scan(~r/id="catalog-row-([a-z0-9-]+)"/, render(view))
       |> Enum.map(&List.last/1)
 
-    # OpenRouter, RightNow y Fireworks encabezan en el orden fijado; después
-    # sigue el espejo alfabético (302.AI es el primero por nombre). RunInfra
-    # salió de los recomendados: ya no encabeza.
-    assert Enum.take(keys, 4) == ["openrouter", "rightnow", "fireworks-ai", "nan"]
-    assert Enum.at(keys, 4) == "302ai"
+    # OpenRouter y Fireworks encabezan en el orden fijado; después sigue el
+    # espejo alfabético (302.AI es el primero por nombre). RunInfra y RightNow
+    # salieron de los recomendados: ya no encabezan.
+    assert Enum.take(keys, 3) == ["openrouter", "fireworks-ai", "nan"]
+    assert Enum.at(keys, 3) == "302ai"
 
-    # Marcador de recomendado en los cuatro, y en ningún otro.
-    for key <- ["openrouter", "rightnow", "fireworks-ai", "nan"] do
+    # Marcador de recomendado en los tres, y en ningún otro.
+    for key <- ["openrouter", "fireworks-ai", "nan"] do
       assert has_element?(view, "#catalog-row-#{key}", "recomendado")
     end
 
     refute has_element?(view, "#catalog-row-302ai", "recomendado")
+    refute has_element?(view, "#catalog-row-rightnow", "recomendado")
 
-    # Y el logo se pinta con la copia propia en negro: el chip es blanco, así que
-    # el asset claro del sitio se desaparecía ahí.
+    # Y el logo de RightNow se pinta con la copia propia en negro: el chip es
+    # blanco, así que el asset claro del sitio se desaparecía ahí.
     assert has_element?(
              view,
              "#catalog-row-rightnow img[src='/images/providers/rightnow.png']"
