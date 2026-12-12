@@ -378,6 +378,87 @@ defmodule Tokengate.Metrics.RollupHourlyTest do
     end
   end
 
+  # ---------------------------------------------------------------------
+  # TTFT measures: the one pair that counts EVERY sample of the bucket,
+  # the classifier's own call included, so `avg_ttft_ms` keeps meaning the
+  # mean over the whole window.
+  # ---------------------------------------------------------------------
+
+  describe "aggregate_hours/2 + TTFT measures" do
+    test "counts every sample of the bucket, the classifier's call included" do
+      {tm, _group} = group_member_fixture()
+      base = DateTime.add(DateTime.utc_now(), -3600, :second)
+
+      # Served traffic: one row measured a TTFT, the other did not.
+      log_request(tm.id, base, %{ttft_ms: 320})
+      log_request(tm.id, base, %{})
+
+      # The classifier's own billed call is NOT served traffic, but its TTFT
+      # sample is part of the mean `avg_ttft_ms` publishes.
+      log_request(tm.id, base, %{request_type: "router_decision", ttft_ms: 180})
+
+      aggregate_all!()
+
+      buckets =
+        Repo.all(
+          from m in RequestMetricsHourly,
+            where: m.group_member_id == ^tm.id
+        )
+
+      assert length(buckets) == 2
+
+      served = Enum.find(buckets, &(&1.request_type != "router_decision"))
+      decision = Enum.find(buckets, &(&1.request_type == "router_decision"))
+
+      assert served.request_count == 2
+      assert served.ttft_count == 1
+      assert served.ttft_ms_total == 320
+
+      assert decision.request_count == 0
+      assert decision.ttft_count == 1
+      assert decision.ttft_ms_total == 180
+
+      # Additive over the span: the two measures rebuild the mean over every
+      # sample the window measured, decisions included.
+      total = Enum.sum(Enum.map(buckets, &(&1.ttft_ms_total || 0)))
+      count = Enum.sum(Enum.map(buckets, &(&1.ttft_count || 0)))
+
+      assert count == 2
+      assert Float.round(total / count, 1) == 250.0
+    end
+
+    test "ttft_populated?/2 reports a span with a pre-column bucket as stale" do
+      {tm, _group} = group_member_fixture()
+      log_request(tm.id, DateTime.add(DateTime.utc_now(), -3600, :second), %{ttft_ms: 250})
+
+      aggregate_all!()
+
+      from = hours_ago(24)
+      to = DateTime.add(DateTime.utc_now(), 60, :second)
+
+      assert HourlyAggregate.ttft_populated?(from, to)
+
+      # A bucket written before the column existed: NULL, not zero. The span
+      # must report itself stale so the readers keep the raw read.
+      [bucket] =
+        Repo.all(
+          from m in RequestMetricsHourly,
+            where: m.group_member_id == ^tm.id
+        )
+
+      Repo.update_all(
+        from(m in RequestMetricsHourly, where: m.id == ^bucket.id),
+        set: [ttft_count: nil]
+      )
+
+      refute HourlyAggregate.ttft_populated?(from, to)
+
+      # Re-aggregating the hour repairs it — the same path a backfill takes.
+      aggregate_all!()
+      assert HourlyAggregate.ttft_populated?(from, to)
+    end
+  end
+
   describe "HourlyAggregate.backfill/3 + coverage identity" do
     # Five rows per day, each its own bucket within the day: spent, free at
     # a known $0 price, unpriced (unknown price), none (no call to bill)

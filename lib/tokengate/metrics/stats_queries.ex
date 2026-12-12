@@ -94,23 +94,38 @@ defmodule Tokengate.Metrics.StatsQueries do
   def summary(filters \\ []) do
     filters = normalize_filters(filters) |> Logs.ensure_window!("StatsQueries.summary/1")
 
+    case split_summary(filters) do
+      {:hybrid, closed} -> Enum.reduce(closed.parts, &merge_summaries/2)
+      :raw -> raw_summary(filters)
+    end
+  end
+
+  # La partición híbrida de una ventana, compartida por `summary/1` y por
+  # `provider_metrics/2` (que además lee del tramo cerrado una medida que el
+  # merge no puede reconstruir: los samples de TTFT).
+  #
+  # El rollup sólo puede responder buckets de hora COMPLETOS dentro de la
+  # ventana, así que ésta se parte en tres tramos disjuntos:
+  #
+  #   [from, ceil_hour(from))            — crudo (bucket parcial inicial)
+  #   [ceil_hour(from), bound)           — rollup (buckets completos)
+  #   [bound, to]                        — crudo (bucket de corte + cola)
+  #
+  # con `bound = floor_hour(min(to || ahora, corte_fresco))`. Sin esta
+  # partición alineada a la hora, una ventana que termina justo en un borde de
+  # hora (los períodos anteriores de los deltas terminan en el inicio exacto
+  # del actual) se comía el bucket entero que arranca en `to`
+  # (`hour_utc <= to`), y un arranque a media hora perdía su bucket parcial:
+  # ni rollup (`hour_utc >= from`) ni cola cruda lo cubrían.
+  #
+  # `:raw` es la respuesta cuando la ventana no es híbrida O cuando el guard de
+  # cobertura no vouch por el tramo cerrado: una mitad de rollup vacía o atrasada
+  # NO puede responder como "el período casi no tuvo tráfico" — se cae a la
+  # ventana cruda completa. Ver `rollup_trusted?/4`.
+  defp split_summary(filters) do
     if hybrid?(filters) do
       from = Map.get(filters, :from)
       to = Map.get(filters, :to)
-
-      # El rollup sólo puede responder buckets de hora COMPLETOS dentro de
-      # la ventana, así que ésta se parte en tres tramos disjuntos:
-      #
-      #   [from, ceil_hour(from))            — crudo (bucket parcial inicial)
-      #   [ceil_hour(from), bound)           — rollup (buckets completos)
-      #   [bound, to]                        — crudo (bucket de corte + cola)
-      #
-      # con `bound = floor_hour(min(to || ahora, corte_fresco))`. Sin esta
-      # partición alineada a la hora, una ventana que termina justo en un
-      # borde de hora (los períodos anteriores de los deltas terminan en el
-      # inicio exacto del actual) se comía el bucket entero que arranca en
-      # `to` (`hour_utc <= to`), y un arranque a media hora perdía su bucket
-      # parcial: ni rollup (`hour_utc >= from`) ni cola cruda lo cubrían.
       bound = rollup_bound(to)
       rollup_from = ceil_hour(from)
 
@@ -124,17 +139,19 @@ defmodule Tokengate.Metrics.StatsQueries do
           to: bound
         )
 
-      # Coverage guard: an empty/behind rollup half must NOT answer as "the
-      # period had almost no traffic" — fall back to the full raw window.
-      # See `rollup_trusted?/3`.
       if rollup_trusted?(filters, rollup_from, bound, rollup_summary.request_count) do
-        parts = [rollup_summary | raw_edge_summaries(filters, from, rollup_from, bound, to)]
-        Enum.reduce(parts, &merge_summaries/2)
+        {:hybrid,
+         %{
+           from: rollup_from,
+           to: bound,
+           rollup: rollup_summary,
+           parts: [rollup_summary | raw_edge_summaries(filters, from, rollup_from, bound, to)]
+         }}
       else
-        raw_summary(filters)
+        :raw
       end
     else
-      raw_summary(filters)
+      :raw
     end
   end
 
@@ -147,31 +164,86 @@ defmodule Tokengate.Metrics.StatsQueries do
   part of the window comes from `request_metrics_hourly` behind the coverage
   guard, and only the raw edges are aggregated.
 
-  `avg_ttft_ms` is the one field that keeps a WHOLE-window raw read: the
-  rollup has no TTFT column, and the merge can only average the raw edges'
-  samples, so a tail-only average would silently drop the closed hours'
-  samples. That scan persists — it is the one window sweep this read keeps.
+  `avg_ttft_ms` is served the same way: the closed span's `ttft_count` /
+  `ttft_ms_total` (the rollup's two additive TTFT measures) plus the raw
+  edges, averaged in ONE step so the value is the mean over every sample the
+  window measured. The whole-window raw read survives as the reserve for the
+  span the measures cannot answer yet — a bucket written before the columns
+  existed (`HourlyAggregate.ttft_populated?/2` answers `false`) or a rollup
+  the guard does not vouch for.
 
   Semantics note: this read answers SERVED traffic, like every other hybrid
   Stats read. The rollup filters the classifier's own billed call
   (`request_type = 'router_decision'`) out of request_count, tokens and
   latency — only `decision_count`/`decision_cost_micro` keep it, and no
   measure keeps its tokens or latency — so a decision-inclusive hybrid is
-  impossible. The raw TTFT overlay does NOT exclude decisions (the same
-  filters `Logs.cost_summary/1` answers today), so `avg_ttft_ms` never
-  moves. On traffic without router decisions every field equals
-  `Logs.cost_summary/1`, which `provider_metrics_parity_test.exs` pins.
+  impossible. The TTFT measures are the ONE exception: they count every
+  sample of the bucket, decisions included, exactly like the raw TTFT read
+  they replace (the population `Logs.cost_summary/1` answers), so
+  `avg_ttft_ms` never moves. On traffic without router decisions every field
+  equals `Logs.cost_summary/1`, which `provider_metrics_parity_test.exs` and
+  `ttft_rollup_parity_test.exs` pin.
   """
   @spec provider_metrics(binary(), keyword()) :: map()
   def provider_metrics(provider_id, opts) do
     from = Keyword.fetch!(opts, :from)
     to = Keyword.get(opts, :to)
 
-    summary(%{provider_id: provider_id, from: from, to: to})
-    |> Map.merge(raw_provider_ttft(provider_id, from, to))
+    filters =
+      %{provider_id: provider_id, from: from, to: to}
+      |> normalize_filters()
+      |> Logs.ensure_window!("StatsQueries.provider_metrics/2")
+
+    from = Map.get(filters, :from)
+    to = Map.get(filters, :to)
+
+    case split_summary(filters) do
+      {:hybrid, closed} ->
+        merged = Enum.reduce(closed.parts, &merge_summaries/2)
+
+        # With the closed span populated the TTFT answers from the rollup
+        # measures plus the raw edges; otherwise the whole-window raw overlay
+        # stays, so a stale bucket can never turn the mean into a partial one
+        # (or into a zero).
+        ttft =
+          if HourlyAggregate.ttft_populated?(closed.from, closed.to) do
+            rollup_provider_ttft(provider_id, closed.rollup, from, closed.from, closed.to, to)
+          else
+            raw_provider_ttft(provider_id, from, to)
+          end
+
+        Map.merge(merged, ttft)
+
+      :raw ->
+        Map.merge(raw_summary(filters), raw_provider_ttft(provider_id, from, to))
+    end
   end
 
-  # Whole-window raw TTFT — the one scan this read keeps. No decision
+  # TTFT over the closed span from the rollup's two additive measures plus the
+  # SAME raw arms `split_summary/1` carves off the window (partial first hour
+  # and fresh tail), each bounded and read with `raw_provider_ttft_totals/3`.
+  # Counted over every sample — no decision exclusion — and averaged in one
+  # step, which is the rounding `avg_to_float/1` applies to the raw
+  # `AVG(ttft_ms)`.
+  defp rollup_provider_ttft(provider_id, rollup_summary, from, rollup_from, bound, to) do
+    edge_totals =
+      from
+      |> raw_edge_arms(rollup_from, bound, to)
+      |> Enum.map(fn {arm_from, arm_to} ->
+        raw_provider_ttft_totals(provider_id, arm_from, arm_to)
+      end)
+
+    count = rollup_summary.ttft_count + Enum.sum(Enum.map(edge_totals, & &1.ttft_count))
+    total = rollup_summary.ttft_ms_total + Enum.sum(Enum.map(edge_totals, & &1.ttft_ms_total))
+
+    %{ttft_count: count, avg_ttft_ms: ttft_avg(total, count)}
+  end
+
+  defp ttft_avg(_total, 0), do: nil
+
+  defp ttft_avg(total, count) when count > 0, do: Float.round(total / count, 1)
+
+  # Whole-window raw TTFT — the reserve this read keeps. No decision
   # exclusion: `avg_ttft_ms` must keep meaning "the mean over every sample
   # the window measured", exactly what `cost_summary/1` answers today.
   defp raw_provider_ttft(provider_id, from, to) do
@@ -187,6 +259,21 @@ defmodule Tokengate.Metrics.StatsQueries do
       |> Repo.one()
 
     %{ttft_count: result.ttft_count, avg_ttft_ms: avg_to_float(result.avg_ttft_ms)}
+  end
+
+  # One raw arm's TTFT sample count and summed milliseconds. The rollup's
+  # `ttft_count`/`ttft_ms_total` mean exactly this over a bucket, so the closed
+  # span and the arms add up to the number the whole-window `AVG` would see.
+  defp raw_provider_ttft_totals(provider_id, from, to) do
+    RequestLog
+    |> where([rl], rl.provider_id == ^provider_id)
+    |> where([rl], rl.inserted_at >= ^from)
+    |> maybe_to(to)
+    |> select([rl], %{
+      ttft_count: fragment("COUNT(ttft_ms)"),
+      ttft_ms_total: fragment("COALESCE(SUM(ttft_ms), 0)::bigint")
+    })
+    |> Repo.one()
   end
 
   # Same conversion `Logs.cost_summary/1` applies to its averages
@@ -224,16 +311,25 @@ defmodule Tokengate.Metrics.StatsQueries do
   # y los crudos tienen que repartirse [from, to] sin solaparse ni
   # salirse de la ventana pedida.
   defp raw_edge_summaries(filters, from, rollup_from, bound, to) do
+    from
+    |> raw_edge_arms(rollup_from, bound, to)
+    |> Enum.map(fn {arm_from, arm_to} ->
+      raw_summary(Map.merge(filters, %{from: arm_from, to: arm_to}))
+    end)
+  end
+
+  # The two raw arms of a hybrid window, as `{from, to}` pairs: the partial
+  # first hour (only when `from` does not sit on an hour boundary) and
+  # everything from `bound` on — the cut bucket included.
+  defp raw_edge_arms(from, rollup_from, bound, to) do
     start_edge =
       if DateTime.compare(rollup_from, from) == :gt do
-        edge_to = min_dt(DateTime.add(rollup_from, -1, :second), to)
-        [raw_summary(Map.merge(filters, %{from: from, to: edge_to}))]
+        [{from, min_dt(DateTime.add(rollup_from, -1, :second), to)}]
       else
         []
       end
 
-    tail_start = max_dt(bound, rollup_from)
-    start_edge ++ [raw_summary(Map.merge(filters, %{from: tail_start, to: to}))]
+    start_edge ++ [{max_dt(bound, rollup_from), to}]
   end
 
   defp min_dt(%DateTime{} = a, nil), do: a

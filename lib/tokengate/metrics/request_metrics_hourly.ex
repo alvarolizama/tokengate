@@ -54,6 +54,15 @@ defmodule Tokengate.Metrics.RequestMetricsHourly do
     field :total_latency_ms, :integer
     field :latency_count, :integer
 
+    # TTFT measures. Unlike every other measure in this table they count
+    # EVERY sample of the bucket, the classifier's own call included: the
+    # published `avg_ttft_ms` is the mean over all samples of the window, so
+    # a served-only measure would move that number. NULL on buckets written
+    # before the column existed — `HourlyAggregate.ttft_populated?/2` reports
+    # the span as stale and the readers keep the raw read.
+    field :ttft_count, :integer
+    field :ttft_ms_total, :integer
+
     # FinOps measures. Costs are integer micro-USD like `cost_micro`;
     # `decision_*` buckets the classifier's own billed call (`request_type =
     # 'router_decision'`), whose `request_count` contribution is always 0.
@@ -93,7 +102,8 @@ defmodule Tokengate.Metrics.RequestMetricsHourly do
   @fields ~w(day hour_utc user_id group_member_id model_id provider_id
     subject_type service_id request_type agent_type request_count error_count
     prompt_tokens completion_tokens cache_read_tokens cache_creation_tokens cost_micro
-    total_latency_ms latency_count error_cost_micro billable_request_count
+    total_latency_ms latency_count ttft_count ttft_ms_total error_cost_micro
+    billable_request_count
     billable_prompt_tokens billable_completion_tokens
     fallback_recovered_count think_count think_cost_micro think_cost_ok_micro
     think_completion_tokens local_cache_hit_count topup_count topup_cost_micro

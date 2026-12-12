@@ -7,11 +7,13 @@ defmodule Tokengate.Metrics.ProviderMetricsParityTest do
   * P5 — cost, tokens, requests and latency of the provider come from the
     rollup (closed hours, behind the coverage guard) plus the raw edges, and
     every field equals `Logs.cost_summary/1` on the same window.
-  * P6 — `avg_ttft_ms` keeps coming from the raw table over the WHOLE window
-    (the rollup has no TTFT column and the merge only sees the edges'
-    samples); `avg_tps` is served from the rollup's summed completion tokens
-    and latency through the one shared formula (`Logs.compute_tps/2`), and
-    its parity against the raw derivation is pinned here.
+  * P6 — `avg_ttft_ms` is the mean over EVERY sample of the window: the
+    closed span's two rollup measures (`ttft_count` / `ttft_ms_total`) plus
+    the raw edges, averaged in one step (see
+    `Tokengate.Metrics.TtftRollupParityTest` for that reader); `avg_tps` is
+    served from the rollup's summed completion tokens and latency through the
+    one shared formula (`Logs.compute_tps/2`), and its parity against the raw
+    derivation is pinned here.
 
   The read answers SERVED traffic (the classifier's own billed call is not
   in the rollup's request_count/tokens/latency, so a decision-inclusive
@@ -73,9 +75,9 @@ defmodule Tokengate.Metrics.ProviderMetricsParityTest do
       hybrid = StatsQueries.provider_metrics(provider.id, opts)
       assert_parity(hybrid, cost_summary(provider.id, opts))
 
-      # P6, first half: the TTFT read is whole-window raw, NOT tail-only.
-      # Mean of the closed-hour sample (400) and the tail sample (900):
-      # a tail-only average would publish 900.0 instead.
+      # P6, first half: the TTFT mean covers the WHOLE window, NOT the tail
+      # alone. Mean of the closed-hour sample (400) and the tail sample
+      # (900): a tail-only average would publish 900.0 instead.
       assert hybrid.avg_ttft_ms == 650.0
 
       # P6, second half: avg_tps comes from the rollup's summed completion
@@ -184,8 +186,9 @@ defmodule Tokengate.Metrics.ProviderMetricsParityTest do
     assert hybrid.total_prompt_tokens == reference.total_prompt_tokens - 30
     assert hybrid.total_completion_tokens == reference.total_completion_tokens - 20
 
-    # avg_ttft_ms never moves: the raw TTFT overlay does not exclude
-    # decisions, so the decision's sample still counts on both sides.
+    # avg_ttft_ms never moves: the TTFT measures count every sample of the
+    # bucket, decisions included, so the decision's sample still counts on
+    # both sides.
     assert hybrid.ttft_count == reference.ttft_count
     assert hybrid.avg_ttft_ms == reference.avg_ttft_ms
   end

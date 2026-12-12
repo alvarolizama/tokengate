@@ -2990,13 +2990,25 @@ defmodule Tokengate.Metrics.Rollup do
         request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
         error_count: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
         total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms),
-        latency_count: fragment("COALESCE(SUM(?), 0)::bigint", m.latency_count)
+        latency_count: fragment("COALESCE(SUM(?), 0)::bigint", m.latency_count),
+        # Additive TTFT measures. They count EVERY sample of the bucket, the
+        # classifier's own call included, so this count is the real sample
+        # count behind `avg_ttft_ms`. A bucket written before the columns
+        # existed sums as NULL/0 — callers ask
+        # `HourlyAggregate.ttft_populated?/2` before trusting them.
+        ttft_count: fragment("COALESCE(SUM(?), 0)::bigint", m.ttft_count),
+        ttft_ms_total: fragment("COALESCE(SUM(?), 0)::bigint", m.ttft_ms_total)
       })
       |> Repo.one(timeout: stats_timeout())
 
     avg_latency_ms =
       if result.latency_count > 0,
         do: Float.round(result.total_latency_ms / result.latency_count, 1),
+        else: nil
+
+    avg_ttft_ms =
+      if result.ttft_count > 0,
+        do: Float.round(result.ttft_ms_total / result.ttft_count, 1),
         else: nil
 
     %{
@@ -3009,13 +3021,16 @@ defmodule Tokengate.Metrics.Rollup do
       error_count: result.error_count,
       total_latency_ms: result.total_latency_ms,
       # Sample counts either side of a hybrid merge: see
-      # `StatsQueries.merge_summaries/2`. The rollup has no TTFT column, so its
-      # ttft sample count is a real zero (not a missing key).
+      # `StatsQueries.merge_summaries/2`. The TTFT measures are additive, so
+      # the count is the real number of samples the closed span measured and
+      # the mean below is the same weighted mean `Logs.cost_summary/1`
+      # publishes for the same rows.
       latency_count: result.latency_count,
-      ttft_count: 0,
+      ttft_count: result.ttft_count,
+      ttft_ms_total: result.ttft_ms_total,
       avg_latency_ms: avg_latency_ms,
       avg_tps: compute_tps(result.total_completion_tokens, result.total_latency_ms),
-      avg_ttft_ms: nil
+      avg_ttft_ms: avg_ttft_ms
     }
   end
 

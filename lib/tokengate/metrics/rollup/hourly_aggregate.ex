@@ -117,6 +117,7 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
         rl.router_decision_cost_usd,
         rl.prompt_tokens_saved_est,
         rl.latency_ms,
+        rl.ttft_ms,
         rl.think,
         rl.effort_applied,
         rl.cache_hit,
@@ -135,7 +136,8 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
        subject_type, service_id, request_type, agent_type,
        request_count, error_count, prompt_tokens, completion_tokens,
        cache_read_tokens, cache_creation_tokens, cost_micro,
-       total_latency_ms, latency_count, error_cost_micro,
+       total_latency_ms, latency_count, ttft_count, ttft_ms_total,
+       error_cost_micro,
        billable_request_count, billable_prompt_tokens,
        billable_completion_tokens, fallback_recovered_count, think_count,
        think_cost_micro, think_cost_ok_micro, think_completion_tokens,
@@ -168,6 +170,12 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
         FILTER (WHERE NOT b.is_decision), 0)::bigint,
       COALESCE(SUM(b.latency_ms) FILTER (WHERE NOT b.is_decision), 0)::bigint,
       COUNT(b.latency_ms) FILTER (WHERE NOT b.is_decision),
+      -- TTFT is the ONE measure that counts every row of the bucket, the
+      -- classifier's own call included: `avg_ttft_ms` publishes the mean over
+      -- every sample the window measured, so a served-only measure would move
+      -- the number. Both are additive, like every other measure here.
+      COUNT(b.ttft_ms),
+      COALESCE(SUM(b.ttft_ms), 0)::bigint,
       COALESCE(SUM(ROUND(COALESCE(b.provider_cost_usd, 0) * 1000000))
         FILTER (WHERE NOT b.is_decision AND b.status_code >= 400), 0)::bigint,
       COUNT(*) FILTER (WHERE NOT b.is_decision AND COALESCE(b.provider_cost_usd, 0) > 0),
@@ -249,6 +257,8 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
       cost_micro = EXCLUDED.cost_micro,
       total_latency_ms = EXCLUDED.total_latency_ms,
       latency_count = EXCLUDED.latency_count,
+      ttft_count = EXCLUDED.ttft_count,
+      ttft_ms_total = EXCLUDED.ttft_ms_total,
       error_cost_micro = EXCLUDED.error_cost_micro,
       billable_request_count = EXCLUDED.billable_request_count,
       billable_prompt_tokens = EXCLUDED.billable_prompt_tokens,
@@ -565,6 +575,26 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
     |> where([m], m.day >= ^DateTime.to_date(from) and m.day <= ^DateTime.to_date(to))
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
     |> where([m], is_nil(m.billable_prompt_tokens))
+    |> Repo.exists?(timeout: stats_timeout())
+    |> Kernel.not()
+  end
+
+  @doc """
+  True when every bucket in `[from, to)` carries the TTFT measures.
+
+  A bucket aggregated before `ttft_count` / `ttft_ms_total` existed has them
+  NULL, and it cannot answer `avg_ttft_ms`: the provider detail keeps its
+  whole-window raw TTFT read for as long as one sits inside the closed span,
+  instead of publishing a mean over the samples it happens to have. Backed by
+  the partial index `request_metrics_hourly_stale_ttft_idx`, so the probe only
+  reads the not-yet-repaired rows.
+  """
+  @spec ttft_populated?(DateTime.t(), DateTime.t()) :: boolean()
+  def ttft_populated?(from, to) do
+    RequestMetricsHourly
+    |> where([m], m.day >= ^DateTime.to_date(from) and m.day <= ^DateTime.to_date(to))
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> where([m], is_nil(m.ttft_count))
     |> Repo.exists?(timeout: stats_timeout())
     |> Kernel.not()
   end
