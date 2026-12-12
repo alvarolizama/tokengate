@@ -5985,7 +5985,7 @@ msgstr ""
 msgid "Who did what, to what, and when — 90-day retention"
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:2435
+#: lib/tokengate_web/live/stats_live.ex:2437
 #, elixir-autogen, elixir-format
 msgid "Whole organization"
 msgstr ""
@@ -5995,7 +5995,7 @@ msgstr ""
 msgid "Your name"
 msgstr ""
 
-#: lib/tokengate_web/live/stats_live.ex:2436
+#: lib/tokengate_web/live/stats_live.ex:2438
 #, elixir-autogen, elixir-format
 msgid "Your usage"
 msgstr ""

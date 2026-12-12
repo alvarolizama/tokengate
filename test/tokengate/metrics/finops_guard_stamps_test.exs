@@ -46,9 +46,9 @@ defmodule Tokengate.Metrics.FinopsGuardStampsTest do
 
       # Negative control: the FIRST load really reconciles — the guard runs,
       # so the next assertion cannot pass vacuously.
-      assert [_one] = collect(fn -> Rollup.finops_overview([from: from, to: to]) end)
+      assert [_one] = collect(fn -> Rollup.finops_overview(from: from, to: to) end)
 
-      first = Rollup.finops_overview([from: from, to: to])
+      first = Rollup.finops_overview(from: from, to: to)
       assert first.overall.requests == 4
 
       stamps = span_stamps(from, to)
@@ -57,8 +57,8 @@ defmodule Tokengate.Metrics.FinopsGuardStampsTest do
 
       # Second load of the SAME span: every hour is stamped, so nothing
       # counts `request_logs` — no reconcile event at all.
-      assert collect(fn -> Rollup.finops_overview([from: from, to: to]) end) == []
-      assert Rollup.finops_overview([from: from, to: to]).overall == first.overall
+      assert collect(fn -> Rollup.finops_overview(from: from, to: to) end) == []
+      assert Rollup.finops_overview(from: from, to: to).overall == first.overall
       assert first.overall.requests == 4
     end
   end
@@ -78,7 +78,7 @@ defmodule Tokengate.Metrics.FinopsGuardStampsTest do
       # hour disagrees — same thing the old whole-span count caught.
       log!(at_hour(from, 1) |> DateTime.add(1800, :second), %{cost_usd: dec!("2.000000")})
 
-      assert [_reconciled] = collect(fn -> Rollup.finops_overview([from: from, to: to]) end)
+      assert [_reconciled] = collect(fn -> Rollup.finops_overview(from: from, to: to) end)
 
       # The disagreement is ON THE TABLE: hour 1 carries both counts.
       # (`diff/2`, not struct equality: the column is `utc_datetime_usec`, so
@@ -91,15 +91,17 @@ defmodule Tokengate.Metrics.FinopsGuardStampsTest do
 
       # Falls back to the raw window (5 served rows, cost including the
       # late row) — the answer the old span count produced as well.
-      result = Rollup.finops_overview([from: from, to: to])
+      result = Rollup.finops_overview(from: from, to: to)
       assert result.overall.requests == 5
       assert Decimal.to_string(result.overall.cost_usd) == "6.000000"
-      assert result.overall == with_hybrid(false, fn -> Rollup.finops_overview([from: from, to: to]) end).overall
+
+      assert result.overall ==
+               with_hybrid(false, fn -> Rollup.finops_overview(from: from, to: to) end).overall
 
       # Second load: the verdict now comes from the stamp itself — no
       # reconciliation, still false.
-      assert collect(fn -> Rollup.finops_overview([from: from, to: to]) end) == []
-      assert Rollup.finops_overview([from: from, to: to]).overall == result.overall
+      assert collect(fn -> Rollup.finops_overview(from: from, to: to) end) == []
+      assert Rollup.finops_overview(from: from, to: to).overall == result.overall
     end
   end
 
@@ -147,8 +149,8 @@ defmodule Tokengate.Metrics.FinopsGuardStampsTest do
           inc: [cost_micro: 1_000_000]
         )
 
-      result = Rollup.finops_overview([from: from, to: to])
-      raw = with_hybrid(false, fn -> Rollup.finops_overview([from: from, to: to]) end)
+      result = Rollup.finops_overview(from: from, to: to)
+      raw = with_hybrid(false, fn -> Rollup.finops_overview(from: from, to: to) end)
 
       # The per-hour verdict fell back to the raw window: the tampered hour
       # is invisible, and the raw edge (the late hour-0 row, inside the span)
@@ -185,8 +187,8 @@ defmodule Tokengate.Metrics.FinopsGuardStampsTest do
           inc: [cost_micro: 1_000_000]
         )
 
-      result = Rollup.finops_overview([from: from, to: to])
-      raw = with_hybrid(false, fn -> Rollup.finops_overview([from: from, to: to]) end)
+      result = Rollup.finops_overview(from: from, to: to)
+      raw = with_hybrid(false, fn -> Rollup.finops_overview(from: from, to: to) end)
 
       assert result.overall == raw.overall
       assert Decimal.to_string(result.overall.cost_usd) == "4.000000"
@@ -260,11 +262,11 @@ defmodule Tokengate.Metrics.FinopsGuardStampsTest do
       enable_hybrid!()
 
       # First load: reconciles, caches the verdict, stamps the hours.
-      assert [_first] = collect(fn -> Rollup.finops_overview([from: from, to: to]) end)
+      assert [_first] = collect(fn -> Rollup.finops_overview(from: from, to: to) end)
       assert length(span_stamps(from, to)) == 4
 
       # Second load: answers from the cached verdict — no reconciliation.
-      assert collect(fn -> Rollup.finops_overview([from: from, to: to]) end) == []
+      assert collect(fn -> Rollup.finops_overview(from: from, to: to) end) == []
 
       # The writer re-aggregates the span: forget/2 drops the stamps of the
       # range AND, with them, the FinOps verdict that claims about it.
@@ -272,7 +274,7 @@ defmodule Tokengate.Metrics.FinopsGuardStampsTest do
       assert span_stamps(from, to) == []
 
       # The next load cannot inherit the dead verdict: it reconciles again.
-      assert [_reconciled] = collect(fn -> Rollup.finops_overview([from: from, to: to]) end)
+      assert [_reconciled] = collect(fn -> Rollup.finops_overview(from: from, to: to) end)
       assert length(span_stamps(from, to)) == 4
     end
   end
@@ -331,7 +333,9 @@ defmodule Tokengate.Metrics.FinopsGuardStampsTest do
         password: "ValidPassword123"
       })
 
-    {:ok, member} = Tokengate.Accounts.create_group_member(%{group_id: group.id, user_id: user.id})
+    {:ok, member} =
+      Tokengate.Accounts.create_group_member(%{group_id: group.id, user_id: user.id})
+
     member
   end
 
