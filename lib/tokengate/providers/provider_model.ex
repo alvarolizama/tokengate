@@ -26,14 +26,15 @@ defmodule Tokengate.Providers.ProviderModel do
   ## Overrides de payload
 
   Los mismos que tenía un lane: `extra_body`, `omit_body_fields`,
-  `omit_headers`, más `service_tier_priority` como espejo de
-  `extra_body["service_tier"]` en el formulario.
+  `omit_headers`, más `service_tier` como espejo de
+  `extra_body["service_tier"]` en el formulario (los tiers que cada proveedor
+  ofrece viven en `Tokengate.Providers.ServiceTiers`).
   """
 
   use Ecto.Schema
   import Ecto.Changeset
 
-  alias Tokengate.Providers.{Model, Pricing}
+  alias Tokengate.Providers.{Model, Pricing, ServiceTiers}
 
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
@@ -91,7 +92,10 @@ defmodule Tokengate.Providers.ProviderModel do
     field :extra_body_json, :string, virtual: true
     field :omit_body_fields_csv, :string, virtual: true
     field :omit_headers_csv, :string, virtual: true
-    field :service_tier_priority, :boolean, virtual: true, default: true
+
+    # The select's mirror of `extra_body["service_tier"]`: "" is Standard (the
+    # key is dropped), anything else is a tier the catalog knows.
+    field :service_tier, :string, virtual: true
 
     belongs_to :provider, Tokengate.Providers.Provider
 
@@ -141,7 +145,7 @@ defmodule Tokengate.Providers.ProviderModel do
       :omit_body_fields,
       :omit_headers,
       :extra_body_json,
-      :service_tier_priority,
+      :service_tier,
       :omit_body_fields_csv,
       :omit_headers_csv,
       :input_cost_per_million,
@@ -167,6 +171,9 @@ defmodule Tokengate.Providers.ProviderModel do
     ])
     |> validate_inclusion(:model_type, Model.model_types())
     |> validate_inclusion(:pricing_unit, Pricing.units())
+    # The form only offers the provider's own tiers; this rejects any other
+    # value that reaches the changeset ("" casts to nil and is skipped).
+    |> validate_inclusion(:service_tier, ServiceTiers.known_values())
     |> validate_number(:max_rpm, greater_than: 0)
     |> validate_number(:max_concurrent, greater_than: 0)
     |> validate_number(:max_concurrent_per_user, greater_than: 0)
@@ -441,19 +448,37 @@ defmodule Tokengate.Providers.ProviderModel do
     # body keys are case-sensitive and kept as typed.
     |> sync_omit_list(:omit_body_fields_csv, :omit_body_fields, false)
     |> sync_omit_list(:omit_headers_csv, :omit_headers, true)
-    |> sync_service_tier_priority()
+    |> sync_service_tier()
   end
 
-  defp sync_service_tier_priority(changeset) do
-    case param_submitted?(changeset, :service_tier_priority) do
-      checked when checked in [true, "true", "on"] ->
-        put_change(changeset, :extra_body, service_tier_merge(changeset, "priority"))
+  @doc """
+  El tier que esta oferta pide al upstream (`extra_body["service_tier"]`), o
+  `nil` cuando sirve en el Standard del proveedor.
+  """
+  def service_tier(%__MODULE__{} = provider_model) do
+    get_in(provider_model.extra_body || %{}, ["service_tier"])
+  end
 
+  # The select owns the key: "" (Standard) drops it so the upstream serves its
+  # default, any other value writes it. When the select is not on screen (a
+  # provider with a single tier) the param never travels and `extra_body` keeps
+  # whatever the operator typed in the JSON field.
+  defp sync_service_tier(changeset) do
+    case param_submitted?(changeset, :service_tier) do
       :not_submitted ->
         changeset
 
-      _unchecked ->
+      tier when tier in [nil, ""] ->
         put_change(changeset, :extra_body, service_tier_drop(changeset))
+
+      tier ->
+        # A value outside the catalog is already reported by
+        # `validate_inclusion`; it never reaches the body.
+        if tier in ServiceTiers.known_values() do
+          put_change(changeset, :extra_body, service_tier_merge(changeset, tier))
+        else
+          changeset
+        end
     end
   end
 

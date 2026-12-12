@@ -71,7 +71,7 @@ defmodule TokengateWeb.ProviderModelsSection do
   import TokengateWeb.Audit, only: [audit: 5]
 
   alias Tokengate.Providers
-  alias Tokengate.Providers.{Model, Pricing, ProviderLimits, ProviderModel}
+  alias Tokengate.Providers.{Model, Pricing, ProviderLimits, ProviderModel, ServiceTiers}
   alias TokengateWeb.ModelPicker
   alias TokengateWeb.ProviderKeysSection
 
@@ -79,7 +79,7 @@ defmodule TokengateWeb.ProviderModelsSection do
   # is the section's, never the payload: an offer cannot be re-parented.
   @form_fields ~w(
     upstream_model display_name model_type enabled use_default_api_key
-    extra_body_json service_tier_priority omit_body_fields_csv omit_headers_csv
+    extra_body_json service_tier omit_body_fields_csv omit_headers_csv
     input_cost_per_million output_cost_per_million cache_cost_per_million
     cache_write_cost_per_million pricing_unit unit_cost
     max_rpm max_concurrent max_concurrent_per_user receive_timeout_ms
@@ -149,7 +149,10 @@ defmodule TokengateWeb.ProviderModelsSection do
         {:ok, updated} ->
           {:ok,
            socket
-           |> assign(:pm_form, to_form(edit_changeset(updated), as: :provider_model))
+           |> assign(
+             :pm_form,
+             to_form(edit_changeset(updated, socket.assigns[:pm_provider]), as: :provider_model)
+           )
            |> assign(:pm_daily_usage, daily_usage_label(updated)), true}
 
         {:error, _changeset} ->
@@ -443,7 +446,7 @@ defmodule TokengateWeb.ProviderModelsSection do
       enabled: true,
       use_default_api_key: true,
       pricing_unit: Pricing.default_unit_for_type(type),
-      service_tier_priority: true
+      service_tier: new_offer_tier(socket.assigns[:pm_provider])
     }
 
     socket
@@ -463,7 +466,10 @@ defmodule TokengateWeb.ProviderModelsSection do
       |> Enum.map(& &1.api_key_id)
 
     socket
-    |> assign(:pm_form, to_form(edit_changeset(provider_model), as: :provider_model))
+    |> assign(
+      :pm_form,
+      to_form(edit_changeset(provider_model, socket.assigns[:pm_provider]), as: :provider_model)
+    )
     |> assign(:pm_editing_id, provider_model.id)
     |> reset_transient()
     |> assign(:pm_key_ids, key_ids)
@@ -518,10 +524,13 @@ defmodule TokengateWeb.ProviderModelsSection do
   # The stored overrides are edited through their form mirrors, so the form is
   # built from the row and the mirrors are filled by hand: `change/2` does not
   # run `sync_override_fields/1`, so this cannot rewrite `extra_body` on open.
-  defp edit_changeset(provider_model) do
+  defp edit_changeset(provider_model, provider) do
     provider_model
     |> Providers.change_provider_model()
-    |> Ecto.Changeset.put_change(:extra_body_json, extra_body_json(provider_model.extra_body))
+    |> Ecto.Changeset.put_change(
+      :extra_body_json,
+      extra_body_json(edited_extra_body(provider_model, provider))
+    )
     |> Ecto.Changeset.put_change(
       :omit_body_fields_csv,
       Enum.join(provider_model.omit_body_fields || [], ", ")
@@ -530,10 +539,7 @@ defmodule TokengateWeb.ProviderModelsSection do
       :omit_headers_csv,
       Enum.join(provider_model.omit_headers || [], ", ")
     )
-    |> Ecto.Changeset.put_change(
-      :service_tier_priority,
-      get_in(provider_model.extra_body || %{}, ["service_tier"]) == "priority"
-    )
+    |> Ecto.Changeset.put_change(:service_tier, ProviderModel.service_tier(provider_model) || "")
     |> Ecto.Changeset.put_change(
       :daily_limit_millions,
       daily_limit_millions(provider_model.daily_limit_unit, provider_model.daily_limit_amount)
@@ -762,7 +768,6 @@ defmodule TokengateWeb.ProviderModelsSection do
     |> Map.take(@form_fields)
     |> Map.put("enabled", checked?(params["enabled"]))
     |> Map.put("use_default_api_key", checked?(params["use_default_api_key"]))
-    |> Map.put("service_tier_priority", checked?(params["service_tier_priority"]))
   end
 
   defp checked?(nil), do: false
@@ -786,10 +791,22 @@ defmodule TokengateWeb.ProviderModelsSection do
   defp keep_action(changeset, nil), do: changeset
   defp keep_action(changeset, action), do: %{changeset | action: action}
 
-  defp extra_body_json(nil), do: ""
   defp extra_body_json(map) when map == %{}, do: ""
   defp extra_body_json(map) when is_map(map), do: Jason.encode!(map, pretty: true)
   defp extra_body_json(_other), do: ""
+
+  # When the provider has a tier select, that select owns the `service_tier`
+  # key: the JSON field shows every OTHER override so the two never fight over
+  # the same key (the select is applied last and would win on save anyway).
+  defp edited_extra_body(provider_model, provider) do
+    extra_body = provider_model.extra_body || %{}
+
+    if ServiceTiers.tiered?(provider.key) do
+      Map.delete(extra_body, "service_tier")
+    else
+      extra_body
+    end
+  end
 
   defp maybe_put_price(changeset, _field, nil), do: changeset
 
@@ -959,7 +976,85 @@ defmodule TokengateWeb.ProviderModelsSection do
   defp inherited_placeholder(nil), do: gettext("unlimited")
   defp inherited_placeholder(value), do: to_string(value)
 
-  defp fireworks?(provider), do: provider.key == "fireworks-ai"
+  ## Service tier -----------------------------------------------------------
+
+  # A new Fireworks offer asks for `priority` out of the box: its per-model
+  # premium is usually cheaper than a failed request. Every other provider
+  # starts on Standard — nothing is sent until the operator picks a tier.
+  defp new_offer_tier(%{key: "fireworks-ai"}), do: "priority"
+  defp new_offer_tier(_provider), do: ""
+
+  # Standard first, then the provider's tiers. A stored value this provider no
+  # longer offers stays selectable, so saving the form never drops it silently.
+  defp service_tier_options(provider, current) do
+    offered = ServiceTiers.values_for(provider.key)
+
+    extra = if current in [nil, ""] or current in offered, do: [], else: [current]
+
+    [{gettext("Standard (default)"), ""}] ++ Enum.map(offered ++ extra, &{tier_label(&1), &1})
+  end
+
+  defp tier_label("default"), do: gettext("Default (pinned)")
+  defp tier_label("priority"), do: "Priority"
+  defp tier_label("spot"), do: "Spot"
+  defp tier_label("flex"), do: "Flex"
+  defp tier_label("ultrafast"), do: "Ultra-fast"
+
+  defp tier_label(other),
+    do: gettext("%{tier} (not offered by this provider)", tier: other)
+
+  # What each choice promises, shown under the select. It tracks the chosen
+  # value on every change, before saving.
+  defp service_tier_hint(""),
+    do: gettext("The provider's regular capacity and pricing: no service tier is sent.")
+
+  defp service_tier_hint("default"),
+    do:
+      gettext(
+        "Pins the standard tier: for open-weight models this keeps the pricier priority endpoints out of the pool."
+      )
+
+  defp service_tier_hint("flex"),
+    do:
+      gettext(
+        "Lower price, lower processing priority: responses are slower and a busy tier fails the request instead of moving to a pricier one."
+      )
+
+  defp service_tier_hint("priority"),
+    do:
+      gettext(
+        "Served ahead of Standard traffic and less likely to be shed under load. Costs more."
+      )
+
+  defp service_tier_hint("spot"),
+    do:
+      gettext(
+        "Half the Standard price, best effort: under load the request can fail (429/503) and nothing falls back to Standard on its own. Requires a Tier 3+ or Enterprise Fireworks account."
+      )
+
+  defp service_tier_hint("ultrafast"),
+    do:
+      gettext(
+        "The fastest and most expensive tier: falls back to priority, then default endpoints."
+      )
+
+  defp service_tier_hint(_other), do: nil
+
+  # The cheaper paths that are NOT a service tier, so nobody looks for them in
+  # the select.
+  defp service_tier_note(%{key: "fireworks-ai"}),
+    do:
+      gettext(
+        "Fireworks Flex is not a service tier: choose a Flex model ID (accounts/fireworks/routers/glm-5p3-flex) in the upstream model field instead."
+      )
+
+  defp service_tier_note(%{key: "openrouter"}),
+    do:
+      gettext(
+        "The :floor and :nitro model variants also opt into flex and priority endpoints; they belong in the upstream model ID."
+      )
+
+  defp service_tier_note(_provider), do: nil
 
   defp mask(key), do: ProviderKeysSection.mask_key(key.api_key_encrypted)
 
@@ -1349,12 +1444,21 @@ defmodule TokengateWeb.ProviderModelsSection do
                 placeholder="{}"
                 class="w-full textarea textarea-sm font-mono"
               />
-              <.input
-                :if={fireworks?(@provider)}
-                field={@form[:service_tier_priority]}
-                type="checkbox"
-                label={gettext("Service tier: priority")}
-              />
+              <%!-- Only providers that sell more than one tier (see
+                   `ServiceTiers`). The select owns `extra_body["service_tier"]`
+                   and the JSON field above shows every other override. --%>
+              <div :if={ServiceTiers.tiered?(@provider.key)} id="pm-service-tier">
+                <.input
+                  field={@form[:service_tier]}
+                  type="select"
+                  label={gettext("Service tier")}
+                  options={service_tier_options(@provider, @form[:service_tier].value)}
+                  hint={service_tier_hint(@form[:service_tier].value)}
+                />
+                <p :if={note = service_tier_note(@provider)} class="text-xs text-base-content/50 mt-1">
+                  {note}
+                </p>
+              </div>
               <.input
                 field={@form[:omit_body_fields_csv]}
                 type="text"

@@ -10441,11 +10441,6 @@ msgstr "Rutas (ofertas que sirven este modelo)"
 msgid "Sent on every request to this upstream. Empty = none."
 msgstr "Se envía en cada request a este upstream. Vacío = ninguno."
 
-#: lib/tokengate_web/components/provider_models_section.ex:1222
-#, elixir-autogen, elixir-format
-msgid "Service tier: priority"
-msgstr "Nivel de servicio: priority"
-
 #: lib/tokengate_web/components/provider_keys_section.ex:810
 #: lib/tokengate_web/components/provider_keys_section.ex:811
 #, elixir-autogen, elixir-format
@@ -11788,3 +11783,63 @@ msgstr "reinicia en %{time}"
 #, elixir-autogen, elixir-format
 msgid "<1m"
 msgstr "<1m"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1004
+#, elixir-autogen, elixir-format
+msgid "%{tier} (not offered by this provider)"
+msgstr "%{tier} (no lo ofrece este proveedor)"
+
+#: lib/tokengate_web/components/provider_models_section.ex:997
+#, elixir-autogen, elixir-format
+msgid "Default (pinned)"
+msgstr "Default (fijado)"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1047
+#, elixir-autogen, elixir-format
+msgid "Fireworks Flex is not a service tier: choose a Flex model ID (accounts/fireworks/routers/glm-5p3-flex) in the upstream model field instead."
+msgstr "El Flex de Fireworks no es un nivel de servicio: se elige con un model ID Flex (accounts/fireworks/routers/glm-5p3-flex) en el campo del modelo upstream."
+
+#: lib/tokengate_web/components/provider_models_section.ex:1031
+#, elixir-autogen, elixir-format
+msgid "Half the Standard price, best effort: under load the request can fail (429/503) and nothing falls back to Standard on its own. Requires a Tier 3+ or Enterprise Fireworks account."
+msgstr "La mitad del precio Standard, sin garantía: bajo carga la petición puede fallar (429/503) y nada la regresa a Standard por sí solo. Requiere una cuenta Fireworks Tier 3+ o Enterprise."
+
+#: lib/tokengate_web/components/provider_models_section.ex:1019
+#, elixir-autogen, elixir-format
+msgid "Lower price, lower processing priority: responses are slower and a busy tier fails the request instead of moving to a pricier one."
+msgstr "Menor precio y menor prioridad de procesamiento: las respuestas son más lentas y, si el nivel está saturado, la petición falla en vez de subir a uno más caro."
+
+#: lib/tokengate_web/components/provider_models_section.ex:1013
+#, elixir-autogen, elixir-format
+msgid "Pins the standard tier: for open-weight models this keeps the pricier priority endpoints out of the pool."
+msgstr "Fija el nivel estándar: en modelos de pesos abiertos evita que la petición caiga en endpoints priority, que cuestan más."
+
+#: lib/tokengate_web/components/provider_models_section.ex:1025
+#, elixir-autogen, elixir-format
+msgid "Served ahead of Standard traffic and less likely to be shed under load. Costs more."
+msgstr "Se sirve antes que el tráfico Standard y es menos probable que la descarten bajo carga. Cuesta más."
+
+#: lib/tokengate_web/components/provider_models_section.ex:1454
+#, elixir-autogen, elixir-format
+msgid "Service tier"
+msgstr "Nivel de servicio"
+
+#: lib/tokengate_web/components/provider_models_section.ex:994
+#, elixir-autogen, elixir-format
+msgid "Standard (default)"
+msgstr "Standard (predeterminado)"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1053
+#, elixir-autogen, elixir-format
+msgid "The :floor and :nitro model variants also opt into flex and priority endpoints; they belong in the upstream model ID."
+msgstr "Las variantes de modelo :floor y :nitro también habilitan endpoints flex y priority; van en el model ID upstream."
+
+#: lib/tokengate_web/components/provider_models_section.ex:1037
+#, elixir-autogen, elixir-format
+msgid "The fastest and most expensive tier: falls back to priority, then default endpoints."
+msgstr "El nivel más rápido y más caro: si no está disponible, cae a priority y después a default."
+
+#: lib/tokengate_web/components/provider_models_section.ex:1009
+#, elixir-autogen, elixir-format
+msgid "The provider's regular capacity and pricing: no service tier is sent."
+msgstr "Capacidad y precio regulares del proveedor: no se envía ningún nivel de servicio."
