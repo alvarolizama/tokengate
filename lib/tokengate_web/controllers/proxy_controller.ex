@@ -94,8 +94,10 @@ defmodule TokengateWeb.ProxyController do
   alias Tokengate.Routing.{CircuitBreakerManager, Router}
   alias TokengateWeb.Plugs.MediaBodyParser
 
-  @max_attempts 9
-  @max_retries_per_provider 1
+  # Total upstream calls one request may spend. Sized for the retry policy:
+  # six keys burning their three attempts each still leave room for the next
+  # offer (`attempts_per_key/0`).
+  @max_attempts 18
 
   # The `response_format` enum of the TTS surface — identical in OpenAI's audio
   # docs and in the OpenAPI of the openai-dialect media cluster (Helmcode/NaN).
@@ -105,13 +107,18 @@ defmodule TokengateWeb.ProxyController do
   # the entry was filled, this request never reached it).
   @zero_cost Decimal.new(0)
 
-  # Política de 400 (ver `next_candidate/4`): antes de descartar la credencial
-  # se reemite el MISMO body a la MISMA key — dos intentos inmediatos y
-  # consecutivos. Agotados los dos, la credencial se excluye y el cascade sigue
-  # con la siguiente key. En ningún caso cuenta como fallo del breaker ni
-  # desactiva la key. Sin pausas: el proceso del request no duerme; el
-  # enfriamiento real de un upstream que rechaza bodies lo lleva el breaker.
-  @max_bad_request_retries 2
+  # Ritmo de reintentos (ver `next_candidate/4`). Los valores viven en runtime
+  # —config `:tokengate, :proxy`, mismo contrato que `receive_timeout/1`— y los
+  # tests los ponen en cero para no dormir.
+  #
+  #   * `@default_attempts_per_key` — intentos totales por key (3).
+  #   * `@default_same_key_waits_ms` — espera antes de cada reintento en la
+  #     MISMA key, una por reintento (1 s y luego 2 s).
+  #   * `@default_key_switch_wait_ms` — espera antes de probar la siguiente
+  #     key de la misma oferta (2 s). Cambiar de oferta es inmediato.
+  @default_attempts_per_key 3
+  @default_same_key_waits_ms [1_000, 2_000]
+  @default_key_switch_wait_ms 2_000
 
   # Timeout de inactividad de un stream proxied, en ms. Se lee en runtime
   # (`stream_idle_timeout_ms/0`), no en compile time, para que un cambio de
@@ -563,35 +570,51 @@ defmodule TokengateWeb.ProxyController do
 
   defp router_chain_error(_ctx), do: :router_no_candidates
 
-  # Router-side replacement of `route_and_acquire_fallback/8`: the current
-  # credential is excluded for ITS model, then the chain is walked from the
-  # current position — the same destination first (another lane), then the next
-  # `decision.fallbacks` entry (potent alternative -> use-case fallback ->
-  # global default). The serving model, the in-flight row and the session pin
-  # follow the hop.
+  # Router-side replacement of `route_and_acquire_fallback/8`. A transient
+  # failure retries the SAME credential — the shared `next_candidate/4`
+  # policy, paced like the direct path. Any other failure, or a key that spent
+  # its attempts, excludes the credential for ITS model; the chain is then
+  # walked from the current position — the same destination first (another
+  # lane), then the next `decision.fallbacks` entry (potent alternative ->
+  # use-case fallback -> global default). The serving model, the in-flight row
+  # and the session pin follow the hop.
   #
   # `reason` is the failure that triggered the hop (`:timeout`, `:server_error`,
   # …). It is kept on the context so `router_decision_source_for/2` can say
   # `"fallback_timeout"` instead of a generic `"fallback_error"` — the
   # classification is the caller's, not something this function could infer.
-  defp advance_router_route(conn, route, payload, member, ctx, reason) do
-    release_active_credential_limits()
-
+  defp advance_router_route(conn, route, payload, member, ctx, provider_retries, reason) do
     model_id = route.model.id
-    exclude = [route.api_key.id | Map.get(ctx.exclude, model_id, [])]
-    ctx = %{ctx | exclude: Map.put(ctx.exclude, model_id, exclude)}
+    model_exclude = Map.get(ctx.exclude, model_id, [])
 
-    case acquire_router_route(ctx, member, payload, conn, ctx.position, 0) do
-      {:ok, new_route, ctx} ->
-        ctx = %{ctx | last_reason: reason || ctx.last_reject}
-        Process.put(:tg_router, ctx)
-        update_inflight_route(conn, member, payload, new_route)
-        maybe_repin_session(conn, ctx, route, new_route)
+    {next_exclude, next_retries} =
+      next_candidate(route, model_exclude, provider_retries, reason)
 
-        {:ok, new_route, Map.get(ctx.exclude, new_route.model.id, []), 0}
+    same_credential? =
+      route.api_key.id not in next_exclude and route.provider_model.id not in next_exclude
 
-      {:error, error} ->
-        {:error, error}
+    if same_credential? do
+      # Same credential retry — keep the held Gate 2 slot, pace the retry.
+      wait_before_same_key_retry(provider_retries)
+      {:ok, route, next_exclude, next_retries}
+    else
+      release_active_credential_limits()
+      ctx = %{ctx | exclude: Map.put(ctx.exclude, model_id, next_exclude)}
+
+      case acquire_router_route(ctx, member, payload, conn, ctx.position, 0) do
+        {:ok, new_route, ctx} ->
+          ctx = %{ctx | last_reason: reason || ctx.last_reject}
+          Process.put(:tg_router, ctx)
+          update_inflight_route(conn, member, payload, new_route)
+          maybe_repin_session(conn, ctx, route, new_route)
+          # Another key of the same offer: wait before trying it.
+          maybe_wait_key_switch(route, new_route)
+
+          {:ok, new_route, Map.get(ctx.exclude, new_route.model.id, []), 0}
+
+        {:error, error} ->
+          {:error, error}
+      end
     end
   end
 
@@ -1400,7 +1423,7 @@ defmodule TokengateWeb.ProxyController do
             adapter_fun,
             kind,
             route_opts,
-            provider_retries: @max_retries_per_provider,
+            provider_retries: provider_retries,
             reason: :probe_rejected,
             error_message: nil
           )
@@ -1701,10 +1724,21 @@ defmodule TokengateWeb.ProxyController do
     end
   end
 
+  # Reasons that keep the SAME key for its whole attempts budget. Every other
+  # reason excludes the key (or the offer) at once — see `next_candidate/4`.
+  @same_key_retry_reasons [:bad_request, :server_error, :connection_error, :rate_limited]
+
   # Shared retry policy for all three execution paths (chat, streaming,
   # embeddings). Decides whether the next attempt should re-select the same
   # API key or exclude it so the router tries the NEXT key of the same offer —
   # and, once the offer has no keys left, the next `provider_model`.
+  #
+  # Each key gets up to `attempts_per_key/0` attempts (3 by default). A
+  # transient failure retries the SAME key, waiting `same_key_wait_ms/1`
+  # before each retry; any other failure excludes the key at once. Once the
+  # key is excluded the cascade re-routes: the offer's NEXT key (after
+  # `key_switch_wait_ms/0`) or, when the offer has no keys left, the next
+  # offer — immediately.
   #
   # Two levels, one list: the cascade threads a flat `exclude` list and the
   # router splits it by ownership (an id belongs to exactly one table), so
@@ -1726,24 +1760,20 @@ defmodule TokengateWeb.ProxyController do
   #     (invalid, out of balance, forbidden). It is disabled in the background
   #     and excluded at once, so the offer's NEXT key serves this very request
   #     instead of resending the same rejected body to the same key.
-  #   * `:bad_request` — the provider rejected the body (400). A 400 is often
-  #     *route*-specific rather than body-specific: it names a field the
-  #     resolved upstream refuses or a limit only that model enforces, and a
-  #     marketplace can resolve a DIFFERENT upstream for the very next attempt.
-  #     So the same key gets up to @max_bad_request_retries attempts, back to
-  #     back, before it is excluded and the cascade moves on. The rejection says
-  #     nothing about key health: it is never counted as a failure (no breaker
-  #     penalty, no deactivation), so the key stays eligible for every other
-  #     request.
+  #   * transient reasons — `:bad_request` (400; often *route*-specific rather
+  #     than body-specific, and a marketplace can resolve a DIFFERENT upstream
+  #     for the very next attempt), `:server_error` (5xx), `:connection_error`
+  #     and `:rate_limited` (429) — keep the SAME key for up to its attempts,
+  #     waiting between them, before it is excluded and the cascade moves on.
+  #     Only the 400 is free for the key: a 429 or a 5xx counts against the
+  #     breaker, so a key that burns its attempts on counting failures opens
+  #     its circuit for the requests that follow.
   #   * `:client_error` — a 404 from a marketplace/aggregator ("No available
   #     sellers for this model") is ROUTE-specific: the key is healthy but THIS
   #     key has no upstream for the model right now, so it is excluded from the
   #     cascade immediately and the next key tries (same treatment as a timeout
   #     — no same-key retries, sellers don't appear in milliseconds). Still a
   #     NON-counting failure for the breaker.
-  #   * any other reason — fast failures (5xx, 429, connection refused) are
-  #     often transient and cost almost nothing to retry, so the same key gets
-  #     up to @max_retries_per_provider attempts before being excluded.
   defp next_candidate(route, exclude, _provider_retries, :timeout) do
     {[route.api_key.id | exclude], 0}
   end
@@ -1759,7 +1789,7 @@ defmodule TokengateWeb.ProxyController do
   end
 
   defp next_candidate(route, exclude, _provider_retries, reason)
-       when reason in [:rate_limited, :probe_rejected, :auth_error] do
+       when reason in [:probe_rejected, :auth_error] do
     {[route.api_key.id | exclude], 0}
   end
 
@@ -1795,23 +1825,79 @@ defmodule TokengateWeb.ProxyController do
     {[limit_exclusion_id(route) | exclude], 0}
   end
 
-  # 400: retry the same key before dropping it from this cascade (see the
-  # policy note above).
-  defp next_candidate(route, exclude, provider_retries, :bad_request) do
-    if provider_retries < @max_bad_request_retries do
+  # Transient failures keep the SAME key up to its attempts (see the policy
+  # note above); once they are spent the key is excluded and the cascade
+  # moves on.
+  defp next_candidate(route, exclude, provider_retries, reason)
+       when reason in @same_key_retry_reasons,
+       do: retry_same_key(route, exclude, provider_retries)
+
+  # A reason this policy does not name is treated as transient, like the ones
+  # it does: retrying an unknown failure is the safer default for availability.
+  defp next_candidate(route, exclude, provider_retries, _reason),
+    do: retry_same_key(route, exclude, provider_retries)
+
+  defp retry_same_key(route, exclude, provider_retries) do
+    if provider_retries < max_same_key_retries() do
       {exclude, provider_retries + 1}
     else
       {[route.api_key.id | exclude], 0}
     end
   end
 
-  defp next_candidate(route, exclude, provider_retries, _reason) do
-    if provider_retries < @max_retries_per_provider do
-      {exclude, provider_retries + 1}
-    else
-      {[route.api_key.id | exclude], 0}
+  # -- Retry pacing (runtime config `:tokengate, :proxy`) ----------------------
+  #
+  # Attempts per key, the wait between two attempts on the same key and the
+  # wait before the next key of the offer. Read per call, never at compile
+  # time, so a config change applies without recompiling.
+
+  defp attempts_per_key, do: proxy_config(:max_attempts_per_key, @default_attempts_per_key)
+
+  defp max_same_key_retries, do: max(attempts_per_key() - 1, 0)
+
+  # `retries` is how many same-key retries this key already got (0 before the
+  # first one). Past the last configured wait the last one repeats.
+  defp same_key_wait_ms(retries) do
+    waits =
+      case proxy_config(:same_key_retry_waits_ms, @default_same_key_waits_ms) do
+        list when is_list(list) -> list
+        other -> List.wrap(other)
+      end
+      |> Enum.filter(&is_integer/1)
+      |> case do
+        [] -> [0]
+        list -> list
+      end
+
+    Enum.at(waits, retries, List.last(waits))
+  end
+
+  defp key_switch_wait_ms,
+    do: proxy_config(:key_switch_retry_wait_ms, @default_key_switch_wait_ms)
+
+  defp proxy_config(key, default) do
+    case Application.get_env(:tokengate, :proxy, []) |> Keyword.get(key) do
+      nil -> default
+      value -> value
     end
   end
+
+  # The request process sleeps on purpose: the client is waiting anyway, and
+  # a same-key retry keeps the offer slot it already holds.
+  defp wait_before_same_key_retry(provider_retries),
+    do: sleep_ms(same_key_wait_ms(provider_retries))
+
+  # "Between keys": only when the cascade lands on ANOTHER key of the SAME
+  # offer. Moving to the next offer costs no wait.
+  defp maybe_wait_key_switch(route, new_route) do
+    same_offer? = new_route.provider_model.id == route.provider_model.id
+    other_key? = new_route.api_key.id != route.api_key.id
+
+    if same_offer? and other_key?, do: sleep_ms(key_switch_wait_ms())
+  end
+
+  defp sleep_ms(ms) when is_integer(ms) and ms > 0, do: Process.sleep(ms)
+  defp sleep_ms(_ms), do: :ok
 
   # Two-level provider-side gate for ONE route, keyed by the OFFER it mounts
   # (`provider_models.id`) globally and by `{offer.id, api_key_id}` per user.
@@ -2164,13 +2250,15 @@ defmodule TokengateWeb.ProxyController do
   end
 
   # Advances the cascade during a retry/fallback:
-  #   1. If next_candidate stays on the SAME credential (e.g. 1 fast 5xx retry
-  #      or 400 retry), keeps the currently held Puerta 2 slot.
+  #   1. If next_candidate stays on the SAME credential (a transient failure
+  #      with attempts left), keeps the currently held Puerta 2 slot and paces
+  #      the retry (`same_key_wait_ms/1`).
   #   2. If next_candidate excludes the current credential, RELEASES its Puerta 2
   #      slot FIRST, then routes and acquires Puerta 2 for the next healthy
   #      credential (skipping saturated/rate-limited ones instead of bypassing
   #      Gate 2), resets `provider_retries` to 0 when the credential changes,
-  #      and refreshes `Inflight` with the new provider/credential.
+  #      waits `key_switch_wait_ms/0` when the next one is another key of the
+  #      SAME offer, and refreshes `Inflight` with the new provider/credential.
   defp advance_fallback_route(
          conn,
          route,
@@ -2183,7 +2271,7 @@ defmodule TokengateWeb.ProxyController do
        ) do
     case Process.get(:tg_router) do
       %{} = ctx ->
-        advance_router_route(conn, route, payload, member, ctx, reason)
+        advance_router_route(conn, route, payload, member, ctx, provider_retries, reason)
 
       _ ->
         advance_direct_route(
@@ -2231,13 +2319,16 @@ defmodule TokengateWeb.ProxyController do
            ) do
         {:ok, new_route, final_exclude} ->
           update_inflight_route(conn, member, payload, new_route)
+          # Another key of the same offer: wait before trying it.
+          maybe_wait_key_switch(route, new_route)
           {:ok, new_route, final_exclude, 0}
 
         {:error, _} = err ->
           err
       end
     else
-      # Same credential retry — keep the held Gate 2 slot.
+      # Same credential retry — keep the held Gate 2 slot, pace the retry.
+      wait_before_same_key_retry(provider_retries)
       {:ok, route, next_exclude, next_retries}
     end
   end
@@ -2859,7 +2950,7 @@ defmodule TokengateWeb.ProxyController do
             attempts_left,
             exclude,
             nil,
-            @max_retries_per_provider,
+            provider_retries,
             :probe_rejected,
             nil
           )
@@ -3019,7 +3110,7 @@ defmodule TokengateWeb.ProxyController do
             member,
             attempts_left,
             exclude,
-            @max_retries_per_provider,
+            provider_retries,
             :probe_rejected,
             nil,
             nil

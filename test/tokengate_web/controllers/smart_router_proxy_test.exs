@@ -45,6 +45,15 @@ defmodule TokengateWeb.SmartRouterProxyTest do
         ["down" | _] ->
           json(conn, 500, %{"error" => %{"message" => "upstream down"}})
 
+        # Fails the FIRST request on this path and then answers: a transient
+        # failure that the same-key retry turns into a 200.
+        ["flaky-" <> _ | _] ->
+          if first_hit?(conn.path_info) do
+            json(conn, 500, %{"error" => %{"message" => "upstream flaked once"}})
+          else
+            respond(conn, payload)
+          end
+
         ["chat", "completions" | _] ->
           # A `model_type: "llm"` decision model is asked for its answer as a
           # chat completion whose content is pure JSON. It shares the served
@@ -79,6 +88,13 @@ defmodule TokengateWeb.SmartRouterProxyTest do
       else
         json(conn, 200, chat_ok())
       end
+    end
+
+    defp first_hit?(path) do
+      key = {__MODULE__, :hits, path}
+      hits = :persistent_term.get(key, 0)
+      :persistent_term.put(key, hits + 1)
+      hits == 0
     end
 
     defp classifier_prompt?(payload) do
@@ -630,6 +646,46 @@ defmodule TokengateWeb.SmartRouterProxyTest do
     # A failed attempt never re-books the classifier: the decision cost lives on
     # the served row (and on the `router_decision` row), exactly once.
     assert failed.router_decision_cost_usd == nil
+  end
+
+  # A transient failure spends the key's attempts BEFORE the router hops to
+  # another destination — the same policy as the direct path.
+  test "a transient failure retries the same key before the router hops", %{conn: conn} do
+    %{token: token, member: member} = member_fixture()
+
+    # The primary's lane fails once (500) and then answers.
+    segment = "flaky-router-#{unique()}"
+    primary = create_lane("flaky-#{unique()}", %{input: "1", output: "1"}, "/" <> segment)
+    fallback = create_lane("spare-#{unique()}", %{input: "2", output: "2"})
+
+    enable_router()
+
+    create_use_case(%{}, [
+      %{target_model_id: primary.model.id, effort_tier: "any"},
+      %{target_model_id: fallback.model.id, effort_tier: "any"}
+    ])
+
+    conn = conn |> authed_conn(token) |> post(~p"/v1/chat/completions", chat_body("router"))
+
+    assert json_response(conn, 200)
+
+    hits = collect_upstream_hits()
+
+    primary_model = "upstream-#{primary.model.name}"
+    assert Enum.count(hits, fn {_path, payload} -> payload["model"] == primary_model end) == 2
+
+    refute Enum.any?(hits, fn {_path, payload} ->
+             payload["model"] == "upstream-#{fallback.model.name}"
+           end)
+
+    drain_logs()
+    served = served_row(logs_for(member))
+
+    assert served.model_requested == "router"
+    assert served.model_id == primary.model.id
+
+    # The row belongs to the decision that served it, not to a fallback hop.
+    refute String.starts_with?(to_string(served.router_decision_source), "fallback")
   end
 
   test "a timeout hop reports fallback_timeout on the row AND in the live in-flight entry",

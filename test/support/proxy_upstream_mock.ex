@@ -293,8 +293,8 @@ defmodule Tokengate.ProxyUpstreamMock do
 
       # Falla SÓLO las requests que llevan la key indicada, con el status
       # indicado (`:persistent_term` {ProxyUpstreamMock, :key_fail}). Es la única
-      # forma de manejar la cascada key por key: 401 desactiva la key, 429 la
-      # excluye del request, 5xx la reintenta una vez.
+      # forma de manejar la cascada key por key: 401 desactiva la key; 429 y 5xx
+      # agotan en la misma key sus intentos antes de excluirla.
       path_prefixed?(conn, "keyfail") ->
         case :persistent_term.get({__MODULE__, :key_fail}, nil) do
           {status, rejected} ->
@@ -319,8 +319,9 @@ defmodule Tokengate.ProxyUpstreamMock do
           chat_ok(conn)
         end
 
-      # Lo mismo con un 429: el rate limit también excluye al miembro de
-      # inmediato, sin reintentar la misma key.
+      # Lo mismo con un 429: el primer intento falla y el reintento en la
+      # MISMA key ya contesta bien (el camino de "429 que no cede" es
+      # `keyfail` con `reject_api_key/2`).
       path_prefixed?(conn, "ratelimited") ->
         if first_hit?(conn.request_path) do
           json(conn, 429, %{"error" => %{"message" => "rate limited once"}})
