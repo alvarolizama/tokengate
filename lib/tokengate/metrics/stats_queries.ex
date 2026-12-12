@@ -509,6 +509,165 @@ defmodule Tokengate.Metrics.StatsQueries do
   end
 
   @doc """
+  Hour-bucketed series (requests, cost, tokens, latency) over a window, read
+  the hybrid way. Same row shape as `Rollup.hourly_series/2`:
+
+      %{hour: DateTime, request_count: integer, cost_usd: Decimal,
+        prompt_tokens: integer, completion_tokens: integer,
+        total_latency_ms: integer}
+
+  The closed, hour-aligned span of the window comes from
+  `request_metrics_hourly` (`Rollup.hourly_series_from_rollup/1`) behind the
+  coverage guard, and only the raw edges are aggregated — the partial first
+  hour and the fresh tail, the same partition `summary/1` carves. Without a
+  trusted rollup the WHOLE window answers raw, the numbers this reader has
+  always published.
+
+  The hybrid series answers SERVED traffic: the rollup keeps the classifier's
+  own billed call (`request_type = 'router_decision'`) out of
+  `request_count`, cost, tokens and latency, so on a window with router
+  decisions it counts one request less per decision. The raw reader counts it.
+
+  ## Options
+
+    * `:from` — window start (DateTime); the hybrid path needs it
+    * `:to`   — window end (DateTime)
+    * `:timezone` — IANA zone for local-hour bucketing; default `"Etc/UTC"`
+    * `:member_ids` / `:user_ids` — restrict to these ids
+  """
+  @spec hourly_series(keyword()) :: [map()]
+  def hourly_series(opts \\ []) do
+    if hybrid?(opts) and series_scope?(opts) do
+      {rollup_from, bound} = rollup_window(opts)
+      from = Keyword.fetch!(opts, :from)
+      to = Keyword.get(opts, :to)
+
+      if rollup_trusted?(opts, rollup_from, bound) do
+        rollup_rows =
+          Rollup.hourly_series_from_rollup(Keyword.merge(opts, from: rollup_from, to: bound))
+
+        start_rows =
+          if DateTime.compare(rollup_from, from) == :gt do
+            edge_to = min_dt(DateTime.add(rollup_from, -1, :second), to)
+            raw_hourly_series_rows(opts, from, edge_to)
+          else
+            []
+          end
+
+        tail_rows = raw_hourly_series_rows(opts, max_dt(bound, rollup_from), to)
+
+        merge_hourly_series(rollup_rows ++ start_rows ++ tail_rows)
+      else
+        raw_full_window_series(opts)
+      end
+    else
+      raw_full_window_series(opts)
+    end
+  end
+
+  # Full-window raw reserve of `hourly_series/1`: the reader this series has
+  # always published. Without `:from` it keeps the raw reader's own default
+  # window. With `:member_ids`/`:user_ids` the reserve must apply the scope
+  # too — the raw reader only knows `group_id`, so handing it a member list
+  # would answer org-wide and a scoped caller would silently widen (the very
+  # leak the coverage guard exists to avoid).
+  defp raw_full_window_series(opts) do
+    if is_nil(opts[:from]) or (is_nil(opts[:member_ids]) and is_nil(opts[:user_ids])) do
+      Rollup.hourly_series(nil, opts)
+    else
+      raw_hourly_series_rows(opts, Keyword.fetch!(opts, :from), opts[:to])
+    end
+  end
+
+  # The rollup half of the series only knows the member and user scopes. A
+  # filter it cannot express (`provider_id`, `model_id`, …) forces the raw
+  # path, or the closed hours would silently answer org-wide.
+  @series_keys [:from, :to, :timezone, :member_ids, :user_ids]
+
+  defp series_scope?(opts), do: opts |> Keyword.keys() |> Enum.all?(&(&1 in @series_keys))
+
+  # Raw edge of `hourly_series/1`: the same aggregate as
+  # `Rollup.hourly_series/2`, bounded to one arm of the window and accepting
+  # the member and user scopes the rollup half honours (the raw reader only
+  # knows `group_id`). Duplicated on purpose — `Rollup` is this read's raw
+  # reserve, not a module to grow here — and
+  # `Tokengate.Metrics.HourlySeriesHybridTest` is what catches the drift: it
+  # asserts the hybrid series equals the raw reader over the same window.
+  defp raw_hourly_series_rows(opts, from, to) do
+    timezone = Keyword.get(opts, :timezone, "Etc/UTC")
+
+    bucketed =
+      RequestLog
+      |> where([rl], rl.inserted_at >= ^from)
+      |> maybe_to(to)
+      |> maybe_member_ids(opts[:member_ids])
+      |> maybe_user_ids(opts[:user_ids])
+      |> select([rl], %{
+        bucket:
+          fragment(
+            "date_trunc('hour', ? AT TIME ZONE ?) AT TIME ZONE ?",
+            rl.inserted_at,
+            ^timezone,
+            ^timezone
+          ),
+        id: rl.id,
+        provider_cost_usd: rl.provider_cost_usd,
+        prompt_tokens: rl.prompt_tokens,
+        completion_tokens: rl.completion_tokens,
+        latency_ms: rl.latency_ms
+      })
+      |> subquery()
+
+    from(b in bucketed,
+      group_by: b.bucket,
+      order_by: b.bucket,
+      select: %{
+        hour: b.bucket,
+        request_count: count(b.id),
+        cost_usd: fragment("COALESCE(SUM(?), 0)", b.provider_cost_usd),
+        prompt_tokens: coalesce(sum(b.prompt_tokens), 0),
+        completion_tokens: coalesce(sum(b.completion_tokens), 0),
+        total_latency_ms: coalesce(sum(b.latency_ms), 0)
+      }
+    )
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        hour: to_utc_dt(row.hour),
+        request_count: row.request_count,
+        cost_usd: Decimal.new(to_string(row.cost_usd)),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        total_latency_ms: row.total_latency_ms
+      }
+    end)
+  end
+
+  # Additive merge by hour instant. Every measure is a plain sum; the cost is
+  # rounded to six decimals so a bucket answered by the rollup alone carries
+  # the SAME Decimal shape the raw reader publishes for a `numeric(12,6)` sum
+  # (the rollup stores integer micro-USD, which comes back as "2.5").
+  defp merge_hourly_series(rows) do
+    rows
+    |> Enum.group_by(& &1.hour)
+    |> Enum.map(fn {hour, group} ->
+      %{
+        hour: hour,
+        request_count: Enum.sum(Enum.map(group, & &1.request_count)),
+        cost_usd:
+          group
+          |> Enum.map(& &1.cost_usd)
+          |> Enum.reduce(Decimal.new(0), &Decimal.add/2)
+          |> Decimal.round(6),
+        prompt_tokens: Enum.sum(Enum.map(group, & &1.prompt_tokens)),
+        completion_tokens: Enum.sum(Enum.map(group, & &1.completion_tokens)),
+        total_latency_ms: Enum.sum(Enum.map(group, & &1.total_latency_ms))
+      }
+    end)
+    |> Enum.sort_by(& &1.hour)
+  end
+
+  @doc """
   Serie diaria por proveedor del período (`Rollup.daily_series_by_provider/1`),
   híbrida sobre `request_metrics_hourly` + bordes crudos.
   """

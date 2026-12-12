@@ -1666,11 +1666,11 @@ defmodule TokengateWeb.StatsLive do
             end,
             fn ->
               {:breakdown_model,
-               Rollup.breakdown_by_model(nil, Keyword.put(opts, :provider_id, provider_id))}
+               StatsQueries.breakdown_by_model(nil, Keyword.put(opts, :provider_id, provider_id))}
             end,
             fn ->
               {:breakdown_user,
-               Rollup.breakdown_by_user(Keyword.put(opts, :provider_id, provider_id))}
+               StatsQueries.breakdown_by_user(Keyword.put(opts, :provider_id, provider_id))}
             end,
             fn ->
               {:breakdown_service,
@@ -2137,7 +2137,7 @@ defmodule TokengateWeb.StatsLive do
   # Mismo criterio de scoping para los perfiles de límites que usan un proveedor.
   defp breakdown_by_group_for_provider(user, provider_id, opts) do
     case Accounts.scope_group_ids(user) do
-      nil -> Rollup.breakdown_by_group(Keyword.put(opts, :provider_id, provider_id))
+      nil -> StatsQueries.breakdown_by_group(Keyword.put(opts, :provider_id, provider_id))
       [] -> []
     end
   end
