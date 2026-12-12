@@ -272,6 +272,12 @@ para todo y cada mensaje cuesta 800 ms de DB.
 Tope duro de 200 filas por llamada: el MCP no es un exportador. Para volumen
 está `StatsExportController` y el CSV del dashboard.
 
+La ventana personalizada (los `from`/`to` comunes) tiene su propio tope: un
+`from` anterior al corte de retención (`Logs.retention_cutoff/0`) no se recorta
+en silencio — la llamada recibe un error explícito que nombra el instante más
+antiguo disponible. Las etiquetas de período no cambian: sus límites ya viven
+dentro de la retención.
+
 ### 4.3 Sujetos, límites y créditos
 
 | Tool | Qué responde | Entradas | Fuente | Tag |

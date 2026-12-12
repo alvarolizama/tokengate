@@ -13,6 +13,7 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
   alias Anubis.MCP.Error
   alias Anubis.Server.Response
   alias Tokengate.Accounts
+  alias Tokengate.Logs
   alias Tokengate.Metrics.Activity
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.StatsQueries
@@ -72,6 +73,10 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
   Resolves the analysis window: explicit `from`/`to` (custom), otherwise a
   period label via `Periods.period_bounds/3`. Never invents date math —
   the label vocabulary is exactly the one `Periods` implements.
+
+  A custom `from` older than `Logs.retention_cutoff/0` is an explicit error,
+  never a silent clamp (docs/mcp.md §4.2): no data exists before the retention
+  horizon, so the caller asked for a period that cannot be answered.
   """
   def resolve_window(params, default_period \\ "week") do
     with {:ok, tz} <- timezone_param(params),
@@ -105,7 +110,9 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
         {:error, "invalid ISO-8601 datetime in `from`/`to`"}
 
       from != nil ->
-        with :ok <- non_empty_window(from, to), do: {:ok, window("custom", from, to, tz, params)}
+        with :ok <- non_empty_window(from, to),
+             :ok <- within_retention(from),
+             do: {:ok, window("custom", from, to, tz, params)}
 
       is_binary(period) and period in @period_labels ->
         window_param_for_label(period, params, tz, default_period)
@@ -144,6 +151,24 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
   defp non_empty_window(from, to) do
     if to != nil and DateTime.compare(to, from) == :lt do
       {:error, "`to` (#{to}) cannot be before `from` (#{from})"}
+    else
+      :ok
+    end
+  end
+
+  # A custom window starting before the retention cutoff would read whatever
+  # survived the purge presented as the requested period — the worst class of
+  # answer. Caps are explicit errors, never silent clamps (docs/mcp.md §4.2,
+  # same rule as the row cap), so the caller gets an error naming the oldest
+  # instant that can still answer it. Period labels are untouched: their
+  # bounds already live inside the retention.
+  defp within_retention(from) do
+    cutoff = Logs.retention_cutoff()
+
+    if DateTime.compare(from, cutoff) == :lt do
+      {:error,
+       "`from` (#{from}) is older than the retention horizon: the oldest available " <>
+         "instant is #{cutoff} — pass #{cutoff} (or later) as `from`, or use a period label"}
     else
       :ok
     end

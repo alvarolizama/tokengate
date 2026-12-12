@@ -137,6 +137,67 @@ defmodule Tokengate.Metrics.StatsQueries do
     end
   end
 
+  @doc """
+  Per-provider metrics for the provider detail page
+  (`TokengateWeb.StatsLive` `provider_metrics/2`).
+
+  The served fields (cost, tokens, requests, errors, latency, TPS) answer
+  with the same hybrid machinery as `summary/1`: the closed, hour-aligned
+  part of the window comes from `request_metrics_hourly` behind the coverage
+  guard, and only the raw edges are aggregated.
+
+  `avg_ttft_ms` is the one field that keeps a WHOLE-window raw read: the
+  rollup has no TTFT column, and the merge can only average the raw edges'
+  samples, so a tail-only average would silently drop the closed hours'
+  samples. That scan persists — it is the one window sweep this read keeps.
+
+  Semantics note: this read answers SERVED traffic, like every other hybrid
+  Stats read. The rollup filters the classifier's own billed call
+  (`request_type = 'router_decision'`) out of request_count, tokens and
+  latency — only `decision_count`/`decision_cost_micro` keep it, and no
+  measure keeps its tokens or latency — so a decision-inclusive hybrid is
+  impossible. The raw TTFT overlay does NOT exclude decisions (the same
+  filters `Logs.cost_summary/1` answers today), so `avg_ttft_ms` never
+  moves. On traffic without router decisions every field equals
+  `Logs.cost_summary/1`, which `provider_metrics_parity_test.exs` pins.
+  """
+  @spec provider_metrics(binary(), keyword()) :: map()
+  def provider_metrics(provider_id, opts) do
+    from = Keyword.fetch!(opts, :from)
+    to = Keyword.get(opts, :to)
+
+    summary(%{provider_id: provider_id, from: from, to: to})
+    |> Map.merge(raw_provider_ttft(provider_id, from, to))
+  end
+
+  # Whole-window raw TTFT — the one scan this read keeps. No decision
+  # exclusion: `avg_ttft_ms` must keep meaning "the mean over every sample
+  # the window measured", exactly what `cost_summary/1` answers today.
+  defp raw_provider_ttft(provider_id, from, to) do
+    result =
+      RequestLog
+      |> where([rl], rl.provider_id == ^provider_id)
+      |> where([rl], rl.inserted_at >= ^from)
+      |> maybe_to(to)
+      |> select([rl], %{
+        ttft_count: fragment("COUNT(ttft_ms)"),
+        avg_ttft_ms: fragment("AVG(ttft_ms)")
+      })
+      |> Repo.one()
+
+    %{ttft_count: result.ttft_count, avg_ttft_ms: avg_to_float(result.avg_ttft_ms)}
+  end
+
+  # Same conversion `Logs.cost_summary/1` applies to its averages
+  # (`avg_to_float/1` is private there): Postgres AVG returns numeric, the
+  # maps publish plain floats rounded to one decimal.
+  defp avg_to_float(nil), do: nil
+
+  defp avg_to_float(%Decimal{} = d), do: d |> Decimal.to_float() |> Float.round(1)
+
+  defp avg_to_float(n) when is_float(n), do: Float.round(n, 1)
+  defp avg_to_float(n) when is_integer(n), do: Float.round(n / 1, 1)
+
   # Fin de la parte rollup: la ventana acotada al corte fresco y alineada a
   # la hora — los buckets se leen con `<` (ver `maybe_rollup_to`), así que
   # el bucket que arranca exactamente en `bound` queda para el lado crudo.
@@ -1398,7 +1459,10 @@ defmodule Tokengate.Metrics.StatsQueries do
   # as a disagreement?" and "which hours have no stamp yet?" — used to be two
   # separate passes over this table, so every verification paid the probe twice.
   # The row already carries both counts, so one read answers both.
-  defp span_stamps(scope, from, to) do
+  # Public for the FinOps guard, which reuses the same stamp mechanics over its
+  # OWN scope string and never reads the Stats guard's stamps.
+  @doc false
+  def span_stamps(scope, from, to) do
     %{rows: rows} =
       Repo.query!(
         """
@@ -1418,8 +1482,10 @@ defmodule Tokengate.Metrics.StatsQueries do
   # The hour arithmetic now happens here and not in a `generate_series` on the
   # server: the span is bounded by the guard's own window (2160 hours for a
   # 90-day read, and the rollup bound keeps it well under that), which is the
-  # same bound the series had.
-  defp missing_hours(stamps, from, to) do
+  # same bound the series had. Public for the FinOps guard, which reconciles
+  # the same way over its own scope.
+  @doc false
+  def missing_hours(stamps, from, to) do
     from
     |> hours_until(to)
     # `hour_key/1`, not the raw value: the timestamps the two count maps are
@@ -1443,6 +1509,20 @@ defmodule Tokengate.Metrics.StatsQueries do
   #
   # Returns true only when every hour of the span now has a watermark.
   defp verify_hours(opts, scope, hours) do
+    verify_hours(scope, hours, fn from, to -> raw_counts_by_hour(opts, from, to) end, fn from,
+                                                                                         to ->
+      rollup_counts_by_hour(opts, from, to)
+    end)
+  end
+
+  # The reconciliation itself, shared by both guards. The count funs carry each
+  # guard's OWN scope and served-rows predicate — Stats filters members/users/
+  # model/provider, FinOps adds `service_id` — so what is shared here is the
+  # hour-by-hour mechanics (runs, stamping, attribution), never the scope or
+  # the verdict. The stamps go under the caller's scope string, so one guard
+  # can never answer from the other's hours.
+  @doc false
+  def verify_hours(scope, hours, raw_counts, rollup_counts) do
     runs = contiguous_runs(hours)
 
     unverified =
@@ -1450,8 +1530,8 @@ defmodule Tokengate.Metrics.StatsQueries do
         first = hd(run)
         last = run |> List.last() |> NaiveDateTime.add(3600, :second)
 
-        raw = raw_counts_by_hour(opts, first, last)
-        rollup = rollup_counts_by_hour(opts, first, last)
+        raw = raw_counts.(first, last)
+        rollup = rollup_counts.(first, last)
 
         # EVERY hour is stamped, the matching ones AND the mismatching ones: the
         # row already carries both counts, so a disagreement is recorded as the
@@ -1474,8 +1554,10 @@ defmodule Tokengate.Metrics.StatsQueries do
 
   # Ascending hours folded into the runs where each hour follows the previous
   # one. The scan is bounded to each run: two unverified hours far apart used to
-  # make ONE grouped pass cover everything between them.
-  defp contiguous_runs([first | rest]) do
+  # make ONE grouped pass cover everything between them. Public for the FinOps
+  # guard, which bounds its own scans with the same runs.
+  @doc false
+  def contiguous_runs([first | rest]) do
     {runs, current} =
       Enum.reduce(rest, {[], [first]}, fn hour, {runs, [previous | _] = current} ->
         if NaiveDateTime.diff(hour, previous, :second) == 3600 do
@@ -1488,7 +1570,13 @@ defmodule Tokengate.Metrics.StatsQueries do
     Enum.reverse([Enum.reverse(current) | runs])
   end
 
-  defp stamp_watermarks(scope, hours, raw, rollup) do
+  # Writes one stamp per hour, in the caller's scope: the raw and rollup counts
+  # of that hour, so the next ask answers from the table. `ON CONFLICT DO
+  # NOTHING` — the first verification of an hour wins, and the writer's
+  # `RollupWatermark.forget/2` is the only thing that ever drops one. Public
+  # because the FinOps guard stamps its own hours under its own scope.
+  @doc false
+  def stamp_watermarks(scope, hours, raw, rollup) do
     rows =
       Enum.map(hours, fn hour ->
         {scope, hour, Map.get(raw, hour, 0), Map.get(rollup, hour, 0)}
@@ -1616,10 +1704,12 @@ defmodule Tokengate.Metrics.StatsQueries do
   # `timestamp` of a `date_trunc` and of a `generate_series` come back with
   # microsecond precision 6, while `hour_utc` read through Ecto's `:utc_datetime`
   # is truncated to seconds — and two NaiveDateTimes with different precision
-  # are different keys in a map.
-  defp hour_key(%NaiveDateTime{} = hour), do: NaiveDateTime.truncate(hour, :second)
+  # are different keys in a map. Public because every guard's per-hour count
+  # maps must be keyed the same way the stamps and `missing_hours/3` are.
+  @doc false
+  def hour_key(%NaiveDateTime{} = hour), do: NaiveDateTime.truncate(hour, :second)
 
-  defp hour_key(%DateTime{} = hour),
+  def hour_key(%DateTime{} = hour),
     do: hour |> DateTime.to_naive() |> NaiveDateTime.truncate(:second)
 
   # `filter_value/2` reads the same key off the map form (`summary/1`) and the

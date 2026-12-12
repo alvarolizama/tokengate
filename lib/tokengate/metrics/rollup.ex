@@ -74,6 +74,8 @@ defmodule Tokengate.Metrics.Rollup do
   alias Tokengate.Logs.RequestLog
   alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Metrics.RequestMetricsHourly
+  alias Tokengate.Metrics.Rollup.HourlyAggregate
+  alias Tokengate.Metrics.StatsQueries
   alias Tokengate.Providers.Model
   alias Tokengate.Providers.ModelRoute
   alias Tokengate.Providers.Provider
@@ -781,6 +783,19 @@ defmodule Tokengate.Metrics.Rollup do
     * `:from` — `inserted_at >= from` (DateTime)
     * `:to`   — `inserted_at <= to` (DateTime)
     * `:provider_id` — restrict to logs served by that provider
+
+  ## Hybrid read
+
+  When the hybrid reads are on and the window reaches past the fresh tail,
+  the closed part of the window ([first whole hour, fresh cutoff)) is served
+  from `request_metrics_hourly` (the rollup carries the `service_id`
+  dimension and every measure this breakdown sums), and only the raw edges
+  are aggregated — the partial first hour and the fresh tail, exactly the
+  partition `StatsQueries.raw_breakdown/3` carves. The rollup half is only
+  used when the coverage guard (`StatsQueries.rollup_trusted?/4`) vouches
+  for the span and every bucket of it carries the FinOps dimensions;
+  otherwise the WHOLE window is read raw, the same numbers this reader has
+  always published.
   """
   @spec breakdown_by_service(keyword()) :: [map()]
   def breakdown_by_service(opts \\ [])
@@ -789,10 +804,96 @@ defmodule Tokengate.Metrics.Rollup do
     from = Keyword.get(opts, :from)
     to = Keyword.get(opts, :to)
 
+    case service_rollup_span(opts, from, to) do
+      nil ->
+        raw_breakdown_by_service(from, to, opts)
+
+      {rollup_from, rollup_to} ->
+        rollup_rows =
+          breakdown_by_service_from_rollup(
+            from: rollup_from,
+            to: rollup_to,
+            provider_id: Keyword.get(opts, :provider_id)
+          )
+
+        # Same raw-edge partition as `StatsQueries.raw_breakdown/3`: the
+        # partial first hour (when `from` does not fall on an hour boundary)
+        # plus everything from the rollup bound on — disjoint, together the
+        # requested window.
+        start_rows =
+          if DateTime.compare(rollup_from, from) == :gt do
+            edge_to = edge_bound(DateTime.add(rollup_from, -1, :second), to)
+            service_log_rows(from, edge_to, opts)
+          else
+            []
+          end
+
+        tail_rows = service_log_rows(rollup_to, to, opts)
+
+        (rollup_rows ++ start_rows ++ tail_rows)
+        |> merge_service_rows()
+        |> Enum.map(&service_breakdown_row/1)
+    end
+  end
+
+  # One closed, hour-aligned span the rollup may answer for the service
+  # breakdown, or nil when the whole window stays raw. Same span
+  # `StatsQueries.rollup_window/1` carves for the other hybrid breakdowns,
+  # and the same gates, cheapest first:
+  #
+  #   1. the hybrid reads are on (`:stats_rollup`);
+  #   2. the window has a `:from` (without one there is nothing to partition);
+  #   3. the opts only carry filters the rollup half can express — a filter
+  #      without a rollup counterpart must fall back to raw, or the closed
+  #      part would silently answer org-wide;
+  #   4. the span is non-empty (a whole-hour window at least);
+  #   5. every bucket of the span carries the FinOps dimensions — a bucket
+  #      written before `service_id` existed lumps the service traffic into
+  #      one NULL bucket whose count the coverage guard would still pass,
+  #      so the service rows would silently lose their closed hours;
+  #   6. the coverage guard vouches for the span (the SAME
+  #      `StatsQueries.rollup_trusted?/4` the other breakdowns ask, watermarks
+  #      included — reused, not rebuilt here).
+  @service_rollup_keys [:from, :to, :provider_id]
+
+  defp service_rollup_span(opts, from, to) do
+    rollup_scope? = opts |> Keyword.keys() |> Enum.all?(&(&1 in @service_rollup_keys))
+
+    if rollup_reads_enabled?() and rollup_scope? and is_struct(from, DateTime) do
+      rollup_from = StatsQueries.ceil_hour(from)
+      rollup_to = StatsQueries.rollup_bound(to)
+
+      if DateTime.compare(rollup_to, rollup_from) == :gt and
+           HourlyAggregate.dimensions_populated?(rollup_from, rollup_to) and
+           StatsQueries.rollup_trusted?(opts, rollup_from, rollup_to) do
+        {rollup_from, rollup_to}
+      end
+    end
+  end
+
+  # Upper bound of the partial first hour: the second before the rollup span
+  # starts, never past the window's own end (which cannot be earlier while
+  # the rollup span is non-empty, but keep the cap like `StatsQueries` does).
+  defp edge_bound(rollup_from_minus_one, nil), do: rollup_from_minus_one
+
+  defp edge_bound(rollup_from_minus_one, %DateTime{} = to),
+    do: min_dt(rollup_from_minus_one, to)
+
+  # The raw half: one grouped query over `request_logs`, in the shape the
+  # breakdown has always published. Runs over the WHOLE window when the
+  # rollup does not cover the closed part, and over the raw edges when it
+  # does — the same query either way, so the fallback is exact by
+  # construction.
+  defp raw_breakdown_by_service(from, to, opts) do
+    service_log_rows(from, to, opts)
+    |> Enum.map(&service_breakdown_row/1)
+  end
+
+  defp service_log_rows(from, to, opts) do
     # Services have a dedicated `service_id` column (group_member_id is null).
     query =
       RequestLog
-      |> join(:inner, [rl], s in Tokengate.Accounts.Service, on: rl.service_id == s.id)
+      |> join(:inner, [rl], s in Service, on: rl.service_id == s.id)
       |> maybe_provider_id(Keyword.get(opts, :provider_id))
       |> maybe_from(from)
       |> maybe_to(to)
@@ -814,6 +915,9 @@ defmodule Tokengate.Metrics.Rollup do
 
     Repo.all(query, timeout: stats_timeout())
     |> Enum.map(fn row ->
+      # Same additive shape both halves merge on: money normalized exactly
+      # like the raw reader has always published it, latency as SUM plus the
+      # sample count the averages rebuild from.
       %{
         service_id: row.service_id,
         service_name: row.service_name,
@@ -824,12 +928,120 @@ defmodule Tokengate.Metrics.Rollup do
         completion_tokens: row.completion_tokens,
         cache_read_tokens: row.cache_read_tokens,
         cache_creation_tokens: row.cache_creation_tokens,
-        avg_tps: compute_tps(row.completion_tokens, row.total_latency_ms),
-        # Media por request con latencia (SUM ignora los NULL), igual que
-        # `summary_from_rollup/1`: sin ninguna latencia registrada es nil, no 0.
-        avg_latency_ms: compute_avg_latency(row.total_latency_ms, row.latency_count)
+        total_latency_ms: row.total_latency_ms || 0,
+        latency_count: row.latency_count || 0
       }
     end)
+  end
+
+  # -----------------------------------------------------------------------
+  # breakdown_by_service_from_rollup/1
+  # -----------------------------------------------------------------------
+
+  @doc """
+  Per-service breakdown straight from the rollup table: the closed-half
+  supply of the hybrid `breakdown_by_service/1`. Same additive measures as
+  the raw reader; `avg_tps`/`avg_latency_ms` are rebuilt after the raw
+  edges merge, so the rows here carry the summed inputs instead.
+
+  Options: `:from` (required, hour-aligned), `:to`, `:provider_id`.
+  """
+  @spec breakdown_by_service_from_rollup(keyword()) :: [map()]
+  def breakdown_by_service_from_rollup(opts \\ []) do
+    query =
+      RequestMetricsHourly
+      |> maybe_rollup_from(Keyword.fetch!(opts, :from))
+      |> maybe_rollup_to(Keyword.get(opts, :to))
+      |> maybe_rollup_provider_id(Keyword.get(opts, :provider_id))
+      |> join(:inner, [m], s in Service, on: m.service_id == s.id, as: :service)
+      |> group_by([service: s], s.id)
+      |> order_by([m], desc: fragment("COALESCE(SUM(?), 0)", m.cost_micro))
+      |> select([m, service: s], %{
+        service_id: s.id,
+        service_name: s.name,
+        request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+        error_count: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
+        cost_usd_raw: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
+        cache_creation_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_creation_tokens),
+        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms),
+        latency_count: fragment("COALESCE(SUM(?), 0)::bigint", m.latency_count)
+      })
+
+    query
+    |> Repo.all(timeout: stats_timeout())
+    |> Enum.map(fn row ->
+      %{
+        service_id: row.service_id,
+        service_name: row.service_name,
+        request_count: row.request_count,
+        error_count: row.error_count || 0,
+        cost_usd: micro_to_decimal(row.cost_usd_raw),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        cache_read_tokens: row.cache_read_tokens,
+        cache_creation_tokens: row.cache_creation_tokens,
+        total_latency_ms: row.total_latency_ms || 0,
+        latency_count: row.latency_count || 0
+      }
+    end)
+  end
+
+  # Sums the rollup half and the raw edges by their ONE identity dimension —
+  # the same additive merge `StatsQueries.merge_rows/2` applies to the other
+  # breakdowns, keyed by `service_id` here (the shared identity keys
+  # `[:model_id, :provider_id, :user_id, :group_member_id, :group_id]` do not
+  # exist on these rows).
+  defp merge_service_rows(rows) do
+    rows
+    |> Enum.group_by(& &1.service_id)
+    |> Enum.map(fn {_service_id, [row | rest]} ->
+      Enum.reduce(rest, row, fn other, acc ->
+        %{
+          service_id: acc.service_id,
+          service_name: acc.service_name,
+          request_count: acc.request_count + other.request_count,
+          error_count: acc.error_count + other.error_count,
+          cost_usd: Decimal.add(acc.cost_usd, other.cost_usd),
+          prompt_tokens: acc.prompt_tokens + other.prompt_tokens,
+          completion_tokens: acc.completion_tokens + other.completion_tokens,
+          cache_read_tokens: acc.cache_read_tokens + other.cache_read_tokens,
+          cache_creation_tokens: acc.cache_creation_tokens + other.cache_creation_tokens,
+          total_latency_ms: acc.total_latency_ms + other.total_latency_ms,
+          latency_count: acc.latency_count + other.latency_count
+        }
+      end)
+    end)
+    # Ranking shared with the raw aggregates (`ORDER BY SUM(cost) DESC`),
+    # volume as tie-break — same rule as `StatsQueries.sort_by_cost/1`.
+    |> Enum.sort(fn a, b ->
+      case Decimal.compare(a.cost_usd, b.cost_usd) do
+        :eq -> a.request_count > b.request_count
+        :lt -> false
+        :gt -> true
+      end
+    end)
+  end
+
+  defp service_breakdown_row(row) do
+    %{
+      service_id: row.service_id,
+      service_name: row.service_name,
+      request_count: row.request_count,
+      error_count: row.error_count || 0,
+      cost_usd: row.cost_usd,
+      prompt_tokens: row.prompt_tokens,
+      completion_tokens: row.completion_tokens,
+      cache_read_tokens: row.cache_read_tokens,
+      cache_creation_tokens: row.cache_creation_tokens,
+      avg_tps: compute_tps(row.completion_tokens, row.total_latency_ms),
+      # Mean latency per request WITH latency (SUM ignores the NULLs), same
+      # as `summary_from_rollup/1`: with no latency recorded at all it is
+      # nil, not 0.
+      avg_latency_ms: compute_avg_latency(row.total_latency_ms, row.latency_count)
+    }
   end
 
   # -----------------------------------------------------------------------
@@ -3407,9 +3619,9 @@ defmodule Tokengate.Metrics.Rollup do
   end
 
   # `model_id` / `provider_id` are real rollup dimensions, so drilldowns on
-  # them answer from the rollup. `service_id` is NOT a rollup dimension
-  # (`request_metrics_hourly` has no such column) — service drilldowns stay
-  # raw, see `breakdown_by_model/2`.
+  # them answer from the rollup. So is `service_id` (added with the FinOps
+  # dimensions): `breakdown_by_service/1` serves its closed hours from the
+  # rollup, guarded by the same coverage verdict.
   defp maybe_rollup_model_id(query, nil), do: query
 
   defp maybe_rollup_model_id(query, model_id) when is_binary(model_id) do
@@ -4389,8 +4601,8 @@ defmodule Tokengate.Metrics.Rollup do
   #
   # The rollup half is only used when `finops_rollup_span/2` vouches for it
   # (see `finops_rollup_covered?/3`): the span is fully covered, reconciles
-  # row-for-row with the raw side (the exact check `StatsQueries` applies to
-  # its hybrid reads) and holds no bucket written before the FinOps
+  # hour by hour with the raw side (the per-hour stamps the FinOps guard
+  # shares with `StatsQueries`) and holds no bucket written before the FinOps
   # dimensions existed (`subject_type IS NULL`).
 
   # One closed, hour-aligned span the rollup may answer, or `nil` when the
@@ -4425,10 +4637,15 @@ defmodule Tokengate.Metrics.Rollup do
   #   1. no bucket inside the span predates the FinOps dimensions (a NULL
   #      `subject_type` bucket cannot be attributed to a subject kind or a
   #      service, so it would silently under-report a user/service slice);
-  #   2. the rollup's request_count for the span equals the raw count —
-  #      the same reconciliation `StatsQueries.rollup_trusted?/4` uses, which
-  #      catches a missing interior hour, a partial tail bucket and a deleted
-  #      raw day in one comparison.
+  #   2. the span reconciles BY HOUR against the raw logs, decided from the
+  #      per-hour stamps in `rollup_watermarks` — the same reconciliation
+  #      `StatsQueries.rollup_trusted?/4` uses, but over the FinOps guard's
+  #      OWN stamp scope. A stamped disagreement answers `false` straight
+  #      from the table; only hours with no stamp yet are counted, one hour
+  #      at a time, with the served-rows predicate. The old whole-span
+  #      count is gone: two hours drifting in opposite directions (+1/-1)
+  #      used to cancel out and pass the span, while the per-hour verdict
+  #      catches each of them and falls back to the raw window.
   #
   # The verdict is memoized for `@finops_guard_ttl_ms`: the span is closed
   # and hour-aligned, so the answer cannot change except by a repair run.
@@ -4442,11 +4659,99 @@ defmodule Tokengate.Metrics.Rollup do
       :miss ->
         verdict =
           rollup_stale_dimension_count(opts, from, to) == 0 and
-            rollup_served_count(opts, from, to) == raw_served_count(opts, from, to)
+            finops_span_reconciles?(opts, from, to)
 
         cache_finops_verdict(key, verdict)
         verdict
     end
+  end
+
+  # Per-hour reconciliation of the closed span, over the FinOps guard's OWN
+  # stamp scope (the Stats guard keeps its own scope string, so neither guard
+  # ever answers from the other's stamps):
+  #
+  #   * an hour stamped as a disagreement is a fact about a closed hour —
+  #     `false` straight from the table, no recount;
+  #   * hours with no stamp yet are counted ONE BY ONE — raw side under the
+  #     FinOps filters and the served-rows predicate, rollup side under the
+  #     FinOps rollup scope — and stamped, matching or not, so the next ask
+  #     of the same span never counts `request_logs` again.
+  defp finops_span_reconciles?(opts, from, to) do
+    scope = finops_stamp_scope(opts)
+    stamps = StatsQueries.span_stamps(scope, from, to)
+
+    if Enum.any?(stamps, fn {_hour, matched?} -> not matched? end) do
+      false
+    else
+      case StatsQueries.missing_hours(stamps, from, to) do
+        [] ->
+          true
+
+        hours ->
+          StatsQueries.verify_hours(
+            scope,
+            hours,
+            fn first, last -> finops_raw_counts_by_hour(opts, first, last) end,
+            fn first, last -> finops_rollup_counts_by_hour(opts, first, last) end
+          )
+      end
+    end
+  end
+
+  # The stamps live under a scope string of the guard's own, distinct from
+  # `StatsQueries.guard_scope_key/1`'s shape: FinOps carries the `service_id`
+  # dimension the Stats guard does not filter, so the two scopes must never
+  # collide even when every filter is unset.
+  defp finops_stamp_scope(opts) do
+    {service, user, model, provider, members, users} = finops_guard_scope(opts)
+
+    [
+      "service=" <> stamp_scope_value(service),
+      "user=" <> stamp_scope_value(user),
+      "model=" <> stamp_scope_value(model),
+      "provider=" <> stamp_scope_value(provider),
+      "member=" <> stamp_scope_ids(members),
+      "users=" <> stamp_scope_ids(users)
+    ]
+    |> Enum.join("|")
+  end
+
+  defp stamp_scope_value(nil), do: "-"
+  defp stamp_scope_value(value), do: to_string(value)
+
+  defp stamp_scope_ids(nil), do: "-"
+
+  defp stamp_scope_ids(ids) when is_list(ids),
+    do: ids |> Enum.map(&to_string/1) |> Enum.sort() |> Enum.join(",")
+
+  defp stamp_scope_ids(id), do: stamp_scope_ids(List.wrap(id))
+
+  # Per-hour raw counts in the FinOps scope, ONE grouped pass per contiguous
+  # run of unverified hours. Same predicate `HourlyAggregate` applies: the
+  # classifier's own billed call is not served traffic, so it does not enter
+  # the reconciliation (this is what the old whole-span `raw_served_count/3`
+  # counted; the predicate does not change, only its reach).
+  defp finops_raw_counts_by_hour(opts, from, to) do
+    RequestLog
+    |> where([rl], rl.inserted_at >= ^from and rl.inserted_at < ^to)
+    |> where([rl], fragment("COALESCE(?, '') <> 'router_decision'", rl.request_type))
+    |> finops_scope(opts)
+    |> group_by([rl], fragment("date_trunc('hour', ?)", rl.inserted_at))
+    |> select([rl], {fragment("date_trunc('hour', ?)", rl.inserted_at), count(rl.id)})
+    |> Repo.all(timeout: stats_timeout())
+    |> Map.new(fn {hour, n} -> {StatsQueries.hour_key(hour), n} end)
+  end
+
+  # Per-hour rollup counts in the FinOps rollup scope: SUM(request_count) per
+  # hour, the same measure the old whole-span `rollup_served_count/3` summed.
+  defp finops_rollup_counts_by_hour(opts, from, to) do
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> finops_rollup_scope(opts)
+    |> group_by([m], m.hour_utc)
+    |> select([m], {m.hour_utc, fragment("COALESCE(SUM(?), 0)::bigint", m.request_count)})
+    |> Repo.all(timeout: stats_timeout())
+    |> Map.new(fn {hour, n} -> {StatsQueries.hour_key(hour), n} end)
   end
 
   defp finops_guard_scope(opts) do
@@ -4489,28 +4794,6 @@ defmodule Tokengate.Metrics.Rollup do
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
     |> where([m], is_nil(m.subject_type) or is_nil(m.billable_prompt_tokens))
     |> finops_rollup_scope(opts)
-    |> Repo.aggregate(:count, :id, timeout: stats_timeout())
-  end
-
-  defp rollup_served_count(opts, from, to) do
-    RequestMetricsHourly
-    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
-    |> finops_rollup_scope(opts)
-    |> select([m], %{n: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count)})
-    |> Repo.one(timeout: stats_timeout())
-    |> case do
-      nil -> 0
-      %{n: n} -> n
-    end
-  end
-
-  # Same predicate `HourlyAggregate` applies: the classifier's own billed
-  # call is not served traffic, so it does not enter the reconciliation.
-  defp raw_served_count(opts, from, to) do
-    RequestLog
-    |> where([rl], rl.inserted_at >= ^from and rl.inserted_at < ^to)
-    |> where([rl], fragment("COALESCE(?, '') <> 'router_decision'", rl.request_type))
-    |> finops_scope(opts)
     |> Repo.aggregate(:count, :id, timeout: stats_timeout())
   end
 
