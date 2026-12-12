@@ -40,6 +40,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   import Ecto.Query, warn: false
 
   alias Tokengate.Accounts.GroupMember
+  alias Tokengate.Accounts.Service
   alias Tokengate.Accounts.User
   alias Tokengate.Logs
   alias Tokengate.Logs.RequestLog
@@ -268,7 +269,15 @@ defmodule Tokengate.Metrics.StatsQueries do
   # Breakdowns
   # ---------------------------------------------------------------------
 
-  @doc "Per-model breakdown. Same row shape as `Rollup.breakdown_by_model/2`."
+  @doc """
+  Per-model breakdown. Same row shape as `Rollup.breakdown_by_model/2`.
+
+  A limit profile has no scope of its own here — `group_id` forces the raw
+  path — so a caller with a profile translates it to its LIVE memberships
+  (`Accounts.list_member_ids_for_group/1`) and passes them as `:member_ids`:
+  that is the population `Rollup.breakdown_by_model/2` resolves through its
+  `group_members` join. `StatsLive.group_detail_tasks/4` does exactly that.
+  """
   def breakdown_by_model(group_id \\ nil, opts \\ []) do
     if Keyword.get(opts, :include_providers, false) and
          Keyword.get(opts, :group_by, :model) == :model do
@@ -353,14 +362,24 @@ defmodule Tokengate.Metrics.StatsQueries do
     |> sort_by_cost()
   end
 
-  @doc "Per-member breakdown. Same row shape as `Rollup.breakdown_by_member/2`."
+  @doc """
+  Per-member breakdown. Same row shape as `Rollup.breakdown_by_member/2`.
+
+  A limit profile is translated to its LIVE memberships by the caller and
+  passed as `:member_ids` (see `breakdown_by_model/2`).
+  """
   def breakdown_by_member(group_id \\ nil, opts \\ []) do
     if hybrid?(opts) and is_nil(group_id) do
-      hybrid_breakdown(:member, group_id, opts)
+      hybrid_breakdown(:member, group_id, opts) |> member_breakdown_rows()
     else
       Rollup.breakdown_by_member(group_id, opts)
     end
   end
+
+  # Both halves of the member hybrid carry the latency SUM only so the merge
+  # can re-derive `avg_tps`. `Rollup.breakdown_by_member/2` does not publish
+  # it, so it never reaches the returned rows: same row shape as the raw reader.
+  defp member_breakdown_rows(rows), do: Enum.map(rows, &Map.delete(&1, :total_latency_ms))
 
   @doc "Per-group breakdown. Same row shape as `Rollup.breakdown_by_group/1`."
   def breakdown_by_group(opts \\ []) do
@@ -729,6 +748,1019 @@ defmodule Tokengate.Metrics.StatsQueries do
     end)
     |> Enum.sort_by(&{&1.date, &1.label})
   end
+
+  # ---------------------------------------------------------------------
+  # Model detail: member / group / service breakdowns and the daily series
+  # ---------------------------------------------------------------------
+  #
+  # The three breakdowns and the daily series of `/stats/models/:id` group by
+  # dimensions `request_metrics_hourly` already keeps (`group_member_id`,
+  # `service_id`, `provider_id`) filtered by `model_id` — also a rollup
+  # dimension — so they answer the closed, hour-aligned span of the window from
+  # the rollup and only the raw EDGES from `request_logs`. Each reader keeps
+  # the row shape of the raw reader it replaces and keeps that raw reader
+  # (`Tokengate.Metrics.Rollup`) as the FULL-window reserve: with the flag off,
+  # no `:from`, an option the rollup cannot express, or a guard that does not
+  # vouch for the span, the WHOLE window answers raw.
+  #
+  # Every rollup measure leaves the classifier's own billed call
+  # (`request_type = 'router_decision'`) out of `request_count`, cost, tokens
+  # and latency, while the raw readers count it. The hybrid readers therefore
+  # answer SERVED traffic: on a window with a router decision they count one
+  # request less — and that decision's cost less — than the raw reader. The
+  # divergence is accepted and pinned by
+  # `Tokengate.Metrics.ModelDetailHybridTest`, never hidden.
+
+  @doc """
+  Per-member aggregate metrics for one model. Same row shape as
+  `Rollup.breakdown_by_member_for_model/2`:
+
+      %{group_member_id: binary, user_id: binary, group_id: binary,
+        group_name: String.t(), user_email: String.t(), request_count: integer,
+        cost_usd: Decimal, prompt_tokens: integer, completion_tokens: integer,
+        avg_tps: float | nil}
+
+  Hybrid — see the section comment above. `model_id` of `nil` answers `[]`.
+
+  ## Options
+
+    * `:from` — window start (DateTime); the hybrid path needs it
+    * `:to`   — window end (DateTime)
+    * `:member_ids` — restrict to these memberships
+  """
+  @spec breakdown_by_member_for_model(String.t() | nil, keyword()) :: [map()]
+  def breakdown_by_member_for_model(nil, _opts), do: []
+
+  def breakdown_by_member_for_model(model_id, opts) when is_binary(model_id) do
+    guard_opts = model_scope_opts(opts, model_id)
+
+    if hybrid?(guard_opts) do
+      {rollup_from, bound} = rollup_window(opts)
+      from = Keyword.fetch!(opts, :from)
+      to = Keyword.get(opts, :to)
+
+      if rollup_trusted?(guard_opts, rollup_from, bound) do
+        edges =
+          model_detail_edges(
+            &raw_member_for_model_rows/4,
+            model_id,
+            opts,
+            from,
+            rollup_from,
+            bound,
+            to
+          )
+
+        rows = rollup_member_for_model_rows(model_id, rollup_from, bound) ++ edges
+        merge_member_for_model_rows(rows)
+      else
+        Rollup.breakdown_by_member_for_model(model_id, opts)
+      end
+    else
+      Rollup.breakdown_by_member_for_model(model_id, opts)
+    end
+  end
+
+  @doc """
+  Per-group aggregate metrics for one model. Same row shape as
+  `Rollup.breakdown_by_group_for_model/2`:
+
+      %{group_id: binary, group_name: String.t(), request_count: integer,
+        cost_usd: Decimal, prompt_tokens: integer, completion_tokens: integer,
+        avg_tps: float | nil}
+
+  Hybrid — see the section comment above. `model_id` of `nil` answers `[]`.
+  """
+  @spec breakdown_by_group_for_model(String.t() | nil, keyword()) :: [map()]
+  def breakdown_by_group_for_model(nil, _opts), do: []
+
+  def breakdown_by_group_for_model(model_id, opts) when is_binary(model_id) do
+    guard_opts = model_scope_opts(opts, model_id)
+
+    if hybrid?(guard_opts) do
+      {rollup_from, bound} = rollup_window(opts)
+      from = Keyword.fetch!(opts, :from)
+      to = Keyword.get(opts, :to)
+
+      if rollup_trusted?(guard_opts, rollup_from, bound) do
+        edges =
+          model_detail_edges(
+            &raw_group_for_model_rows/4,
+            model_id,
+            opts,
+            from,
+            rollup_from,
+            bound,
+            to
+          )
+
+        rows = rollup_group_for_model_rows(model_id, rollup_from, bound) ++ edges
+        merge_group_for_model_rows(rows)
+      else
+        Rollup.breakdown_by_group_for_model(model_id, opts)
+      end
+    else
+      Rollup.breakdown_by_group_for_model(model_id, opts)
+    end
+  end
+
+  @doc """
+  Per-service aggregate metrics for one model. Same row shape as
+  `Rollup.breakdown_by_service_for_model/2`:
+
+      %{service_id: binary, service_name: String.t(), request_count: integer,
+        error_count: integer, cost_usd: Decimal, prompt_tokens: integer,
+        completion_tokens: integer, cache_read_tokens: integer,
+        avg_tps: float | nil}
+
+  Hybrid — see the section comment above. `model_id` of `nil` answers `[]`.
+  """
+  @spec breakdown_by_service_for_model(String.t() | nil, keyword()) :: [map()]
+  def breakdown_by_service_for_model(nil, _opts), do: []
+
+  def breakdown_by_service_for_model(model_id, opts) when is_binary(model_id) do
+    guard_opts = model_scope_opts(opts, model_id)
+
+    if hybrid?(guard_opts) do
+      {rollup_from, bound} = rollup_window(opts)
+      from = Keyword.fetch!(opts, :from)
+      to = Keyword.get(opts, :to)
+
+      if rollup_trusted?(guard_opts, rollup_from, bound) do
+        edges =
+          model_detail_edges(
+            &raw_service_for_model_rows/4,
+            model_id,
+            opts,
+            from,
+            rollup_from,
+            bound,
+            to
+          )
+
+        rows = rollup_service_for_model_rows(model_id, rollup_from, bound) ++ edges
+        merge_service_for_model_rows(rows)
+      else
+        Rollup.breakdown_by_service_for_model(model_id, opts)
+      end
+    else
+      Rollup.breakdown_by_service_for_model(model_id, opts)
+    end
+  end
+
+  @doc """
+  Daily series by provider for one model. Same row shape as
+  `Rollup.daily_series_by_provider_for_model/2`:
+
+      %{date: DateTime, label: String.t(), label_logo: String.t() | nil,
+        request_count: integer, total_cost_usd: Decimal}
+
+  Hybrid — see the section comment above: the closed days come from the rollup
+  grouped by LOCAL day and `provider_id`, with the provider label resolved by
+  the join, and the raw edges are the raw reader bounded to each arm.
+  `model_id` of `nil` answers `[]`.
+  """
+  @spec daily_series_by_provider_for_model(String.t() | nil, keyword()) :: [map()]
+  def daily_series_by_provider_for_model(nil, _opts), do: []
+
+  def daily_series_by_provider_for_model(model_id, opts) when is_binary(model_id) do
+    guard_opts = model_scope_opts(opts, model_id)
+
+    if hybrid?(guard_opts) do
+      {rollup_from, bound} = rollup_window(opts)
+      from = Keyword.fetch!(opts, :from)
+      to = Keyword.get(opts, :to)
+
+      if rollup_trusted?(guard_opts, rollup_from, bound) do
+        edges =
+          model_detail_edges(
+            &raw_daily_provider_for_model_rows/4,
+            model_id,
+            opts,
+            from,
+            rollup_from,
+            bound,
+            to
+          )
+
+        rows = rollup_daily_provider_for_model_rows(model_id, rollup_from, bound, opts) ++ edges
+        merge_daily_provider_for_model_rows(rows)
+      else
+        Rollup.daily_series_by_provider_for_model(model_id, opts)
+      end
+    else
+      Rollup.daily_series_by_provider_for_model(model_id, opts)
+    end
+  end
+
+  # The coverage guard keys its verdict (and its watermarks) by the scope it is
+  # asked about, and `model_id` is a rollup dimension: without it the closed
+  # span would be verified — and stamped — as an org-wide hour, and a model
+  # drill-down would inherit a verdict that was never about it.
+  defp model_scope_opts(opts, model_id), do: Keyword.put(opts, :model_id, model_id)
+
+  # Raw edges of a model detail reader: the partial first hour (only when
+  # `from` is not hour-aligned) and the fresh tail, each one the raw reserve
+  # bounded to that arm. Clamped with min/max against the window so a window
+  # shorter than one hour partitions `[from, to]` without overlap or spill.
+  defp model_detail_edges(raw_fun, model_id, opts, from, rollup_from, bound, to) do
+    start_rows =
+      if DateTime.compare(rollup_from, from) == :gt do
+        edge_to = min_dt(DateTime.add(rollup_from, -1, :second), to)
+        raw_fun.(model_id, opts, from, edge_to)
+      else
+        []
+      end
+
+    tail_from = max_dt(bound, rollup_from)
+    start_rows ++ raw_fun.(model_id, opts, tail_from, to)
+  end
+
+  # -----------------------------------------------------------------------
+  # Rollup halves
+  # -----------------------------------------------------------------------
+
+  # Mirrors `Rollup.breakdown_by_member_for_model/2` on the rollup side: NO
+  # `subject_type` and NO `request_type` filter (the raw reader has neither —
+  # it only joins the live membership, its group and its user), and the same
+  # INNER JOINs so a bucket whose membership, group or user no longer exists
+  # is dropped exactly like the raw row it stands for.
+  defp rollup_member_for_model_rows(model_id, from, to) do
+    from(m in RequestMetricsHourly,
+      where: m.hour_utc >= ^from and m.hour_utc < ^to,
+      where: m.model_id == ^model_id,
+      join: tm in GroupMember,
+      on: m.group_member_id == tm.id,
+      join: g in assoc(tm, :group),
+      join: u in assoc(tm, :user),
+      group_by: [tm.id, g.id, u.id],
+      select: %{
+        group_member_id: tm.id,
+        user_id: u.id,
+        group_id: g.id,
+        group_name: g.name,
+        user_email: u.email,
+        request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+        cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms)
+      }
+    )
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        group_member_id: row.group_member_id,
+        user_id: row.user_id,
+        group_id: row.group_id,
+        group_name: row.group_name,
+        user_email: row.user_email,
+        request_count: row.request_count,
+        cost_usd: micro_to_decimal(row.cost_micro),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        total_latency_ms: row.total_latency_ms
+      }
+    end)
+  end
+
+  # Same population as `Rollup.breakdown_by_group_for_model/2`: the membership
+  # and its group, no user join (a membership keeps counting for its profile).
+  defp rollup_group_for_model_rows(model_id, from, to) do
+    from(m in RequestMetricsHourly,
+      where: m.hour_utc >= ^from and m.hour_utc < ^to,
+      where: m.model_id == ^model_id,
+      join: tm in GroupMember,
+      on: m.group_member_id == tm.id,
+      join: g in assoc(tm, :group),
+      group_by: [g.id],
+      select: %{
+        group_id: g.id,
+        group_name: g.name,
+        request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+        cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms)
+      }
+    )
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        group_id: row.group_id,
+        group_name: row.group_name,
+        request_count: row.request_count,
+        cost_usd: micro_to_decimal(row.cost_micro),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        total_latency_ms: row.total_latency_ms
+      }
+    end)
+  end
+
+  # `service_id` is a rollup column: same INNER JOIN onto the service row the
+  # raw reader uses, so a bucket of a deleted service drops on both sides.
+  defp rollup_service_for_model_rows(model_id, from, to) do
+    from(m in RequestMetricsHourly,
+      where: m.hour_utc >= ^from and m.hour_utc < ^to,
+      where: m.model_id == ^model_id,
+      join: s in Service,
+      on: m.service_id == s.id,
+      group_by: [s.id],
+      select: %{
+        service_id: s.id,
+        service_name: s.name,
+        request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+        error_count: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
+        cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
+        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms)
+      }
+    )
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        service_id: row.service_id,
+        service_name: row.service_name,
+        request_count: row.request_count,
+        error_count: row.error_count,
+        cost_usd: micro_to_decimal(row.cost_micro),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        cache_read_tokens: row.cache_read_tokens,
+        total_latency_ms: row.total_latency_ms
+      }
+    end)
+  end
+
+  # Closed days of `daily_series_by_provider_for_model/2`: the LOCAL-day bucket
+  # of every rollup hour (the UTC hour is the instant; the shift happens in the
+  # same `date_trunc('day', ... AT TIME ZONE ...)` the raw reader uses) grouped
+  # by `provider_id`. The label and its logo come from the LEFT JOIN — a bucket
+  # without a provider row answers the same "—" the raw reader publishes — and
+  # never from the GROUP BY.
+  defp rollup_daily_provider_for_model_rows(model_id, from, to, opts) do
+    timezone = Keyword.get(opts, :timezone, "Etc/UTC")
+
+    bucketed =
+      RequestMetricsHourly
+      |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+      |> where([m], m.model_id == ^model_id)
+      |> select([m], %{
+        bucket:
+          fragment(
+            "date_trunc('day', (? AT TIME ZONE 'Etc/UTC') AT TIME ZONE ?) AT TIME ZONE ?",
+            m.hour_utc,
+            ^timezone,
+            ^timezone
+          ),
+        provider_id: m.provider_id,
+        request_count: m.request_count,
+        cost_micro: m.cost_micro
+      })
+      |> subquery()
+
+    from(b in bucketed,
+      left_join: p in Provider,
+      on: b.provider_id == p.id,
+      group_by: [b.bucket, p.id],
+      order_by: [b.bucket, p.id],
+      select: %{
+        date: b.bucket,
+        provider_id: p.id,
+        label: p.name,
+        label_logo: p.logo_url,
+        request_count: fragment("COALESCE(SUM(?), 0)::bigint", b.request_count),
+        cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", b.cost_micro)
+      }
+    )
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        date: to_utc_dt(row.date),
+        # The raw reader's own fallback (`Rollup.daily_series_by_provider_for_model/2`):
+        # a bucket with no provider row answers the em dash, not a name.
+        label: row.label || "—",
+        label_logo: row.label_logo,
+        request_count: row.request_count,
+        total_cost_usd: micro_to_decimal(row.cost_micro)
+      }
+    end)
+  end
+
+  # -----------------------------------------------------------------------
+  # Raw halves — the reserve bounded to one arm
+  # -----------------------------------------------------------------------
+
+  # Duplicated on purpose, like `raw_hourly_series_rows/3`: `Rollup` is this
+  # read's raw reserve, not a module to grow here, and the merge needs the
+  # LATENCY SUM the raw reader does not publish (it publishes `avg_tps`, and an
+  # average cannot be re-summed). `Tokengate.Metrics.ModelDetailHybridTest`
+  # asserts each hybrid breakdown equals the raw reader over the same window,
+  # so a drift between the two is caught rather than published.
+  defp raw_member_for_model_rows(model_id, opts, from, to) do
+    RequestLog
+    |> where([rl], rl.model_id == ^model_id)
+    |> where([rl], rl.inserted_at >= ^from)
+    |> maybe_to(to)
+    |> maybe_member_ids(opts[:member_ids])
+    |> join(:inner, [rl], tm in GroupMember, on: rl.group_member_id == tm.id)
+    |> join(:inner, [_, tm], g in assoc(tm, :group))
+    |> join(:inner, [_, tm], u in assoc(tm, :user))
+    |> group_by([rl, tm, g, u], [tm.id, g.id, u.id])
+    |> select([rl, tm, g, u], %{
+      group_member_id: tm.id,
+      user_id: u.id,
+      group_id: g.id,
+      group_name: g.name,
+      user_email: u.email,
+      request_count: count(rl.id),
+      cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
+      prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
+      completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
+      total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms)
+    })
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        group_member_id: row.group_member_id,
+        user_id: row.user_id,
+        group_id: row.group_id,
+        group_name: row.group_name,
+        user_email: row.user_email,
+        request_count: row.request_count,
+        cost_usd: Decimal.new(to_string(row.cost_usd)),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        total_latency_ms: row.total_latency_ms
+      }
+    end)
+  end
+
+  defp raw_group_for_model_rows(model_id, opts, from, to) do
+    RequestLog
+    |> where([rl], rl.model_id == ^model_id)
+    |> where([rl], rl.inserted_at >= ^from)
+    |> maybe_to(to)
+    |> maybe_member_ids(opts[:member_ids])
+    |> join(:inner, [rl], tm in GroupMember, on: rl.group_member_id == tm.id)
+    |> join(:inner, [_, tm], g in assoc(tm, :group))
+    |> group_by([rl, _tm, g], g.id)
+    |> select([rl, _tm, g], %{
+      group_id: g.id,
+      group_name: g.name,
+      request_count: count(rl.id),
+      cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
+      prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
+      completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
+      total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms)
+    })
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        group_id: row.group_id,
+        group_name: row.group_name,
+        request_count: row.request_count,
+        cost_usd: Decimal.new(to_string(row.cost_usd)),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        total_latency_ms: row.total_latency_ms
+      }
+    end)
+  end
+
+  defp raw_service_for_model_rows(model_id, opts, from, to) do
+    RequestLog
+    |> where([rl], rl.model_id == ^model_id)
+    |> where([rl], rl.inserted_at >= ^from)
+    |> maybe_to(to)
+    |> maybe_member_ids(opts[:member_ids])
+    |> join(:inner, [rl], s in Service, on: rl.service_id == s.id)
+    |> group_by([rl, s], s.id)
+    |> select([rl, s], %{
+      service_id: s.id,
+      service_name: s.name,
+      request_count: count(rl.id),
+      error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
+      cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
+      prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
+      completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
+      cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
+      total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms)
+    })
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        service_id: row.service_id,
+        service_name: row.service_name,
+        request_count: row.request_count,
+        error_count: row.error_count || 0,
+        cost_usd: Decimal.new(to_string(row.cost_usd)),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        cache_read_tokens: row.cache_read_tokens,
+        total_latency_ms: row.total_latency_ms
+      }
+    end)
+  end
+
+  # The daily series' raw arm IS the raw reader bounded to the arm: its row
+  # carries no latency, so nothing has to be re-derived.
+  defp raw_daily_provider_for_model_rows(model_id, opts, from, to) do
+    Rollup.daily_series_by_provider_for_model(model_id, Keyword.merge(opts, from: from, to: to))
+  end
+
+  # -----------------------------------------------------------------------
+  # Merges — additive in every measure, derived values re-derived
+  # -----------------------------------------------------------------------
+
+  # Sums the measures of the rows of one identity. `avg_tps` is recomputed
+  # from the summed completion tokens and latency (never averaged), and the
+  # cost is rounded to six decimals so a row answered by the rollup alone
+  # carries the SAME Decimal struct a raw `numeric(12,6)` sum publishes.
+  defp sum_model_detail_rows(rows) do
+    Enum.reduce(
+      rows,
+      %{
+        request_count: 0,
+        error_count: 0,
+        cost_usd: Decimal.new(0),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cache_read_tokens: 0,
+        total_latency_ms: 0
+      },
+      fn row, acc ->
+        %{
+          request_count: acc.request_count + row.request_count,
+          error_count: acc.error_count + (row[:error_count] || 0),
+          cost_usd: Decimal.add(acc.cost_usd, row.cost_usd),
+          prompt_tokens: acc.prompt_tokens + (row[:prompt_tokens] || 0),
+          completion_tokens: acc.completion_tokens + (row[:completion_tokens] || 0),
+          cache_read_tokens: acc.cache_read_tokens + (row[:cache_read_tokens] || 0),
+          total_latency_ms: acc.total_latency_ms + (row[:total_latency_ms] || 0)
+        }
+      end
+    )
+  end
+
+  defp merge_member_for_model_rows(rows) do
+    rows
+    |> Enum.group_by(&{&1.group_member_id, &1.group_id, &1.user_id})
+    |> Enum.map(fn {_identity, group} ->
+      agg = sum_model_detail_rows(group)
+      [first | _] = group
+
+      %{
+        group_member_id: first.group_member_id,
+        user_id: first.user_id,
+        group_id: first.group_id,
+        group_name: first.group_name,
+        user_email: first.user_email,
+        request_count: agg.request_count,
+        cost_usd: Decimal.round(agg.cost_usd, 6),
+        prompt_tokens: agg.prompt_tokens,
+        completion_tokens: agg.completion_tokens,
+        avg_tps: compute_tps(agg.completion_tokens, agg.total_latency_ms)
+      }
+    end)
+    |> sort_by_cost()
+  end
+
+  defp merge_group_for_model_rows(rows) do
+    rows
+    |> Enum.group_by(& &1.group_id)
+    |> Enum.map(fn {_identity, group} ->
+      agg = sum_model_detail_rows(group)
+      [first | _] = group
+
+      %{
+        group_id: first.group_id,
+        group_name: first.group_name,
+        request_count: agg.request_count,
+        cost_usd: Decimal.round(agg.cost_usd, 6),
+        prompt_tokens: agg.prompt_tokens,
+        completion_tokens: agg.completion_tokens,
+        avg_tps: compute_tps(agg.completion_tokens, agg.total_latency_ms)
+      }
+    end)
+    |> sort_by_cost()
+  end
+
+  defp merge_service_for_model_rows(rows) do
+    rows
+    |> Enum.group_by(& &1.service_id)
+    |> Enum.map(fn {_identity, group} ->
+      agg = sum_model_detail_rows(group)
+      [first | _] = group
+
+      %{
+        service_id: first.service_id,
+        service_name: first.service_name,
+        request_count: agg.request_count,
+        error_count: agg.error_count,
+        cost_usd: Decimal.round(agg.cost_usd, 6),
+        prompt_tokens: agg.prompt_tokens,
+        completion_tokens: agg.completion_tokens,
+        cache_read_tokens: agg.cache_read_tokens,
+        avg_tps: compute_tps(agg.completion_tokens, agg.total_latency_ms)
+      }
+    end)
+    |> sort_by_cost()
+  end
+
+  # Keyed by the same tuple the raw reader groups by (local day, label, logo):
+  # two providers that share a name merge into one row on both sides.
+  defp merge_daily_provider_for_model_rows(rows) do
+    rows
+    |> Enum.group_by(&{&1.date, &1.label, &1.label_logo})
+    |> Enum.map(fn {{date, label, logo}, entries} ->
+      %{
+        date: date,
+        label: label,
+        label_logo: logo,
+        request_count: Enum.reduce(entries, 0, &(&1.request_count + &2)),
+        total_cost_usd:
+          entries
+          |> Enum.map(& &1.total_cost_usd)
+          |> Enum.reduce(Decimal.new(0), &Decimal.add/2)
+          |> Decimal.round(6)
+      }
+    end)
+    |> Enum.sort_by(&{&1.date, &1.label})
+  end
+
+  # ---------------------------------------------------------------------
+  # Efficiency summary and per-service summaries
+  # ---------------------------------------------------------------------
+  #
+  # Both are the same hybrid split as the readers above: the closed,
+  # hour-aligned span of the window from `request_metrics_hourly`, the raw
+  # EDGES of `request_logs` bounded to each arm, the additive measures summed
+  # and the derived values built ONCE from the total by the raw reader's own
+  # builder (`Rollup.build_efficiency_summary/1`), so the published map cannot
+  # drift between the two paths.
+  #
+  # Served traffic: every rollup measure leaves `request_type =
+  # 'router_decision'` out, while both raw readers count it. Pinned by
+  # `Tokengate.Metrics.EfficiencyHybridTest`.
+
+  @doc """
+  Efficiency summary of the period: exactly the map
+  `Rollup.efficiency_summary/1` publishes (errors and their cost, recovered
+  fallbacks, local cache hits, thinking tax, human-versus-service split).
+
+  Hybrid — the closed part of the window answers from the rollup and only the
+  raw edges are aggregated; the raw reader over the WHOLE window is the reserve
+  when the hybrid is off or the guard does not vouch for the span.
+
+  ## Readiness
+
+  The rollup half sums `error_cost_micro`, `fallback_recovered_count`,
+  `think_count`, `think_cost_micro`, `think_completion_tokens` and
+  `local_cache_hit_count` — all added by the FinOps migration as `NOT NULL
+  DEFAULT 0`, so a bucket written before it holds 0 and a SUM would undercount
+  it in silence. Those buckets are EXACTLY the ones carrying a NULL
+  `subject_type` (same migration), which `subject_dimensions_ready?/2` already
+  refuses; the split by `subject_type` needs that probe anyway.
+  """
+  @spec efficiency_summary(keyword()) :: map()
+  def efficiency_summary(opts \\ []) do
+    if hybrid?(opts) do
+      {rollup_from, bound} = rollup_window(opts)
+      from = Keyword.fetch!(opts, :from)
+      to = Keyword.get(opts, :to)
+
+      if rollup_trusted?(opts, rollup_from, bound) and
+           subject_dimensions_ready?(rollup_from, bound) do
+        [
+          rollup_efficiency_measures(opts, rollup_from, bound)
+          | efficiency_raw_edges(opts, from, rollup_from, bound, to)
+        ]
+        |> sum_efficiency_measures()
+        |> Rollup.build_efficiency_summary()
+      else
+        Rollup.efficiency_summary(opts)
+      end
+    else
+      Rollup.efficiency_summary(opts)
+    end
+  end
+
+  @doc """
+  Per-service aggregate metrics for a window: exactly the map
+  `Rollup.service_summaries/2` publishes, keyed by `service_id` (`:cost_usd`,
+  `:request_count`, `:error_count`, `:prompt_tokens`, `:completion_tokens`,
+  `:cache_read_tokens`, `:avg_latency_ms`, `:avg_tps`).
+
+  `service_id` IS a rollup dimension (added with the FinOps dimensions), so the
+  closed, hour-aligned span answers from `request_metrics_hourly` behind the
+  coverage guard and only the raw edges are aggregated. `avg_latency_ms` and
+  `avg_tps` are recomputed from the summed latency/count and
+  completion-token totals, never averaged. Services without traffic in the
+  window are absent, exactly like the raw reader.
+  """
+  @spec service_summaries([binary()], keyword()) :: %{binary() => map()}
+  def service_summaries(service_ids, opts \\ [])
+
+  def service_summaries([], _opts), do: %{}
+
+  def service_summaries(service_ids, opts) when is_list(service_ids) do
+    if hybrid?(opts) do
+      {rollup_from, bound} = rollup_window(opts)
+      from = Keyword.fetch!(opts, :from)
+      to = Keyword.get(opts, :to)
+
+      if rollup_trusted?(opts, rollup_from, bound) do
+        rows =
+          rollup_service_summary_rows(service_ids, rollup_from, bound) ++
+            service_summary_edges(service_ids, opts, from, rollup_from, bound, to)
+
+        merge_service_summary_rows(rows)
+      else
+        Rollup.service_summaries(service_ids, opts)
+      end
+    else
+      Rollup.service_summaries(service_ids, opts)
+    end
+  end
+
+  # -----------------------------------------------------------------------
+  # Efficiency summary: rollup half, raw arms and the additive merge
+  # -----------------------------------------------------------------------
+
+  # Mirrors `Rollup.efficiency_measures/1` on the rollup side: the same
+  # measures, filter for filter, over `[from, to)`. Every measure already
+  # excludes the classifier's own billed call, and the human/service split reads
+  # the bucket's `subject_type` dimension.
+  defp rollup_efficiency_measures(opts, from, to) do
+    from(m in RequestMetricsHourly,
+      where: m.hour_utc >= ^from and m.hour_utc < ^to,
+      select: %{
+        total_requests: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+        total_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+        error_requests: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
+        error_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.error_cost_micro),
+        fallback_recovered_count:
+          fragment("COALESCE(SUM(?), 0)::bigint", m.fallback_recovered_count),
+        local_cache_hits: fragment("COALESCE(SUM(?), 0)::bigint", m.local_cache_hit_count),
+        think_requests: fragment("COALESCE(SUM(?), 0)::bigint", m.think_count),
+        think_cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.think_cost_micro),
+        think_completion_tokens:
+          fragment("COALESCE(SUM(?), 0)::bigint", m.think_completion_tokens),
+        human_requests:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'user'), 0)::bigint",
+            m.request_count,
+            m.subject_type
+          ),
+        human_cost_micro:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'user'), 0)::bigint",
+            m.cost_micro,
+            m.subject_type
+          ),
+        service_requests:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'service'), 0)::bigint",
+            m.request_count,
+            m.subject_type
+          ),
+        service_cost_micro:
+          fragment(
+            "COALESCE(SUM(?) FILTER (WHERE ? = 'service'), 0)::bigint",
+            m.cost_micro,
+            m.subject_type
+          )
+      }
+    )
+    |> rollup_day_bounds(from, to)
+    |> maybe_rollup_scope(opts)
+    |> Repo.one(timeout: stats_query_timeout())
+    |> then(fn row ->
+      %{
+        total_requests: row.total_requests,
+        total_cost_usd: micro_to_decimal(row.total_cost_micro),
+        error_requests: row.error_requests,
+        error_cost_usd: micro_to_decimal(row.error_cost_micro),
+        fallback_recovered_count: row.fallback_recovered_count,
+        local_cache_hits: row.local_cache_hits,
+        think_requests: row.think_requests,
+        think_cost_usd: micro_to_decimal(row.think_cost_micro),
+        think_completion_tokens: row.think_completion_tokens,
+        human_requests: row.human_requests,
+        human_cost_usd: micro_to_decimal(row.human_cost_micro),
+        service_requests: row.service_requests,
+        service_cost_usd: micro_to_decimal(row.service_cost_micro)
+      }
+    end)
+  end
+
+  # The raw edges of the efficiency summary: the partial first hour (only when
+  # `from` is not hour-aligned) plus everything from the end of the rollup span,
+  # each one the raw measure pass bounded to that arm.
+  defp efficiency_raw_edges(opts, from, rollup_from, bound, to) do
+    start_rows =
+      if DateTime.compare(rollup_from, from) == :gt do
+        edge_to = min_dt(DateTime.add(rollup_from, -1, :second), to)
+        [raw_efficiency_measures(opts, from, edge_to)]
+      else
+        []
+      end
+
+    start_rows ++ [raw_efficiency_measures(opts, max_dt(bound, rollup_from), to)]
+  end
+
+  defp raw_efficiency_measures(opts, from, to) do
+    Rollup.efficiency_measures(opts |> Keyword.put(:from, from) |> Keyword.put(:to, to))
+  end
+
+  @efficiency_measure_keys [
+    :total_requests,
+    :total_cost_usd,
+    :error_requests,
+    :error_cost_usd,
+    :fallback_recovered_count,
+    :local_cache_hits,
+    :think_requests,
+    :think_cost_usd,
+    :think_completion_tokens,
+    :human_requests,
+    :human_cost_usd,
+    :service_requests,
+    :service_cost_usd
+  ]
+
+  # Every measure is additive: the halves are summed key by key and the money
+  # (`Decimal`) with `Decimal.add/2`. The published map is built ONCE from the
+  # total, so no half can drop a counter the other one carries.
+  #
+  # The summed money is re-scaled to the six decimals of the raw reader's
+  # `SUM(numeric(12,6))` so a hybrid total carries the SAME Decimal struct a raw
+  # total publishes (the rollup stores micro-USD, and `Decimal.add/2` keeps
+  # whichever scale the operands had).
+  @efficiency_cost_keys [
+    :total_cost_usd,
+    :error_cost_usd,
+    :think_cost_usd,
+    :human_cost_usd,
+    :service_cost_usd
+  ]
+
+  defp sum_efficiency_measures([first | rest]) do
+    Enum.reduce(rest, first, fn row, acc ->
+      Map.new(@efficiency_measure_keys, fn key -> {key, add_measure(acc[key], row[key])} end)
+    end)
+    |> Map.new(fn {key, value} ->
+      if key in @efficiency_cost_keys, do: {key, Decimal.round(value, 6)}, else: {key, value}
+    end)
+  end
+
+  defp add_measure(%Decimal{} = a, %Decimal{} = b), do: Decimal.add(a, b)
+  defp add_measure(a, b), do: a + b
+
+  # -----------------------------------------------------------------------
+  # Service summaries: rollup half, raw arms and the additive merge
+  # -----------------------------------------------------------------------
+
+  # `service_id` is a rollup column, so the closed span is one grouped read.
+  # `latency_count` rides along because `avg_latency_ms` is a mean over the
+  # requests that actually measured it.
+  defp rollup_service_summary_rows(service_ids, from, to) do
+    from(m in RequestMetricsHourly,
+      where: m.hour_utc >= ^from and m.hour_utc < ^to,
+      where: m.service_id in ^service_ids,
+      group_by: [m.service_id],
+      select: %{
+        service_id: m.service_id,
+        request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+        error_count: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
+        cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
+        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms),
+        latency_count: fragment("COALESCE(SUM(?), 0)::bigint", m.latency_count)
+      }
+    )
+    |> rollup_day_bounds(from, to)
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        service_id: row.service_id,
+        request_count: row.request_count,
+        error_count: row.error_count,
+        cost_usd: micro_to_decimal(row.cost_micro),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        cache_read_tokens: row.cache_read_tokens,
+        total_latency_ms: row.total_latency_ms,
+        latency_count: row.latency_count
+      }
+    end)
+  end
+
+  # A copy of `Rollup.service_summaries/2` bounded to one arm. Duplicated on
+  # purpose, like the other raw arms in this module: the merge needs the
+  # `total_latency_ms`/`latency_count` pair the reader folds into
+  # `avg_latency_ms`, and an average cannot be re-summed.
+  defp raw_service_summary_rows(service_ids, _opts, from, to) do
+    RequestLog
+    |> where([rl], rl.service_id in ^service_ids)
+    |> where([rl], rl.inserted_at >= ^from)
+    |> maybe_to(to)
+    |> group_by([rl], rl.service_id)
+    |> select([rl], %{
+      service_id: rl.service_id,
+      request_count: count(rl.id),
+      error_count: fragment("SUM(CASE WHEN ? >= 400 THEN 1 ELSE 0 END)", rl.status_code),
+      cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
+      prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
+      completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
+      cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
+      total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms),
+      latency_count: fragment("COUNT(?)", rl.latency_ms)
+    })
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        service_id: row.service_id,
+        request_count: row.request_count,
+        error_count: row.error_count || 0,
+        cost_usd: Decimal.new(to_string(row.cost_usd)),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        cache_read_tokens: row.cache_read_tokens,
+        total_latency_ms: row.total_latency_ms,
+        latency_count: row.latency_count
+      }
+    end)
+  end
+
+  defp service_summary_edges(service_ids, opts, from, rollup_from, bound, to) do
+    start_rows =
+      if DateTime.compare(rollup_from, from) == :gt do
+        edge_to = min_dt(DateTime.add(rollup_from, -1, :second), to)
+        raw_service_summary_rows(service_ids, opts, from, edge_to)
+      else
+        []
+      end
+
+    start_rows ++ raw_service_summary_rows(service_ids, opts, max_dt(bound, rollup_from), to)
+  end
+
+  defp merge_service_summary_rows(rows) do
+    rows
+    |> Enum.group_by(& &1.service_id)
+    |> Map.new(fn {service_id, group} ->
+      agg =
+        Enum.reduce(
+          group,
+          %{
+            request_count: 0,
+            error_count: 0,
+            cost_usd: Decimal.new(0),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cache_read_tokens: 0,
+            total_latency_ms: 0,
+            latency_count: 0
+          },
+          fn row, acc ->
+            %{
+              request_count: acc.request_count + row.request_count,
+              error_count: acc.error_count + row.error_count,
+              cost_usd: Decimal.add(acc.cost_usd, row.cost_usd),
+              prompt_tokens: acc.prompt_tokens + row.prompt_tokens,
+              completion_tokens: acc.completion_tokens + row.completion_tokens,
+              cache_read_tokens: acc.cache_read_tokens + row.cache_read_tokens,
+              total_latency_ms: acc.total_latency_ms + row.total_latency_ms,
+              latency_count: acc.latency_count + row.latency_count
+            }
+          end
+        )
+
+      {service_id,
+       %{
+         service_id: service_id,
+         request_count: agg.request_count,
+         error_count: agg.error_count,
+         cost_usd: Decimal.round(agg.cost_usd, 6),
+         prompt_tokens: agg.prompt_tokens,
+         completion_tokens: agg.completion_tokens,
+         cache_read_tokens: agg.cache_read_tokens,
+         avg_latency_ms: service_avg_latency(agg.total_latency_ms, agg.latency_count),
+         avg_tps: compute_tps(agg.completion_tokens, agg.total_latency_ms)
+       }}
+    end)
+  end
+
+  # Same formula as the private `Rollup.compute_avg_latency/2`: the mean over
+  # the requests that measured a latency, `nil` when there are none.
+  defp service_avg_latency(_total_ms, 0), do: nil
+  defp service_avg_latency(total_ms, count) when count > 0, do: Float.round(total_ms / count, 1)
 
   @doc "Top N horas con más requests o costo. Same shape as `Rollup.busiest_hours/2`."
   def busiest_hours(group_id \\ nil, opts \\ [])
@@ -1391,6 +2423,29 @@ defmodule Tokengate.Metrics.StatsQueries do
     end)
   end
 
+  # The per-member arm of a hybrid merge is NOT `Rollup.breakdown_by_member/2`:
+  # the merge re-derives `avg_tps` from the summed completion tokens and the
+  # summed latency, and that reader publishes only the average. Same population
+  # and same predicates, duplicated on purpose (like `raw_member_for_model_rows/4`)
+  # with the latency sum added — `Tokengate.Metrics.GroupDetailHybridTest` pins
+  # the parity against the raw reader it stands for.
+  defp raw_breakdown(:member, _group_id, opts) do
+    from = Keyword.fetch!(opts, :from)
+    to = Keyword.get(opts, :to)
+    rollup_from = ceil_hour(from)
+
+    start_rows =
+      if DateTime.compare(rollup_from, from) == :gt do
+        edge_to = min_dt(DateTime.add(rollup_from, -1, :second), to)
+        raw_member_breakdown_rows(opts, from, edge_to)
+      else
+        []
+      end
+
+    tail_rows = raw_member_breakdown_rows(opts, raw_tail_start(opts), to)
+    merge_rows(start_rows, tail_rows)
+  end
+
   defp raw_breakdown(kind, group_id, opts) do
     from = Keyword.fetch!(opts, :from)
     to = Keyword.get(opts, :to)
@@ -1424,6 +2479,58 @@ defmodule Tokengate.Metrics.StatsQueries do
   defp raw_breakdown_query(:group, _group_id, opts, from, to) do
     Rollup.breakdown_by_group(Keyword.merge(opts, from: from, to: to))
   end
+
+  # Same population, predicates and row shape as `Rollup.breakdown_by_member/2`
+  # (live membership/group/user LEFT joined, `subject_type = 'user'`, served
+  # traffic only) plus the LATENCY SUM the merge needs to re-derive `avg_tps`.
+  defp raw_member_breakdown_rows(opts, from, to) do
+    RequestLog
+    |> where([rl], rl.subject_type == "user")
+    |> where([rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
+    |> where([rl], rl.inserted_at >= ^from)
+    |> maybe_to(to)
+    |> maybe_member_ids(opts[:member_ids])
+    |> maybe_user_ids(opts[:user_ids])
+    |> maybe_provider_id(opts[:provider_id])
+    |> maybe_member_model_id(opts[:model_id])
+    |> join(:left, [rl], tm in GroupMember, on: rl.group_member_id == tm.id, as: :member)
+    |> join(:left, [member: tm], g in assoc(tm, :group), as: :group)
+    |> join(:left, [rl], u in User, on: rl.user_id == u.id, as: :user)
+    |> group_by([rl, member: tm, group: g, user: u], [u.id, tm.id, g.id])
+    |> select([rl, member: tm, group: g, user: u], %{
+      group_member_id: tm.id,
+      user_id: u.id,
+      group_name: g.name,
+      user_email: u.email,
+      request_count: count(rl.id),
+      cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
+      prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
+      completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
+      cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
+      total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms)
+    })
+    |> Repo.all(timeout: stats_query_timeout())
+    |> Enum.map(fn row ->
+      %{
+        group_member_id: row.group_member_id,
+        user_id: row.user_id,
+        group_name: row.group_name,
+        user_email: row.user_email,
+        request_count: row.request_count,
+        cost_usd: Decimal.new(to_string(row.cost_usd)),
+        prompt_tokens: row.prompt_tokens,
+        completion_tokens: row.completion_tokens,
+        cache_read_tokens: row.cache_read_tokens,
+        total_latency_ms: row.total_latency_ms,
+        avg_tps: compute_tps(row.completion_tokens, row.total_latency_ms)
+      }
+    end)
+  end
+
+  defp maybe_member_model_id(query, nil), do: query
+
+  defp maybe_member_model_id(query, model_id) when is_binary(model_id),
+    do: where(query, [rl], rl.model_id == ^model_id)
 
   # Hybrid read for one breakdown kind with the ROLLUP-COVERAGE GUARD: the
   # rollup half is only merged when it actually covers the closed part of the
@@ -2376,62 +3483,92 @@ defmodule Tokengate.Metrics.StatsQueries do
     # `Map.get` for the optional counters: the per-user rows (and any caller
     # that does not publish `cache_read_tokens`) simply have no such key, and
     # dot access on a missing key raises.
-    a
-    |> Map.put(:request_count, a.request_count + b.request_count)
-    |> Map.put(:error_count, Map.get(a, :error_count, 0) + Map.get(b, :error_count, 0))
-    |> Map.put(:cost_usd, Decimal.add(a.cost_usd, b.cost_usd))
-    # Cubos de cobertura de coste (`Rollup.breakdown_by_model` y su mitad
-    # rollup los publican con la MISMA población que su request_count): sin
-    # este merge, la mitad rollup o la cola cruda descartaba el cubo cuando
-    # la otra mitad no traía la llave.
-    |> Map.put(
-      :billable_request_count,
-      Map.get(a, :billable_request_count, 0) + Map.get(b, :billable_request_count, 0)
-    )
-    |> Map.put(
-      :zero_cost_request_count,
-      Map.get(a, :zero_cost_request_count, 0) + Map.get(b, :zero_cost_request_count, 0)
-    )
-    |> Map.put(
-      :unpriced_request_count,
-      Map.get(a, :unpriced_request_count, 0) + Map.get(b, :unpriced_request_count, 0)
-    )
-    |> Map.put(
-      :billable_prompt_tokens,
-      Map.get(a, :billable_prompt_tokens, 0) + Map.get(b, :billable_prompt_tokens, 0)
-    )
-    |> Map.put(
-      :billable_completion_tokens,
-      Map.get(a, :billable_completion_tokens, 0) + Map.get(b, :billable_completion_tokens, 0)
-    )
-    |> Map.put(
-      :zero_cost_prompt_tokens,
-      Map.get(a, :zero_cost_prompt_tokens, 0) + Map.get(b, :zero_cost_prompt_tokens, 0)
-    )
-    |> Map.put(
-      :zero_cost_completion_tokens,
-      Map.get(a, :zero_cost_completion_tokens, 0) + Map.get(b, :zero_cost_completion_tokens, 0)
-    )
-    |> Map.put(
-      :unpriced_prompt_tokens,
-      Map.get(a, :unpriced_prompt_tokens, 0) + Map.get(b, :unpriced_prompt_tokens, 0)
-    )
-    |> Map.put(
-      :unpriced_completion_tokens,
-      Map.get(a, :unpriced_completion_tokens, 0) + Map.get(b, :unpriced_completion_tokens, 0)
-    )
-    |> Map.put(:total_latency_ms, latency)
-    |> Map.put(:prompt_tokens, (a.prompt_tokens || 0) + (b.prompt_tokens || 0))
-    |> Map.put(:completion_tokens, tokens)
-    |> Map.put(
-      :cache_read_tokens,
-      Map.get(a, :cache_read_tokens, 0) + Map.get(b, :cache_read_tokens, 0)
-    )
-    |> Map.put(
-      :cache_creation_tokens,
-      Map.get(a, :cache_creation_tokens, 0) + Map.get(b, :cache_creation_tokens, 0)
-    )
-    |> Map.put(:avg_tps, compute_tps(tokens, latency))
+    merged =
+      a
+      |> Map.put(:request_count, a.request_count + b.request_count)
+      |> Map.put(:error_count, Map.get(a, :error_count, 0) + Map.get(b, :error_count, 0))
+      |> Map.put(:cost_usd, Decimal.add(a.cost_usd, b.cost_usd))
+      # Cubos de cobertura de coste (`Rollup.breakdown_by_model` y su mitad
+      # rollup los publican con la MISMA población que su request_count): sin
+      # este merge, la mitad rollup o la cola cruda descartaba el cubo cuando
+      # la otra mitad no traía la llave.
+      |> Map.put(
+        :billable_request_count,
+        Map.get(a, :billable_request_count, 0) + Map.get(b, :billable_request_count, 0)
+      )
+      |> Map.put(
+        :zero_cost_request_count,
+        Map.get(a, :zero_cost_request_count, 0) + Map.get(b, :zero_cost_request_count, 0)
+      )
+      |> Map.put(
+        :unpriced_request_count,
+        Map.get(a, :unpriced_request_count, 0) + Map.get(b, :unpriced_request_count, 0)
+      )
+      |> Map.put(
+        :billable_prompt_tokens,
+        Map.get(a, :billable_prompt_tokens, 0) + Map.get(b, :billable_prompt_tokens, 0)
+      )
+      |> Map.put(
+        :billable_completion_tokens,
+        Map.get(a, :billable_completion_tokens, 0) + Map.get(b, :billable_completion_tokens, 0)
+      )
+      |> Map.put(
+        :zero_cost_prompt_tokens,
+        Map.get(a, :zero_cost_prompt_tokens, 0) + Map.get(b, :zero_cost_prompt_tokens, 0)
+      )
+      |> Map.put(
+        :zero_cost_completion_tokens,
+        Map.get(a, :zero_cost_completion_tokens, 0) + Map.get(b, :zero_cost_completion_tokens, 0)
+      )
+      |> Map.put(
+        :unpriced_prompt_tokens,
+        Map.get(a, :unpriced_prompt_tokens, 0) + Map.get(b, :unpriced_prompt_tokens, 0)
+      )
+      |> Map.put(
+        :unpriced_completion_tokens,
+        Map.get(a, :unpriced_completion_tokens, 0) + Map.get(b, :unpriced_completion_tokens, 0)
+      )
+      |> Map.put(:total_latency_ms, latency)
+      |> Map.put(:prompt_tokens, (a.prompt_tokens || 0) + (b.prompt_tokens || 0))
+      |> Map.put(:completion_tokens, tokens)
+      |> Map.put(
+        :cache_read_tokens,
+        Map.get(a, :cache_read_tokens, 0) + Map.get(b, :cache_read_tokens, 0)
+      )
+      |> Map.put(
+        :cache_creation_tokens,
+        Map.get(a, :cache_creation_tokens, 0) + Map.get(b, :cache_creation_tokens, 0)
+      )
+      |> Map.put(:avg_tps, compute_tps(tokens, latency))
+
+    drop_unpublished(merged, a, b)
+  end
+
+  # Counters the merge sums only when a half actually publishes them. Without
+  # this, a MERGED row (rollup half + raw edge of the same identity) carried
+  # keys neither half has — the model coverage cubes stamped as zeros on a
+  # member or group row — and answered with a different shape than the
+  # unmerged rows and than the raw reader it replaces.
+  @merge_optional_keys [
+    :error_count,
+    :cache_read_tokens,
+    :cache_creation_tokens,
+    :total_latency_ms,
+    :billable_request_count,
+    :zero_cost_request_count,
+    :unpriced_request_count,
+    :billable_prompt_tokens,
+    :billable_completion_tokens,
+    :zero_cost_prompt_tokens,
+    :zero_cost_completion_tokens,
+    :unpriced_prompt_tokens,
+    :unpriced_completion_tokens
+  ]
+
+  defp drop_unpublished(merged, a, b) do
+    Enum.reduce(@merge_optional_keys, merged, fn key, acc ->
+      if Map.has_key?(a, key) or Map.has_key?(b, key), do: acc, else: Map.delete(acc, key)
+    end)
   end
 
   # Same shared formula as `Rollup` / `Logs` — see `Logs.compute_tps/2` for the

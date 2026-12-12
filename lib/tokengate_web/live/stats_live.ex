@@ -1818,13 +1818,15 @@ defmodule TokengateWeb.StatsLive do
       fn -> {:model_ranking, Rollup.model_ranking(nil, opts)} end,
       fn -> {:breakdown_provider, Rollup.breakdown_by_provider_for_model(model_id, opts)} end,
       fn -> {:breakdown_group, breakdown_group_for_model(user, model_id, opts)} end,
-      fn -> {:breakdown_member, Rollup.breakdown_by_member_for_model(model_id, opts)} end,
+      fn -> {:breakdown_member, StatsQueries.breakdown_by_member_for_model(model_id, opts)} end,
       fn ->
         {:breakdown_service,
-         if(org_wide?, do: Rollup.breakdown_by_service_for_model(model_id, opts), else: [])}
+         if(org_wide?, do: StatsQueries.breakdown_by_service_for_model(model_id, opts), else: [])}
       end,
       fn -> {:breakdown_agent, Rollup.breakdown_by_agent_for_model(model_id, opts)} end,
-      fn -> {:drilldown_series, Rollup.daily_series_by_provider_for_model(model_id, opts)} end
+      fn ->
+        {:drilldown_series, StatsQueries.daily_series_by_provider_for_model(model_id, opts)}
+      end
     ]
   end
 
@@ -1835,15 +1837,25 @@ defmodule TokengateWeb.StatsLive do
 
   defp group_detail_tasks(group_id, user, timezone, opts) do
     if group_drilldown_allowed?(user, group_id) do
+      # El perfil se traduce a sus membresías VIVAS: es la misma población que
+      # resuelve el lector crudo, que filtra `group_members.group_id` sobre la
+      # membresía del log de cada fila. Sin la traducción el híbrido declina
+      # (el guard no tiene un alcance por `group_id`) y las dos tablas del
+      # detalle se agregaban crudas de ventana completa.
+      member_ids = Accounts.list_member_ids_for_group(group_id)
+      member_opts = Keyword.put(opts, :member_ids, member_ids)
+
       [
         fn -> {:group, Accounts.get_group(group_id)} end,
         fn ->
           {:group_budget, Budgets.list_group_budgets(timezone) |> find_group_budget(group_id)}
         end,
-        fn -> {:breakdown_member, Rollup.breakdown_by_member(group_id, opts)} end,
-        fn -> {:breakdown_model, Rollup.breakdown_by_model(group_id, opts)} end,
+        fn -> {:breakdown_member, StatsQueries.breakdown_by_member(nil, member_opts)} end,
+        fn -> {:breakdown_model, StatsQueries.breakdown_by_model(nil, member_opts)} end,
         # Una sola ejecución: drilldown_series_labels se deriva en memoria
         # del mismo resultado (la query era idéntica y corría dos veces).
+        # La serie sigue cruda: agrupa por `model_requested`, que el rollup no
+        # guarda (ver `StatsQueries`).
         fn -> {:drilldown_series, Rollup.daily_series_by_model_for_group(group_id, opts)} end
       ]
     else
@@ -2129,7 +2141,7 @@ defmodule TokengateWeb.StatsLive do
   # groups they manage; regular users don't see group-level data at all.
   defp breakdown_group_for_model(user, model_id, opts) do
     case Accounts.scope_group_ids(user) do
-      nil -> Rollup.breakdown_by_group_for_model(model_id, opts)
+      nil -> StatsQueries.breakdown_by_group_for_model(model_id, opts)
       [] -> []
     end
   end

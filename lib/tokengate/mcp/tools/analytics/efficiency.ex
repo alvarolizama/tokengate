@@ -2,8 +2,10 @@ defmodule Tokengate.MCP.Tools.Analytics.Efficiency do
   @moduledoc """
   Efficiency of the spend: the single-pass waste split (errors, recovered
   fallbacks, cache hits, thinking tax, human vs service share) from
-  `Rollup.efficiency_summary/1`, and the per-member usage tiers
-  (`Rollup.member_usage_tiers/2`) the consumption ranking gives.
+  `StatsQueries.efficiency_summary/1` — the hybrid read of
+  `Rollup.efficiency_summary/1` (closed hours from the rollup, raw edges) — and
+  the per-member usage tiers (`Rollup.member_usage_tiers/2`) the consumption
+  ranking gives.
 
   Brokered by `Tokengate.Periods` for the window; the money travels with the
   window's `cost_coverage`, like every other cost figure in this family.
@@ -13,6 +15,7 @@ defmodule Tokengate.MCP.Tools.Analytics.Efficiency do
 
   alias Tokengate.MCP.Tools.Analytics.Common
   alias Tokengate.Metrics.Rollup
+  alias Tokengate.Metrics.StatsQueries
 
   @period_labels Common.period_labels()
 
@@ -31,7 +34,7 @@ defmodule Tokengate.MCP.Tools.Analytics.Efficiency do
     with {:ok, window} <- Common.resolve_window(params) do
       limit = Common.clamp_limit(Common.integer_param(params, :limit, 50))
 
-      efficiency = Rollup.efficiency_summary(Common.window_opts(window, [:member_ids]))
+      efficiency = StatsQueries.efficiency_summary(Common.window_opts(window, [:member_ids]))
 
       tiers =
         Rollup.member_usage_tiers(

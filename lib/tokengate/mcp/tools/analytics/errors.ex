@@ -5,7 +5,8 @@ defmodule Tokengate.MCP.Tools.Analytics.ErrorsTool do
   breaker opens per provider for the same window.
 
   Readers: `Rollup.top_errors/2` (top codes over the window),
-  `Rollup.efficiency_summary/1` (`error_cost_usd` and
+  `StatsQueries.efficiency_summary/1` (the hybrid read of
+  `Rollup.efficiency_summary/1`: `error_cost_usd` and
   `fallback_recovered_count` — the same waste figures the FinOps tab shows)
   and `Tokengate.Metrics.Activity.Providers.period/1` (breaker `outages` per
   provider). Every figure is the reader's own; the money travels with the
@@ -17,6 +18,7 @@ defmodule Tokengate.MCP.Tools.Analytics.ErrorsTool do
   alias Tokengate.MCP.Tools.Analytics.Common
   alias Tokengate.Metrics.Activity.Providers
   alias Tokengate.Metrics.Rollup
+  alias Tokengate.Metrics.StatsQueries
 
   @period_labels Common.period_labels()
 
@@ -39,7 +41,7 @@ defmodule Tokengate.MCP.Tools.Analytics.ErrorsTool do
       top_errors =
         Rollup.top_errors(group_id, Common.window_opts(window, [:member_ids]) ++ [limit: limit])
 
-      efficiency = Rollup.efficiency_summary(Common.window_opts(window, [:member_ids]))
+      efficiency = StatsQueries.efficiency_summary(Common.window_opts(window, [:member_ids]))
       providers = Providers.period(from: window.from, to: window.to)
 
       interested =

@@ -20,6 +20,7 @@ defmodule TokengateWeb.ServicesLive do
   alias Tokengate.Credits
   alias Tokengate.Logs
   alias Tokengate.Metrics.DashboardCache
+  alias Tokengate.Metrics.StatsQueries
   alias Tokengate.Providers
   alias Tokengate.Providers.{Model, ServiceModel}
   alias Tokengate.Repo
@@ -423,29 +424,30 @@ defmodule TokengateWeb.ServicesLive do
     {:service_credit, service.id, service.monthly_spend_limit_usd, service.unlimited_spend}
   end
 
-  # Per-service 30d aggregate. Stays RAW on purpose: `request_metrics_hourly`
-  # has no `service_id` dimension (only user/member/model/provider), so the
-  # rollup cannot answer it — the covering index on
-  # `request_logs (service_id, inserted_at)` is what makes this cheap.
+  # Per-service 30d aggregate, published as the four fields the tiles and the
+  # sorter read. HYBRID like the rest of `/stats`: `service_id` IS a rollup
+  # dimension (`request_metrics_hourly.service_id`, added with the FinOps
+  # dimensions), so the closed hours come from `request_metrics_hourly` and only
+  # the fresh tail is aggregated from `request_logs`, behind the coverage guard
+  # (`StatsQueries.service_summaries/2`, which also keeps the raw full-window
+  # read as its reserve).
   # `avg_latency_ms` is gone: no surface renders it, and the repo rule is to
   # select only the columns that are used.
   defp service_stats(service_ids, timezone) do
     thirty_days_ago = Tokengate.Periods.period_bounds("30d", timezone).from
 
-    from(l in Tokengate.Logs.RequestLog,
-      where: l.service_id in ^service_ids,
-      where: l.inserted_at >= ^thirty_days_ago,
-      group_by: l.service_id,
-      select: %{
-        service_id: l.service_id,
-        total_cost: sum(l.provider_cost_usd),
-        total_requests: count(l.id),
-        total_input_tokens: sum(l.prompt_tokens),
-        total_output_tokens: sum(l.completion_tokens)
-      }
-    )
-    |> Repo.all(timeout: @page_read_timeout_ms)
-    |> Map.new(fn s -> {s.service_id, s} end)
+    service_ids
+    |> StatsQueries.service_summaries(from: thirty_days_ago)
+    |> Map.new(fn {service_id, row} ->
+      {service_id,
+       %{
+         service_id: service_id,
+         total_cost: row.cost_usd,
+         total_requests: row.request_count,
+         total_input_tokens: row.prompt_tokens,
+         total_output_tokens: row.completion_tokens
+       }}
+    end)
   end
 
   # Re-streams the page `load_services/1` already fetched. Pure assign work:
