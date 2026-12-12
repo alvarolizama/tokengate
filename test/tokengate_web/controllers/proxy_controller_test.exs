@@ -813,9 +813,10 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert json_response(conn, 200)
 
-    # The down provider 500s fast, so it gets 1 initial + @max_retries_per_provider (1)
-    # retry before being excluded (each one logs a fallback entry), then
-    # the healthy provider answers and logs the final success: 2 + 1 jobs.
+    # The down provider 500s fast, so the key gets its three attempts (1
+    # initial + 2 same-key retries) before being excluded — each one logs a
+    # fallback entry — and then the healthy provider answers and logs the
+    # final success.
     Tokengate.Logs.WriteBuffer.flush_now()
 
     fallback_logs =
@@ -1196,7 +1197,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert log.error_message == "key scoped failure"
   end
 
-  test "a 429 on the first key excludes it at once: no same-key retry", %{conn: conn} do
+  test "a 429 gets the key's three attempts, then the offer's next key serves", %{conn: conn} do
     f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
     %{keys: [first, second]} = mount_extra_keys(f, extra_members: 1)
 
@@ -1208,14 +1209,17 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> post(~p"/v1/chat/completions", chat_body(f.model.name))
 
     assert json_response(conn, 200)
-    assert upstream_api_keys() == [first.api_key_encrypted, second.api_key_encrypted]
+    first_key = first.api_key_encrypted
+    assert upstream_api_keys() == [first_key, first_key, first_key, second.api_key_encrypted]
 
     # A 429 is a provider signal, not a dead key: the breaker takes the hit but
     # the key is NOT deactivated.
     assert Providers.get_api_key!(first.id).status == "active"
   end
 
-  test "a 500 retries the same key once, then the offer's next key serves", %{conn: conn} do
+  test "a 500 retries the same key twice (three attempts), then the next key serves", %{
+    conn: conn
+  } do
     f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
     %{keys: [first, second]} = mount_extra_keys(f, extra_members: 1)
 
@@ -1228,13 +1232,10 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert json_response(conn, 200)
 
-    # A 5xx is transient: the SAME key gets its per-provider retry, and only
-    # then is it excluded in favour of the sibling key.
-    assert upstream_api_keys() == [
-             first.api_key_encrypted,
-             first.api_key_encrypted,
-             second.api_key_encrypted
-           ]
+    # A 5xx is transient: the SAME key spends its whole attempts budget, and
+    # only then is it excluded in favour of the sibling key.
+    first_key = first.api_key_encrypted
+    assert upstream_api_keys() == [first_key, first_key, first_key, second.api_key_encrypted]
   end
 
   test "every key of the offer failing hands the request to the next route", %{conn: conn} do
@@ -1253,11 +1254,70 @@ defmodule TokengateWeb.ProxyControllerTest do
     attempted = upstream_api_keys()
     dead_keys = Enum.map(keys, & &1.api_key_encrypted)
 
-    # The walk stays inside the request budget (@max_attempts 9): each dead key
-    # costs its initial attempt plus one 5xx retry.
-    assert length(attempted) <= 9
+    # Both dead keys burn their three attempts, then the next route serves:
+    # 2 keys × 3 attempts + the healthy fallback, inside @max_attempts.
+    assert length(attempted) == 7
     assert List.last(attempted) == fallback.api_key_encrypted
-    assert Enum.count(attempted, &(&1 in dead_keys)) == 4
+    assert Enum.count(attempted, &(&1 in dead_keys)) == 6
+  end
+
+  # The request process really waits: between attempts on the same key and
+  # before the next key of the offer. The waits are shortened here (the real
+  # ones are 1 s / 2 s / 2 s) and the clock is the evidence.
+  test "the cascade waits between same-key attempts and before the next key", %{conn: conn} do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+    %{keys: [first, second]} = mount_extra_keys(f, extra_members: 1)
+    reject_api_key(500, first)
+
+    {microseconds, conn} =
+      :timer.tc(fn ->
+        with_retry_pacing(
+          [same_key_retry_waits_ms: [40, 60], key_switch_retry_wait_ms: 30],
+          fn ->
+            conn
+            |> authed_conn(f.token)
+            |> post(~p"/v1/chat/completions", chat_body(f.model.name))
+          end
+        )
+      end)
+
+    assert json_response(conn, 200)
+
+    # Two same-key retries (40 + 60 ms) and one key switch (30 ms).
+    assert div(microseconds, 1000) >= 130
+
+    first_key = first.api_key_encrypted
+    assert upstream_api_keys() == [first_key, first_key, first_key, second.api_key_encrypted]
+  end
+
+  test "max_attempts_per_key sizes the same-key budget", %{conn: conn} do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+    %{keys: [first, second]} = mount_extra_keys(f, extra_members: 1)
+    reject_api_key(500, first)
+
+    conn =
+      with_retry_pacing([max_attempts_per_key: 2], fn ->
+        conn
+        |> authed_conn(f.token)
+        |> post(~p"/v1/chat/completions", chat_body(f.model.name))
+      end)
+
+    assert json_response(conn, 200)
+    first_key = first.api_key_encrypted
+    assert upstream_api_keys() == [first_key, first_key, second.api_key_encrypted]
+  end
+
+  # Overrides the proxy's retry pacing for ONE call and restores it right
+  # after, so a concurrent async suite never sees the shortened waits.
+  defp with_retry_pacing(overrides, fun) do
+    proxy = Application.get_env(:tokengate, :proxy, [])
+    Application.put_env(:tokengate, :proxy, Keyword.merge(proxy, overrides))
+
+    try do
+      fun.()
+    after
+      Application.put_env(:tokengate, :proxy, proxy)
+    end
   end
 
   ## Idempotency-Key #########################################################
@@ -4828,17 +4888,17 @@ defmodule TokengateWeb.ProxyControllerTest do
       Tokengate.Limits.Manager.release_concurrency(gate)
     end
 
-    test "429 excludes credential immediately after 1st attempt without retrying same key", %{
+    test "a 429 that clears on retry is served by the same key, no fallback spent", %{
       conn: conn
     } do
       u = unique()
 
       %{token: token, model: model, credential: primary_cred} =
-        proxy_fixture(%{path_overrides: %{"chat" => "/ratelimited"}})
+        proxy_fixture(%{path_overrides: %{"chat" => "/ratelimited-same-#{u}"}})
 
       {:ok, prov2} =
         Providers.create_provider(%{
-          name: "Healthy 429 Fallback #{u}",
+          name: "Unused 429 Fallback #{u}",
           base_url: upstream_url()
         })
 
@@ -4858,17 +4918,19 @@ defmodule TokengateWeb.ProxyControllerTest do
 
       assert json_response(conn, 200)
 
-      # Only 1 deferred fallback log for primary_cred (no wasted retry on 429) + 1 success for cred2.
+      # One deferred fallback row for the 429, then the SAME key served: the
+      # second provider never spent an attempt.
       Tokengate.Logs.WriteBuffer.flush_now()
 
-      fallback_logs =
+      logs =
         Repo.all(
           from l in RequestLog,
-            where: l.model_id == ^model.id and l.credential_id == ^primary_cred.id
+            where: l.model_id == ^model.id
         )
 
-      assert length(fallback_logs) == 1
-      assert hd(fallback_logs).error_reason == "provider_rate_limited"
+      assert length(logs) == 2
+      assert Enum.sort(Enum.map(logs, & &1.error_reason)) == [nil, "provider_rate_limited"]
+      assert Enum.all?(logs, &(&1.credential_id == primary_cred.id))
     end
   end
 
@@ -5054,7 +5116,10 @@ defmodule TokengateWeb.ProxyControllerTest do
       u = unique()
 
       %{token: token, model: model, member: member, credential: primary_cred} =
-        proxy_fixture(%{path_overrides: %{"chat" => "/ratelimited-cs-#{u}"}})
+        proxy_fixture(%{provider_path: "keyfail-#{u}"})
+
+      # El 429 no cede: la key agota sus intentos y la cascada pasa a cred2.
+      reject_api_key(429, primary_cred)
 
       {:ok, prov2} =
         Providers.create_provider(%{

@@ -47,6 +47,29 @@ config :tokengate, :proxy,
   receive_timeout_ms: String.to_integer(System.get_env("PROXY_RECEIVE_TIMEOUT_MS", "120000"))
 
 # ---------------------------------------------------------------------------
+# Ritmo de reintentos de la cascada del proxy (`next_candidate/4` en
+# `ProxyController`): cada key se intenta hasta PROXY_MAX_ATTEMPTS_PER_KEY
+# veces. Entre dos intentos de la MISMA key se espera una espera por
+# reintento (ms, separadas por coma; la última se repite) y antes de probar la
+# siguiente key de la misma oferta se espera PROXY_KEY_SWITCH_RETRY_WAIT_MS.
+# Un "0" apaga la espera; pasar a la siguiente oferta nunca espera.
+#
+# Guardado por env con el mismo guard que Finch: `runtime.exs` se evalúa
+# DESPUÉS de `config/test.exs`, que fija su propio ritmo (esperas en cero).
+# ---------------------------------------------------------------------------
+
+if config_env() != :test do
+  config :tokengate, :proxy,
+    max_attempts_per_key: String.to_integer(System.get_env("PROXY_MAX_ATTEMPTS_PER_KEY", "3")),
+    same_key_retry_waits_ms:
+      System.get_env("PROXY_SAME_KEY_RETRY_WAITS_MS", "1000,2000")
+      |> String.split(",", trim: true)
+      |> Enum.map(&String.to_integer(String.trim(&1))),
+    key_switch_retry_wait_ms:
+      String.to_integer(System.get_env("PROXY_KEY_SWITCH_RETRY_WAIT_MS", "2000"))
+end
+
+# ---------------------------------------------------------------------------
 # Conexiones simultáneas por proveedor (un pool de Finch por origen). Es el
 # techo de llamadas upstream en vuelo por proveedor; subirlo abre más sockets
 # contra cada proveedor, no contra el gateway.

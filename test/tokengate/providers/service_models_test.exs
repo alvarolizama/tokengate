@@ -88,6 +88,24 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       assert ServiceModels.type_of("typesafe", "jev-latest") == "decision"
     end
 
+    # Decision models (System One) en OpenRouter: clef, decid/decis y d1.
+    # Familias verificadas contra ?output_modalities=decisions (48 ids,
+    # 2026-12-11) y el catálogo general (466 filas): ningún id de chat casa.
+    test "las familias de decision clasifican sin tocar los chat" do
+      assert ServiceModels.classify("openrouter", "cloudflare/clef") == "decision"
+      assert ServiceModels.classify("openrouter", "cloudflare/clef-flash") == "decision"
+      assert ServiceModels.classify("openrouter", "cloudflare/clef-omni") == "decision"
+      assert ServiceModels.classify("openrouter", "liquid/d1-ultra") == "decision"
+      assert ServiceModels.classify("openrouter", "liquid/d1.2") == "decision"
+      assert ServiceModels.classify("openrouter", "openai/gpt-6-luna-decisions") == "decision"
+
+      assert ServiceModels.classify("openrouter", "microsoft/microsoft-decision-1.1") ==
+               "decision"
+
+      assert ServiceModels.classify("openrouter", "perplexity/pplx-decider-v1.2") == "decision"
+      assert ServiceModels.type_of("openrouter", "cloudflare/clef") == "decision"
+    end
+
     test "un chat cualquiera no se clasifica como servicio" do
       assert ServiceModels.classify("openrouter", "anthropic/claude-opus-4.7") == nil
       assert ServiceModels.type_of("openrouter", "anthropic/claude-opus-4.7") == "llm"
@@ -294,6 +312,13 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       assert Tokengate.Providers.Catalog.declares?("typesafe", "decision")
     end
 
+    test "la semilla de OpenRouter cubre `decision` con los ids verificados" do
+      assert ServiceModels.known_ids("openrouter", "decision") ==
+               ~w(cloudflare/clef cloudflare/clef-flash liquid/d1-ultra)
+
+      assert Tokengate.Providers.Catalog.declares?("openrouter", "decision")
+    end
+
     test "known_ids/2 vacío para un tipo o proveedor sin semilla" do
       assert ServiceModels.known_ids("alibaba", "decision") == []
       assert ServiceModels.known_ids("openai", "stt") == []
@@ -321,6 +346,9 @@ defmodule Tokengate.Providers.ServiceModelsTest do
 
       assert ServiceModels.discovery("openrouter", "embedding") ==
                "/models?output_modalities=embeddings"
+
+      assert ServiceModels.discovery("openrouter", "decision") ==
+               "/models?output_modalities=decisions"
     end
 
     test "un proveedor sin catálogo por servicio no tiene discovery" do

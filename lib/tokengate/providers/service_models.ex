@@ -94,7 +94,18 @@ defmodule Tokengate.Providers.ServiceModels do
     "openrouter" => [
       {~r/whisper|transcribe|deepgram\/nova|chirp/i, "stt"},
       {~r/kokoro|tts|speech|voice/i, "tts"},
-      {~r/image|flux|seedream|recraft|krea|mai-image|muse-image/i, "image"}
+      {~r/image|flux|seedream|recraft|krea|mai-image|muse-image/i, "image"},
+      # Decision models (System One): las familias con señal en el id —
+      # `clef` (Cloudflare), `decid`/`decis` (decide, decider, decision,
+      # decisions: OpenAI, Microsoft, Google, HeyGen, Perplexity, Parallel) y
+      # `d1` anclado a un segmento (Liquid). Verificado contra
+      # /api/v1/models?output_modalities=decisions (48 ids, 2026-12-11) y
+      # /api/v1/models (466 filas): 0 falsos positivos — ningún id de chat casa.
+      # Los ids SIN señal (baseten/*, drex-*, span-*, kev, tev1) sólo se
+      # descubren en vivo vía `@discovery`: el patrón no es el vocabulario.
+      # `typesafe/jev-*` lo resuelve el hint de prefijo
+      # (`ModelIds.model_type_hint/1`), no se declara aquí.
+      {~r/clef|decid|decis|(^|[-\/])d1([-.\/:]|$)/i, "decision"}
     ],
     # TypeSafe publica SÓLO el endpoint de decisiones (`/v1/systemone`); sus ids
     # son aliases de Jev (`jev-latest`, `jev-1.13.0`), que sin este patrón
@@ -225,7 +236,7 @@ defmodule Tokengate.Providers.ServiceModels do
   #
   # OpenRouter expone cada servicio con SU propia consulta sobre `/models`
   # (`?output_modalities=`), verificado: transcription 21, speech 18, image 54,
-  # embeddings 37.
+  # embeddings 37 y decisions 48 (2026-12-11).
   #
   # Un proveedor sin entrada aquí (Alibaba/DashScope, que no publica catálogo por
   # servicio) se apoya en la semilla + el texto libre del paso 2.
@@ -234,7 +245,8 @@ defmodule Tokengate.Providers.ServiceModels do
       "stt" => "/models?output_modalities=transcription",
       "tts" => "/models?output_modalities=speech",
       "image" => "/models?output_modalities=image",
-      "embedding" => "/models?output_modalities=embeddings"
+      "embedding" => "/models?output_modalities=embeddings",
+      "decision" => "/models?output_modalities=decisions"
     }
   }
 
@@ -247,8 +259,10 @@ defmodule Tokengate.Providers.ServiceModels do
   #                las formas CANÓNICAS: las variantes con fecha
   #                (`…-2025-11-27`) se omiten a propósito, son ruido en un
   #                selector.
-  #   * openrouter → docs/guides/overview/multimodal/{stt,tts}. Es un FALLBACK:
-  #                stt/tts/image/embedding se descubren en vivo (`@discovery`).
+  #   * openrouter → docs/guides/overview/multimodal/{stt,tts} y su catálogo en
+  #                vivo `?output_modalities=decisions`. Es un FALLBACK:
+  #                stt/tts/image/embedding/decision se descubren en vivo
+  #                (`@discovery`).
   @known_ids %{
     "alibaba" => %{
       "stt" => ~w(qwen3-asr-flash qwen3-asr-flash-realtime qwen3-asr-flash-filetrans
@@ -272,7 +286,11 @@ defmodule Tokengate.Providers.ServiceModels do
     "openrouter" => %{
       "stt" => ~w(openai/whisper-1 openai/gpt-4o-transcribe),
       "tts" => ~w(openai/gpt-4o-mini-tts-2025-12-15 microsoft/mai-voice-2),
-      "image" => ~w(openai/gpt-image-2 black-forest-labs/flux.2-pro)
+      "image" => ~w(openai/gpt-image-2 black-forest-labs/flux.2-pro),
+      # Los tres verificados contra el catálogo en vivo
+      # `?output_modalities=decisions` (2026-12-11). El resto de los 48 ids de
+      # decisiones se descubre en vivo (`@discovery`), no se siembran.
+      "decision" => ~w(cloudflare/clef cloudflare/clef-flash liquid/d1-ultra)
     },
     # TypeSafe: el alias `jev-latest` es el default de sus SDKs y `jev-1.13.0`
     # la versión pinnable. `decision` es el ÚNICO tipo que sirve, así que su

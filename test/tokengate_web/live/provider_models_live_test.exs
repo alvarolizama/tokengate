@@ -111,6 +111,15 @@ defmodule TokengateWeb.ProviderModelsLiveTest do
     provider_model
   end
 
+  # Los proveedores del catálogo pueden ya existir en la base de pruebas (su
+  # key tiene índice único): se reutilizan y, si faltan, se dan de alta.
+  defp catalog_provider(key) do
+    case Tokengate.Repo.get_by(Providers.Provider, key: key) do
+      nil -> create_provider(%{key: key})
+      provider -> provider
+    end
+  end
+
   defp admin_session(conn) do
     %{user: admin, password: password} = register_admin()
     login(conn, admin, password)
@@ -693,6 +702,156 @@ defmodule TokengateWeb.ProviderModelsLiveTest do
     assert updated.extra_body == %{"presence_penalty" => 0.1}
     assert Enum.sort(updated.omit_body_fields) == ["temperature", "top_p"]
     assert Enum.sort(updated.omit_headers) == ["x-extra", "x-trace"]
+  end
+
+  # El select de service tier ofrece los tiers DEL proveedor
+  # (`ServiceTiers`) y es dueño de `extra_body["service_tier"]`.
+  describe "service tier" do
+    test "Fireworks ofrece Priority y Spot; el elegido se guarda y Standard lo borra", %{
+      conn: conn
+    } do
+      provider = catalog_provider("fireworks-ai")
+
+      offer =
+        create_offer(provider, %{
+          upstream_model: "tier-#{unique()}",
+          extra_body: %{"service_tier" => "priority", "temperature" => 0.2}
+        })
+
+      conn = admin_session(conn)
+      {:ok, view, _html} = live(conn, models_path(provider))
+
+      view |> element("#edit-pm-#{offer.id}") |> render_click()
+
+      assert has_element?(view, "#pm-service-tier option[selected][value='priority']")
+      assert has_element?(view, "#pm-service-tier option[value='spot']")
+      # El Flex de Fireworks es un model ID, no un tier.
+      refute has_element?(view, "#pm-service-tier option[value='flex']")
+
+      # El select es dueño de la key: el JSON sólo muestra los demás overrides.
+      refute has_element?(view, "#provider_model_extra_body_json", "service_tier")
+      assert has_element?(view, "#provider_model_extra_body_json", "temperature")
+
+      html =
+        view
+        |> form("#provider-model-form", provider_model: %{service_tier: "spot"})
+        |> render_submit()
+
+      assert html =~ "Modelo guardado."
+
+      updated = Providers.get_provider_model!(offer.id)
+      assert updated.extra_body == %{"service_tier" => "spot", "temperature" => 0.2}
+
+      view |> element("#edit-pm-#{offer.id}") |> render_click()
+
+      assert has_element?(view, "#pm-service-tier option[selected][value='spot']")
+
+      view
+      |> form("#provider-model-form", provider_model: %{service_tier: ""})
+      |> render_submit()
+
+      assert Providers.get_provider_model!(offer.id).extra_body == %{"temperature" => 0.2}
+    end
+
+    test "OpenRouter ofrece sus propios tiers y la ayuda sigue al elegido", %{conn: conn} do
+      provider = catalog_provider("openrouter")
+      offer = create_offer(provider, %{upstream_model: "tier-#{unique()}"})
+
+      conn = admin_session(conn)
+      {:ok, view, _html} = live(conn, models_path(provider))
+
+      view |> element("#edit-pm-#{offer.id}") |> render_click()
+
+      for tier <- ~w(flex priority ultrafast) do
+        assert has_element?(view, "#pm-service-tier option[value='#{tier}']")
+      end
+
+      refute has_element?(view, "#pm-service-tier option[value='spot']")
+      # Lo guardado es Standard: nada viaja en el body extra.
+      assert has_element?(view, "#pm-service-tier option[selected][value='']")
+      assert has_element?(view, "#pm-service-tier", ":nitro")
+
+      view
+      |> form("#provider-model-form", provider_model: %{service_tier: "flex"})
+      |> render_change()
+
+      assert has_element?(view, "#pm-service-tier", "prioridad de procesamiento")
+
+      view
+      |> form("#provider-model-form", provider_model: %{service_tier: "flex"})
+      |> render_submit()
+
+      assert Providers.get_provider_model!(offer.id).extra_body == %{"service_tier" => "flex"}
+    end
+
+    test "un proveedor sin tiers no ve el select y conserva el tier escrito en el JSON", %{
+      conn: conn
+    } do
+      provider = create_provider()
+      offer = create_offer(provider, %{extra_body: %{"service_tier" => "priority"}})
+
+      conn = admin_session(conn)
+      {:ok, view, _html} = live(conn, models_path(provider))
+
+      view |> element("#edit-pm-#{offer.id}") |> render_click()
+
+      refute has_element?(view, "#pm-service-tier")
+      # Nadie más edita esa key: el JSON la sigue mostrando.
+      assert has_element?(view, "#provider_model_extra_body_json", "service_tier")
+
+      html =
+        view
+        |> form("#provider-model-form", provider_model: %{display_name: "Renamed"})
+        |> render_submit()
+
+      assert html =~ "Modelo guardado."
+      assert Providers.get_provider_model!(offer.id).extra_body == %{"service_tier" => "priority"}
+    end
+
+    test "una oferta nueva arranca en Priority en Fireworks y en Standard en OpenRouter", %{
+      conn: conn
+    } do
+      conn = admin_session(conn)
+
+      {:ok, view, _html} = live(conn, models_path(catalog_provider("fireworks-ai")))
+
+      view |> element("#detail-new-model") |> render_click()
+
+      assert has_element?(view, "#pm-service-tier option[selected][value='priority']")
+
+      {:ok, view, _html} = live(conn, models_path(catalog_provider("openrouter")))
+
+      view |> element("#detail-new-model") |> render_click()
+
+      assert has_element?(view, "#pm-service-tier option[selected][value='']")
+    end
+
+    test "un tier fuera del catálogo no se guarda", %{conn: conn} do
+      provider = catalog_provider("fireworks-ai")
+      offer = create_offer(provider, %{upstream_model: "glm-5p3"})
+
+      conn = admin_session(conn)
+      {:ok, view, _html} = live(conn, models_path(provider))
+
+      view |> element("#edit-pm-#{offer.id}") |> render_click()
+
+      # LiveViewTest already refuses a select value that is not among the
+      # rendered options, so a forged submit goes straight to the event.
+      html =
+        render_submit(view, "pm_save", %{
+          "provider_model" => %{
+            "upstream_model" => offer.upstream_model,
+            "model_type" => "llm",
+            "enabled" => "true",
+            "use_default_api_key" => "true",
+            "service_tier" => "turbo"
+          }
+        })
+
+      refute html =~ "Modelo guardado."
+      assert html =~ "service_tier: is invalid"
+      assert Providers.get_provider_model!(offer.id).extra_body == %{}
+    end
   end
 
   # Una oferta que una ruta monta no se puede borrar: primero se quita la ruta.

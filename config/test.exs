@@ -114,3 +114,11 @@ config :tokengate, :google_oauth,
 config :tokengate, :mcp,
   enabled_at_boot: true,
   bootstrap_key: "tgmc_test_bootstrap_key"
+
+# Retry pacing of the proxy cascade: the suite keeps the real policy (three
+# attempts per key) but sleeps nothing. The waits themselves are covered by the
+# pacing tests, which set them explicitly for one test and restore them.
+config :tokengate, :proxy,
+  max_attempts_per_key: 3,
+  same_key_retry_waits_ms: [0, 0],
+  key_switch_retry_wait_ms: 0

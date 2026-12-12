@@ -35,7 +35,7 @@ defmodule TokengateWeb.ProvidersLive do
   # Providers pinned to the TOP of the add-provider picker, in this order.
   # Pure UI curation — routing, pricing and capabilities don't read this.
   # Everything else stays alphabetical by name.
-  @recommended_provider_keys ~w(openrouter rightnow fireworks-ai nan)
+  @recommended_provider_keys ~w(openrouter fireworks-ai nan)
 
   # Baseline counters for a provider with no API keys yet: the batched
   # aggregation starts from this shape, so the template never sees a missing key.
