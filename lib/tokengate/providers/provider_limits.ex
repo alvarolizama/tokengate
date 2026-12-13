@@ -17,8 +17,6 @@ defmodule Tokengate.Providers.ProviderLimits do
   # Fallback applied when neither the provider nor the env sets a timeout.
   @global_timeout_ms 120_000
 
-  @limit_fields [:max_rpm, :max_concurrent, :max_concurrent_per_user, :receive_timeout_ms]
-
   @doc """
   Global receive timeout (ms) — the value used for providers that don't
   define their own.
@@ -134,9 +132,6 @@ defmodule Tokengate.Providers.ProviderLimits do
       _ -> default_receive_timeout_ms()
     end
   end
-
-  @doc "The fields that can be overridden per provider model."
-  def limit_fields, do: @limit_fields
 
   defp limit_value(%{} = source, field), do: Map.get(source, field)
   defp limit_value(_source, _field), do: nil

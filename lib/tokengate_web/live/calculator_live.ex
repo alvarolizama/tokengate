@@ -577,9 +577,6 @@ defmodule TokengateWeb.CalculatorLive do
 
   # ── Template helpers ──────────────────────────────────────────────────────
 
-  # Canonical period labels, from the single source the stats pages use.
-  defdelegate period_label(period), to: TokengateWeb.StatsHelpers
-
   @doc """
   Lane label: `provider — upstream model (P<priority>)`, plus `· <n> keys` when
   the offer mounts an ordered key pool (more than one effective key).
@@ -790,8 +787,6 @@ defmodule TokengateWeb.CalculatorLive do
       |> Decimal.to_string(:normal)
     end
   end
-
-  def periods, do: TokengateWeb.StatsHelpers.canonical_periods()
 
   defp selected_market_model(_models, nil), do: nil
   defp selected_market_model(_models, ""), do: nil

@@ -193,15 +193,12 @@ defmodule TokengateWeb.StatsSortsSearchTest do
 
     assert shared == "today"
 
-    for mod <-
-          [
-            TokengateWeb.StatsLive,
-            TokengateWeb.UserStatsLive,
-            TokengateWeb.ServiceStatsLive,
-            TokengateWeb.SupervisedServiceStatsLive
-          ] do
-      assert mod.default_period() == shared
-    end
+    # Ya no hay wrapper `default_period/0` por LiveView (murió con el clean-up):
+    # las cuatro pantallas leen el default del MISMO módulo — StatsLive y
+    # UserStatsLive al montar, Service y Supervised en `@default_period` — así
+    # que no queda una copia que pueda desviarse. El default de `Periods` es
+    # otro: el fallback de un bookmark fuera del vocabulario.
+    assert Tokengate.Periods.default_period() == "week"
   end
 
   ## Orden por tabla ------------------------------------------------------------

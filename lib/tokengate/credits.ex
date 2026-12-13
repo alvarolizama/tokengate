@@ -180,18 +180,6 @@ defmodule Tokengate.Credits do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Gasto del ciclo vigente (mes calendario UTC) del sujeto, desde los logs.
-  """
-  @spec monthly_spend_usd(subject()) :: Decimal.t()
-  def monthly_spend_usd(subject) do
-    subject
-    |> spend_query(nil)
-    |> select([rl], fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd))
-    |> Repo.one()
-    |> Decimal.new()
-  end
-
-  @doc """
   Gasto del sujeto **debitado al límite** (los logs sin top-up). Es el consumo
   que cuenta contra `monthly_spend_limit_usd`.
   """
@@ -203,28 +191,6 @@ defmodule Tokengate.Credits do
     |> select([rl], fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd))
     |> Repo.one()
     |> Decimal.new()
-  end
-
-  @doc """
-  Gasto de varios sujetos en una query por tipo: `%{subject => usd}`.
-
-  `opts[:only_limit]` cuenta solo lo **debitado al límite** (logs sin top-up),
-  que es lo que consume `monthly_spend_limit_usd`. Los sujetos ausentes del
-  resultado gastaron 0.
-  """
-  def spend_by_subjects(subjects, opts \\ []) do
-    users = for {:user, id} <- subjects, do: id
-    services = for {:service, id} <- subjects, do: id
-    only_limit = Keyword.get(opts, :only_limit, false)
-    populated? = counters_populated?(users, services)
-
-    user_spend = spend_grouped_users(users, only_limit, populated?)
-    service_spend = spend_grouped_services(services, only_limit, populated?)
-
-    Map.new(subjects, fn
-      {:user, id} = subject -> {subject, Map.get(user_spend, id, Decimal.new(0))}
-      {:service, id} = subject -> {subject, Map.get(service_spend, id, Decimal.new(0))}
-    end)
   end
 
   @doc """
@@ -304,8 +270,10 @@ defmodule Tokengate.Credits do
   # costar una query).
   #
   # `ConsumptionCounters.populated?/0` memoiza su veredicto con TTL corto, así
-  # que incluso los caminos que preguntan por su cuenta (una llamada suelta a
-  # `spend_by_subjects/2`) no repiten el `EXISTS` dentro de la misma carga.
+  # que incluso los caminos que preguntan por su cuenta — la lectura de un solo
+  # sujeto (`spend_and_limit_for_subject/1`) o el agregado de toda la tabla
+  # (`spend_grouped_all_users_with_limit/0`) — no repiten el `EXISTS` dentro de
+  # la misma carga.
   defp counters_populated? do
     ConsumptionCounters.populated?()
   end
@@ -352,9 +320,8 @@ defmodule Tokengate.Credits do
 
   # Fallback (contadores aún sin backfill): el agregado sobre los logs, con la
   # misma forma de resultado. Se deja a propósito como la referencia contra la
-  # que se reconcilian los contadores. El agregado que `spend_grouped_users/2`
-  # ya no usa sigue viviendo aquí, así que las dos rutas comparten una sola
-  # definición de la ventana y del filtro.
+  # que se reconcilian los contadores, y comparte con la ruta de contadores una
+  # sola definición de la ventana y del filtro.
   defp spend_and_limit_from_logs(kind, scope, timeout) when kind in [:user, :service] do
     column = subject_field(kind)
 
@@ -401,24 +368,6 @@ defmodule Tokengate.Credits do
     "Etc/UTC" |> Tokengate.Periods.start_of_month_utc() |> DateTime.to_date()
   end
 
-  defp spend_grouped_users([], _only_limit, _populated?), do: %{}
-
-  defp spend_grouped_users(user_ids, only_limit, populated?) do
-    # Lectura directa de la columna del sujeto, **idéntica** a la de servicios:
-    # el sufijo tiene que quedarse sin `join`. El usuario ya no depende de que
-    # la membresía (`group_members`, que el cambio de sub borra en cascada)
-    # siga existiendo para poder agregarse.
-    {spend, limit_spend} = spend_and_limit(:user, user_ids, populated?)
-    if only_limit, do: limit_spend, else: spend
-  end
-
-  defp spend_grouped_services([], _only_limit, _populated?), do: %{}
-
-  defp spend_grouped_services(service_ids, only_limit, populated?) do
-    {spend, limit_spend} = spend_and_limit(:service, service_ids, populated?)
-    if only_limit, do: limit_spend, else: spend
-  end
-
   defp spend_query({:service, service_id}, from) do
     RequestLog
     |> where([rl], rl.service_id == ^service_id)
@@ -453,8 +402,8 @@ defmodule Tokengate.Credits do
         topups: %{user_id => %{topups: [...], remaining_topup_usd: Decimal.t()}}
       }
 
-  `spend`/`limit_spend` carry exactly the per-user sums `spend_by_subjects/2`
-  returns for `{:user, id}` (same month window, same `only_limit` filter) and
+  `spend`/`limit_spend` carry exactly the per-user sums of the same month
+  window and `only_limit` filter the per-user breakdown uses, and
   `topups` is `Topups.summaries/1` for every user with a live top-up. Absent
   users spent nothing, so callers default them to `Decimal.new(0)`.
 
@@ -494,7 +443,7 @@ defmodule Tokengate.Credits do
     }
   end
 
-  # Whole-table twin of `spend_grouped_users/2` returning BOTH amounts at once:
+  # Whole-table read returning BOTH amounts at once:
   # the total and the part debited to the subject's limit (rows without a
   # top-up). Same grouping, same window, one pass — from the durable counters
   # (one row per user per day) instead of every retained partition of the month.

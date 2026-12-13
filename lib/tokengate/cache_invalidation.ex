@@ -70,9 +70,6 @@ defmodule Tokengate.CacheInvalidation do
     apply_message(message)
   end
 
-  @doc false
-  def topic, do: @topic
-
   @doc """
   Applies one operation to the local tables. Idempotent: deleting an entry
   twice is a no-op, and a missing table (owner down) is tolerated.

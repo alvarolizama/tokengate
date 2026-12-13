@@ -80,9 +80,6 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
   # the other three LiveViews of the section.
   @default_period TokengateWeb.StatsHelpers.default_period()
 
-  @doc "Default period of the /stats area (shared one source with the hub)."
-  def default_period, do: @default_period
-
   @page_size 25
   @summary_refresh_interval_ms 2_000
 

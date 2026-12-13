@@ -121,10 +121,4 @@ defmodule Tokengate.Credits.Topup do
       add_error(changeset, :user_id, "must have exactly one owner (user or service)")
     end
   end
-
-  @doc "Valores válidos de `expires_in_days`."
-  def valid_days, do: @valid_days
-
-  @doc "Valores válidos de `status`."
-  def statuses, do: @statuses
 end

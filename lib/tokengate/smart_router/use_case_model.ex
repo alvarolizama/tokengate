@@ -78,9 +78,6 @@ defmodule Tokengate.SmartRouter.UseCaseModel do
 
   @required ~w(router_use_case_id target_model_id)a
 
-  @doc "Valid effort tiers of a binding (`any` covers every tier)."
-  def effort_tiers, do: @effort_tiers
-
   @doc false
   def changeset(use_case_model, attrs) do
     use_case_model

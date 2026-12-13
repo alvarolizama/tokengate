@@ -119,10 +119,6 @@ defmodule Tokengate.SmartRouter.Config do
   @spec singleton_id() :: String.t()
   def singleton_id, do: @singleton_id
 
-  @doc "Name every fresh Default carries."
-  @spec default_name() :: String.t()
-  def default_name, do: @default_name
-
   @doc "Valid selection policies."
   def policies, do: @policies
 

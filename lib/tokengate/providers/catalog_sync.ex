@@ -221,12 +221,6 @@ defmodule Tokengate.Providers.CatalogSync do
   # The lab mirror: upserts builtin rows from the vendored snapshot. Kept as a
   # separate entry point so `sync/0` stays the boot path for providers; the lab
   # half is covered by the seed + the refresh worker.
-  def sync_labs do
-    CatalogSeed.seed_labs_if_empty()
-    :ok
-  rescue
-    e -> Logger.error("[catalog sync] labs failed: #{Exception.message(e)}")
-  end
 
   # Only catalog rows still present upstream materialize. A "stale" row (gone
   # from models.dev) keeps whatever `providers` row it already has — deleting

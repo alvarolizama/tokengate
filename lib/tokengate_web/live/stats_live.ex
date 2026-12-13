@@ -60,10 +60,6 @@ defmodule TokengateWeb.StatsLive do
 
   alias TokengateWeb.StatsHelpers, as: Stats
 
-  # Periodo por defecto del área /stats: una sola fuente compartida por las
-  # cuatro LiveViews de la sección.
-  def default_period, do: Stats.default_period()
-
   # Tables with sortable column headers (one entry per `<.table>`): see
   # @sortable_tables below.
   #
@@ -415,8 +411,6 @@ defmodule TokengateWeb.StatsLive do
       pairs -> "&" <> URI.encode_query(pairs)
     end
   end
-
-  def finops_extra_query(assigns), do: stats_extra_query(assigns)
 
   # `?sort[<table_id>]=campo:direccion`: la key lleva brackets, que Plug
   # expande al submap que `parse_sorts/1` consume del otro lado.

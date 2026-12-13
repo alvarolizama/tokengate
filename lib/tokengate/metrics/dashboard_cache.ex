@@ -139,10 +139,6 @@ defmodule Tokengate.Metrics.DashboardCache do
     end
   end
 
-  @doc "Stores `data` under `key` with the global TTL."
-  @spec put(term(), map()) :: :ok
-  def put(key, data), do: put(key, data, ttl_ms())
-
   @doc "Stores `data` under `key` with a custom TTL in milliseconds."
   @spec put(term(), map(), non_neg_integer()) :: :ok
   def put(key, data, ttl_ms) do

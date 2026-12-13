@@ -64,11 +64,6 @@ defmodule Tokengate.Release do
     end
   end
 
-  def rollback(repo, version) do
-    load_config()
-    {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :down, to: version))
-  end
-
   @doc """
   Run priv/repo/seeds_prod.exs — the production seed. Idempotent, admin-only,
   and opt-in: the admin is created only when TOKENGATE_ADMIN_PASSWORD is set.

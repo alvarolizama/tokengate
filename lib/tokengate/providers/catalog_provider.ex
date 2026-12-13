@@ -40,9 +40,6 @@ defmodule Tokengate.Providers.CatalogProvider do
     timestamps(type: :utc_datetime)
   end
 
-  @doc "Valid status values."
-  def statuses, do: @statuses
-
   @doc """
   Digest of the upstream-visible fields of an entry.
 

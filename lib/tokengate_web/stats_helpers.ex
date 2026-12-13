@@ -518,43 +518,6 @@ defmodule TokengateWeb.StatsHelpers do
   # ── Reparto del período: por modelo / por proveedor ───────────────────────
 
   @doc """
-  Filas del listado "Por modelo": requests, costo y cuántos proveedores
-  sirvieron cada modelo.
-
-  Se deriva en memoria del agregado modelo × proveedor que el Resumen ya
-  cargó (`Rollup.usage_by_model_provider_stacked/1`): ninguna query extra.
-  """
-  def model_rows(rows, sort_by \\ :requests) do
-    mapped =
-      Enum.map(rows, fn row ->
-        %{
-          model_id: Map.get(row, :model_id),
-          model_name: row.model_name,
-          requests: row.total_requests,
-          cost_usd:
-            Enum.reduce(row.providers, Decimal.new(0), fn p, acc ->
-              Decimal.add(acc, p.cost_usd)
-            end),
-          provider_count: length(row.providers)
-        }
-      end)
-
-    case sort_by do
-      :cost ->
-        Enum.sort(mapped, fn a, b ->
-          case Decimal.compare(a.cost_usd, b.cost_usd) do
-            :eq -> a.requests >= b.requests
-            :gt -> true
-            :lt -> false
-          end
-        end)
-
-      _ ->
-        Enum.sort_by(mapped, & &1.requests, :desc)
-    end
-  end
-
-  @doc """
   Reparto de un valor sobre el total del período, en % (0.0 sin total).
   """
   def share_pct(_value, total) when total in [0, nil], do: 0.0
@@ -564,19 +527,6 @@ defmodule TokengateWeb.StatsHelpers do
   @doc "Requests totales del agregado modelo × proveedor (base del reparto)."
   def model_provider_total(rows) do
     Enum.reduce(rows, 0, &(&1.total_requests + &2))
-  end
-
-  @doc "Costo total del agregado modelo × proveedor (base del reparto por costo)."
-  def model_provider_total_cost(rows) do
-    Enum.reduce(rows, Decimal.new(0), fn r, acc ->
-      row_cost =
-        Map.get(r, :total_cost_usd) ||
-          Enum.reduce(r.providers, Decimal.new(0), fn p, p_acc ->
-            Decimal.add(p_acc, p.cost_usd)
-          end)
-
-      Decimal.add(acc, row_cost)
-    end)
   end
 
   @provider_colors ~w(
@@ -875,16 +825,6 @@ defmodule TokengateWeb.StatsHelpers do
   def sparkline_label_total(by_date) do
     by_date |> Map.values() |> Enum.sum()
   end
-
-  def accent_bg("primary"), do: "bg-primary/10"
-  def accent_bg("success"), do: "bg-success/10"
-  def accent_bg("accent"), do: "bg-accent/10"
-  def accent_bg(_), do: "bg-base-300"
-
-  def accent_text("primary"), do: "text-primary"
-  def accent_text("success"), do: "text-success"
-  def accent_text("accent"), do: "text-accent"
-  def accent_text(_), do: "text-base-content/60"
 
   @doc "Sort a breakdown list by field and direction."
   def sort_rows([], _field, _direction), do: []
@@ -1275,81 +1215,6 @@ defmodule TokengateWeb.StatsHelpers do
   defp medal_class(2), do: "bg-base-300 text-base-content rounded"
   defp medal_class(3), do: "bg-secondary text-secondary-content rounded"
   defp medal_class(_), do: "font-mono text-sm tabular-nums text-base-content/50"
-
-  @doc """
-  Fila de un listado rankeado: rango + título (con subtítulo opcional) y el
-  slot `:metrics` a la derecha. Misma estructura en los tres rankings.
-
-  El slot `:leading` pinta lo que va pegado al título por delante — hoy el chip
-  del logo del proveedor en el reparto del Resumen — sin cambiar el ranking.
-  """
-  attr :rank, :any, required: true
-  attr :title, :any, required: true
-  attr :subtitle, :any, default: nil
-  attr :href, :string, default: nil
-  attr :rest, :global, include: ~w(id)
-  slot :leading
-  slot :metrics
-
-  def ranked_row(assigns) do
-    ~H"""
-    <li class="flex items-center gap-3 px-1 py-2.5 border-b border-base-300 last:border-b-0" {@rest}>
-      <.rank_badge rank={@rank} />
-      <div :if={@leading != []} class="shrink-0">
-        {render_slot(@leading)}
-      </div>
-      <div class="min-w-0 flex-1">
-        <%= if @href do %>
-          <.link navigate={@href} class="font-medium truncate link link-hover block">
-            {@title}
-          </.link>
-        <% else %>
-          <div class="font-medium truncate" title={@title}>{@title}</div>
-        <% end %>
-        <div :if={@subtitle} class="text-xs text-base-content/50 truncate">{@subtitle}</div>
-      </div>
-      <div class="flex items-center gap-3 shrink-0">
-        {render_slot(@metrics)}
-      </div>
-    </li>
-    """
-  end
-
-  @doc """
-  Métrica del listado: etiqueta en mayúsculas sobre el valor, para que las
-  columnas de la tabla anterior sigan siendo legibles sin encabezados. El
-  valor puede venir en `value` o como bloque (badges, spans con color).
-
-  El fallback va por `empty_block?/1` y no por `render_slot/2`: un componente
-  con `slot :inner_block` recibe `[]` (lista vacía, *truthy* en Elixir) cuando
-  se llama sin bloque, así que un `if @inner_block` mandaba todo valor escalar
-  a un slot vacío y la celda se pintaba en blanco.
-  """
-  attr :label, :string, required: true
-  attr :value, :any, default: nil
-  attr :class, :any, default: nil
-  slot :inner_block
-
-  def metric_cell(assigns) do
-    ~H"""
-    <div class="text-right">
-      <div class="text-[10px] uppercase tracking-wide text-base-content/40 whitespace-nowrap">
-        {@label}
-      </div>
-      <div class={["font-mono text-sm text-right tabular-nums", @class]}>
-        <%= if empty_block?(@inner_block) do %>
-          {@value}
-        <% else %>
-          {render_slot(@inner_block)}
-        <% end %>
-      </div>
-    </div>
-    """
-  end
-
-  defp empty_block?(nil), do: true
-  defp empty_block?([]), do: true
-  defp empty_block?(_slots), do: false
 
   # ── Budget usage components (compartidos por todas las secciones) ──────
 

@@ -59,11 +59,6 @@ defmodule TokengateWeb.UserStatsLive do
   alias TokengateWeb.StatsHelpers, as: Stats
   alias TokengateWeb.StatsLive.FinopsCharts
 
-  # Periodo por defecto del área /stats: una sola fuente compartida por las
-  # cuatro LiveViews de la sección (el moduledoc de arriba que decía "week"
-  # es histórico; hoy todas abren "today").
-  def default_period, do: Stats.default_period()
-
   @page_size 50
   @summary_refresh_interval_ms 2_000
 

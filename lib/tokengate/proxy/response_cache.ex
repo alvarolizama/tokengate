@@ -55,11 +55,6 @@ defmodule Tokengate.Proxy.ResponseCache do
   end
 
   @doc """
-  Default TTL in milliseconds.
-  """
-  def default_ttl_ms, do: @default_ttl_ms
-
-  @doc """
   Builds the canonical cache key for a request. Returns nil when the
   payload is not cacheable (streaming, or chat with tools).
   """

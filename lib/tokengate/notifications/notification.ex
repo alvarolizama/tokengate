@@ -50,10 +50,4 @@ defmodule Tokengate.Notifications.Notification do
     |> validate_inclusion(:severity, @severities)
     |> validate_inclusion(:status, @statuses)
   end
-
-  @doc "Statuses a notification can be in."
-  def statuses, do: @statuses
-
-  @doc "Severities a notification can carry."
-  def severities, do: @severities
 end

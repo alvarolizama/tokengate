@@ -120,9 +120,6 @@ defmodule Tokengate.Providers.ModelRoute do
     )
   end
 
-  @doc "List of valid scopes"
-  def scopes, do: @scopes
-
   @doc """
   El scope de una ruta, en una sola lectura: `:member`, `:group`, `:service` o
   `:global`.

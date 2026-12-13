@@ -47,7 +47,4 @@ defmodule Tokengate.Notifications.Link do
       trimmed -> trimmed
     end
   end
-
-  @doc "Valid destination kinds."
-  def kinds, do: @kinds
 end

@@ -14,7 +14,7 @@ defmodule Tokengate.Routing.CircuitBreakerManagerTest do
   # Registry is a named singleton shared across test files. Using real UUIDs
   # here means any breaker left registered (e.g. left open by a test) stays
   # castable by Ecto in other LiveView tests that sweep the Registry
-  # (CircuitBreakerManager.status_all/open_breakers) — a string like
+  # (CircuitBreakerManager.status_all) — a string like
   # "cred-open" would fail to dump to :binary_id and poison those tests.
   defp credential, do: Ecto.UUID.generate()
 

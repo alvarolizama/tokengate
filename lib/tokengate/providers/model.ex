@@ -245,9 +245,6 @@ defmodule Tokengate.Providers.Model do
 
   def reserved_name?(_), do: false
 
-  @doc "The aliases reserved by the gateway (never a row in `models`)."
-  def reserved_names, do: @reserved_names
-
   @doc """
   The mark to render next to a model: its lab's mark when the lab is linked and
   known, else the model's own `icon`, else the generic one.

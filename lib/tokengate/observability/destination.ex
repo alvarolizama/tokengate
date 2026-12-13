@@ -38,9 +38,6 @@ defmodule Tokengate.Observability.Destination do
     |> validate_http_url(:url)
   end
 
-  @doc "List of valid destination types"
-  def types, do: @types
-
   defp trim_or_nil(value) when is_binary(value) do
     case String.trim(value) do
       "" -> nil

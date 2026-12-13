@@ -523,12 +523,6 @@ defmodule Tokengate.Accounts do
     end
   end
 
-  def create_user(attrs) do
-    %User{}
-    |> User.changeset(attrs)
-    |> Repo.insert()
-  end
-
   def update_user(%User{} = user, attrs) do
     user
     |> User.admin_update_changeset(attrs)
@@ -1547,36 +1541,6 @@ defmodule Tokengate.Accounts do
   end
 
   @doc """
-  Reactiva una API key revocada (vuelve a `status: "active"`).
-
-  **Deprecated.** No forma parte del ciclo de vida del producto: revocar es
-  emitir una nueva (`revoke_and_replace_api_key/1`), no resucitar el token
-  viejo. Se conserva sólo mientras las superficies viejas que aún la cablean se
-  migran (W6/W7); ninguna UI debe ofrecerlo.
-
-  Revocar no borra la fila ni la key material: el hash sigue siendo el mismo,
-  así que reactivar es simplemente devolver el status a `active`. Lo que SÍ
-  cambia es el cache de auth: el entry viejo (o su ausencia, si el TTL ya lo
-  barrió) se descarta por hash **y** por sujeto dueño para que la key funcione
-  en el siguiente request — y en todos los nodos (invalidación vía PubSub).
-
-  El chequeo de "no reusar una sesión revocada" es de la capa que llama
-  (LiveView/admin): aquí solo se cambia el estado de la fila.
-  """
-  @spec reactivate_api_key(ApiKey.t()) :: {:ok, ApiKey.t()} | {:error, Ecto.Changeset.t()}
-  def reactivate_api_key(%ApiKey{} = api_key) do
-    # `force_change/3`, no `cast`: el caller puede traer un struct con
-    # `status: "active"` en memoria (creado antes de revocar). Ecto descarta
-    # un `put_change` igual al valor del struct y el UPDATE sería un no-op
-    # silencioso — la fila seguiría revocada.
-    api_key
-    |> Ecto.Changeset.change()
-    |> Ecto.Changeset.force_change(:status, "active")
-    |> Repo.update()
-    |> tap_invalidate_key_subject()
-  end
-
-  @doc """
   Crea una API key. Acepta `label` y `user_id` (key de usuario, el caso nuevo)
   además de `service_id`. Devuelve `{:ok, api_key}` o `{:error, changeset}`.
 
@@ -2291,8 +2255,6 @@ defmodule Tokengate.Accounts do
   @service_supervisor_page_default_per_page 30
   @service_supervisor_page_max_per_page 100
   @service_supervisor_page_sql_sorts ~w(email name inserted_at)a
-
-  def service_supervisor_page_sql_sorts, do: @service_supervisor_page_sql_sorts
 
   @doc """
   Paginated supervisor listing for a service (`service_id`), resolved in the

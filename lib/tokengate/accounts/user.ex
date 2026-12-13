@@ -150,16 +150,6 @@ defmodule Tokengate.Accounts.User do
     |> validate_email()
   end
 
-  def changeset(user, attrs) do
-    user
-    |> cast(attrs, @permitted)
-    |> validate_required([:email])
-    |> validate_email()
-    |> validate_number(:monthly_spend_limit_usd, greater_than_or_equal_to: 0)
-    |> validate_number(:default_concurrency_limit, greater_than: 0)
-    |> validate_number(:default_rpm_limit, greater_than: 0)
-  end
-
   @doc """
   Changeset for updating a user's timezone preference.
   Validates that the timezone is a known IANA timezone.

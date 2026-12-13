@@ -536,14 +536,7 @@ defmodule TokengateWeb.ModelsLiveTest do
   ## Contract ------------------------------------------------------------
 
   describe "contract" do
-    test "type_endpoint_pairs/0 covers every type the picker offers" do
-      routed_types =
-        ModelsLive.type_endpoint_pairs() |> Enum.map(&elem(&1, 0)) |> Enum.sort()
-
-      types = ModelsLive.model_type_choices() |> Enum.map(&elem(&1, 1)) |> Enum.sort()
-
-      assert routed_types == types
-
+    test "every type the picker offers has an endpoint" do
       for {_label, type, _icon} <- ModelsLive.model_type_choices() do
         assert ModelsLive.type_endpoint(type)
       end
@@ -552,21 +545,6 @@ defmodule TokengateWeb.ModelsLiveTest do
     test "type_endpoint/1 is nil for an unknown type" do
       assert ModelsLive.type_endpoint(nil) == nil
       assert ModelsLive.type_endpoint("hologram") == nil
-    end
-
-    test "dom_key/1 stays injective for ids with separators" do
-      assert ModelsLive.dom_key("fireworks-ai") == "fireworks-ai"
-      refute ModelsLive.dom_key("openai/gpt-5-nano") == ModelsLive.dom_key("openai-gpt-5-nano")
-    end
-
-    test "model_type_for/1 resolves the model's type (llm when unknown)" do
-      embedding = create_model(%{model_type: "embedding"})
-      llm = create_model(%{model_type: "llm"})
-
-      assert ModelsLive.model_type_for(embedding.id) == "embedding"
-      assert ModelsLive.model_type_for(llm.id) == "llm"
-      assert ModelsLive.model_type_for(nil) == "llm"
-      assert ModelsLive.model_type_for(Ecto.UUID.generate()) == "llm"
     end
   end
 end

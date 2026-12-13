@@ -35,25 +35,14 @@ defmodule TokengateWeb.ModelsLive do
   import TokengateWeb.AdminComponents
 
   # Las piezas compartidas con la página del modelo (descubrimiento de modelos
-  # del proveedor, dom_key, máscara de key, formatters) viven en ModelPicker.
-  import TokengateWeb.ModelPicker,
-    except: [
-      dom_key: 1,
-      list_provider_models: 3,
-      model_type_for: 1,
-      type_endpoint: 1,
-      type_endpoint_pairs: 0
-    ]
+  # del proveedor, máscara de key, formatters) viven en ModelPicker.
+  import TokengateWeb.ModelPicker, except: [type_endpoint: 1]
 
   alias Tokengate.Providers
   alias TokengateWeb.ModelPicker
 
-  # Reexportadas: son el contrato que los tests citan de este módulo.
-  defdelegate dom_key(key), to: ModelPicker
-  defdelegate list_provider_models(provider, api_key, type), to: ModelPicker
-  defdelegate model_type_for(model_id), to: ModelPicker
+  # Reexportada: es el contrato que los tests citan de este módulo.
   defdelegate type_endpoint(type), to: ModelPicker
-  defdelegate type_endpoint_pairs(), to: ModelPicker
 
   alias Tokengate.Providers.{
     Lab,

@@ -13,8 +13,6 @@ defmodule TokengateWeb.TopupHelpers do
   # de `TokengateWeb, :html`, así que el backend se declara explícitamente).
   use Gettext, backend: TokengateWeb.Gettext
 
-  alias Tokengate.Credits.Topups
-
   # ---------------------------------------------------------------------------
   # Etiquetas y estado
   # ---------------------------------------------------------------------------
@@ -36,19 +34,6 @@ defmodule TokengateWeb.TopupHelpers do
     dt |> DateTime.to_date() |> Date.to_string()
   end
 
-  @doc """
-  Estado efectivo del top-up: el declarado, o `expired`/`exhausted` cuando el
-  tiempo o el consumo ya lo desactivaron (aunque la fila siga `active`).
-  """
-  def state(topup) do
-    cond do
-      topup.status == "revoked" -> :revoked
-      expired?(topup) -> :expired
-      exhausted?(topup) -> :exhausted
-      true -> :active
-    end
-  end
-
   def state_label(:active), do: gettext("Active")
   def state_label(:revoked), do: gettext("Revoked credit")
   def state_label(:expired), do: gettext("Expired")
@@ -64,12 +49,6 @@ defmodule TokengateWeb.TopupHelpers do
 
   def expired?(%{expires_at: %DateTime{} = dt}),
     do: DateTime.compare(dt, DateTime.utc_now()) != :gt
-
-  @doc "¿Se agotó el remanente?"
-  def exhausted?(topup), do: Decimal.compare(Topups.remaining_usd(topup), 0) != :gt
-
-  @doc "¿Se archiva (vencido o agotado)?"
-  def archived?(topup), do: state(topup) in [:expired, :exhausted]
 
   @doc "Opciones del selector de expiración (nil = sin expiración)."
   def expiry_options do

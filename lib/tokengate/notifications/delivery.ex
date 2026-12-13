@@ -54,7 +54,4 @@ defmodule Tokengate.Notifications.Delivery do
     |> validate_inclusion(:status, @statuses)
     |> unique_constraint([:notification_id, :link_id])
   end
-
-  @doc "Statuses a delivery row can be in."
-  def statuses, do: @statuses
 end

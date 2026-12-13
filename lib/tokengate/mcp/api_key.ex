@@ -81,8 +81,6 @@ defmodule Tokengate.MCP.ApiKey do
 
   def token_prefix, do: @token_prefix
 
-  def scoped_values, do: @scoped
-
   # La llave nace con al menos un scope: una llave sin tags que concede no
   # verá nada y sólo confunde al operador ("la creé y no sale nada").
   defp validate_scopes(changeset) do

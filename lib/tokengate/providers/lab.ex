@@ -67,12 +67,6 @@ defmodule Tokengate.Providers.Lab do
     timestamps(type: :utc_datetime)
   end
 
-  @doc "Valid sources (`builtin` | `custom`)."
-  def sources, do: @sources
-
-  @doc "Valid statuses (`active` | `stale`)."
-  def statuses, do: @statuses
-
   @doc """
   The mark to render for a lab: the remote `logo_url` when there is one, else a
   hero icon.

@@ -87,12 +87,6 @@ defmodule Tokengate.SmartRouter.Rule do
 
   @required ~w(name action)a
 
-  @doc "Valid rule actions."
-  def actions, do: @actions
-
-  @doc "Allow-listed `match_conditions` keys."
-  def condition_keys, do: @condition_keys
-
   @doc false
   def changeset(rule, attrs) do
     rule

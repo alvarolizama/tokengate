@@ -79,7 +79,8 @@ defmodule Tokengate.DataCase do
   @doc """
   A helper that transforms changeset errors into a map of messages.
 
-      assert {:error, changeset} = Accounts.create_user(%{password: "short"})
+      params = %{email: "user@example.com", password: "short"}
+      assert {:error, changeset} = Accounts.register_user(params)
       assert "password is too short" in errors_on(changeset).password
       assert %{password: ["password is too short"]} = errors_on(changeset)
 

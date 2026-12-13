@@ -474,10 +474,6 @@ defmodule Tokengate.Providers.ServiceModels do
   @spec discoverable_provider_keys() :: [String.t()]
   def discoverable_provider_keys, do: @discovery |> Map.keys() |> Enum.sort()
 
-  @doc "The alias map (extra provider keys that share another's surface)."
-  @spec shared_surfaces() :: %{String.t() => String.t()}
-  def shared_surfaces, do: @shared_surfaces
-
   # La clave de superficie: un alias resuelve a la tabla que comparte.
   defp surface(provider_key) when is_binary(provider_key) do
     Map.get(@shared_surfaces, provider_key, provider_key)

@@ -121,9 +121,6 @@ defmodule Tokengate.Routing.BreakerEvent do
     |> Repo.insert()
   end
 
-  @doc false
-  def changeset(attrs), do: changeset(%__MODULE__{}, attrs)
-
   def changeset(event, attrs) do
     event
     |> cast(attrs, [:credential_id, :previous_state, :new_state, :reason])

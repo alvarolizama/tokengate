@@ -490,14 +490,6 @@ defmodule Tokengate.Notifications do
 
   def delete_link(_id), do: :ok
 
-  @doc "Chat ids of every linked admin — the delivery fan-out list."
-  @spec linked_chat_ids() :: [String.t()]
-  def linked_chat_ids do
-    Link
-    |> select([l], l.chat_id)
-    |> Repo.all()
-  end
-
   @doc """
   Every linked destination. A row is a chat, a group or a channel; when it is a
   forum (a channel/supergroup with topics), `thread_id` carries the

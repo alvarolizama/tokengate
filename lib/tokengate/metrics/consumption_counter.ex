@@ -24,7 +24,6 @@ defmodule Tokengate.Metrics.ConsumptionCounter do
   """
 
   use Ecto.Schema
-  import Ecto.Changeset
 
   @primary_key {:id, :binary_id, autogenerate: true}
 
@@ -48,32 +47,5 @@ defmodule Tokengate.Metrics.ConsumptionCounter do
     field :total_ttft_ms, :integer, default: 0
     field :ttft_count, :integer, default: 0
     timestamps(type: :utc_datetime, updated_at: :updated_at)
-  end
-
-  @fields ~w(day request_count error_count spend_micro limit_spend_micro prompt_tokens
-    completion_tokens cache_read_tokens cache_creation_tokens total_latency_ms
-    latency_count total_ttft_ms ttft_count)a
-
-  @doc false
-  def changeset(counter, attrs) do
-    counter
-    |> cast(attrs, [:user_id, :service_id] ++ @fields)
-    |> validate_required([:day])
-    |> check_subject_xor()
-    |> unique_constraint(:day, name: :consumption_counters_user_day_idx)
-    |> unique_constraint(:day, name: :consumption_counters_service_day_idx)
-    |> foreign_key_constraint(:service_id)
-    |> check_constraint(:user_id, name: :consumption_counters_subject_xor)
-  end
-
-  defp check_subject_xor(changeset) do
-    user_id = get_field(changeset, :user_id)
-    service_id = get_field(changeset, :service_id)
-
-    if is_nil(user_id) == is_nil(service_id) do
-      add_error(changeset, :user_id, "exactly one subject (user or service) is required")
-    else
-      changeset
-    end
   end
 end

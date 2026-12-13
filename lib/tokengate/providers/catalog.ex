@@ -520,10 +520,6 @@ defmodule Tokengate.Providers.Catalog do
   # `base_url/1`, which resolves a PROVIDER's endpoint.
   @upstream_origin "https://models.dev"
 
-  @doc "The models.dev origin this catalog mirrors."
-  @spec origin() :: String.t()
-  def origin, do: @upstream_origin
-
   @doc """
   Normalizes the raw models.dev `/api.json` payload into PROVIDER-level entries.
 

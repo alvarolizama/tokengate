@@ -88,8 +88,6 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
   @doc "Subscriber-friendly period label set."
   def period_labels, do: @period_labels
 
-  def default_timezone, do: Periods.default_timezone()
-
   def timezone_param(params) do
     tz = param(params, :timezone) || Periods.default_timezone()
 
@@ -438,7 +436,6 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
   # La llave `group_id` del scope NO viaja al filtro: el summary escribe
   # `member_ids: desde el grupo`, como hace el lado híbrido del breakdown.
   @summary_scopes [:service_id, :user_ids, :member_ids, :model_id, :provider_id]
-  def summary_scopes, do: @summary_scopes
 
   @doc "Cost coverage de la ventana con los scopes listos para el lector."
   def dimension_coverage(window) do

@@ -38,9 +38,6 @@ defmodule TokengateWeb.ServiceStatsLive do
   # the other three LiveViews of the section.
   @default_period TokengateWeb.StatsHelpers.default_period()
 
-  @doc "Default period of the /stats area (shared one source with the hub)."
-  def default_period, do: @default_period
-
   # Tabs del detalle (admin): overview, finops y logs en vivo. Sin tab de
   # config: la administración del servicio vive en /access/services. La lista
   # sale de `ServiceStatsBody.tabs/2` — única fuente con `?tab=` whitelist.

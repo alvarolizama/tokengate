@@ -26,14 +26,13 @@ defmodule TokengateWeb.ModelProvidersLive do
   import TokengateWeb.AdminComponents
 
   import TokengateWeb.ModelPicker,
-    except: [dom_key: 1, type_endpoint: 1, type_endpoint_pairs: 0]
+    except: [type_endpoint: 1]
 
   alias Tokengate.Providers
   alias Tokengate.Providers.{Model, ModelRoute, Pricing, ProviderModel}
   alias Tokengate.Repo
   alias TokengateWeb.ModelPicker
 
-  defdelegate dom_key(key), to: ModelPicker
   defdelegate type_endpoint(type), to: ModelPicker
 
   # Todo lo que una fila necesita: la oferta, su proveedor y las keys que la
@@ -700,33 +699,6 @@ defmodule TokengateWeb.ModelProvidersLive do
   end
 
   def target_name(_scope, id, _assigns), do: id
-
-  def scope_target(%ModelRoute{} = route, assigns) do
-    cond do
-      route.exclusive_to_group_member_id ->
-        case Map.get(assigns[:members_by_id] || %{}, route.exclusive_to_group_member_id) do
-          %{user: %{email: email}} -> email
-          _ -> route.exclusive_to_group_member_id
-        end
-
-      route.exclusive_to_group_id ->
-        case Map.get(assigns[:groups_by_id] || %{}, route.exclusive_to_group_id) do
-          %{name: name} when is_binary(name) -> name
-          _ -> route.exclusive_to_group_id
-        end
-
-      route.exclusive_to_service_id ->
-        case Map.get(assigns[:services_by_id] || %{}, route.exclusive_to_service_id) do
-          %{name: name} when is_binary(name) -> name
-          _ -> route.exclusive_to_service_id
-        end
-
-      true ->
-        nil
-    end
-  end
-
-  def scope_target(_route, _assigns), do: nil
 
   @doc "Rótulo del scope (`Global`, `Profile exclusive`, …)."
   def scope_label(:router), do: gettext("Smart router")

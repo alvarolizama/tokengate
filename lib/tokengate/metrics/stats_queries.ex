@@ -553,27 +553,6 @@ defmodule Tokengate.Metrics.StatsQueries do
     end
   end
 
-  @doc "24h UTC hour-of-day distribution. Same shape as `Rollup.usage_by_hour_of_day/2`."
-  def usage_by_hour_of_day(group_id \\ nil, opts \\ []) do
-    if hybrid?(opts) and is_nil(group_id) do
-      if coverage_ok?(opts) do
-        counts =
-          Enum.reduce(rollup_hour_counts(opts) ++ tail_hour_counts(opts), %{}, fn {hour, n},
-                                                                                  acc ->
-            Map.update(acc, hour, n, &(&1 + n))
-          end)
-
-        for hour <- 0..23 do
-          %{hour: hour, request_count: Map.get(counts, hour, 0)}
-        end
-      else
-        Rollup.usage_by_hour_of_day(group_id, opts)
-      end
-    else
-      Rollup.usage_by_hour_of_day(group_id, opts)
-    end
-  end
-
   @doc """
   Perfil hora × proveedor del período. Same shape as
   `Rollup.usage_by_hour_of_day_by_provider/1`.
@@ -2474,32 +2453,6 @@ defmodule Tokengate.Metrics.StatsQueries do
     )
   end
 
-  defp rollup_hour_counts(opts) do
-    timezone = Keyword.get(opts, :timezone, "Etc/UTC")
-    {from, to} = rollup_window(opts)
-
-    from(m in Tokengate.Metrics.RequestMetricsHourly,
-      where: m.hour_utc >= ^from and m.hour_utc < ^to,
-      group_by: fragment("1"),
-      select: %{
-        hour:
-          type(
-            fragment(
-              "EXTRACT(hour FROM (? AT TIME ZONE 'Etc/UTC') AT TIME ZONE ?)",
-              m.hour_utc,
-              ^timezone
-            ),
-            :integer
-          ),
-        n: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count)
-      }
-    )
-    |> rollup_day_bounds(from, to)
-    |> maybe_rollup_scope(opts)
-    |> Repo.all(timeout: stats_query_timeout())
-    |> Enum.map(&{&1.hour, &1.n})
-  end
-
   # ---------------------------------------------------------------------
   # Raw-side queries (the fresh ≤3h tail — same shapes as the full versions)
   # ---------------------------------------------------------------------
@@ -3115,31 +3068,6 @@ defmodule Tokengate.Metrics.StatsQueries do
   end
 
   defp normalize_guard_scope(opts) when is_list(opts), do: opts
-
-  defp tail_hour_counts(opts) do
-    timezone = Keyword.get(opts, :timezone, "Etc/UTC")
-
-    from(rl in RequestLog,
-      where: rl.inserted_at >= ^raw_tail_start(opts),
-      group_by: fragment("1"),
-      select: %{
-        hour:
-          type(
-            fragment(
-              "EXTRACT(hour FROM (? AT TIME ZONE 'Etc/UTC') AT TIME ZONE ?)",
-              rl.inserted_at,
-              ^timezone
-            ),
-            :integer
-          ),
-        n: count(rl.id)
-      }
-    )
-    |> maybe_member_ids(opts[:member_ids])
-    |> maybe_user_ids(opts[:user_ids])
-    |> Repo.all(timeout: stats_query_timeout())
-    |> Enum.map(&{&1.hour, &1.n})
-  end
 
   defp maybe_member_ids(query, nil), do: query
 

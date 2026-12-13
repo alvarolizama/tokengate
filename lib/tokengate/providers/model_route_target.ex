@@ -11,12 +11,9 @@ defmodule Tokengate.Providers.ModelRouteTarget do
   """
 
   use Ecto.Schema
-  import Ecto.Changeset
 
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
-
-  @types ~w(group member service)
 
   schema "model_route_targets" do
     field :target_type, :string
@@ -25,20 +22,5 @@ defmodule Tokengate.Providers.ModelRouteTarget do
     belongs_to :model_route, Tokengate.Providers.ModelRoute
 
     timestamps(type: :utc_datetime)
-  end
-
-  @doc "Tipos de destino válidos."
-  def types, do: @types
-
-  @doc false
-  def changeset(target, attrs) do
-    target
-    |> cast(attrs, [:model_route_id, :target_type, :target_id])
-    |> validate_required([:model_route_id, :target_type, :target_id])
-    |> validate_inclusion(:target_type, @types)
-    |> unique_constraint([:model_route_id, :target_type, :target_id],
-      name: :model_route_targets_route_target_unique_index,
-      message: "this target is already on the route"
-    )
   end
 end

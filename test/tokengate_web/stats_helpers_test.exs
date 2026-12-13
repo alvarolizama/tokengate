@@ -166,19 +166,6 @@ defmodule TokengateWeb.StatsHelpersTest do
     end
   end
 
-  defmodule CellWithBlock do
-    @moduledoc "Envoltorio: metric_cell recibiendo el valor como BLOQUE, no como attr."
-    use Phoenix.Component
-
-    def cell(assigns) do
-      ~H"""
-      <Stats.metric_cell label="Tier" value="ignorado">
-        <span class="badge">alto</span>
-      </Stats.metric_cell>
-      """
-    end
-  end
-
   describe "countdown_parts/2" do
     test "separa horas y minutos, minutos a dos dígitos" do
       now = ~U[2026-09-15 02:00:00Z]
@@ -244,7 +231,7 @@ defmodule TokengateWeb.StatsHelpersTest do
   # El Resumen deriva su reparto ("Por proveedor" / "Por modelo") del agregado
   # modelo × proveedor que ya cargó: estas funciones son ese reparto, así que
   # se prueban con la forma cruda del agregado (sin DB).
-  describe "reparto del período (model_rows/1, provider_legend/1, share_pct/2)" do
+  describe "reparto del período (provider_legend/1, share_pct/2)" do
     defp dec(s), do: Decimal.new(s)
 
     defp stacked do
@@ -265,21 +252,6 @@ defmodule TokengateWeb.StatsHelpersTest do
       ]
     end
 
-    test "model_rows/1 suma el costo de todos los proveedores del modelo" do
-      assert [
-               %{
-                 model_name: "gpt-4o",
-                 requests: 3,
-                 provider_count: 2,
-                 cost_usd: gpt_cost
-               },
-               %{model_name: "claude-3", requests: 2, provider_count: 1, cost_usd: claude_cost}
-             ] = Stats.model_rows(stacked())
-
-      assert Decimal.equal?(gpt_cost, dec("0.030000"))
-      assert Decimal.equal?(claude_cost, dec("0.060000"))
-    end
-
     test "provider_legend/1 agrega por proveedor cruzando modelos" do
       assert [
                %{provider_name: "Anthropic", requests: 3, cost_usd: anthropic},
@@ -294,7 +266,6 @@ defmodule TokengateWeb.StatsHelpersTest do
       rows = stacked()
 
       assert Stats.model_provider_total(rows) == 5
-      assert Enum.sum(Enum.map(Stats.model_rows(rows), & &1.requests)) == 5
       assert Enum.sum(Enum.map(Stats.provider_legend(rows), & &1.requests)) == 5
     end
 
@@ -303,26 +274,6 @@ defmodule TokengateWeb.StatsHelpersTest do
       assert Stats.share_pct(2, 5) == 40.0
       assert Stats.share_pct(0, 0) == 0.0
       assert Stats.share_pct(5, nil) == 0.0
-    end
-  end
-
-  # Regresión: un componente con `slot :inner_block` recibe `[]` cuando se
-  # llama sin bloque (lista vacía, truthy en Elixir), así que un
-  # `if @inner_block` mandaba TODO valor escalar a un slot vacío y las celdas
-  # de los listados rankeados del hub se pintaban en blanco.
-  describe "metric_cell/1" do
-    test "pinta el valor escalar cuando se llama sin bloque" do
-      html = render_component(&Stats.metric_cell/1, %{label: "Requests", value: "42"})
-
-      assert html =~ "42"
-      assert html =~ "Requests"
-    end
-
-    test "el bloque manda sobre el valor cuando sí hay bloque" do
-      html = render_component(&CellWithBlock.cell/1, %{})
-
-      assert html =~ "alto"
-      refute html =~ "ignorado"
     end
   end
 

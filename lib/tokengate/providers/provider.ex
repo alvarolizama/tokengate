@@ -170,12 +170,6 @@ defmodule Tokengate.Providers.Provider do
     end
   end
 
-  @doc "List of valid status values"
-  def statuses, do: @statuses
-
-  @doc "Values the explicit decisions wire may take (nil inherits)."
-  def decisions_shapes, do: @decisions_shapes
-
   # The Capacidades selector sends "" (nothing picked) to mean "inherit";
   # like `normalize_urls`, empty has exactly one representation: NULL.
   defp blank_shape_to_nil(changeset) do

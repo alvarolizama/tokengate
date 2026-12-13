@@ -15,9 +15,6 @@ defmodule Tokengate.Notifications.Events do
 
   @type name :: atom()
 
-  # Orden de severidad, de más a menos urgente.
-  @severities ~w(critical warning info security)
-
   @events %{
     credential_disabled: %{
       severity: "critical",
@@ -112,10 +109,6 @@ defmodule Tokengate.Notifications.Events do
     "impersonate.start" => :impersonation_started
   }
 
-  @doc "All event names as atoms."
-  @spec names() :: [name()]
-  def names, do: Map.keys(@events)
-
   @doc "All event names as strings, in catalog order."
   @spec names_as_strings() :: [String.t()]
   def names_as_strings, do: Enum.map(@events, fn {name, _} -> Atom.to_string(name) end)
@@ -166,9 +159,6 @@ defmodule Tokengate.Notifications.Events do
       :error -> "Notification"
     end
   end
-
-  @doc "Severity ordering, most urgent first."
-  def severities, do: @severities
 
   @doc """
   Maps an audit action to its catalog event, or `nil` when the action does not

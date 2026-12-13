@@ -9,8 +9,8 @@ defmodule TokengateWeb.ModelPicker do
   scope exclusivo — y ninguna es dueña de una pantalla. Viven aquí para que el
   catálogo y el ruteo no diverjan.
 
-  `ModelsLive` reexporta las públicas con `defdelegate`: los tests las citan
-  como contrato (`ModelsLive.dom_key/1`, `ModelsLive.list_provider_models/3`).
+  `ModelsLive` reexporta `type_endpoint/1` con `defdelegate`: los tests lo citan
+  como contrato.
   """
 
   import Ecto.Query, only: [from: 2]
@@ -18,26 +18,9 @@ defmodule TokengateWeb.ModelPicker do
   use Gettext, backend: TokengateWeb.Gettext
 
   alias Tokengate.Accounts
-  alias Tokengate.Providers
   alias Tokengate.Proxy.ProviderAdapter
   alias Tokengate.Providers.{Pricing, ServiceModels}
   alias Tokengate.Repo
-
-  def model_type_for(model_id) when is_binary(model_id) do
-    case Providers.get_model(model_id) do
-      nil -> "llm"
-      model_ -> model_.model_type || "llm"
-    end
-  end
-
-  def model_type_for(_model_id), do: "llm"
-
-  def pricing_unit_options(model_id) do
-    model_id
-    |> model_type_for()
-    |> Pricing.options_for_type()
-    |> Enum.map(&{&1.label, &1.key})
-  end
 
   @doc """
   True cuando la unidad elegida se cobra por tokens — es lo que decide si el
@@ -121,49 +104,6 @@ defmodule TokengateWeb.ModelPicker do
   def query_param(_), do: ""
 
   @doc """
-  A DOM-id-safe, INJECTIVE rendering of a provider/model id.
-
-  Ids carry `/`, `@`, `:`, `~` and `.` (`openai/gpt-5-nano`,
-  `@cf/meta/llama-3.1-8b-instruct`, `glm-5.2`), none of which are valid in a CSS
-  selector: a raw id would break every `element/2` lookup and any client-side
-  selector.
-
-  A plain substitution is NOT enough: `/` and `-` both collapse to `-` (and `.`
-  to `_`), so `openai/gpt-5-nano` and `openai-gpt-5-nano` — two DISTINCT ids —
-  render the same DOM id and LiveView raises `Duplicate id found`.
-
-  So the sanitized form is kept for readability and, whenever the key was
-  rewritten at all, a short hash of the ORIGINAL key is appended: the transform
-  stays injective while a human can still read the prefix. A key already made of
-  `[A-Za-z0-9_-]` is returned untouched, so provider keys like `fireworks-ai`
-  keep their plain id.
-  """
-  def dom_key(key) when is_binary(key) do
-    sanitized = sanitize_dom_key(key)
-
-    if sanitized == key do
-      sanitized
-    else
-      sanitized <> "-" <> key_hash(key)
-    end
-  end
-
-  def dom_key(key), do: to_string(key)
-
-  defp sanitize_dom_key(key) do
-    key
-    |> String.replace(".", "_")
-    |> String.replace(~r/[^a-zA-Z0-9_-]/, "-")
-  end
-
-  defp key_hash(key) do
-    :sha256
-    |> :crypto.hash(key)
-    |> Base.encode16(case: :lower)
-    |> binary_part(0, 8)
-  end
-
-  @doc """
   Targets del scope exclusivo de una ruta: grupos, miembros (con su usuario) y
   servicios, con índices por id para resolver el rótulo de una fila.
   """
@@ -234,10 +174,6 @@ defmodule TokengateWeb.ModelPicker do
   def model_type_label("image"), do: gettext("Images")
   def model_type_label(other), do: other || "—"
 
-  @doc "The full type → endpoint map, as pairs (testable surface)."
-  @spec type_endpoint_pairs() :: [{String.t(), String.t()}]
-  def type_endpoint_pairs, do: Enum.to_list(@type_endpoints)
-
   @doc "Número compacto para la UI: 1.5B, 128.0K, 200."
   def format_compact(n) when is_integer(n) and n >= 1_000_000_000,
     do: "#{Float.round(n / 1_000_000_000, 1)}B"
@@ -251,18 +187,6 @@ defmodule TokengateWeb.ModelPicker do
   def format_compact(n) when is_integer(n), do: Integer.to_string(n)
   def format_compact(n) when is_float(n), do: format_compact(trunc(n))
   def format_compact(_), do: "0"
-
-  @doc "Máscara de una API key: sólo los últimos 4 caracteres."
-  def mask_key(nil), do: "—"
-  def mask_key(""), do: "—"
-  def mask_key(key) when byte_size(key) <= 4, do: "****"
-
-  def mask_key(key) do
-    len = String.length(key)
-
-    String.slice(key, len - 4, 4)
-    |> then(&"••••••#{&1}")
-  end
 
   @doc "Formatea un decimal para la UI (— cuando no hay valor)."
   def fmt_dec(nil), do: "—"

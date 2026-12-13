@@ -358,12 +358,6 @@ defmodule Tokengate.MCP do
     )
   end
 
-  @doc "Fetches one key by id (nil when missing)."
-  @spec get_api_key(binary()) :: ApiKey.t() | nil
-  def get_api_key(id) when is_binary(id), do: Repo.get(ApiKey, id)
-
-  def get_api_key(_), do: nil
-
   defp generate_token do
     ApiKey.token_prefix() <>
       Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)

@@ -57,10 +57,6 @@ defmodule Tokengate.Providers.LabCatalog do
   @external_resource @snapshot_path
   @snapshot @snapshot_path |> File.read!() |> Jason.decode!()
 
-  @doc "The models.dev origin this catalog is derived from."
-  @spec base_url() :: String.t()
-  def base_url, do: @base_url
-
   @doc "Hero icon used when a lab has no logo (builtins always carry one)."
   @spec default_icon() :: String.t()
   def default_icon, do: @default_icon

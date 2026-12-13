@@ -98,32 +98,4 @@ defmodule Tokengate.Metrics.RequestMetricsHourly do
     field :inserted_at, :utc_datetime
     field :updated_at, :utc_datetime
   end
-
-  @fields ~w(day hour_utc user_id group_member_id model_id provider_id
-    subject_type service_id request_type agent_type request_count error_count
-    prompt_tokens completion_tokens cache_read_tokens cache_creation_tokens cost_micro
-    total_latency_ms latency_count ttft_count ttft_ms_total error_cost_micro
-    billable_request_count
-    billable_prompt_tokens billable_completion_tokens
-    fallback_recovered_count think_count think_cost_micro think_cost_ok_micro
-    think_completion_tokens local_cache_hit_count topup_count topup_cost_micro
-    prompt_tokens_saved_est decision_count decision_cost_micro
-    router_decision_cost_micro zero_cost_request_count zero_cost_prompt_tokens
-    zero_cost_completion_tokens unpriced_request_count unpriced_prompt_tokens
-    unpriced_completion_tokens)a
-
-  @doc """
-  Changeset for the idempotent upsert in `Rollup.aggregate_hours/2`.
-
-  Dimension fields (day, hour_utc, and the three nullable ids) come from
-  the GROUP BY of the aggregation query; measures are additive counters.
-  """
-  def changeset(rollup, attrs) do
-    import Ecto.Changeset
-
-    rollup
-    |> cast(attrs, @fields ++ [:inserted_at, :updated_at])
-    |> validate_required([:day, :hour_utc, :request_count])
-    |> put_change(:updated_at, DateTime.utc_now() |> DateTime.truncate(:second))
-  end
 end

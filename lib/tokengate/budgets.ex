@@ -277,29 +277,6 @@ defmodule Tokengate.Budgets do
     |> Enum.sort_by(fn row -> Decimal.to_float(row.monthly_spend_usd) end, :desc)
   end
 
-  @doc """
-  Lists `member_budget` maps for every group membership of a single user —
-  the per-user read behind the personal topbar chip (each user sees only
-  their own data). Ordered by most recently created first.
-
-  `list_member_budgets_for_user/2` uses timezone-local spend from Postgres.
-  """
-  @spec list_member_budgets_for_user(term()) :: [member_budget()]
-  def list_member_budgets_for_user(user_id) do
-    members =
-      GroupMember
-      |> where([tm], tm.user_id == ^user_id)
-      |> preload([:user, :group])
-      |> order_by([tm], desc: tm.inserted_at)
-      |> Repo.all()
-
-    credits = Tokengate.Credits.summaries(members)
-
-    Enum.map(members, fn member ->
-      member_budget(member, Manager.spend(member.id), Map.get(credits, member.id))
-    end)
-  end
-
   @spec list_member_budgets_for_user(term(), String.t()) :: [member_budget()]
   def list_member_budgets_for_user(user_id, timezone) do
     members =
@@ -680,26 +657,6 @@ defmodule Tokengate.Budgets do
     if DateTime.compare(floored, dt) == :eq,
       do: floored,
       else: DateTime.add(floored, 3600, :second)
-  end
-
-  @doc """
-  Per-service monthly spend (UTC month). Returns
-  `%{service_id => Decimal.t()}` — used by the admin services page for the
-  "Gasto mensual" column. Services have no `group_member_id`; their logs carry
-  `service_id`.
-  """
-  @spec spend_by_service() :: %{term() => Decimal.t()}
-  def spend_by_service do
-    service_spend_map(Periods.start_of_month_utc("Etc/UTC"))
-  end
-
-  defp service_spend_map(from) do
-    RequestLog
-    |> where([rl], not is_nil(rl.service_id) and rl.inserted_at >= ^from)
-    |> group_by([rl], rl.service_id)
-    |> select([rl], {rl.service_id, fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd)})
-    |> Repo.all()
-    |> Map.new(fn {id, cost} -> {id, Decimal.new(to_string(cost))} end)
   end
 
   # Percentage of the limit consumed. `nil` limit = unlimited (no bar).

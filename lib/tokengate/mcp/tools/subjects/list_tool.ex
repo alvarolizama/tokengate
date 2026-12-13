@@ -17,7 +17,6 @@ defmodule Tokengate.MCP.Tools.Subjects.ListTool do
 
   alias Tokengate.Budgets
   alias Tokengate.MCP.Tools.Analytics.Common
-  alias Tokengate.Periods
 
   @kinds ~w(service user)
   @max_rows 200
@@ -102,7 +101,4 @@ defmodule Tokengate.MCP.Tools.Subjects.ListTool do
 
   defp desc_decimal(left, right),
     do: Decimal.compare(Decimal.new(to_string(left)), Decimal.new(to_string(right))) != :lt
-
-  @doc false
-  def default_timezone, do: Periods.default_timezone()
 end

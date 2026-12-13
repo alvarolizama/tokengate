@@ -17,7 +17,6 @@ defmodule Tokengate.Metrics.TopupConsumptionCounter do
   """
 
   use Ecto.Schema
-  import Ecto.Changeset
 
   @primary_key {:topup_id, :binary_id, autogenerate: false}
 
@@ -25,13 +24,5 @@ defmodule Tokengate.Metrics.TopupConsumptionCounter do
     field :consumed_micro, :integer, default: 0
     field :request_count, :integer, default: 0
     timestamps(type: :utc_datetime, updated_at: :updated_at)
-  end
-
-  @doc false
-  def changeset(counter, attrs) do
-    counter
-    |> cast(attrs, [:topup_id, :consumed_micro, :request_count])
-    |> validate_required([:topup_id])
-    |> foreign_key_constraint(:topup_id)
   end
 end

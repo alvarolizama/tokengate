@@ -97,9 +97,6 @@ defmodule Tokengate.Providers.ProviderApiKey do
   @doc false
   def changeset(api_key, attrs), do: create_changeset(api_key, attrs)
 
-  @doc "List of valid status values"
-  def statuses, do: @statuses
-
   # A key is created under a provider and never moves. The id comes from the
   # caller (the LiveView overwrites it with the page's provider, so the hidden
   # form field cannot point at another one) and stays out of the cast
