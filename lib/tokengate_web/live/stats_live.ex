@@ -1653,7 +1653,9 @@ defmodule TokengateWeb.StatsLive do
             fn -> {:provider, Tokengate.Providers.get_provider(provider_id)} end,
             # El ranking completo entra para tomar de ahí tier/score/p95/fallos:
             # la fila de la tabla y el detalle no pueden decir cosas distintas.
-            fn -> {:provider_ranking, Rollup.provider_ranking(nil, opts)} end,
+            fn ->
+              {:provider_ranking, List.wrap(Rollup.provider_ranking_row(provider_id, opts))}
+            end,
             fn -> {:provider_metrics, provider_metrics(provider_id, opts)} end,
             fn ->
               {:drilldown_series, Rollup.daily_series_by_model_for_provider(provider_id, opts)}
@@ -1809,7 +1811,7 @@ defmodule TokengateWeb.StatsLive do
       # El ranking completo entra para tomar de ahí tier/score/p95/fallos: la
       # fila de la tabla y el detalle no pueden decir cosas distintas (mismo
       # criterio que el detalle de proveedor).
-      fn -> {:model_ranking, Rollup.model_ranking(nil, opts)} end,
+      fn -> {:model_ranking, List.wrap(Rollup.model_ranking_row(model_id, opts))} end,
       fn -> {:breakdown_provider, Rollup.breakdown_by_provider_for_model(model_id, opts)} end,
       fn -> {:breakdown_group, breakdown_group_for_model(user, model_id, opts)} end,
       fn -> {:breakdown_member, StatsQueries.breakdown_by_member_for_model(model_id, opts)} end,
@@ -1842,7 +1844,7 @@ defmodule TokengateWeb.StatsLive do
       [
         fn -> {:group, Accounts.get_group(group_id)} end,
         fn ->
-          {:group_budget, Budgets.list_group_budgets(timezone) |> find_group_budget(group_id)}
+          {:group_budget, Budgets.get_group_budget(group_id, timezone)}
         end,
         fn -> {:breakdown_member, StatsQueries.breakdown_by_member(nil, member_opts)} end,
         fn -> {:breakdown_model, StatsQueries.breakdown_by_model(nil, member_opts)} end,
@@ -1970,11 +1972,6 @@ defmodule TokengateWeb.StatsLive do
     |> Map.merge(Map.new(Keyword.delete(extra, :limit)))
     |> Logs.list_logs()
     |> Enum.reject(&(&1.request_type == "router_decision"))
-  end
-
-  # Picks a single group's budget row out of the group rollup.
-  defp find_group_budget(rows, group_id) do
-    Enum.find(rows, fn row -> row.group.id == group_id end)
   end
 
   # One order state per table: each `<.table>` renders sorted by its own

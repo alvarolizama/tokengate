@@ -864,7 +864,9 @@ defmodule Tokengate.Metrics.Rollup do
       rollup_to = StatsQueries.rollup_bound(to)
 
       if DateTime.compare(rollup_to, rollup_from) == :gt and
-           HourlyAggregate.dimensions_populated?(rollup_from, rollup_to) and
+           StatsQueries.probe_populated?(:dimensions, rollup_from, rollup_to, fn ->
+             HourlyAggregate.dimensions_populated?(rollup_from, rollup_to)
+           end) and
            StatsQueries.rollup_trusted?(opts, rollup_from, rollup_to) do
         {rollup_from, rollup_to}
       end
@@ -1588,6 +1590,44 @@ defmodule Tokengate.Metrics.Rollup do
   def provider_ranking(group_id \\ nil, opts \\ [])
 
   def provider_ranking(group_id, opts) do
+    group_id
+    |> provider_ranking_rows(opts)
+    |> score_ranking_rows(:provider)
+    |> Enum.sort_by(fn row ->
+      {if(row.score, do: 0, else: 1), -(row.score || 0), row.provider_name}
+    end)
+  end
+
+  @doc """
+  One provider's ranking row — the SAME row `provider_ranking/2` returns for
+  `provider_id` in the window (`score` and `tier` included), without
+  aggregating the rest of the catalog.
+
+  The detail page only reads one row out of the ranking: this reader filters
+  by `provider_id` (index `request_logs_provider_inserted_idx`), so the
+  `percentile_cont` sorts only that provider's rows, and takes the global
+  `min_latency` the score normalizes against from a plain AVG GROUP BY over
+  the window (no percentile). Returns `nil` when the provider has no rows in
+  the window. `opts[:group_id]` scopes it like the full ranking's first arg.
+  """
+  @spec provider_ranking_row(String.t() | nil, keyword()) :: map() | nil
+  def provider_ranking_row(provider_id, opts \\ [])
+
+  def provider_ranking_row(nil, _opts), do: nil
+
+  def provider_ranking_row(provider_id, opts) when is_binary(provider_id) do
+    group_id = Keyword.get(opts, :group_id)
+
+    case provider_ranking_rows(group_id, opts, provider_id) do
+      [] ->
+        nil
+
+      [row] ->
+        score_ranking_row(row, provider_ranking_min_latency(group_id, opts), :provider)
+    end
+  end
+
+  defp provider_ranking_rows(group_id, opts, provider_id \\ nil) do
     from = Keyword.get(opts, :from)
     to = Keyword.get(opts, :to)
 
@@ -1602,6 +1642,7 @@ defmodule Tokengate.Metrics.Rollup do
       |> maybe_join_group(group_id)
       |> maybe_from(from)
       |> maybe_to(to)
+      |> filter_provider_id(provider_id)
       |> group_by([rl], rl.provider_id)
       |> select([rl], %{
         provider_id: rl.provider_id,
@@ -1619,34 +1660,71 @@ defmodule Tokengate.Metrics.Rollup do
         avg_ttft_ms: fragment("AVG(?)", rl.ttft_ms)
       })
 
-    rows =
-      from(a in subquery(agg),
-        join: p in Provider,
-        on: a.provider_id == p.id,
-        select: %{
-          provider_id: a.provider_id,
-          provider_name: p.name,
-          # Identidad del catálogo: viaja con la fila para que la tabla y el
-          # detalle puedan pintar el logo y los datos del proveedor sin una
-          # segunda query por fila.
-          provider_key: p.key,
-          provider_logo_url: p.logo_url,
-          provider_doc_url: p.doc_url,
-          request_count: a.request_count,
-          error_count: a.error_count,
-          cost_usd: a.cost_usd,
-          prompt_tokens: a.prompt_tokens,
-          completion_tokens: a.completion_tokens,
-          cache_read_tokens: a.cache_read_tokens,
-          cache_creation_tokens: a.cache_creation_tokens,
-          total_latency_ms: a.total_latency_ms,
-          avg_latency_ms: a.avg_latency_ms,
-          p95_latency_ms: a.p95_latency_ms,
-          avg_ttft_ms: a.avg_ttft_ms
-        }
-      )
-      |> Repo.all(timeout: stats_timeout())
+    from(a in subquery(agg),
+      join: p in Provider,
+      on: a.provider_id == p.id,
+      select: %{
+        provider_id: a.provider_id,
+        provider_name: p.name,
+        # Identidad del catálogo: viaja con la fila para que la tabla y el
+        # detalle puedan pintar el logo y los datos del proveedor sin una
+        # segunda query por fila.
+        provider_key: p.key,
+        provider_logo_url: p.logo_url,
+        provider_doc_url: p.doc_url,
+        request_count: a.request_count,
+        error_count: a.error_count,
+        cost_usd: a.cost_usd,
+        prompt_tokens: a.prompt_tokens,
+        completion_tokens: a.completion_tokens,
+        cache_read_tokens: a.cache_read_tokens,
+        cache_creation_tokens: a.cache_creation_tokens,
+        total_latency_ms: a.total_latency_ms,
+        avg_latency_ms: a.avg_latency_ms,
+        p95_latency_ms: a.p95_latency_ms,
+        avg_ttft_ms: a.avg_ttft_ms
+      }
+    )
+    |> Repo.all(timeout: stats_timeout())
+  end
 
+  # The global min the score's `speed` divides by, read with a plain AVG GROUP
+  # BY (no percentile) and the same catalog JOIN the ranking applies — so the
+  # scoped row's score/tier comes out equal to the full ranking's.
+  defp provider_ranking_min_latency(group_id, opts) do
+    from = Keyword.get(opts, :from)
+    to = Keyword.get(opts, :to)
+
+    agg =
+      RequestLog
+      |> where([rl], not is_nil(rl.provider_id))
+      |> maybe_join_group(group_id)
+      |> maybe_from(from)
+      |> maybe_to(to)
+      |> group_by([rl], rl.provider_id)
+      |> select([rl], %{
+        provider_id: rl.provider_id,
+        avg_latency_ms: fragment("AVG(?)", rl.latency_ms)
+      })
+
+    from(a in subquery(agg),
+      join: p in Provider,
+      on: a.provider_id == p.id,
+      select: fragment("MIN(?)", a.avg_latency_ms)
+    )
+    |> Repo.one(timeout: stats_timeout())
+    |> case do
+      nil -> nil
+      value -> to_float!(value)
+    end
+  end
+
+  defp filter_provider_id(query, nil), do: query
+  defp filter_provider_id(query, id), do: where(query, [rl], rl.provider_id == ^id)
+
+  # Scores every ranking row against the min latency of the set — the
+  # normalization `score_ranking_row/3` divides `speed` by.
+  defp score_ranking_rows(rows, type) do
     min_latency =
       rows
       |> Enum.map(& &1.avg_latency_ms)
@@ -1657,14 +1735,10 @@ defmodule Tokengate.Metrics.Rollup do
         latencies -> Enum.min(latencies)
       end
 
-    rows
-    |> Enum.map(&score_ranking_row(&1, min_latency))
-    |> Enum.sort_by(fn row ->
-      {if(row.score, do: 0, else: 1), -(row.score || 0), row.provider_name}
-    end)
+    Enum.map(rows, &score_ranking_row(&1, min_latency, type))
   end
 
-  defp score_ranking_row(row, min_latency, type \\ :provider) do
+  defp score_ranking_row(row, min_latency, type) do
     avg_latency = row.avg_latency_ms && to_float!(row.avg_latency_ms)
     error_rate = if row.request_count > 0, do: row.error_count / row.request_count, else: 0.0
 
@@ -1759,6 +1833,43 @@ defmodule Tokengate.Metrics.Rollup do
   def model_ranking(group_id \\ nil, opts \\ [])
 
   def model_ranking(group_id, opts) do
+    group_id
+    |> model_ranking_rows(opts)
+    |> score_ranking_rows(:model)
+    |> Enum.sort_by(fn row ->
+      {if(row.score, do: 0, else: 1), -(row.score || 0), row.model_name}
+    end)
+  end
+
+  @doc """
+  One model's ranking row — the SAME row `model_ranking/2` returns for
+  `model_id` in the window (`score` and `tier` included), without aggregating
+  the rest of the catalog.
+
+  Mirrors `provider_ranking_row/2`: the scoped aggregate filters by `model_id`
+  (index `request_logs_model_inserted_desc_idx`) and the global `min_latency`
+  the score normalizes against comes from a plain AVG GROUP BY over the
+  window (no percentile). Returns `nil` when the model has no rows in the
+  window. `opts[:group_id]` scopes it like the full ranking's first arg.
+  """
+  @spec model_ranking_row(String.t() | nil, keyword()) :: map() | nil
+  def model_ranking_row(model_id, opts \\ [])
+
+  def model_ranking_row(nil, _opts), do: nil
+
+  def model_ranking_row(model_id, opts) when is_binary(model_id) do
+    group_id = Keyword.get(opts, :group_id)
+
+    case model_ranking_rows(group_id, opts, model_id) do
+      [] ->
+        nil
+
+      [row] ->
+        score_ranking_row(row, model_ranking_min_latency(group_id, opts), :model)
+    end
+  end
+
+  defp model_ranking_rows(group_id, opts, model_id \\ nil) do
     from = Keyword.get(opts, :from)
     to = Keyword.get(opts, :to)
 
@@ -1774,6 +1885,7 @@ defmodule Tokengate.Metrics.Rollup do
       |> maybe_from(from)
       |> maybe_to(to)
       |> maybe_member_ids(Keyword.get(opts, :member_ids))
+      |> filter_model_id(model_id)
       |> group_by([rl], rl.model_id)
       |> select([rl], %{
         model_id: rl.model_id,
@@ -1785,38 +1897,50 @@ defmodule Tokengate.Metrics.Rollup do
         avg_ttft_ms: fragment("AVG(?)", rl.ttft_ms)
       })
 
-    rows =
-      from(a in subquery(agg),
-        join: ma in Model,
-        on: a.model_id == ma.id,
-        select: %{
-          model_id: ma.id,
-          model_name: ma.name,
-          request_count: a.request_count,
-          error_count: a.error_count,
-          avg_latency_ms: a.avg_latency_ms,
-          p95_latency_ms: a.p95_latency_ms,
-          avg_ttft_ms: a.avg_ttft_ms
-        }
-      )
-      |> Repo.all(timeout: stats_timeout())
-
-    min_latency =
-      rows
-      |> Enum.map(& &1.avg_latency_ms)
-      |> Enum.reject(&is_nil/1)
-      |> Enum.map(&to_float!/1)
-      |> case do
-        [] -> nil
-        latencies -> Enum.min(latencies)
-      end
-
-    rows
-    |> Enum.map(&score_ranking_row(&1, min_latency, :model))
-    |> Enum.sort_by(fn row ->
-      {if(row.score, do: 0, else: 1), -(row.score || 0), row.model_name}
-    end)
+    from(a in subquery(agg),
+      join: ma in Model,
+      on: a.model_id == ma.id,
+      select: %{
+        model_id: ma.id,
+        model_name: ma.name,
+        request_count: a.request_count,
+        error_count: a.error_count,
+        avg_latency_ms: a.avg_latency_ms,
+        p95_latency_ms: a.p95_latency_ms,
+        avg_ttft_ms: a.avg_ttft_ms
+      }
+    )
+    |> Repo.all(timeout: stats_timeout())
   end
+
+  defp model_ranking_min_latency(group_id, opts) do
+    from = Keyword.get(opts, :from)
+    to = Keyword.get(opts, :to)
+
+    agg =
+      RequestLog
+      |> where([rl], not is_nil(rl.model_id))
+      |> maybe_join_group(group_id)
+      |> maybe_from(from)
+      |> maybe_to(to)
+      |> maybe_member_ids(Keyword.get(opts, :member_ids))
+      |> group_by([rl], rl.model_id)
+      |> select([rl], %{model_id: rl.model_id, avg_latency_ms: fragment("AVG(?)", rl.latency_ms)})
+
+    from(a in subquery(agg),
+      join: ma in Model,
+      on: a.model_id == ma.id,
+      select: fragment("MIN(?)", a.avg_latency_ms)
+    )
+    |> Repo.one(timeout: stats_timeout())
+    |> case do
+      nil -> nil
+      value -> to_float!(value)
+    end
+  end
+
+  defp filter_model_id(query, nil), do: query
+  defp filter_model_id(query, id), do: where(query, [rl], rl.model_id == ^id)
 
   # -----------------------------------------------------------------------
   # usage_by_hour_of_day/2

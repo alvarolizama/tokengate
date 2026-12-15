@@ -1325,6 +1325,28 @@ defmodule Tokengate.Metrics.StatsQueriesTest do
 
       assert count == 2
     end
+
+    test "una ventana corta dentro de la hora no pide la cola cruda vacía" do
+      {member, _group} = group_member_fixture()
+      log_request(member.id, hours_ago(48))
+      {:ok, _} = HourlyAggregate.aggregate_hours(hours_ago(72), hours_ago(3))
+
+      # `from` a media hora y `to` en la misma hora: `ceil_hour(from)` cae
+      # DESPUÉS de `to`, el tramo del rollup queda vacío y el brazo inicial
+      # crudo cubre la ventana entera. La cola nace con `from > to` — no hay
+      # fila que `inserted_at >= from AND <= to` pueda encontrar — y no debe
+      # consultarse (antes costaba un SELECT más su transacción de sort
+      # budget en cada lector).
+      from = floor_to_hour(hours_ago(48)) |> DateTime.add(600, :second)
+      to = DateTime.add(from, 1200, :second)
+      opts = [from: from, to: to, timezone: "Etc/UTC"]
+
+      # Primera lectura: reconcilia el guard y deja sellos + veredicto en caché.
+      _ = StatsQueries.summary(opts)
+
+      {count, _} = count_raw_log_queries(fn -> StatsQueries.summary(opts) end)
+      assert count == 1
+    end
   end
 
   # Counts the guard's coverage probes inside `fun`.
@@ -1370,5 +1392,44 @@ defmodule Tokengate.Metrics.StatsQueriesTest do
     after
       0 -> acc
     end
+  end
+
+  # Counts the SELECTs against `request_logs` inside `fun` (the raw arms).
+  defp count_raw_log_queries(fun) do
+    parent = self()
+    ref = make_ref()
+    handler_id = {__MODULE__, ref}
+
+    :telemetry.attach(
+      handler_id,
+      [:tokengate, :repo, :query],
+      fn _event, _measurements, metadata, _config ->
+        sql = metadata[:query] || ""
+
+        if String.starts_with?(String.trim_leading(sql), "SELECT") and
+             String.contains?(sql, "request_logs") do
+          send(parent, {ref, :raw_count})
+        end
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    result = fun.()
+    :telemetry.detach(handler_id)
+
+    count =
+      Stream.repeatedly(fn ->
+        receive do
+          {^ref, :raw_count} -> 1
+        after
+          0 -> nil
+        end
+      end)
+      |> Enum.take_while(& &1)
+      |> length()
+
+    {count, result}
   end
 end

@@ -239,6 +239,34 @@ defmodule Tokengate.Budgets do
   end
 
   @doc """
+  ONE profile's budget rollup — the same row `list_group_budgets/1` returns
+  for `group_id` (`nil` when the group has no members), without rolling up
+  every profile.
+
+  The member read filters by `group_id` and rides the same cache entry shape;
+  the limit-profile detail page used to build the budgets of every profile
+  just to `Enum.find` one of them.
+  """
+  @spec get_group_budget(String.t(), String.t()) :: group_budget() | nil
+  def get_group_budget(group_id, timezone) when is_binary(group_id) do
+    cached_read({:budgets_group_rollup, timezone, group_id}, fn ->
+      members =
+        GroupMember
+        |> where([tm], tm.group_id == ^group_id)
+        |> preload([:user, :group])
+        |> order_by([tm], desc: tm.inserted_at)
+        |> Repo.all()
+
+      credits = Tokengate.Credits.summaries(members)
+
+      members
+      |> Enum.map(&member_budget(&1, %{daily: %{}, monthly: %{}}, Map.get(credits, &1.id)))
+      |> rollup_group_budgets()
+      |> List.first()
+    end)
+  end
+
+  @doc """
   Rolls a list of member budgets (from `list_member_budgets/0,1`) up to the
   group level. Exposed so callers that already loaded member budgets (e.g.
   CreditsLive) can derive the group rollup without re-querying members and

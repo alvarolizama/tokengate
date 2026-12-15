@@ -1062,4 +1062,35 @@ defmodule TokengateWeb.CalculatorLiveTest do
     assert html =~ ~s(value="10.00")
     assert html =~ ~s(value="1.25")
   end
+
+  describe "scope cache" do
+    test "el gasto real y la serie del alcance quedan en la caché compartida", %{conn: conn} do
+      previous = Application.get_env(:tokengate, :stats_structural_cache)
+      Application.put_env(:tokengate, :stats_structural_cache, enabled: true)
+      Tokengate.Metrics.DashboardCache.invalidate_all()
+
+      on_exit(fn ->
+        Application.put_env(:tokengate, :stats_structural_cache, previous)
+        Tokengate.Metrics.DashboardCache.invalidate_all()
+      end)
+
+      %{user: admin, password: password} = register("admin")
+      model = model_fixture()
+      member = group_member_fixture()
+      log(member, model, %{cost: Decimal.new("2.50")})
+
+      conn = login(conn, admin, password)
+      {:ok, view, _html} = live(conn, ~p"/calculator?period=30d")
+      view |> form("#calculator-form", %{model_id: model.id}) |> render_change()
+
+      assigns = :sys.get_state(view.pid).socket.assigns
+      %{from: from, to: to} = Tokengate.Periods.period_bounds(assigns.period, assigns.timezone)
+
+      key = {:calculator_scope, {model.id, from, to, assigns.timezone, nil, nil}}
+
+      assert {:ok, {summary, series}} = Tokengate.Metrics.DashboardCache.fetch(key)
+      assert Decimal.compare(summary.total_cost_usd, Decimal.new("2.50")) == :eq
+      assert series != []
+    end
+  end
 end

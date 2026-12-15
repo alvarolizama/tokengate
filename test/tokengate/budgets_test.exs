@@ -702,4 +702,30 @@ defmodule Tokengate.BudgetsTest do
       assert Budgets.spend_by_member_ids([], "America/Mexico_City") == %{daily: %{}, monthly: %{}}
     end
   end
+
+  describe "get_group_budget/2" do
+    test "devuelve la misma fila que list_group_budgets/1 para ese perfil" do
+      group = group_fixture(%{"monthly_spend_limit_usd" => "300.00"})
+      member_a = member_fixture(group)
+      member_b = member_fixture(group)
+      _other = member_fixture()
+
+      record_limit_log(member_a, "100.00")
+      record_limit_log(member_b, "50.00")
+
+      row = Budgets.get_group_budget(group.id, "Etc/UTC")
+      expected = Enum.find(Budgets.list_group_budgets("Etc/UTC"), &(&1.group.id == group.id))
+
+      assert row == expected
+      assert row.member_count == 2
+      assert Decimal.eq?(row.monthly_spend_usd, Decimal.new("150.00"))
+    end
+
+    test "nil cuando el perfil no existe o no tiene miembros" do
+      assert Budgets.get_group_budget(Ecto.UUID.generate(), "Etc/UTC") == nil
+
+      group = group_fixture()
+      assert Budgets.get_group_budget(group.id, "Etc/UTC") == nil
+    end
+  end
 end

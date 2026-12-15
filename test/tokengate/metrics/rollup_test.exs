@@ -1337,6 +1337,108 @@ defmodule Tokengate.Metrics.RollupTest do
   end
 
   # ---------------------------------------------------------------------
+  # model_ranking_row/2 · provider_ranking_row/2
+  # ---------------------------------------------------------------------
+
+  describe "ranking_row/2 de los detalles" do
+    test "model_ranking_row/2 replica exactamente la fila del ranking completo" do
+      {tm, _group} = group_member_fixture()
+      a = model_fixture(%{})
+      b = model_fixture(%{})
+      c = model_fixture(%{})
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      for i <- 1..20,
+          do: log_request(tm.id, now, %{model_id: a.id, status_code: 200, latency_ms: 100 * i})
+
+      for i <- 1..12 do
+        status = if i <= 2, do: 500, else: 200
+
+        log_request(tm.id, now, %{
+          model_id: b.id,
+          status_code: status,
+          latency_ms: 300 * i,
+          ttft_ms: 100
+        })
+      end
+
+      # c con 3 requests: sin score ni tier (`—`).
+      for _ <- 1..3,
+          do: log_request(tm.id, now, %{model_id: c.id, status_code: 200, latency_ms: 300})
+
+      opts = [from: DateTime.add(now, -3600, :second)]
+
+      ranking = Rollup.model_ranking(nil, opts)
+      assert length(ranking) == 3
+      assert Enum.any?(ranking, &(&1.model_id == c.id and is_nil(&1.score) and &1.tier == "—"))
+
+      for row <- ranking do
+        assert Rollup.model_ranking_row(row.model_id, opts) == row
+      end
+    end
+
+    test "model_ranking_row/2 respeta el scope de grupo y devuelve nil sin tráfico" do
+      {tm, group} = group_member_fixture()
+      {other_tm, _other_group} = group_member_fixture()
+      model = model_fixture(%{})
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      for _ <- 1..10,
+          do: log_request(tm.id, now, %{model_id: model.id, status_code: 200, latency_ms: 300})
+
+      for _ <- 1..4,
+          do:
+            log_request(other_tm.id, now, %{model_id: model.id, status_code: 200, latency_ms: 300})
+
+      opts = [from: DateTime.add(now, -3600, :second)]
+      [row] = Rollup.model_ranking(group.id, opts)
+      assert row.request_count == 10
+
+      assert Rollup.model_ranking_row(model.id, Keyword.put(opts, :group_id, group.id)) == row
+      assert Rollup.model_ranking_row(Ecto.UUID.generate(), opts) == nil
+      assert Rollup.model_ranking_row(nil, opts) == nil
+    end
+
+    test "provider_ranking_row/2 replica exactamente la fila del ranking completo" do
+      {tm, _group} = group_member_fixture()
+
+      {:ok, fast} =
+        Providers.create_provider(%{name: "FastRowCo", base_url: "http://localhost:1"})
+
+      {:ok, slow} =
+        Providers.create_provider(%{name: "SlowRowCo", base_url: "http://localhost:2"})
+
+      {:ok, tiny} =
+        Providers.create_provider(%{name: "TinyRowCo", base_url: "http://localhost:3"})
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      for _ <- 1..20,
+          do: log_request(tm.id, now, %{provider_id: fast.id, status_code: 200, latency_ms: 500})
+
+      for i <- 1..20 do
+        status = if i <= 4, do: 500, else: 200
+        log_request(tm.id, now, %{provider_id: slow.id, status_code: status, latency_ms: 2000})
+      end
+
+      for _ <- 1..3,
+          do: log_request(tm.id, now, %{provider_id: tiny.id, status_code: 200, latency_ms: 100})
+
+      opts = [from: DateTime.add(now, -3600, :second)]
+
+      ranking = Rollup.provider_ranking(nil, opts)
+      assert length(ranking) == 3
+
+      for row <- ranking do
+        assert Rollup.provider_ranking_row(row.provider_id, opts) == row
+      end
+
+      assert Rollup.provider_ranking_row(Ecto.UUID.generate(), opts) == nil
+      assert Rollup.provider_ranking_row(nil, opts) == nil
+    end
+  end
+
+  # ---------------------------------------------------------------------
   # usage_by_hour_of_day/2
   # ---------------------------------------------------------------------
 

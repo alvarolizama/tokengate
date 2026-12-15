@@ -206,7 +206,9 @@ defmodule Tokengate.Metrics.StatsQueries do
         # stays, so a stale bucket can never turn the mean into a partial one
         # (or into a zero).
         ttft =
-          if HourlyAggregate.ttft_populated?(closed.from, closed.to) do
+          if probe_populated?(:ttft, closed.from, closed.to, fn ->
+               HourlyAggregate.ttft_populated?(closed.from, closed.to)
+             end) do
             rollup_provider_ttft(provider_id, closed.rollup, from, closed.from, closed.to, to)
           else
             raw_provider_ttft(provider_id, from, to)
@@ -320,7 +322,11 @@ defmodule Tokengate.Metrics.StatsQueries do
 
   # The two raw arms of a hybrid window, as `{from, to}` pairs: the partial
   # first hour (only when `from` does not sit on an hour boundary) and
-  # everything from `bound` on — the cut bucket included.
+  # everything from `bound` on — the cut bucket included. An arm with
+  # `from >= to` has no rows: it is dropped instead of paying a round trip
+  # (and, on the `with_sort_budget` paths, 5 statements of transaction) for an
+  # empty range — which is exactly what a window ending on an hour boundary
+  # (`yesterday`, a delta's previous period) produces.
   defp raw_edge_arms(from, rollup_from, bound, to) do
     start_edge =
       if DateTime.compare(rollup_from, from) == :gt do
@@ -329,8 +335,18 @@ defmodule Tokengate.Metrics.StatsQueries do
         []
       end
 
-    start_edge ++ [{max_dt(bound, rollup_from), to}]
+    Enum.filter(start_edge ++ [{max_dt(bound, rollup_from), to}], fn {arm_from, arm_to} ->
+      raw_arm?(arm_from, arm_to)
+    end)
   end
+
+  # `nil` = "hasta ahora": never empty. The raw reader closes with `<= to`, so
+  # an arm `[to, to]` still holds the rows of the exact instant `to` — the
+  # hour-boundary window test pins that row. Only a range with `from > to` is
+  # truly empty (a window shorter than the gap between `ceil_hour(from)` and
+  # `to`, where the start arm already covers the whole window).
+  defp raw_arm?(_from, nil), do: true
+  defp raw_arm?(from, %DateTime{} = to), do: DateTime.compare(from, to) != :gt
 
   defp min_dt(%DateTime{} = a, nil), do: a
 
@@ -648,7 +664,12 @@ defmodule Tokengate.Metrics.StatsQueries do
             []
           end
 
-        tail_rows = raw_hourly_series_rows(opts, max_dt(bound, rollup_from), to)
+        tail_from = max_dt(bound, rollup_from)
+
+        tail_rows =
+          if raw_arm?(tail_from, to),
+            do: raw_hourly_series_rows(opts, tail_from, to),
+            else: []
 
         merge_hourly_series(rollup_rows ++ start_rows ++ tail_rows)
       else
@@ -795,8 +816,12 @@ defmodule Tokengate.Metrics.StatsQueries do
             []
           end
 
+        tail_from = raw_tail_start(opts)
+
         tail_rows =
-          Rollup.daily_series_by_provider(Keyword.merge(opts, from: raw_tail_start(opts), to: to))
+          if raw_arm?(tail_from, to),
+            do: Rollup.daily_series_by_provider(Keyword.merge(opts, from: tail_from, to: to)),
+            else: []
 
         merge_daily_provider_rows(rollup_rows ++ start_rows ++ tail_rows)
     end
@@ -1048,7 +1073,9 @@ defmodule Tokengate.Metrics.StatsQueries do
       end
 
     tail_from = max_dt(bound, rollup_from)
-    start_rows ++ raw_fun.(model_id, opts, tail_from, to)
+
+    start_rows ++
+      if(raw_arm?(tail_from, to), do: raw_fun.(model_id, opts, tail_from, to), else: [])
   end
 
   # -----------------------------------------------------------------------
@@ -1645,7 +1672,10 @@ defmodule Tokengate.Metrics.StatsQueries do
         []
       end
 
-    start_rows ++ [raw_efficiency_measures(opts, max_dt(bound, rollup_from), to)]
+    tail_from = max_dt(bound, rollup_from)
+
+    start_rows ++
+      if(raw_arm?(tail_from, to), do: [raw_efficiency_measures(opts, tail_from, to)], else: [])
   end
 
   defp raw_efficiency_measures(opts, from, to) do
@@ -1783,7 +1813,13 @@ defmodule Tokengate.Metrics.StatsQueries do
         []
       end
 
-    start_rows ++ raw_service_summary_rows(service_ids, opts, max_dt(bound, rollup_from), to)
+    tail_from = max_dt(bound, rollup_from)
+
+    start_rows ++
+      if(raw_arm?(tail_from, to),
+        do: raw_service_summary_rows(service_ids, opts, tail_from, to),
+        else: []
+      )
   end
 
   defp merge_service_summary_rows(rows) do
@@ -1918,7 +1954,11 @@ defmodule Tokengate.Metrics.StatsQueries do
   # the rollup carried the subject has it NULL and would be dropped by that
   # filter, so a window holding one answers from the raw logs until
   # `HourlyAggregate.repair_dimensions/1` re-aggregates its day.
-  defp subject_dimensions_ready?(from, to), do: HourlyAggregate.dimensions_populated?(from, to)
+  defp subject_dimensions_ready?(from, to) do
+    probe_populated?(:dimensions, from, to, fn ->
+      HourlyAggregate.dimensions_populated?(from, to)
+    end)
+  end
 
   # El offset de la zona en `from` y en el corte del rollup debe ser de
   # horas enteras (un DST que cae dentro de la ventana mueve el offset, no
@@ -2164,7 +2204,10 @@ defmodule Tokengate.Metrics.StatsQueries do
         []
       end
 
-    start_rows ++ raw_by_user_rows(opts, raw_tail_start(opts), to)
+    tail_from = raw_tail_start(opts)
+
+    start_rows ++
+      if(raw_arm?(tail_from, to), do: raw_by_user_rows(opts, tail_from, to), else: [])
   end
 
   # Merges the two halves per user: additive counters summed, `memberships`
@@ -2370,7 +2413,10 @@ defmodule Tokengate.Metrics.StatsQueries do
         []
       end
 
-    start_rows ++ raw_model_member_rows(opts, raw_tail_start(opts), to)
+    tail_from = raw_tail_start(opts)
+
+    start_rows ++
+      if(raw_arm?(tail_from, to), do: raw_model_member_rows(opts, tail_from, to), else: [])
   end
 
   defp model_and_member_rows(flat_rows) do
@@ -2491,7 +2537,11 @@ defmodule Tokengate.Metrics.StatsQueries do
         []
       end
 
-    tail_rows = raw_member_breakdown_rows(opts, raw_tail_start(opts), to)
+    tail_from = raw_tail_start(opts)
+
+    tail_rows =
+      if raw_arm?(tail_from, to), do: raw_member_breakdown_rows(opts, tail_from, to), else: []
+
     merge_rows(start_rows, tail_rows)
   end
 
@@ -2511,8 +2561,12 @@ defmodule Tokengate.Metrics.StatsQueries do
         []
       end
 
+    tail_from = raw_tail_start(opts)
+
     tail_rows =
-      raw_breakdown_query(kind, group_id, opts, raw_tail_start(opts), to)
+      if raw_arm?(tail_from, to),
+        do: raw_breakdown_query(kind, group_id, opts, tail_from, to),
+        else: []
 
     merge_rows(start_rows, tail_rows)
   end
@@ -2599,7 +2653,10 @@ defmodule Tokengate.Metrics.StatsQueries do
     # bucket in the span to carry the subject.
     if rollup_trusted?(opts, from, to) and
          (kind != :member or subject_dimensions_ready?(from, to)) and
-         (kind != :model or HourlyAggregate.billable_tokens_populated?(from, to)) do
+         (kind != :model or
+            probe_populated?(:billable, from, to, fn ->
+              HourlyAggregate.billable_tokens_populated?(from, to)
+            end)) do
       merge_rows(rollup_breakdown(kind, opts), raw_breakdown(kind, group_id, opts))
     else
       # Full raw over the requested window — INCLUDING the tail — never just
@@ -2965,6 +3022,31 @@ defmodule Tokengate.Metrics.StatsQueries do
   defp verdict_cache_enabled?,
     do: Application.get_env(:tokengate, :stats_structural_cache, enabled: true)[:enabled] != false
 
+  # Las sondas `*_populated?/2` son hechos sobre horas CERRADAS: un bucket con
+  # su medida puesta no vuelve a NULL (las reparaciones existen para llenarlo).
+  # Cada lector híbrido las preguntaba en cada carga — una ida y vuelta por
+  # sonda por página. Van por la misma caché y el mismo interruptor
+  # (`:stats_structural_cache`) que el veredicto de cobertura.
+  @probe_cache_ttl_ms 60_000
+  @doc false
+  def probe_populated?(kind, from, to, probe_fun) do
+    if verdict_cache_enabled?() and DashboardCache.available?() do
+      key = {:rollup_probe, kind, from, to}
+
+      case DashboardCache.fetch(key) do
+        {:ok, verdict} ->
+          verdict
+
+        :miss ->
+          verdict = probe_fun.()
+          DashboardCache.put(key, verdict, @probe_cache_ttl_ms)
+          verdict
+      end
+    else
+      probe_fun.()
+    end
+  end
+
   defp cached_verdict(key) do
     if verdict_cache_enabled?() and DashboardCache.available?() do
       case DashboardCache.fetch(key) do
@@ -3178,28 +3260,33 @@ defmodule Tokengate.Metrics.StatsQueries do
   defp tail_hour_provider_rows(opts) do
     timezone = Keyword.get(opts, :timezone, "Etc/UTC")
     to = Keyword.get(opts, :to)
+    tail_from = raw_tail_start(opts)
 
-    RequestLog
-    |> where([rl], rl.inserted_at >= ^raw_tail_start(opts))
-    |> maybe_to(to)
-    |> group_by([rl], [fragment("1"), rl.provider_id])
-    |> select([rl], %{
-      hour:
-        type(
-          fragment(
-            "EXTRACT(hour FROM (? AT TIME ZONE 'Etc/UTC') AT TIME ZONE ?)",
-            rl.inserted_at,
-            ^timezone
+    if raw_arm?(tail_from, to) do
+      RequestLog
+      |> where([rl], rl.inserted_at >= ^tail_from)
+      |> maybe_to(to)
+      |> group_by([rl], [fragment("1"), rl.provider_id])
+      |> select([rl], %{
+        hour:
+          type(
+            fragment(
+              "EXTRACT(hour FROM (? AT TIME ZONE 'Etc/UTC') AT TIME ZONE ?)",
+              rl.inserted_at,
+              ^timezone
+            ),
+            :integer
           ),
-          :integer
-        ),
-      provider_id: rl.provider_id,
-      request_count: count(rl.id),
-      cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd)
-    })
-    |> maybe_member_ids(opts[:member_ids])
-    |> maybe_user_ids(opts[:user_ids])
-    |> Repo.all(timeout: stats_query_timeout())
+        provider_id: rl.provider_id,
+        request_count: count(rl.id),
+        cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd)
+      })
+      |> maybe_member_ids(opts[:member_ids])
+      |> maybe_user_ids(opts[:user_ids])
+      |> Repo.all(timeout: stats_query_timeout())
+    else
+      []
+    end
   end
 
   # Modelo × proveedor desde el rollup: `provider_stats_id` es el id del
@@ -3225,11 +3312,14 @@ defmodule Tokengate.Metrics.StatsQueries do
   # La cola cruda (≤3h) del stacked: la misma query plana del lado completo,
   # acotada al corte — reusa `Rollup.model_provider_flat_rows/1`.
   defp tail_model_provider_rows(opts) do
-    Rollup.model_provider_flat_rows(
-      from: raw_tail_start(opts),
-      to: Keyword.get(opts, :to),
-      member_ids: opts[:member_ids]
-    )
+    tail_from = raw_tail_start(opts)
+    to = Keyword.get(opts, :to)
+
+    if raw_arm?(tail_from, to) do
+      Rollup.model_provider_flat_rows(from: tail_from, to: to, member_ids: opts[:member_ids])
+    else
+      []
+    end
   end
 
   # Nombres y logos del catálogo para las filas planas del rollup (una query
@@ -3348,39 +3438,44 @@ defmodule Tokengate.Metrics.StatsQueries do
   defp tail_hour_buckets(opts) do
     timezone = Keyword.get(opts, :timezone, "Etc/UTC")
     to = Keyword.get(opts, :to)
+    tail_from = raw_tail_start(opts)
 
-    bucketed =
-      RequestLog
-      |> where([rl], rl.inserted_at >= ^raw_tail_start(opts))
-      |> maybe_to(to)
-      |> select([rl], %{
-        bucket:
-          fragment(
-            "date_trunc('hour', ? AT TIME ZONE ?) AT TIME ZONE ?",
-            rl.inserted_at,
-            ^timezone,
-            ^timezone
-          ),
-        id: rl.id,
-        spend: rl.provider_cost_usd
-      })
-      |> subquery()
+    if raw_arm?(tail_from, to) do
+      bucketed =
+        RequestLog
+        |> where([rl], rl.inserted_at >= ^tail_from)
+        |> maybe_to(to)
+        |> select([rl], %{
+          bucket:
+            fragment(
+              "date_trunc('hour', ? AT TIME ZONE ?) AT TIME ZONE ?",
+              rl.inserted_at,
+              ^timezone,
+              ^timezone
+            ),
+          id: rl.id,
+          spend: rl.provider_cost_usd
+        })
+        |> subquery()
 
-    from(b in bucketed,
-      group_by: b.bucket,
-      select: %{
-        bucket: b.bucket,
-        n: count(b.id),
-        cost_usd: fragment("COALESCE(SUM(?), 0)", b.spend)
-      }
-    )
-    |> maybe_member_ids(opts[:member_ids])
-    |> maybe_user_ids(opts[:user_ids])
-    |> Repo.all(timeout: stats_query_timeout())
-    |> Map.new(fn row ->
-      {to_utc_dt(row.bucket),
-       %{request_count: row.n, cost_usd: Decimal.new(to_string(row.cost_usd))}}
-    end)
+      from(b in bucketed,
+        group_by: b.bucket,
+        select: %{
+          bucket: b.bucket,
+          n: count(b.id),
+          cost_usd: fragment("COALESCE(SUM(?), 0)", b.spend)
+        }
+      )
+      |> maybe_member_ids(opts[:member_ids])
+      |> maybe_user_ids(opts[:user_ids])
+      |> Repo.all(timeout: stats_query_timeout())
+      |> Map.new(fn row ->
+        {to_utc_dt(row.bucket),
+         %{request_count: row.n, cost_usd: Decimal.new(to_string(row.cost_usd))}}
+      end)
+    else
+      %{}
+    end
   end
 
   defp to_utc_dt(%DateTime{} = dt), do: dt

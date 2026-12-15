@@ -35,6 +35,7 @@ defmodule TokengateWeb.CalculatorLive do
 
   use TokengateWeb, :live_view
   alias Tokengate.Logs
+  alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Periods
   alias Tokengate.Providers
@@ -322,6 +323,23 @@ defmodule TokengateWeb.CalculatorLive do
 
   # ── Data loading ──────────────────────────────────────────────────────────
 
+  # El gasto real y la serie horaria de un alcance (modelo, ventana, zona,
+  # ruta y llave) son idénticos para todos los que miran la calculadora: dos
+  # vistas del mismo alcance dentro del TTL comparten un cómputo, y el
+  # single-flight de `DashboardCache` evita la estampida en la primera carga.
+  # Mismo interruptor que los caches de /stats (`:stats_structural_cache`):
+  # apagado en tests, donde cada caso debe ver sus propias filas.
+  defp cached_scope_data(scope, compute_fun) do
+    if structural_cache?() and DashboardCache.available?() do
+      DashboardCache.fetch_or_compute({:calculator_scope, scope}, compute_fun)
+    else
+      compute_fun.()
+    end
+  end
+
+  defp structural_cache?,
+    do: Application.get_env(:tokengate, :stats_structural_cache, enabled: true)[:enabled] != false
+
   defp load_chart_data(socket, model_id, period, prices, lane_id, credential_id) do
     timezone = socket.assigns.timezone
     lane_unit = socket.assigns.lane_unit
@@ -341,16 +359,22 @@ defmodule TokengateWeb.CalculatorLive do
           |> put_filter(:model_provider_id, lane_id)
           |> put_filter(:credential_id, credential_id)
 
-        summary_data = Logs.cost_summary(filters)
-
-        # Hourly series for the chart breakdown only — same lane/key filters.
-        series =
-          Rollup.hourly_series_for_model(model_id,
-            from: bounds.from,
-            to: bounds.to,
-            timezone: timezone,
-            model_provider_id: nilify(lane_id),
-            credential_id: nilify(credential_id)
+        {summary_data, series} =
+          cached_scope_data(
+            {model_id, bounds.from, bounds.to, timezone, nilify(lane_id), nilify(credential_id)},
+            fn ->
+              {
+                Logs.cost_summary(filters),
+                # Hourly series for the chart breakdown only — same lane/key filters.
+                Rollup.hourly_series_for_model(model_id,
+                  from: bounds.from,
+                  to: bounds.to,
+                  timezone: timezone,
+                  model_provider_id: nilify(lane_id),
+                  credential_id: nilify(credential_id)
+                )
+              }
+            end
           )
 
         socket =
