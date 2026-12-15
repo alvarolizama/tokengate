@@ -155,6 +155,37 @@ defmodule Tokengate.Proxy.PromptOptimizerTest do
              ]
     end
 
+    test "deduplica tool consecutivos solo si responden al MISMO tool_call_id" do
+      # Dos tool_calls en paralelo en un mismo turno: cada respuesta trae su id.
+      # Mismo content, ids distintos → son dos resultados reales, no un duplicado.
+      messages = [
+        %{"role" => "tool", "tool_call_id" => "call_1", "content" => "no matches"},
+        %{"role" => "tool", "tool_call_id" => "call_2", "content" => "no matches"}
+      ]
+
+      assert PromptOptimizer.lazy_cleanup(messages) == messages
+    end
+
+    test "deduplica tool consecutivos con el mismo tool_call_id y el mismo content" do
+      messages = [
+        %{"role" => "tool", "tool_call_id" => "call_1", "content" => "result"},
+        %{"role" => "tool", "tool_call_id" => "call_1", "content" => "result"}
+      ]
+
+      assert PromptOptimizer.lazy_cleanup(messages) == [
+               %{"role" => "tool", "tool_call_id" => "call_1", "content" => "result"}
+             ]
+    end
+
+    test "tool consecutivos con el mismo tool_call_id pero content distinto no se deduplican" do
+      messages = [
+        %{"role" => "tool", "tool_call_id" => "call_1", "content" => "a"},
+        %{"role" => "tool", "tool_call_id" => "call_1", "content" => "b"}
+      ]
+
+      assert PromptOptimizer.lazy_cleanup(messages) == messages
+    end
+
     test "no deduplica tool messages no consecutivos aunque compartan content" do
       messages = [
         %{"role" => "tool", "content" => "same"},
@@ -183,40 +214,78 @@ defmodule Tokengate.Proxy.PromptOptimizerTest do
       assert PromptOptimizer.lazy_cleanup(messages) == messages
     end
 
-    test "trunca content string de más de 40_000 chars con el marcador" do
-      long = String.duplicate("a", 40_001)
-      result = PromptOptimizer.lazy_cleanup([%{"role" => "user", "content" => long}])
+    test "trunca content de tool por encima del budget conservando cabeza y cola" do
+      content = String.duplicate("a", 400) <> "COLETA"
 
-      assert [%{"role" => "user", "content" => trimmed}] = result
-      assert String.length(trimmed) == 40_000 + String.length("\n[... truncated]")
-      assert trimmed |> String.ends_with?("\n[... truncated]")
-      assert String.starts_with?(trimmed, String.duplicate("a", 40_000))
+      assert [%{"role" => "tool", "content" => trimmed}] =
+               PromptOptimizer.lazy_cleanup([%{"role" => "tool", "content" => content}],
+                 max_tool_content: 100
+               )
+
+      # 60% del budget como cabeza (60 chars), 40% como cola (40 chars).
+      assert String.starts_with?(trimmed, String.duplicate("a", 60))
+      assert String.ends_with?(trimmed, "COLETA")
+      # 406 chars - 60 de cabeza - 40 de cola = 306 omitidos, y lo dice.
+      assert trimmed =~ "[... 306 chars omitted ...]"
+      # El budget se respeta: 100 chars + el marcador, no más.
+      assert String.length(trimmed) == 100 + String.length("\n[... 306 chars omitted ...]\n")
     end
 
-    test "no trunca content de exactamente 40_000 chars" do
-      content = String.duplicate("x", 40_000)
+    test "no trunca content de tool de exactamente el budget" do
+      content = String.duplicate("x", 100)
 
-      assert PromptOptimizer.lazy_cleanup([%{"role" => "user", "content" => content}]) ==
-               [%{"role" => "user", "content" => content}]
+      assert PromptOptimizer.lazy_cleanup([%{"role" => "tool", "content" => content}],
+               max_tool_content: 100
+             ) == [%{"role" => "tool", "content" => content}]
+    end
+
+    test "nunca trunca user, system ni assistant aunque se pasen del budget" do
+      long = String.duplicate("z", 500)
+
+      messages = [
+        %{"role" => "system", "content" => long},
+        %{"role" => "user", "content" => long},
+        %{"role" => "assistant", "content" => long}
+      ]
+
+      assert PromptOptimizer.lazy_cleanup(messages, max_tool_content: 100) == messages
     end
 
     test "truncado en frontera multi-byte no produce UTF-8 inválido" do
-      # 39_999 bytes ASCII + un codepoint de 2 bytes ("é") + relleno: el byte
-      # 40_000 cae en medio de "é". Con binary_part/3 quedaría un lead byte
-      # colgante (0xC3) y Jason.encode! reventaría con "invalid byte".
-      content = String.duplicate("a", 39_999) <> "é" <> String.duplicate("a", 100)
+      # El corte de cabeza (60 chars) cae justo después de "é": con offset de
+      # bytes quedaría un lead byte colgante (0xC3) y Jason.encode! reventaría
+      # con "invalid byte".
+      content = String.duplicate("a", 59) <> "é" <> String.duplicate("a", 100)
 
-      assert byte_size(content) > 40_000
-
-      [%{"role" => "user", "content" => trimmed}] =
-        PromptOptimizer.lazy_cleanup([%{"role" => "user", "content" => content}])
+      assert [%{"role" => "tool", "content" => trimmed}] =
+               PromptOptimizer.lazy_cleanup([%{"role" => "tool", "content" => content}],
+                 max_tool_content: 100
+               )
 
       assert String.valid?(trimmed)
       # "é" sobrevive intacto en la frontera de corte.
-      assert String.starts_with?(trimmed, String.duplicate("a", 39_999) <> "é")
-      assert trimmed |> String.ends_with?("\n[... truncated]")
+      assert String.starts_with?(trimmed, String.duplicate("a", 59) <> "é")
+      assert trimmed |> String.contains?("chars omitted")
       # Re-codificable a JSON sin error (regresión del bug en producción).
       assert Jason.encode!([trimmed])
+    end
+
+    test "el budget por default viene de la app env :prompt_max_tool_content" do
+      content = String.duplicate("x", 300)
+      previous = Application.get_env(:tokengate, :prompt_max_tool_content)
+
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:tokengate, :prompt_max_tool_content, previous),
+          else: Application.delete_env(:tokengate, :prompt_max_tool_content)
+      end)
+
+      Application.put_env(:tokengate, :prompt_max_tool_content, 100)
+
+      assert [%{"content" => trimmed}] =
+               PromptOptimizer.lazy_cleanup([%{"role" => "tool", "content" => content}])
+
+      assert trimmed =~ "200 chars omitted"
     end
 
     test "colapsa 3+ newlines a exactamente 2" do
@@ -399,10 +468,34 @@ defmodule Tokengate.Proxy.PromptOptimizerTest do
         %{"role" => "user", "content" => "u1"},
         %{"role" => "tool", "content" => "t1"},
         %{"role" => "user", "content" => "u2"},
-        %{"role" => "user", "content" => String.duplicate("a", 40_000) <> "\n[... truncated]"}
+        # 40k de prompt de usuario: NO se trunca (solo los `tool` se truncan),
+        # y 40k sigue por debajo del budget de 200k de un tool.
+        %{"role" => "user", "content" => long}
       ]
 
       assert result == expected
+    end
+
+    test "el pipeline trunca solo el tool output que excede el budget" do
+      long_tool = String.duplicate("c", 300)
+      long_user = String.duplicate("u", 300)
+
+      messages = [
+        %{"role" => "user", "content" => long_user},
+        %{"role" => "tool", "content" => long_tool}
+      ]
+
+      assert [
+               %{"role" => "user", "content" => user_out},
+               %{"role" => "tool", "content" => tool_out}
+             ] =
+               messages
+               |> PromptOptimizer.stable_prefix()
+               |> PromptOptimizer.lazy_cleanup(max_tool_content: 100)
+
+      assert user_out == long_user
+      assert tool_out =~ "[... 200 chars omitted ...]"
+      assert String.length(tool_out) < 200
     end
 
     test "pipeline combinado sobre payload complejo: hoisting, dedup, trim, colapsado y truncado en una sola pasada" do
@@ -440,7 +533,7 @@ defmodule Tokengate.Proxy.PromptOptimizerTest do
         %{"role" => "user", "content" => nil},
         # Map content: intacto.
         %{"role" => "user", "content" => nested},
-        # String content largo: truncado.
+        # String content largo de un user: pasa intacto (solo `tool` se trunca).
         %{"role" => "user", "content" => long}
       ]
 
@@ -472,8 +565,8 @@ defmodule Tokengate.Proxy.PromptOptimizerTest do
         %{"role" => "user", "content" => nil},
         # Map intacto.
         %{"role" => "user", "content" => nested},
-        # String truncado a 40_000 + marker.
-        %{"role" => "user", "content" => String.duplicate("b", 40_000) <> "\n[... truncated]"}
+        # User largo intacto: solo `tool` se trunca.
+        %{"role" => "user", "content" => long}
       ]
 
       assert result == expected

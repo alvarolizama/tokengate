@@ -2438,6 +2438,50 @@ defmodule TokengateWeb.ProxyControllerTest do
     assert Enum.map(tool_messages, & &1["content"]) == ["tool output A", "tool output B"]
   end
 
+  test "tool calls en paralelo con el mismo content llegan completos al proveedor", %{conn: conn} do
+    %{token: token, model: model} = proxy_fixture()
+
+    # Dos grep sin resultados en el mismo turno: mismo content, ids distintos.
+    # El dedupe de lazy_cleanup NO debe comerse uno — quedaría un tool_call_id
+    # huérfano y el upstream tiraría 400.
+    payload = %{
+      "model" => model.name,
+      "messages" => [
+        %{"role" => "user", "content" => "corre dos greps"},
+        %{
+          "role" => "assistant",
+          "content" => nil,
+          "tool_calls" => [
+            %{
+              "id" => "call_1",
+              "type" => "function",
+              "function" => %{"name" => "grep", "arguments" => "{}"}
+            },
+            %{
+              "id" => "call_2",
+              "type" => "function",
+              "function" => %{"name" => "grep", "arguments" => "{}"}
+            }
+          ]
+        },
+        %{"role" => "tool", "tool_call_id" => "call_1", "content" => "no matches"},
+        %{"role" => "tool", "tool_call_id" => "call_2", "content" => "no matches"}
+      ]
+    }
+
+    conn =
+      conn
+      |> authed_conn(token)
+      |> post(~p"/v1/chat/completions", payload)
+
+    assert json_response(conn, 200)
+
+    assert_receive {:provider_request, provider_payload}
+
+    tool_messages = Enum.filter(provider_payload["messages"], &(&1["role"] == "tool"))
+    assert Enum.map(tool_messages, & &1["tool_call_id"]) == ["call_1", "call_2"]
+  end
+
   test "pre-flight transforms apply even with both legacy flags off (mandatory)", %{
     conn: conn
   } do

@@ -10,11 +10,13 @@ defmodule Tokengate.Proxy.PromptOptimizer do
       messages untouched. Vision payloads (list-typed content) flow through
       unchanged and participate in ordering by their original position.
 
-    * `lazy_cleanup/1` — collapses long, noisy, or repeated tool-output
-      messages: deduplicates consecutive identical `tool` messages, trims
-      string content longer than 40_000 chars, collapses runs of 3+ newlines
-      to exactly two, and trims leading/trailing whitespace. Non-string
-      content (lists, maps, nil) is left completely untouched.
+    * `lazy_cleanup/2` — collapses long, noisy, or repeated tool-output
+      messages: deduplicates consecutive `tool` messages that answer the same
+      `tool_call_id` with identical content, cuts `tool` string content over
+      the char budget from the middle (head + tail survive around a marker),
+      collapses runs of 3+ newlines to exactly two, and trims leading/trailing
+      whitespace. Non-string content (lists, maps, nil) is left completely
+      untouched, and NO role other than `tool` is ever truncated.
 
     * `strip_reasoning/1` — removes `reasoning_content` (and the Anthropic
       `thinking` block) from historical `assistant` messages. Reasoning is
@@ -33,8 +35,17 @@ defmodule Tokengate.Proxy.PromptOptimizer do
 
   alias Tokengate.Proxy.TokenEstimator
 
-  @max_content_length 40_000
-  @truncation_marker "\n[... truncated]"
+  # Grapheme budget for ONE `tool` message content. 200_000 chars ≈ 50 000
+  # tokens at the estimator's 4 chars/token — big enough that a real
+  # `read_file` of a large source file survives intact, small enough that a
+  # runaway tool dump cannot eat a whole context window. Overridable with
+  # `config :tokengate, :prompt_max_tool_content, n`.
+  @max_tool_content 200_000
+
+  # Fraction of the budget kept at the HEAD of a truncated tool output. The
+  # tail gets the rest: tool output usually opens with the payload and ends
+  # with the summary or the error, so cutting only the middle keeps both.
+  @truncation_head_share 0.6
 
   # `stale_tool_trim/2`: the tail of the conversation that always survives and
   # the minimum size of a tool output worth replacing with a placeholder.
@@ -85,23 +96,46 @@ defmodule Tokengate.Proxy.PromptOptimizer do
   @doc """
   Cleanup pass over the messages list:
 
-    * Consecutive `tool` messages with identical string content are deduped.
-    * String content longer than #{@max_content_length} chars is trimmed to
-      that length and suffixed with `#{inspect(@truncation_marker)}`.
+    * Consecutive `tool` messages that answer the SAME `tool_call_id` with
+      identical string content are deduped.
+    * `tool` string content longer than the budget is cut from the MIDDLE:
+      60% of the budget survives as the head and 40% as the tail
+      (`@truncation_head_share`), with a `[... N chars omitted ...]` marker
+      between them.
     * Runs of 3+ newlines collapse to exactly two.
     * Leading/trailing whitespace in string content is removed.
 
   Non-string content (lists, maps, nil) is left untouched. Order is preserved.
+
+  Two boundaries are deliberate:
+
+    * **Only `tool` content is truncated.** A `user` prompt, a `system`
+      instruction or an `assistant` turn is never cut: a prompt silently
+      missing its second half makes the model answer confidently about text
+      it never saw. An oversized non-tool message goes to the upstream
+      untouched; a `context_length_exceeded` 400 is the honest answer.
+    * **A tool response is only a duplicate of the previous one when it
+      answers the same tool call** — see `dedup_key/1`.
+
+  Options:
+
+    * `:max_tool_content` — grapheme budget for one `tool` message content.
+      Defaults to `Application.get_env(:tokengate, :prompt_max_tool_content)`,
+      then to #{@max_tool_content}.
   """
-  @spec lazy_cleanup([map()]) :: [map()]
-  def lazy_cleanup(messages) when is_list(messages) do
+  @spec lazy_cleanup([map()], keyword()) :: [map()]
+  def lazy_cleanup(messages, opts \\ [])
+
+  def lazy_cleanup(messages, opts) when is_list(messages) do
+    max = max_tool_content(opts)
+
     {reversed, _} =
-      Enum.reduce(messages, {[], :none}, &reduce_message/2)
+      Enum.reduce(messages, {[], :none}, &reduce_message(&1, &2, max))
 
     Enum.reverse(reversed)
   end
 
-  def lazy_cleanup(_), do: []
+  def lazy_cleanup(_, _), do: []
 
   @doc """
   Removes reasoning artifacts from historical `assistant` messages:
@@ -539,48 +573,81 @@ defmodule Tokengate.Proxy.PromptOptimizer do
 
   # ── cleanup helpers ───────────────────────────────────────────────────
 
-  defp reduce_message(message, {acc, last_dedup_key}) do
+  defp reduce_message(message, {acc, last_dedup_key}, max) do
     key = dedup_key(message)
 
     cond do
-      match?({:tool, _}, key) and key == last_dedup_key ->
+      match?({:tool, _, _}, key) and key == last_dedup_key ->
         {acc, last_dedup_key}
 
       true ->
-        {[normalize_message(message) | acc], key}
+        {[normalize_message(message, max) | acc], key}
     end
   end
 
-  defp dedup_key(%{"role" => "tool", "content" => content}) when is_binary(content) do
-    {:tool, content}
+  # A tool response is only a duplicate of the previous one when it answers
+  # the SAME tool call. Parallel tool calls in one assistant turn each carry
+  # their own `tool_call_id`: two responses with identical content are two
+  # real results, and dropping one leaves an id unanswered — upstreams reject
+  # the whole request with 400 ("must be followed by tool messages responding
+  # to each 'tool_call_id'"). `nil` ids compare equal, so the legacy
+  # no-id shape still dedups.
+  defp dedup_key(%{"role" => "tool", "content" => content} = message) when is_binary(content) do
+    {:tool, Map.get(message, "tool_call_id"), content}
   end
 
   defp dedup_key(_), do: :keep
 
-  defp normalize_message(%{"content" => content} = message) when is_binary(content) do
-    message
-    |> Map.put("content", normalize_string(content))
+  defp normalize_message(%{"role" => "tool", "content" => content} = message, max)
+       when is_binary(content) do
+    Map.put(message, "content", normalize_string(content, max))
   end
 
-  defp normalize_message(message), do: message
+  # Every other role gets whitespace hygiene only — never a cut.
+  defp normalize_message(%{"content" => content} = message, _max) when is_binary(content) do
+    Map.put(message, "content", normalize_string(content, :no_truncation))
+  end
 
-  defp normalize_string(content) do
+  defp normalize_message(message, _max), do: message
+
+  defp normalize_string(content, max) do
     content
-    |> truncate_if_long()
+    |> truncate_if_long(max)
     |> collapse_blank_lines()
     |> String.trim()
   end
 
-  defp truncate_if_long(content) when byte_size(content) > @max_content_length do
-    # Slice by graphemes, not by bytes: binary_part/3 cuts at a raw byte
-    # offset and can land mid multi-byte character (em-dash, emoji, accent),
-    # leaving a dangling lead byte that makes the string invalid UTF-8. That
-    # breaks Jason.encode!/2 downstream with "invalid byte 0x…" when the
-    # payload is re-encoded for the provider.
-    String.slice(content, 0, @max_content_length) <> @truncation_marker
+  defp truncate_if_long(content, :no_truncation), do: content
+
+  defp truncate_if_long(content, max) when is_integer(max) and max > 0 do
+    # Graphemes, not bytes, on BOTH sides of the comparison: slicing by byte
+    # offset (`binary_part/3`) can land mid multi-byte character (em-dash,
+    # emoji, accent), leaving a dangling lead byte that makes the string
+    # invalid UTF-8 and breaks `Jason.encode!` downstream with "invalid byte
+    # 0x…" when the payload is re-encoded for the provider.
+    chars = String.length(content)
+
+    if chars > max do
+      head = round(max * @truncation_head_share)
+      tail = max - head
+
+      String.slice(content, 0, head) <>
+        truncation_marker(chars - head - tail) <> String.slice(content, -tail, tail)
+    else
+      content
+    end
   end
 
-  defp truncate_if_long(content), do: content
+  defp truncation_marker(omitted), do: "\n[... #{omitted} chars omitted ...]\n"
+
+  defp max_tool_content(opts) do
+    value =
+      Keyword.get(opts, :max_tool_content) ||
+        Application.get_env(:tokengate, :prompt_max_tool_content) ||
+        @max_tool_content
+
+    if is_integer(value) and value > 0, do: value, else: @max_tool_content
+  end
 
   defp collapse_blank_lines(content) do
     Regex.replace(~r/\n{3,}/, content, "\n\n")
