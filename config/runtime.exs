@@ -66,7 +66,8 @@ if config_env() != :test do
       |> String.split(",", trim: true)
       |> Enum.map(&String.to_integer(String.trim(&1))),
     key_switch_retry_wait_ms:
-      String.to_integer(System.get_env("PROXY_KEY_SWITCH_RETRY_WAIT_MS", "2000"))
+      String.to_integer(System.get_env("PROXY_KEY_SWITCH_RETRY_WAIT_MS", "2000")),
+    tier_cooldown_ms: String.to_integer(System.get_env("TIER_COOLDOWN_MS", "30000"))
 end
 
 # ---------------------------------------------------------------------------

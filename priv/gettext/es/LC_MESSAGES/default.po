@@ -677,6 +677,27 @@ msgstr "Max concurrencia por usuario"
 msgid "Max wait per response. Empty = global default (%{ms} ms)."
 msgstr "Tiempo máximo de espera por respuesta. Vacío = default global (%{ms} ms)."
 
+#: lib/tokengate_web/components/provider_general_form.ex:146
+#: lib/tokengate_web/components/provider_models_section.ex:1362
+#, elixir-autogen, elixir-format
+msgid "First token timeout (ms)"
+msgstr "Tiempo de espera del primer token (ms)"
+
+#: lib/tokengate_web/components/provider_general_form.ex:148
+#, elixir-autogen, elixir-format
+msgid "Max wait for the first stream chunk. Empty = global default (%{ms} ms)."
+msgstr "Tiempo máximo de espera del primer chunk del stream. Vacío = default global (%{ms} ms)."
+
+#: lib/tokengate_web/components/provider_models_section.ex:1376
+#, elixir-autogen, elixir-format
+msgid "Best-effort tier (flex/spot)"
+msgstr "Tier best-effort (flex/spot)"
+
+#: lib/tokengate_web/components/provider_models_section.ex:1379
+#, elixir-autogen, elixir-format
+msgid "A 429/5xx from this offer skips only this offer for a cooldown; it never counts against the key's breaker."
+msgstr "Un 429/5xx de esta oferta salta solo esta oferta durante un enfriamiento; nunca cuenta para el breaker de la key."
+
 #: lib/tokengate_web/components/provider_general_form.ex:55
 #: lib/tokengate_web/controllers/onboarding_html/new.html.heex:24
 #: lib/tokengate_web/live/groups_live.ex:700

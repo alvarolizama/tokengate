@@ -429,7 +429,12 @@ defmodule TokengateWeb.ProviderDetailTest do
     html =
       view
       |> form("#detail-provider-form",
-        provider: %{max_rpm: "120", max_concurrent: "8", receive_timeout_ms: "90000"}
+        provider: %{
+          max_rpm: "120",
+          max_concurrent: "8",
+          receive_timeout_ms: "90000",
+          first_token_timeout_ms: "45000"
+        }
       )
       |> render_submit()
 
@@ -439,6 +444,7 @@ defmodule TokengateWeb.ProviderDetailTest do
     assert reloaded.max_rpm == 120
     assert reloaded.max_concurrent == 8
     assert reloaded.receive_timeout_ms == 90_000
+    assert reloaded.first_token_timeout_ms == 45_000
 
     # Sigue en el tab General con lo guardado a la vista.
     assert has_element?(view, "#detail-provider-form")

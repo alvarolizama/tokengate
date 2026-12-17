@@ -158,7 +158,12 @@ config :tokengate, :proxy,
   # Default sticky-routing TTL. An explicit
   # model_provider.sticky_ttl_ms overrides it. Routing no longer classifies
   # by billing surface, so there is a single default for every credential.
-  sticky_default_ttl_ms: 3 * 60 * 1000
+  sticky_default_ttl_ms: 3 * 60 * 1000,
+  # Per-offer cooldown after a best-effort tier (flex/spot) answers 429/5xx:
+  # the cascade skips that offer without trying it while the standard offer of
+  # the same provider serves with the same credential. Override in runtime
+  # with TIER_COOLDOWN_MS.
+  tier_cooldown_ms: 30_000
 
 # Conexiones simultáneas por proveedor (Finch llavea por origen: un pool por
 # `base_url`). Es el techo de llamadas upstream en vuelo por proveedor.

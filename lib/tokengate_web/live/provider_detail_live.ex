@@ -150,6 +150,7 @@ defmodule TokengateWeb.ProviderDetailLive do
                     "max_concurrent",
                     "max_concurrent_per_user",
                     "receive_timeout_ms",
+                    "first_token_timeout_ms",
                     "decisions_shape"
                   ]),
                 "path_overrides" => overrides
@@ -896,6 +897,7 @@ defmodule TokengateWeb.ProviderDetailLive do
                   capability_choices={capability_choices()}
                   decisions_shape?={@decisions_shape?}
                   default_timeout_ms={ProviderLimits.default_receive_timeout_ms()}
+                  default_first_token_ms={ProviderLimits.default_first_token_timeout_ms()}
                   path_override_count={@path_override_count}
                   provider_event="save_general"
                 />

@@ -653,16 +653,22 @@ defmodule Tokengate.ProvidersV2Test do
         max_rpm: 100,
         max_concurrent: 10,
         max_concurrent_per_user: 2,
-        receive_timeout_ms: 5_000
+        receive_timeout_ms: 5_000,
+        first_token_timeout_ms: 8_000
       }
 
-      provider_model = %ProviderModel{max_rpm: 50, receive_timeout_ms: 1_500}
+      provider_model = %ProviderModel{
+        max_rpm: 50,
+        receive_timeout_ms: 1_500,
+        first_token_timeout_ms: 45_000
+      }
 
       assert ProviderLimits.effective_limits(provider, provider_model) == %{
                max_rpm: 50,
                max_concurrent: 10,
                max_concurrent_per_user: 2,
                receive_timeout_ms: 1_500,
+               first_token_timeout_ms: 45_000,
                daily_limit: :none
              }
     end
@@ -675,6 +681,7 @@ defmodule Tokengate.ProvidersV2Test do
                max_concurrent: 3,
                max_concurrent_per_user: nil,
                receive_timeout_ms: ProviderLimits.default_receive_timeout_ms(),
+               first_token_timeout_ms: ProviderLimits.default_first_token_timeout_ms(),
                daily_limit: :none
              }
     end
@@ -688,10 +695,48 @@ defmodule Tokengate.ProvidersV2Test do
                max_concurrent: nil,
                max_concurrent_per_user: nil,
                receive_timeout_ms: 9_000,
+               first_token_timeout_ms: ProviderLimits.default_first_token_timeout_ms(),
                # El tope diario no se hereda: sin unidad en la oferta, no hay
                # tope, aunque el proveedor tenga límites de tasa.
                daily_limit: :none
              }
+    end
+
+    test "first_token_timeout_ms/2 resuelve oferta → proveedor → global" do
+      provider = %Provider{first_token_timeout_ms: 30_000}
+      provider_model = %ProviderModel{first_token_timeout_ms: 60_000}
+
+      assert ProviderLimits.first_token_timeout_ms(provider, provider_model) == 60_000
+      assert ProviderLimits.first_token_timeout_ms(provider) == 30_000
+
+      assert ProviderLimits.first_token_timeout_ms(%Provider{}) ==
+               ProviderLimits.default_first_token_timeout_ms()
+
+      assert ProviderLimits.first_token_timeout_ms(%Provider{}, %ProviderModel{}) ==
+               ProviderLimits.default_first_token_timeout_ms()
+    end
+
+    test "best_effort_tier defaults to false and first_token_timeout_ms validates > 0" do
+      provider = provider_fixture()
+      key = api_key_fixture(provider)
+
+      provider_model = provider_model_fixture(provider, %{}, [key.id])
+      refute provider_model.best_effort_tier
+
+      {:ok, flagged} =
+        Providers.update_provider_model(provider_model, %{
+          best_effort_tier: true,
+          first_token_timeout_ms: 45_000
+        })
+
+      flagged = reload_provider_model(flagged.id)
+      assert flagged.best_effort_tier
+      assert flagged.first_token_timeout_ms == 45_000
+
+      assert {:error, changeset} =
+               Providers.update_provider_model(flagged, %{first_token_timeout_ms: 0})
+
+      assert errors_on(changeset).first_token_timeout_ms
     end
 
     test "receive_timeout_ms/1 sigue funcionando" do

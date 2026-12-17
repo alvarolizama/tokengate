@@ -60,6 +60,14 @@ defmodule Tokengate.Providers.ProviderModel do
     field :max_concurrent, :integer
     field :max_concurrent_per_user, :integer
     field :receive_timeout_ms, :integer
+    # How long the streaming attempt waits for its first chunk (NULL inherits
+    # the provider, then the global `FIRST_TOKEN_TIMEOUT_MS`).
+    field :first_token_timeout_ms, :integer
+
+    # Operator-declared best-effort tier (flex/spot): a 429/5xx from this offer
+    # is attributed to the OFFER — excluded with a cooldown — instead of being
+    # counted against the shared credential's breaker.
+    field :best_effort_tier, :boolean, default: false
 
     # Tope diario de consumo de ESTA oferta, medido en el día UTC. `nil` en la
     # unidad = sin tope (ilimitado). No es heredable ni se reparte entre rutas:
@@ -158,6 +166,8 @@ defmodule Tokengate.Providers.ProviderModel do
       :max_concurrent,
       :max_concurrent_per_user,
       :receive_timeout_ms,
+      :first_token_timeout_ms,
+      :best_effort_tier,
       :daily_limit_unit,
       :daily_limit_amount,
       :daily_limit_millions
@@ -178,6 +188,7 @@ defmodule Tokengate.Providers.ProviderModel do
     |> validate_number(:max_concurrent, greater_than: 0)
     |> validate_number(:max_concurrent_per_user, greater_than: 0)
     |> validate_number(:receive_timeout_ms, greater_than: 0)
+    |> validate_number(:first_token_timeout_ms, greater_than: 0)
     # Ninguna tarifa puede ser negativa: una tarifa negativa produce un costo
     # negativo, que RESTA del presupuesto del sujeto.
     |> validate_number(:input_cost_per_million, greater_than_or_equal_to: 0)

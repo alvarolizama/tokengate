@@ -64,6 +64,10 @@ defmodule Tokengate.Providers.Provider do
     field :max_concurrent, :integer
     field :max_concurrent_per_user, :integer
     field :receive_timeout_ms, :integer
+    # How long a streaming attempt waits for its FIRST chunk before the key is
+    # excluded from the request (`nil` = global `FIRST_TOKEN_TIMEOUT_MS`). A slow
+    # best-effort tier raises it per offer or per provider.
+    field :first_token_timeout_ms, :integer
 
     # Per-service path suffixes, keyed by the closed vocabulary in
     # `ProviderPaths.keys/0` (chat, models, embeddings, stt, tts,
@@ -104,7 +108,13 @@ defmodule Tokengate.Providers.Provider do
   # (`@identity_fields` plus `@ownership_fields`), so a catalog provider keeps
   # its identity while the operator still tunes its limits and its per-service
   # paths.
-  @limit_fields [:max_rpm, :max_concurrent, :max_concurrent_per_user, :receive_timeout_ms]
+  @limit_fields [
+    :max_rpm,
+    :max_concurrent,
+    :max_concurrent_per_user,
+    :receive_timeout_ms,
+    :first_token_timeout_ms
+  ]
 
   # The decisions wire values a row may declare. `nil` (absent) is the
   # inherited state, not a value here.

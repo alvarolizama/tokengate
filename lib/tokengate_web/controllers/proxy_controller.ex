@@ -91,7 +91,7 @@ defmodule TokengateWeb.ProxyController do
     UsageNormalizer
   }
 
-  alias Tokengate.Routing.{CircuitBreakerManager, Router}
+  alias Tokengate.Routing.{CircuitBreakerManager, Router, StickyTracker, TierCooldown}
   alias TokengateWeb.Plugs.MediaBodyParser
 
   # Total upstream calls one request may spend. Sized for the retry policy:
@@ -554,6 +554,8 @@ defmodule TokengateWeb.ProxyController do
 
   defp router_reject({:provider_daily_limit_exhausted, _retry_ms}),
     do: :provider_daily_limit_exhausted
+
+  defp router_reject({:tier_cooldown, _remaining_ms}), do: :tier_unavailable
 
   defp router_reject(reject), do: reject
 
@@ -1825,12 +1827,25 @@ defmodule TokengateWeb.ProxyController do
     {[limit_exclusion_id(route) | exclude], 0}
   end
 
+  # A best-effort tier (flex/spot) refusal — `:tier_unavailable`, or a 429/5xx
+  # that classification re-labelled to it — belongs to the OFFER, not to the
+  # shared credential: exclude the offer itself (the standard offer of the same
+  # provider keeps serving with the same key) with no same-key retry budget.
+  defp next_candidate(route, exclude, _provider_retries, :tier_unavailable) do
+    {[limit_exclusion_id(route) | exclude], 0}
+  end
+
   # Transient failures keep the SAME key up to its attempts (see the policy
-  # note above); once they are spent the key is excluded and the cascade
-  # moves on.
+  # note above) unless the offer is a best-effort tier: its 429/5xx is the
+  # tier's own exhaustion and skips the offer at once.
   defp next_candidate(route, exclude, provider_retries, reason)
-       when reason in @same_key_retry_reasons,
-       do: retry_same_key(route, exclude, provider_retries)
+       when reason in @same_key_retry_reasons do
+    if tier_failure_reason(route, breaker_reason(reason)) == :tier_unavailable do
+      {[limit_exclusion_id(route) | exclude], 0}
+    else
+      retry_same_key(route, exclude, provider_retries)
+    end
+  end
 
   # A reason this policy does not name is treated as transient, like the ones
   # it does: retrying an unknown failure is the safer default for availability.
@@ -1918,6 +1933,20 @@ defmodule TokengateWeb.ProxyController do
   # excludes `route.provider_model.id`, never `enabled` and never the subject.
   defp acquire_provider_model_limits(route, key_id, payload) do
     provider_model = route.provider_model
+
+    # A best-effort offer in cooldown (its own 429/5xx excluded it moments ago)
+    # is skipped before touching any gate: the next candidate of the SAME key
+    # serves instead.
+    case TierCooldown.remaining_ms(provider_model.id) do
+      remaining when remaining > 0 ->
+        {:error, {:tier_cooldown, remaining}}
+
+      _cool ->
+        acquire_offer_gates(route, provider_model, key_id, payload)
+    end
+  end
+
+  defp acquire_offer_gates(route, provider_model, key_id, payload) do
     limits = ProviderLimits.effective_limits(route.provider, provider_model)
 
     case Limits.acquire({:pm, provider_model.id}, %{
@@ -2220,6 +2249,19 @@ defmodule TokengateWeb.ProxyController do
             route_opts,
             {attempt + 1, :provider_daily_limit_exhausted}
           )
+
+        {:error, {:tier_cooldown, _remaining_ms}} ->
+          # Best-effort offer cooling down after its own 429/5xx: drop the
+          # OFFER (never the shared key) and try the next candidate.
+          route_and_acquire(
+            member,
+            payload,
+            api_key_hash,
+            limits,
+            [limit_exclusion_id(route) | exclude],
+            route_opts,
+            {attempt + 1, :tier_unavailable}
+          )
       end
     else
       {:error, :no_available_provider} when exclude != [] ->
@@ -2430,7 +2472,70 @@ defmodule TokengateWeb.ProxyController do
            else: o
       end)
 
-    Router.record_outcome(route, outcome, full_opts)
+    Router.record_outcome(route, classify_tier_outcome(route, outcome), full_opts)
+  end
+
+  # A best-effort tier (flex/spot) answers 429/5xx when its capacity is gone:
+  # that failure belongs to the OFFER, not to the credential it shares with the
+  # standard offer. It is re-labelled `:tier_unavailable` (outside the breaker's
+  # @counting_reasons — the key neither sums nor opens), the offer is cooled
+  # down, and any sticky pin on its route is released so the next request does
+  # not walk back into it. A success on a best-effort offer clears its cooldown.
+  defp classify_tier_outcome(route, {:failure, reason, message}) do
+    case tier_failure_reason(route, reason) do
+      :tier_unavailable ->
+        arm_tier_cooldown(route)
+        {:failure, :tier_unavailable, message}
+
+      reason ->
+        {:failure, reason, message}
+    end
+  end
+
+  defp classify_tier_outcome(route, {:failure, reason}) do
+    case tier_failure_reason(route, reason) do
+      :tier_unavailable ->
+        arm_tier_cooldown(route)
+        {:failure, :tier_unavailable}
+
+      reason ->
+        {:failure, reason}
+    end
+  end
+
+  defp classify_tier_outcome(route, :success) do
+    if best_effort_offer?(route), do: TierCooldown.clear(route.provider_model.id)
+    :success
+  end
+
+  defp tier_failure_reason(route, reason) when reason in [:rate_limited, :server_error] do
+    if best_effort_offer?(route), do: :tier_unavailable, else: reason
+  end
+
+  defp tier_failure_reason(_route, reason), do: reason
+
+  defp best_effort_offer?(%{provider_model: %{best_effort_tier: true}}), do: true
+  defp best_effort_offer?(_route), do: false
+
+  # Upstream statuses whose reason a best-effort offer re-labels to
+  # `:tier_unavailable` (429 and 5xx except 524, which keeps `:gateway_timeout`).
+  defp best_effort_status?(status), do: status in [429, 500, 502, 503, 504, 529]
+
+  defp arm_tier_cooldown(route) do
+    if best_effort_offer?(route) do
+      TierCooldown.arm(route.provider_model.id)
+      release_sticky_for_offer(route)
+    end
+
+    :ok
+  end
+
+  defp release_sticky_for_offer(route) do
+    StickyTracker.clear_all_for_provider([route.id])
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
   end
 
   defp release_active_probe do
@@ -3136,7 +3241,7 @@ defmodule TokengateWeb.ProxyController do
           {:ok, pid} ->
             ref = Process.monitor(pid)
 
-            case await_first_chunk(pid, ref) do
+            case await_first_chunk(pid, ref, route) do
               {:ok, first_chunk, resp_headers} ->
                 ttft_ms = System.monotonic_time(:millisecond) - request_start
                 record_attempt_outcome(route, :success, latency_ms: ttft_ms, streaming: true)
@@ -3782,11 +3887,12 @@ defmodule TokengateWeb.ProxyController do
     end
   end
 
-  defp await_first_chunk(pid, ref) do
-    # 10s por default (runtime.exs, `FIRST_TOKEN_TIMEOUT_MS`): lo que tarda un
-    # upstream colgado en dar su primer byte es latencia pura del cliente
-    # porque todavía no se le mandó nada.
-    timeout = Application.get_env(:tokengate, :first_token_timeout_ms, 10_000)
+  defp await_first_chunk(pid, ref, route) do
+    # Per-offer timeout (offer → provider → global `FIRST_TOKEN_TIMEOUT_MS`,
+    # 10s by default): what an upstream takes to give its first byte is pure
+    # latency for the client — nothing has been sent yet. A best-effort tier
+    # raises it on its own offer without slowing the rest.
+    timeout = ProviderLimits.first_token_timeout_ms(route.provider, route.provider_model)
     deadline = System.monotonic_time(:millisecond) + timeout
 
     receive do
@@ -3880,15 +3986,23 @@ defmodule TokengateWeb.ProxyController do
           {:sse_error, reason} ->
             # Mid-stream failure: record against breaker so an upstream that
             # emits 1 chunk and drops cannot keep resetting failures to 0.
+            # A best-effort offer stays out of the breaker's count; no cooldown
+            # here — the stream already committed its 200.
             Process.demonitor(ref, [:flush])
-            Router.record_outcome(route, {:failure, breaker_reason(stream_error_reason(reason))})
+
+            Router.record_outcome(
+              route,
+              {:failure, tier_failure_reason(route, breaker_reason(stream_error_reason(reason)))}
+            )
+
             finish_stream(conn, route, member, acc, 502, "stream_error")
 
           {:DOWN, ^ref, :process, ^pid, reason} ->
             if reason != :normal do
               Router.record_outcome(
                 route,
-                {:failure, breaker_reason(stream_error_reason(reason))}
+                {:failure,
+                 tier_failure_reason(route, breaker_reason(stream_error_reason(reason)))}
               )
             end
 
@@ -4796,15 +4910,19 @@ defmodule TokengateWeb.ProxyController do
   # `after` block), avoiding synchronous Postgres INSERT latency mid-failover.
   defp defer_fallback_log(conn, route, status, error_message) do
     error_reason =
-      case status do
-        400 -> "provider_bad_request"
-        429 -> "provider_rate_limited"
-        503 -> "provider_overloaded"
-        502 -> "provider_gateway_error"
-        500 -> "provider_internal_error"
-        401 -> "provider_auth_error"
-        nil -> "provider_error"
-        _ -> "provider_error_#{status}"
+      if best_effort_offer?(route) and best_effort_status?(status) do
+        "tier_unavailable"
+      else
+        case status do
+          400 -> "provider_bad_request"
+          429 -> "provider_rate_limited"
+          503 -> "provider_overloaded"
+          502 -> "provider_gateway_error"
+          500 -> "provider_internal_error"
+          401 -> "provider_auth_error"
+          nil -> "provider_error"
+          _ -> "provider_error_#{status}"
+        end
       end
 
     entry = %{

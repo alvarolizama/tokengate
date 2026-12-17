@@ -4,9 +4,10 @@ defmodule Tokengate.Providers.ProviderLimits do
 
   An API key is only an alias + secret, so the throttle lives on the provider
   (`max_rpm`, `max_concurrent`, `max_concurrent_per_user`,
-  `receive_timeout_ms`) and every key attached to it inherits the same gate.
-  A `provider_model` may override any of the four for that upstream offer only:
-  `nil` on the override means "inherit the provider's value".
+  `receive_timeout_ms`, `first_token_timeout_ms`) and every key attached to it
+  inherits the same gate. A `provider_model` may override any of the five for
+  that upstream offer only: `nil` on the override means "inherit the provider's
+  value".
 
   `nil` means unlimited for the three rate gates. For the receive timeout,
   `nil` means "use the global default" — the `:receive_timeout_ms` value under
@@ -45,6 +46,7 @@ defmodule Tokengate.Providers.ProviderLimits do
           max_concurrent: integer() | nil,
           max_concurrent_per_user: integer() | nil,
           receive_timeout_ms: integer(),
+          first_token_timeout_ms: integer(),
           daily_limit: daily_limit()
         }
   def effective_limits(provider, provider_model \\ nil) do
@@ -56,6 +58,7 @@ defmodule Tokengate.Providers.ProviderLimits do
         limit_value(provider_model, :max_concurrent_per_user) ||
           limit_value(provider, :max_concurrent_per_user),
       receive_timeout_ms: receive_timeout_ms(provider, provider_model),
+      first_token_timeout_ms: first_token_timeout_ms(provider, provider_model),
       daily_limit: daily_limit(provider_model)
     }
   end
@@ -130,6 +133,26 @@ defmodule Tokengate.Providers.ProviderLimits do
            limit_value(provider, :receive_timeout_ms) do
       ms when is_integer(ms) -> ms
       _ -> default_receive_timeout_ms()
+    end
+  end
+
+  @doc """
+  Global first-token timeout (ms): how long a streaming attempt waits for its
+  first chunk when neither the offer nor the provider sets one.
+  """
+  def default_first_token_timeout_ms do
+    Application.get_env(:tokengate, :first_token_timeout_ms, 10_000)
+  end
+
+  @doc """
+  Effective first-token timeout (ms): the `provider_model` override when set,
+  then the provider's own value, then the global default.
+  """
+  def first_token_timeout_ms(provider, provider_model \\ nil) do
+    case limit_value(provider_model, :first_token_timeout_ms) ||
+           limit_value(provider, :first_token_timeout_ms) do
+      ms when is_integer(ms) -> ms
+      _ -> default_first_token_timeout_ms()
     end
   end
 

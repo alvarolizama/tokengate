@@ -25,8 +25,8 @@ defmodule TokengateWeb.ProviderModelsSection do
   ## Limits
 
   The provider's limits are the defaults; each offer may override any of the
-  four (`max_rpm`, `max_concurrent`, `max_concurrent_per_user`,
-  `receive_timeout_ms`). Empty means "inherit".
+  five (`max_rpm`, `max_concurrent`, `max_concurrent_per_user`,
+  `receive_timeout_ms`, `first_token_timeout_ms`). Empty means "inherit".
 
   ## State
 
@@ -83,6 +83,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     input_cost_per_million output_cost_per_million cache_cost_per_million
     cache_write_cost_per_million pricing_unit unit_cost
     max_rpm max_concurrent max_concurrent_per_user receive_timeout_ms
+    first_token_timeout_ms best_effort_tier
     daily_limit_unit daily_limit_amount daily_limit_millions
   )
 
@@ -768,6 +769,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     |> Map.take(@form_fields)
     |> Map.put("enabled", checked?(params["enabled"]))
     |> Map.put("use_default_api_key", checked?(params["use_default_api_key"]))
+    |> Map.put("best_effort_tier", checked?(params["best_effort_tier"]))
   end
 
   defp checked?(nil), do: false
@@ -1351,6 +1353,31 @@ defmodule TokengateWeb.ProviderModelsSection do
                 placeholder={
                   inherited_placeholder(
                     @provider.receive_timeout_ms || ProviderLimits.default_receive_timeout_ms()
+                  )
+                }
+              />
+              <.input
+                field={@form[:first_token_timeout_ms]}
+                type="number"
+                label={gettext("First token timeout (ms)")}
+                placeholder={
+                  inherited_placeholder(
+                    @provider.first_token_timeout_ms ||
+                      ProviderLimits.default_first_token_timeout_ms()
+                  )
+                }
+              />
+            </div>
+
+            <div class="mt-5 rounded-box border border-base-300/70 p-3">
+              <.input
+                field={@form[:best_effort_tier]}
+                type="checkbox"
+                label={gettext("Best-effort tier (flex/spot)")}
+                id="pm-best-effort-tier"
+                hint={
+                  gettext(
+                    "A 429/5xx from this offer skips only this offer for a cooldown; it never counts against the key's breaker."
                   )
                 }
               />

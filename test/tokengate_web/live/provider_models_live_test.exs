@@ -612,6 +612,39 @@ defmodule TokengateWeb.ProviderModelsLiveTest do
              view,
              "#provider_model_receive_timeout_ms[placeholder='#{ProviderLimits.default_receive_timeout_ms()}']"
            )
+
+    assert has_element?(
+             view,
+             "#provider_model_first_token_timeout_ms[placeholder='#{ProviderLimits.default_first_token_timeout_ms()}']"
+           )
+
+    assert has_element?(view, "#pm-best-effort-tier")
+  end
+
+  test "best_effort_tier y first_token_timeout_ms se guardan desde el form", %{conn: conn} do
+    provider = create_provider(%{max_rpm: 100})
+    key = create_key(provider, %{name: "Default"})
+    {:ok, _} = Providers.set_default_api_key(provider, key)
+    offer = create_offer(provider, %{upstream_model: "flexy"})
+
+    conn = admin_session(conn)
+    {:ok, view, _html} = live(conn, models_path(provider))
+
+    view |> element("#edit-pm-#{offer.id}") |> render_click()
+
+    view
+    |> form("#provider-model-form",
+      provider_model: %{best_effort_tier: "true", first_token_timeout_ms: "45000"}
+    )
+    |> render_submit()
+
+    updated = Providers.get_provider_model!(offer.id)
+    assert updated.best_effort_tier
+    assert updated.first_token_timeout_ms == 45_000
+
+    view |> element("#edit-pm-#{offer.id}") |> render_click()
+    assert has_element?(view, "#provider_model_first_token_timeout_ms[value='45000']")
+    assert has_element?(view, "#pm-best-effort-tier[checked]")
   end
 
   # El pricing por tokens son tres tarifas por millón; una oferta por unidad

@@ -6,6 +6,8 @@ defmodule Tokengate.Routing.Supervisor do
 
     * `Tokengate.Routing.StickyTracker` – ETS-backed sticky-route GenServer
       (`{api_key_hash, model_id} -> model_route_id`).
+    * `Tokengate.Routing.TierCooldown` – ETS-backed per-offer cooldown for
+      best-effort tiers (flex/spot) after a 429/5xx.
     * `Tokengate.Routing.CredentialHealth` – ETS-backed soft health tracker
       per API key (slow-key degradation).
     * `Registry` (`Tokengate.Routing.CircuitBreakerRegistry`) – name registry
@@ -32,6 +34,7 @@ defmodule Tokengate.Routing.Supervisor do
   def init(_opts) do
     children = [
       {Tokengate.Routing.StickyTracker, name: Tokengate.Routing.StickyTracker},
+      {Tokengate.Routing.TierCooldown, name: Tokengate.Routing.TierCooldown},
       {Tokengate.Routing.CredentialHealth, name: Tokengate.Routing.CredentialHealth},
       {Registry, keys: :unique, name: Tokengate.Routing.CircuitBreakerRegistry},
       Tokengate.Routing.CircuitBreakerManager,

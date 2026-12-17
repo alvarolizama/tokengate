@@ -23,6 +23,7 @@ defmodule TokengateWeb.ProviderGeneralForm do
   attr :capability_choices, :list, default: []
   attr :decisions_shape?, :boolean, default: false
   attr :default_timeout_ms, :integer, required: true
+  attr :default_first_token_ms, :integer, required: true
   attr :path_override_count, :integer, default: 0
   attr :provider_event, :string, required: true
 
@@ -137,6 +138,17 @@ defmodule TokengateWeb.ProviderGeneralForm do
               hint={
                 gettext("Max wait per response. Empty = global default (%{ms} ms).",
                   ms: @default_timeout_ms
+                )
+              }
+            />
+            <.input
+              field={@form[:first_token_timeout_ms]}
+              type="number"
+              label={gettext("First token timeout (ms)")}
+              hint={
+                gettext(
+                  "Max wait for the first stream chunk. Empty = global default (%{ms} ms).",
+                  ms: @default_first_token_ms
                 )
               }
             />
