@@ -20,6 +20,7 @@ defmodule Tokengate.ProdSeedTest do
 
   @admin_email "prod-admin@example.com"
   @admin_password "s3cr3t-de-prod-123456"
+  @override_password "override-secreto-98765"
 
   # Todo lo que crea el seed de desarrollo. Nada de esto puede aparecer acá.
   @demo_emails ~w(dev@tokengate.local tester@tokengate.local)
@@ -30,11 +31,15 @@ defmodule Tokengate.ProdSeedTest do
   setup do
     previous = %{
       "TOKENGATE_ADMIN_EMAIL" => System.get_env("TOKENGATE_ADMIN_EMAIL"),
-      "TOKENGATE_ADMIN_PASSWORD" => System.get_env("TOKENGATE_ADMIN_PASSWORD")
+      "TOKENGATE_ADMIN_PASSWORD" => System.get_env("TOKENGATE_ADMIN_PASSWORD"),
+      "TOKENGATE_RESET_PASSWORD_EMAIL" => System.get_env("TOKENGATE_RESET_PASSWORD_EMAIL"),
+      "TOKENGATE_RESET_PASSWORD" => System.get_env("TOKENGATE_RESET_PASSWORD")
     }
 
     System.put_env("TOKENGATE_ADMIN_EMAIL", @admin_email)
     System.put_env("TOKENGATE_ADMIN_PASSWORD", @admin_password)
+    System.delete_env("TOKENGATE_RESET_PASSWORD_EMAIL")
+    System.delete_env("TOKENGATE_RESET_PASSWORD")
 
     on_exit(fn ->
       for {var, value} <- previous do
@@ -90,6 +95,69 @@ defmodule Tokengate.ProdSeedTest do
     eval_prod_seed()
 
     assert Repo.aggregate(User, :count) == 0
+  end
+
+  describe "override de contraseña por entorno" do
+    test "cambia la contraseña del usuario indicado y corta sus sesiones" do
+      eval_prod_seed()
+      admin = Repo.get_by(User, email: @admin_email)
+
+      System.put_env("TOKENGATE_RESET_PASSWORD_EMAIL", @admin_email)
+      System.put_env("TOKENGATE_RESET_PASSWORD", @override_password)
+
+      eval_prod_seed()
+
+      assert {:ok, updated} =
+               Tokengate.Accounts.authenticate_user(@admin_email, @override_password)
+
+      assert updated.id == admin.id
+      assert updated.session_version == admin.session_version + 1
+
+      assert {:error, :unauthorized} =
+               Tokengate.Accounts.authenticate_user(@admin_email, @admin_password)
+    end
+
+    test "es idempotente: si la contraseña ya coincide no toca el usuario" do
+      System.put_env("TOKENGATE_RESET_PASSWORD_EMAIL", @admin_email)
+      System.put_env("TOKENGATE_RESET_PASSWORD", @admin_password)
+
+      eval_prod_seed()
+      before = Repo.get_by(User, email: @admin_email)
+
+      eval_prod_seed()
+
+      after_run = Repo.get_by(User, email: @admin_email)
+      assert after_run.password_hash == before.password_hash
+      assert after_run.session_version == before.session_version
+    end
+
+    test "con una sola de las dos variables no hace nada" do
+      System.put_env("TOKENGATE_RESET_PASSWORD_EMAIL", @admin_email)
+
+      eval_prod_seed()
+      admin = Repo.get_by(User, email: @admin_email)
+
+      assert {:ok, _} = Tokengate.Accounts.authenticate_user(@admin_email, @admin_password)
+      assert admin.session_version == 0
+    end
+
+    test "un email sin usuario no falla ni crea cuentas" do
+      System.put_env("TOKENGATE_RESET_PASSWORD_EMAIL", "nadie@example.com")
+      System.put_env("TOKENGATE_RESET_PASSWORD", @override_password)
+
+      eval_prod_seed()
+
+      assert Repo.aggregate(User, :count) == 1
+    end
+
+    test "una contraseña inválida aborta con el motivo y sin filtrar el valor" do
+      System.put_env("TOKENGATE_RESET_PASSWORD_EMAIL", @admin_email)
+      System.put_env("TOKENGATE_RESET_PASSWORD", "corta")
+
+      error = assert_raise RuntimeError, fn -> eval_prod_seed() end
+      assert error.message =~ "TOKENGATE_RESET_PASSWORD rejected"
+      refute error.message =~ "corta"
+    end
   end
 
   test "rerank is no longer served or seeded" do

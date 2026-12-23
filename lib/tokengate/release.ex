@@ -21,6 +21,7 @@ defmodule Tokengate.Release do
 
   require Logger
 
+  alias Tokengate.Accounts
   alias Tokengate.Metrics.Rollup.HourlyAggregate
 
   @app :tokengate
@@ -92,6 +93,66 @@ defmodule Tokengate.Release do
       :ok
     end
   end
+
+  @doc """
+  Break-glass password override driven by environment variables.
+
+  `TOKENGATE_RESET_PASSWORD_EMAIL` names the account and
+  `TOKENGATE_RESET_PASSWORD` carries the replacement. Both must be present
+  (non-blank); either one alone is a no-op. The password obeys the same
+  complexity rules as the admin forms and an invalid one comes back as
+  `{:error, {:invalid_password, email, errors}}` so the seed can raise.
+
+  Idempotent: when the account already authenticates with that password
+  nothing is written — no `session_version` bump, so deploys do not revoke
+  live sessions. Called by `priv/repo/seeds_prod.exs`, i.e. on every boot
+  through `setup/0`; unset both vars once the recovery is done.
+  """
+  @spec reset_password_from_env() ::
+          {:ok, :skipped}
+          | {:ok, {:unchanged, String.t()}}
+          | {:ok, {:reset, String.t()}}
+          | {:error, {:user_not_found, String.t()}}
+          | {:error, {:invalid_password, String.t(), term()}}
+  def reset_password_from_env do
+    email = System.get_env("TOKENGATE_RESET_PASSWORD_EMAIL")
+    password = System.get_env("TOKENGATE_RESET_PASSWORD")
+
+    if present?(email) and present?(password) do
+      reset_password_for_email(email, password)
+    else
+      {:ok, :skipped}
+    end
+  end
+
+  defp reset_password_for_email(email, password) do
+    case Accounts.get_user_by_email(email) do
+      nil ->
+        {:error, {:user_not_found, email}}
+
+      %Accounts.User{password_hash: hash} = user when is_binary(hash) ->
+        if Bcrypt.verify_pass(password, hash) do
+          {:ok, {:unchanged, user.email}}
+        else
+          do_reset_password(user, password)
+        end
+
+      user ->
+        do_reset_password(user, password)
+    end
+  end
+
+  defp do_reset_password(user, password) do
+    case Accounts.reset_user_password(user, %{password: password}) do
+      {:ok, updated} ->
+        {:ok, {:reset, updated.email}}
+
+      {:error, changeset} ->
+        {:error, {:invalid_password, user.email, Keyword.get_values(changeset.errors, :password)}}
+    end
+  end
+
+  defp present?(value), do: value not in [nil, ""]
 
   @doc """
   Absolute path of the seed file `seed/0` evaluates.

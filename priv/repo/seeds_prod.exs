@@ -23,7 +23,16 @@
 # production instance ends up with a known-credential admin.
 #
 # TOKENGATE_ADMIN_EMAIL defaults to admin@tokengate.local. An existing admin is
-# left untouched: this never resets a password.
+# left untouched by the bootstrap above.
+#
+# Break-glass password override: when BOTH TOKENGATE_RESET_PASSWORD_EMAIL (the
+# user's email) and TOKENGATE_RESET_PASSWORD (the new password) are set, that
+# user's password is replaced on boot — the way to recover a locked-out account
+# from the deploy environment. The new password obeys the same complexity rules
+# as the admin forms (12-72 chars, a letter and a digit); an invalid one raises
+# so the boot log shows it. Idempotent: if the user already authenticates with
+# that password nothing is written, so a deploy does not revoke live sessions.
+# Unset both once the recovery is done.
 
 alias Tokengate.Accounts
 
@@ -41,7 +50,7 @@ cond do
       TOKENGATE_ADMIN_EMAIL) to bootstrap the admin from here instead.
     """)
 
-  (existing = Accounts.get_user_by_email(admin_email)) ->
+  existing = Accounts.get_user_by_email(admin_email) ->
     IO.puts("[seeds_prod] admin user #{existing.email} already exists — left untouched")
 
   true ->
@@ -55,6 +64,32 @@ cond do
       })
 
     IO.puts("[seeds_prod] seeded admin user: #{user.email}")
+end
+
+# ---------------------------------------------------------------------------
+# Break-glass password override
+# ---------------------------------------------------------------------------
+# TOKENGATE_RESET_PASSWORD_EMAIL names the account; TOKENGATE_RESET_PASSWORD
+# carries the replacement. Both are required: either one alone is a no-op.
+case Tokengate.Release.reset_password_from_env() do
+  {:ok, :skipped} ->
+    :ok
+
+  {:ok, {:unchanged, email}} ->
+    IO.puts(
+      "[seeds_prod] password for #{email} already matches TOKENGATE_RESET_PASSWORD — left untouched"
+    )
+
+  {:ok, {:reset, email}} ->
+    IO.puts("[seeds_prod] password reset for #{email}")
+
+  {:error, {:user_not_found, email}} ->
+    IO.puts(
+      "[seeds_prod] TOKENGATE_RESET_PASSWORD_EMAIL=#{email} matches no user — nothing reset"
+    )
+
+  {:error, {:invalid_password, email, errors}} ->
+    raise "TOKENGATE_RESET_PASSWORD rejected for #{email}: #{inspect(errors)}"
 end
 
 # ---------------------------------------------------------------------------

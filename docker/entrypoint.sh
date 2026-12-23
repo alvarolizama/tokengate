@@ -15,7 +15,8 @@
 #
 # Admin credentials come from TOKENGATE_ADMIN_EMAIL / TOKENGATE_ADMIN_PASSWORD
 # (email defaults to admin@tokengate.local). The seed is idempotent and never
-# duplicates the user.
+# duplicates the user. TOKENGATE_RESET_PASSWORD_EMAIL + TOKENGATE_RESET_PASSWORD
+# (both set) force that user's password on boot — see priv/repo/seeds_prod.exs.
 #
 # Set SKIP_MIGRATIONS=1 to bypass (one-off task containers).
 set -e
