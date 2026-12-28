@@ -42,7 +42,10 @@ defmodule TokengateWeb.DashboardLive do
   Real-time updates come from `Phoenix.PubSub` on the `"metrics:updated"`
   topic; the reload is debounced to one per `@reload_interval_ms` and reads
   from the cache first, so a burst of broadcasts collapses into one round of
-  Postgres work.
+  Postgres work. Only the activity bundle rides that tick: the personal slice
+  (memberships, credit summaries, keys, accessible models) is period-
+  independent, so it is read on mount and on a period change under a structural
+  TTL and refreshed on demand by the events that mutate it.
 
   All UI strings are in Spanish (the app's UI language); the msgids are English.
   """
@@ -76,6 +79,15 @@ defmodule TokengateWeb.DashboardLive do
   @pubsub Tokengate.PubSub
   @metrics_topic "metrics:updated"
   @reload_interval_ms 5_000
+
+  # The personal slice (memberships, credit summaries, keys, accessible models)
+  # is STRUCTURAL: it does not depend on the period on screen, so it keeps a TTL
+  # far above the reload cadence instead of the cache's 5 s default — a TTL
+  # equal to the cadence makes every `metrics:updated` tick a miss and pays the
+  # ~10 queries of `build_personal_data/1` again per viewer. Events that mutate
+  # it (revoke/hide/rename/create) invalidate the entry explicitly
+  # (`reload_personal_data/2`), so a change never waits for this TTL.
+  @personal_data_ttl_ms 60_000
 
   # The chart's metric selector travels as a string in the payload; the map is
   # the allowlist, so a forged value can never become an atom.
@@ -177,16 +189,17 @@ defmodule TokengateWeb.DashboardLive do
   end
 
   def handle_info(:reload_metrics, socket) do
-    user = socket.assigns[:current_user]
-
-    # Refresh path: both reads go through `DashboardCache` first, so a burst of
-    # pubsub broadcasts collapses into one computation per TTL window (5s) and
-    # every viewer of the subject shares it. A miss lands async, keeping the
-    # previous bundle on screen.
+    # Refresh path: the activity bundle goes through `DashboardCache` first, so
+    # a burst of pubsub broadcasts collapses into one computation per TTL
+    # window (5s) and every viewer of the subject shares it. A miss lands
+    # async, keeping the previous bundle on screen.
+    #
+    # The personal slice is deliberately NOT re-read here: it does not depend on
+    # the metrics being broadcast, it keeps its own structural TTL and its
+    # mutating events invalidate it explicitly.
     {:noreply,
      socket
      |> assign(:reload_scheduled, false)
-     |> load_personal_data(user)
      |> load_activity_async()}
   end
 
@@ -525,20 +538,23 @@ defmodule TokengateWeb.DashboardLive do
   ## Data loading ---------------------------------------------------------
 
   defp load_personal_data(socket, user) do
-    # Estas tarjetas se refrescan en cada cambio de período y en cada reload de
-    # pubsub (no sólo al montar), así que la pasada de queries del resumen de
-    # crédito se cachea con el mismo TTL de 5s que el resto del dashboard.
+    # The slice is period-independent and cached under a structural TTL
+    # (`@personal_data_ttl_ms`): it is read on mount and on a period change, and
+    # NEVER on the `metrics:updated` tick, so the cards that do not depend on
+    # the bundle stop paying their ~10 queries per viewer per reload.
     data =
-      DashboardCache.fetch_or_compute({:dashboard_personal, user.id}, fn ->
-        build_personal_data(user)
-      end)
+      DashboardCache.fetch_or_compute(
+        {:dashboard_personal, user.id},
+        fn -> build_personal_data(user) end,
+        ttl: @personal_data_ttl_ms
+      )
 
     socket
     |> assign(:memberships, data.memberships)
     |> assign(:groups, data.groups)
     |> assign(:accessible_models, Map.get(data, :accessible_models, []))
     # The keys travel with the personal data: one batched read, cached with
-    # the rest. An open panel refreshes on every pubsub reload
+    # the rest. The open panel is refreshed by the key events
     # (`reload_open_keys_panel`); closing it does not unload them — the next
     # open refetches them (`manage_keys`).
     |> assign(:keys, Map.get(data, :keys, []))

@@ -28,6 +28,9 @@ defmodule Tokengate.Metrics.Activity.Subject do
     key.
   * `top` and `position` rank peers out of the same grouped read as the
     totals — one statement per window half, never one per peer or per model.
+    That grouped read is org-wide, so it is cached by SPAN and shared by every
+    subject of the window (`shared_cube/2`): the subject's own figures are a
+    pivot of the shared rows, never a statement of their own.
 
   ## Who is who
 
@@ -57,12 +60,20 @@ defmodule Tokengate.Metrics.Activity.Subject do
   alias Tokengate.Metrics.Activity.Delta
   alias Tokengate.Metrics.Activity.Period
   alias Tokengate.Metrics.Activity.Totals
+  alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Metrics.RequestMetricsHourly
   alias Tokengate.Metrics.StatsMemory
   alias Tokengate.Providers
   alias Tokengate.Repo
 
   @top_limit 10
+
+  # TTL of the shared org-wide cube (see `shared_cube/2`). It must stay ABOVE
+  # the reload cadence of the subject pages (`DashboardLive`'s
+  # `@reload_interval_ms`, 5 s): a TTL equal to the cadence makes every tick a
+  # miss, which is exactly what turned N dashboards into N org-wide aggregates
+  # of the same window every 5 s.
+  @cube_ttl_ms 15_000
 
   # Same bucket rule as `Activity.Series.fetch_period/1`: hours up to a week,
   # days beyond it.
@@ -213,33 +224,41 @@ defmodule Tokengate.Metrics.Activity.Subject do
   # 30-day window (~1.2M rows, 24.657 buckets): 953ms with the joins and the
   # MAXes, 229ms without them, same numbers out — the names are resolved
   # afterwards against tables of 15 and 3 rows (see `label_user_rows/1`).
+  #
+  # The statement answers the INSTANCE, so it is shared by span and never by
+  # subject (`shared_cube/2`).
   defp raw_rows(from, to) do
     if DateTime.compare(from, to) == :lt do
-      rows =
-        StatsMemory.with_sort_budget(fn ->
-          RequestLog
-          |> where([rl], rl.inserted_at >= ^from and rl.inserted_at < ^to)
-          |> where([rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
-          |> group_by([rl], [rl.subject_type, rl.user_id, rl.service_id, rl.model_id])
-          |> select([rl], %{
-            subject_type: rl.subject_type,
-            user_id: rl.user_id,
-            service_id: rl.service_id,
-            model_id: rl.model_id,
-            requests: fragment("COUNT(*)::bigint"),
-            errors:
-              fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) >= 400)::bigint", rl.status_code),
-            prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.prompt_tokens),
-            completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.completion_tokens),
-            cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.cache_read_tokens),
-            cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
-            latency_sum_ms: fragment("COALESCE(SUM(?), 0)::bigint", rl.latency_ms),
-            latency_samples: fragment("COUNT(?)::bigint", rl.latency_ms)
-          })
-          |> Repo.all(timeout: stats_timeout())
-        end)
+      shared_cube({:subject_cube, :raw, from, to}, fn ->
+        rows =
+          StatsMemory.with_sort_budget(fn ->
+            RequestLog
+            |> where([rl], rl.inserted_at >= ^from and rl.inserted_at < ^to)
+            |> where([rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
+            |> group_by([rl], [rl.subject_type, rl.user_id, rl.service_id, rl.model_id])
+            |> select([rl], %{
+              subject_type: rl.subject_type,
+              user_id: rl.user_id,
+              service_id: rl.service_id,
+              model_id: rl.model_id,
+              requests: fragment("COUNT(*)::bigint"),
+              errors:
+                fragment(
+                  "COUNT(*) FILTER (WHERE COALESCE(?, 0) >= 400)::bigint",
+                  rl.status_code
+                ),
+              prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.prompt_tokens),
+              completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.completion_tokens),
+              cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.cache_read_tokens),
+              cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
+              latency_sum_ms: fragment("COALESCE(SUM(?), 0)::bigint", rl.latency_ms),
+              latency_samples: fragment("COUNT(?)::bigint", rl.latency_ms)
+            })
+            |> Repo.all(timeout: stats_timeout())
+          end)
 
-      label_user_rows(rows)
+        label_user_rows(rows)
+      end)
     else
       []
     end
@@ -249,35 +268,67 @@ defmodule Tokengate.Metrics.Activity.Subject do
   # day predicate) with the subject dimensions added, so summing these rows
   # gives exactly the instance totals the period bundle reports. Labels are
   # resolved outside the aggregate for the same reason as `raw_rows/2`.
+  #
+  # The span is the closed, hour-aligned part of a window: it is the same for
+  # every subject of that window and stable for as long as the window's right
+  # edge stays inside the rollup's cutoff, so it is the cube that travels best
+  # between the subject pages (`shared_cube/2`).
   defp rollup_rows(from, to) do
     if DateTime.compare(from, to) == :lt do
-      rows =
-        StatsMemory.with_sort_budget(fn ->
-          RequestMetricsHourly
-          |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
-          |> where([m], m.day >= ^DateTime.to_date(from))
-          |> where([m], m.day <= ^DateTime.to_date(to))
-          |> group_by([m], [m.subject_type, m.user_id, m.service_id, m.model_id])
-          |> select([m], %{
-            subject_type: m.subject_type,
-            user_id: m.user_id,
-            service_id: m.service_id,
-            model_id: m.model_id,
-            requests: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
-            errors: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
-            prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
-            completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
-            cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
-            cost_usd: fragment("COALESCE(SUM(?), 0)::numeric / 1000000", m.cost_micro),
-            latency_sum_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms),
-            latency_samples: fragment("COALESCE(SUM(?), 0)::bigint", m.latency_count)
-          })
-          |> Repo.all(timeout: stats_timeout())
-        end)
+      shared_cube({:subject_cube, :rollup, from, to}, fn ->
+        rows =
+          StatsMemory.with_sort_budget(fn ->
+            RequestMetricsHourly
+            |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+            |> where([m], m.day >= ^DateTime.to_date(from))
+            |> where([m], m.day <= ^DateTime.to_date(to))
+            |> group_by([m], [m.subject_type, m.user_id, m.service_id, m.model_id])
+            |> select([m], %{
+              subject_type: m.subject_type,
+              user_id: m.user_id,
+              service_id: m.service_id,
+              model_id: m.model_id,
+              requests: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+              errors: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
+              prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+              completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+              cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
+              cost_usd: fragment("COALESCE(SUM(?), 0)::numeric / 1000000", m.cost_micro),
+              latency_sum_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms),
+              latency_samples: fragment("COALESCE(SUM(?), 0)::bigint", m.latency_count)
+            })
+            |> Repo.all(timeout: stats_timeout())
+          end)
 
-      label_user_rows(rows)
+        label_user_rows(rows)
+      end)
     else
       []
+    end
+  end
+
+  # The org-wide cube of a span, shared by every subject that reads it.
+  #
+  # Both grouped statements above answer the INSTANCE, not one subject: every
+  # part of the bundle except `series` and `keys` — `totals`, `previous`,
+  # `instance`, `models`, `position` and `top` — is a pivot of the rows they
+  # return, cut in memory by `subject_rows/2`. Keying the cube by SPAN instead
+  # of by subject is what turns N subject pages of the same window into ONE
+  # aggregate per TTL instead of N.
+  #
+  # The key carries the EXACT span, so a hit answers with the rows of that very
+  # window: the same numbers the statement would return, only up to
+  # `@cube_ttl_ms` old — the same trade the subject bundles already make.
+  # `DashboardCache.fetch_or_compute/3` is single-flighted, so concurrent
+  # readers of a cold span never fan out onto Postgres.
+  #
+  # Callers that run without the supervision tree (release tasks, `with_repo`
+  # scripts) have no ETS table to read: there the cube is simply computed.
+  defp shared_cube(key, compute_fn) do
+    if DashboardCache.available?() do
+      DashboardCache.fetch_or_compute(key, compute_fn, ttl: @cube_ttl_ms)
+    else
+      compute_fn.()
     end
   end
 

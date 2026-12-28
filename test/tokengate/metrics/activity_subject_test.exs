@@ -14,6 +14,7 @@ defmodule Tokengate.Metrics.ActivitySubjectTest do
   alias Tokengate.Metrics.Activity
   alias Tokengate.Metrics.Activity.Consumer
   alias Tokengate.Metrics.Activity.Period
+  alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Providers
 
   @hour 3_600
@@ -105,6 +106,11 @@ defmodule Tokengate.Metrics.ActivitySubjectTest do
 
       # A tie on cost: 3, 3, 1 give 1, 1, 3.
       log(b, at(from, 9), cost_usd: "1.000000")
+
+      # The org-wide cube is shared by every subject of the same span, so a
+      # second read of this very window would answer with the rows the first
+      # one left: drop it to measure the rows written just above.
+      DashboardCache.invalidate_all()
 
       assert Activity.for_subject({:user, a_user.id}, from: from, to: to).position.rank_cost ==
                {1, 3}
