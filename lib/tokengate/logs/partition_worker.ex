@@ -122,6 +122,13 @@ defmodule Tokengate.Logs.PartitionWorker do
   # reporting it (see `drop_partition/1`).
   @drop_lock_timeout_ms 5_000
 
+  # How long the fast path waits for the locks it needs to attach a brand new
+  # (empty) partition before giving up and reporting it (see
+  # `try_fast_attach/2`). Same reasoning as the DROP: a long reader (an export,
+  # a dashboard scan, the rollup's aggregate) can hold `request_logs`, and a
+  # DDL that waits forever in the lock queue parks every proxy INSERT behind it.
+  @fast_attach_lock_timeout_ms 5_000
+
   @partition_prefix "request_logs_"
 
   @doc """
@@ -146,8 +153,9 @@ defmodule Tokengate.Logs.PartitionWorker do
     # default partition with no bound of its own: a slow or failing prune skipped
     # the DROP for as long as the problem lasted, and an instance at 90 days of
     # retention ended up carrying 144 partitions.
-    run_steps(maintenance_steps())
-    :ok
+    maintenance_steps()
+    |> run_steps()
+    |> steps_result()
   end
 
   @doc """
@@ -192,6 +200,35 @@ defmodule Tokengate.Logs.PartitionWorker do
     kind, reason ->
       Logger.error("PartitionWorker: #{name} failed: #{inspect({kind, reason})}")
       {:error, {kind, reason}}
+  end
+
+  @doc """
+  Turns the result map of `run_steps/1` into the job's result.
+
+  `:ok` only when EVERY step succeeded. Any step that failed makes this return
+  `{:error, {:steps_failed, names}}`, which is what lets Oban retry the job
+  (`max_attempts: 3`): `perform/1` used to discard the map and return `:ok`, so a
+  transient failure of `ensure_upcoming_partitions` (a lock wait, a DB hiccup at
+  00:05) was recorded as a successful run — the day's partition was never
+  created, every insert of the day fell into `request_logs_default`, and nobody
+  retried until the next nightly backfill had to move a whole day of rows.
+
+  Retrying is safe: every step is idempotent (`IF EXISTS`, `IF NOT EXISTS`,
+  `attached?` guards, bounded resumable DELETEs), so a retry only re-runs the
+  work that had not been done yet. The names are sorted so the error is stable.
+  """
+  @spec steps_result(%{optional(atom()) => :ok | {:error, term()}}) ::
+          :ok | {:error, {:steps_failed, [atom()]}}
+  def steps_result(results) do
+    case for {name, {:error, _reason}} <- results, do: name do
+      [] ->
+        :ok
+
+      failed ->
+        failed = Enum.sort(failed)
+        Logger.error("PartitionWorker: steps failed, job will be retried: #{inspect(failed)}")
+        {:error, {:steps_failed, failed}}
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -606,14 +643,51 @@ defmodule Tokengate.Logs.PartitionWorker do
   # Internals
   # ---------------------------------------------------------------------------
 
+  # Fast path: the new partition is created standalone and attached, under a
+  # bounded wait for its locks.
+  #
+  # `CREATE TABLE #{name} PARTITION OF request_logs` takes ACCESS EXCLUSIVE on
+  # the parent, and Postgres grants it in queue order: if any transaction holds
+  # ACCESS SHARE on `request_logs` (an export, a dashboard scan, the rollup's
+  # aggregate) the DDL sits in the lock queue and EVERY new proxy INSERT queues
+  # behind it — the hot path stalls until the pool runs out of connections. The
+  # standalone + `ATTACH PARTITION` recipe (the one `attach_with_backfill/2`
+  # already uses) only asks SHARE UPDATE EXCLUSIVE on the parent, so inserts
+  # keep flowing, and `SET LOCAL lock_timeout` turns a blocked attach into a
+  # fast failure that the next Oban attempt retries instead of an unbounded
+  # wait. The result is the same partition, over the same range.
   defp try_fast_attach(name, date) do
     {from_iso, to_iso} = partition_bounds(date)
 
-    Repo.query!(
-      "CREATE TABLE #{name} PARTITION OF request_logs FOR VALUES FROM ('#{from_iso}') TO ('#{to_iso}')"
-    )
+    result =
+      Repo.transaction(fn ->
+        Repo.query!("SET LOCAL lock_timeout = '#{@fast_attach_lock_timeout_ms}ms'")
 
-    {:ok, :created}
+        Repo.query!(
+          "CREATE TABLE IF NOT EXISTS #{name} (LIKE request_logs_default INCLUDING ALL)"
+        )
+
+        Repo.query!(
+          "ALTER TABLE request_logs ATTACH PARTITION #{name} FOR VALUES FROM ('#{from_iso}') TO ('#{to_iso}')"
+        )
+      end)
+
+    case result do
+      {:ok, _} ->
+        {:ok, :created}
+
+      {:error, %Postgrex.Error{postgres: %{code: :check_violation}}} ->
+        # Rows for this range still live in the default partition, so the ATTACH
+        # cannot adopt the range: move them first (the standalone table is
+        # rolled back with the transaction).
+        attach_with_backfill(name, date)
+
+      {:error, reason} ->
+        # Anything else (a lock timeout, a connection drop) is reported, not
+        # swallowed: `run_steps/1` marks the step failed and Oban retries the
+        # job instead of parking every proxy INSERT behind a queued DDL.
+        raise "unexpected fast ATTACH failure for #{name}: #{inspect(reason)}"
+    end
   rescue
     e in Postgrex.Error ->
       if e.postgres.code == :check_violation do
