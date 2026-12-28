@@ -445,19 +445,24 @@ defmodule TokengateWeb.TopupsLive do
   # travels as `_target`. The old clause expected `%{"q" => _}` and never
   # matched a real payload, so the LiveView died on the first keystroke. The
   # catch-all closes the family: an unexpected payload is ignored.
+  # Two payload shapes reach this handler and BOTH must filter, or the field
+  # looks alive and does nothing while typing:
+  #
+  #   * `value` — what an input-level `phx-change` ships, and what
+  #     `LiveViewTest.render_change/2` puts the typed value under;
+  #   * `owner_query` — the field's own name, which a form serialization (the
+  #     input sits inside `topup-form`) carries alongside the hidden
+  #     `idempotency_key`.
+  #
+  # `value` wins when the two disagree: in a test the serialized field is the
+  # value rendered BEFORE the keystroke, so preferring it would search for the
+  # previous query.
   def handle_event("search_owner", %{"value" => query}, socket) when is_binary(query) do
-    if socket.assigns.editing_topup_id do
-      {:noreply, socket}
-    else
-      results =
-        case socket.assigns.owner_kind do
-          "user" -> search_users(query)
-          "service" -> search_services(query)
-          _ -> []
-        end
+    search_owner(query, socket)
+  end
 
-      {:noreply, socket |> assign(:owner_query, query) |> assign(:owner_results, results)}
-    end
+  def handle_event("search_owner", %{"owner_query" => query}, socket) when is_binary(query) do
+    search_owner(query, socket)
   end
 
   def handle_event("search_owner", _params, socket), do: {:noreply, socket}
@@ -673,6 +678,21 @@ defmodule TokengateWeb.TopupsLive do
   defp blank_to_nil(""), do: nil
   defp blank_to_nil(nil), do: nil
   defp blank_to_nil(value), do: value
+
+  defp search_owner(query, socket) do
+    if socket.assigns.editing_topup_id do
+      {:noreply, socket}
+    else
+      results =
+        case socket.assigns.owner_kind do
+          "user" -> search_users(query)
+          "service" -> search_services(query)
+          _ -> []
+        end
+
+      {:noreply, socket |> assign(:owner_query, query) |> assign(:owner_results, results)}
+    end
+  end
 
   defp search_users(query), do: Accounts.search_users_for_picker(query, 8)
 

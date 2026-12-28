@@ -622,4 +622,37 @@ defmodule TokengateWeb.TopupsLiveTest do
       refute has_element?(deep_view, "#selected-owner")
     end
   end
+
+  # El input del picker vive dentro de `topup-form`, así que LiveView manda el
+  # payload del FORM (`owner_query` + `idempotency_key`): el handler tiene que
+  # filtrar con esa forma, no sólo con `value`.
+  test "el buscador de owner filtra al escribir", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/budget/topups")
+
+    needle = user_fixture()
+    other = user_fixture()
+
+    view |> element("#new-topup-btn") |> render_click()
+    render_async(view)
+
+    html =
+      render_hook(view, "search_owner", %{
+        "owner_query" => needle.email,
+        "idempotency_key" => "tok-unused"
+      })
+
+    assert html =~ "select-owner-"
+    assert html =~ needle.email
+    refute html =~ other.email
+
+    empty =
+      render_hook(view, "search_owner", %{
+        "owner_query" => "no-existe-#{unique()}",
+        "idempotency_key" => "tok-unused"
+      })
+
+    refute empty =~ "select-owner-"
+  end
 end
