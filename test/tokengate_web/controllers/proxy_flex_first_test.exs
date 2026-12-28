@@ -460,7 +460,7 @@ defmodule TokengateWeb.ProxyFlexFirstTest do
       refute TierCooldown.active?("offer-cooldown-expiry")
     end
 
-    test "a 401 from a best-effort offer still disables the key (auth_error untouched)", %{
+    test "a 401 from a best-effort offer cools the offer down and leaves the key alone", %{
       conn: conn
     } do
       %{group: group, token: token} = tenant_fixture()
@@ -468,11 +468,12 @@ defmodule TokengateWeb.ProxyFlexFirstTest do
       {provider, key} = tier_provider_fixture()
       key_id = key.id
 
-      mount_offer(model, provider, %{
-        priority: 0,
-        best_effort_tier: true,
-        upstream_model: "flex-upstream"
-      })
+      {flex_offer, _route} =
+        mount_offer(model, provider, %{
+          priority: 0,
+          best_effort_tier: true,
+          upstream_model: "flex-upstream"
+        })
 
       mount_offer(model, provider, %{priority: 1, upstream_model: "standard-upstream"})
 
@@ -484,9 +485,24 @@ defmodule TokengateWeb.ProxyFlexFirstTest do
         |> authed_conn(token)
         |> post(~p"/v1/chat/completions", chat_body(model.name))
 
+      # El 401 es del TIER: la oferta flex se enfria…
+      assert TierCooldown.active?(flex_offer.id)
+
+      # …y la key que ese tier comparte con el lane Standard no paga por él: ni
+      # se desactiva ni la quema el breaker. ESTE request se queda sin
+      # candidatos (la cascada excluye la key que falló)…
       assert conn.status == 503
-      assert_receive {:credential_error, ^key_id, "auth_error_401"}, 1_000
-      assert Providers.get_api_key!(key_id).status == "error"
+      refute_receive {:credential_error, ^key_id, _reason}, 200
+      assert Providers.get_api_key!(key_id).status == "active"
+
+      # …y el siguiente, con la oferta flex en cooldown, lo sirve el lane
+      # Standard con esa misma key: el proveedor nunca quedó bloqueado.
+      conn2 =
+        Phoenix.ConnTest.build_conn()
+        |> authed_conn(token)
+        |> post(~p"/v1/chat/completions", chat_body(model.name))
+
+      assert %{"choices" => [%{"message" => %{"content" => "ok"}}]} = json_response(conn2, 200)
     end
 
     test "an offer without best_effort_tier keeps counting its 429s toward the breaker", %{

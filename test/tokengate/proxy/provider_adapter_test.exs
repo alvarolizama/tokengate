@@ -89,7 +89,9 @@ defmodule Tokengate.Proxy.ProviderAdapterTest do
 
       assert ProviderAdapter.classify_response(403, body) == :model_not_available
       assert ProviderAdapter.classify_response(401, "not json at all") == :auth_error
-      assert ProviderAdapter.classify_response(403, nil) == :auth_error
+      # Un 403 que el gateway no pudo decodificar no dice nada de la
+      # credencial: no la desactiva (lo decide el breaker, que notifica).
+      assert ProviderAdapter.classify_response(403, nil) == :server_error
     end
 
     test "every other status keeps the status-only reading" do

@@ -236,9 +236,10 @@ defmodule Tokengate.Proxy.ProviderAdapter do
       `:auth_error`, the credential-wide failure that disables it.
     * everything else -> `classify_status/1` unchanged.
 
-  A body the gateway cannot read is treated conservatively: an unreadable
-  `403` keeps the historical `:auth_error` (disable + alarm) instead of
-  silently hammering a key that may be dead.
+  A body the gateway cannot read says nothing about the credential: an
+  unreadable `403` is `:server_error` (the breaker counts it, notifies and
+  recovers through its probes) instead of disabling a key over a refusal that
+  may be model-, tier- or edge-specific. A `401` still disables.
   """
   @spec classify_response(non_neg_integer(), map() | String.t() | nil) :: failure_reason()
   def classify_response(402, _error), do: :billing_error
@@ -247,11 +248,23 @@ defmodule Tokengate.Proxy.ProviderAdapter do
     cond do
       scoped_rejection?(error) -> :model_not_available
       status == 403 and waf_challenge?(error) -> :server_error
+      # A 403 whose body the gateway could not decode into an envelope says
+      # nothing about the credential: disabling the key on it takes every lane
+      # of the provider out over a refusal that may be model-, tier- or
+      # edge-specific. It counts as a server error instead, so the breaker —
+      # which notifies and recovers through its probes — decides. A 401 is
+      # unambiguous and still disables.
+      status == 403 and not readable_error?(error) -> :server_error
       true -> classify_status(status)
     end
   end
 
   def classify_response(status, _error), do: classify_status(status)
+
+  # `nil`, the raw string of a non-JSON body, or an empty map: the gateway has
+  # no envelope to read.
+  defp readable_error?(error) when is_map(error), do: map_size(error) > 0
+  defp readable_error?(_error), do: false
 
   # Un HTML de CDN/WAF (Cloudflare "Just a moment…", nginx/edge 403) NO es una
   # API key revocada ni un fallo permanente del proveedor; tratarlo como
