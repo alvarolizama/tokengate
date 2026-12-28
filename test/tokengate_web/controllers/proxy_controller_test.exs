@@ -1138,7 +1138,7 @@ defmodule TokengateWeb.ProxyControllerTest do
     end)
   end
 
-  test "a 401 on the first key disables it and the offer's second key serves", %{conn: conn} do
+  test "a 401 on the first key leaves it active and the offer's second key serves", %{conn: conn} do
     f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
     %{keys: [first, second]} = mount_extra_keys(f, extra_members: 1)
 
@@ -1151,13 +1151,17 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert json_response(conn, 200)
 
-    # Dos intentos con dos keys DISTINTAS de la MISMA oferta: la 401 quedó
-    # desactivada y el reintento lo sirvió la siguiente key ordenada.
+    # Dos intentos con dos keys DISTINTAS de la MISMA oferta: la 401 ya no
+    # desactiva nada y el reintento lo sirvió la siguiente key ordenada.
     keys = upstream_api_keys()
     assert keys == [first.api_key_encrypted, second.api_key_encrypted]
 
-    assert Providers.get_api_key!(first.id).status == "error"
+    assert Providers.get_api_key!(first.id).status == "active"
     assert Providers.get_api_key!(second.id).status == "active"
+
+    # Con otra key activa la oferta NO se enfria: enfriarla sacaria tambien a
+    # las keys sanas de la rotacion.
+    refute Tokengate.Routing.TierCooldown.active?(f.model_provider.provider_model_id)
   end
 
   # A dead credential is the gateway's problem, not the client's: with no
@@ -3984,18 +3988,23 @@ defmodule TokengateWeb.ProxyControllerTest do
   end
 
   # The other side of F14: a 403 that says nothing about a plan or a model is
-  # still the credential's own failure and must keep disabling it.
-  #
-  # This only became assertable with the `error_at` fix in
-  # `disable_credential_async/3`: `DateTime.utc_now/0` carries microseconds and
-  # the `:utc_datetime` column rejects them, so the Task used to die before the
-  # update AND before the broadcast — the disable was a silent no-op.
-  test "a 403 about the key itself still disables the credential", %{conn: conn} do
-    %{token: token, model: model, credential: credential} =
-      proxy_fixture(%{model_type: "stt", provider_path: "keyforbidden"})
+  # the key's own failure — and an auth error is an OFFER-level failure on every
+  # tier: the credential is never disabled and the breaker never counts it. The
+  # offer cools down (it has no other key) and the next request walks to the next
+  # candidate.
+  test "a 403 about the key itself cools the offer down and leaves the credential alone", %{
+    conn: conn
+  } do
+    %{
+      token: token,
+      model: model,
+      credential: credential,
+      model_provider: model_provider
+    } = proxy_fixture(%{model_type: "stt", provider_path: "keyforbidden"})
 
     Phoenix.PubSub.subscribe(Tokengate.PubSub, "alerts")
     credential_id = credential.id
+    offer_id = model_provider.provider_model_id
 
     conn =
       conn
@@ -4003,11 +4012,12 @@ defmodule TokengateWeb.ProxyControllerTest do
       |> put_req_header("content-type", "multipart/form-data; boundary=#{@boundary}")
       |> post(~p"/v1/audio/transcriptions", stt_multipart(model.name, "json"))
 
-    # No candidate left once the credential is disabled.
+    # No candidate left: the cascade excludes the key that failed.
     assert conn.status == 503
 
-    assert_receive {:credential_error, ^credential_id, "auth_error_403"}, 1_000
-    assert Providers.get_api_key!(credential_id).status == "error"
+    refute_receive {:credential_error, ^credential_id, _reason}, 150
+    assert Providers.get_api_key!(credential_id).status == "active"
+    assert Tokengate.Routing.TierCooldown.active?(offer_id)
   end
 
   # P13 (F25): a 524 is the upstream's own edge timing out. The credential is
@@ -5203,5 +5213,140 @@ defmodule TokengateWeb.ProxyControllerTest do
       assert served.cost_source == "upstream"
       assert Decimal.equal?(served.provider_cost_usd, Decimal.new("0.000150"))
     end
+  end
+
+  ## A10 — retry waits must not hold the offer's concurrency slots ###########
+  #
+  # The offer counter is what the audit is about: a request that answered
+  # 429/5xx used to sleep its whole backoff still counting in `max_concurrent`
+  # (and `max_concurrent_per_user`, plus the offer's daily hold), so the
+  # effective quota shrank exactly when the offer was saturated.
+
+  test "the retry wait releases the offer concurrency slot", %{conn: conn} do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+    %{keys: [first, _second]} = mount_extra_keys(f, extra_members: 1)
+    reject_api_key(500, first)
+
+    offer_gate = {:pm, f.model_provider.provider_model_id}
+
+    started_at = System.monotonic_time(:millisecond)
+    _sampler = sample_gate(offer_gate, 4_000)
+
+    conn =
+      with_retry_pacing(
+        [same_key_retry_waits_ms: [500, 500], key_switch_retry_wait_ms: 100],
+        fn ->
+          conn
+          |> authed_conn(f.token)
+          |> post(~p"/v1/chat/completions", chat_body(f.model.name))
+        end
+      )
+
+    ended_at = System.monotonic_time(:millisecond)
+    assert json_response(conn, 200)
+
+    assert_receive {:gate_samples, samples}, 10_000
+
+    # Only the samples taken while the request was still running, minus a
+    # margin at the tail: the counter honestly drops to 0 once the request
+    # returns, and that would make a slot held for the whole wait look free.
+    in_flight =
+      Enum.filter(samples, fn {at, _count} -> at >= started_at and at <= ended_at - 200 end)
+
+    taken = Enum.find_index(in_flight, fn {_at, count} -> count > 0 end)
+    assert taken, "the offer slot was never observed taken during the request"
+
+    freed = Enum.count(Enum.drop(in_flight, taken), fn {_at, count} -> count == 0 end)
+
+    assert freed >= 10,
+           "the offer slot stayed taken for the whole retry wait (freed samples: #{freed})"
+
+    assert Limits.current_concurrency(offer_gate) == 0
+  end
+
+  # Every attempt of one request must travel byte-identical to the upstream:
+  # the per-attempt body is now memoized instead of rebuilt from scratch, and
+  # this pins the invariant that memoization is allowed to lean on.
+  test "every attempt of a retry sends a byte-identical body upstream", %{conn: conn} do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+    %{keys: [first, _second]} = mount_extra_keys(f, extra_members: 1)
+    reject_api_key(500, first)
+
+    conn =
+      with_retry_pacing([same_key_retry_waits_ms: [10, 10], key_switch_retry_wait_ms: 10], fn ->
+        conn
+        |> authed_conn(f.token)
+        |> post(~p"/v1/chat/completions", chat_body(f.model.name))
+      end)
+
+    assert json_response(conn, 200)
+
+    bodies = collect_upstream_raw_bodies()
+
+    assert length(bodies) > 1
+    assert Enum.uniq(bodies) == [hd(bodies)]
+  end
+
+  # Samples `gate`'s in-flight counter every 5 ms for `duration_ms` and sends
+  # the `{monotonic_ms, count}` list back when it is done.
+  defp sample_gate(gate, duration_ms) do
+    parent = self()
+    deadline = System.monotonic_time(:millisecond) + duration_ms
+
+    spawn_link(fn ->
+      loop = fn loop, acc ->
+        now = System.monotonic_time(:millisecond)
+
+        if now >= deadline do
+          send(parent, {:gate_samples, Enum.reverse(acc)})
+        else
+          # 1 ms: an attempt holds the offer slot for only a few milliseconds
+          # (the fake upstream answers immediately), so a 5 ms poll can step
+          # over every hold and wrongly conclude the slot was never taken.
+          Process.sleep(1)
+          loop.(loop, [{now, Limits.current_concurrency(gate)} | acc])
+        end
+      end
+
+      loop.(loop, [])
+    end)
+  end
+
+  # Drains every {:provider_raw_body, body, _} message from the mailbox: the
+  # exact bytes each upstream attempt received.
+  defp collect_upstream_raw_bodies do
+    for _ <- 1..100 do
+      receive do
+        {:provider_raw_body, body, _headers} -> body
+      after
+        0 -> nil
+      end
+    end
+    |> Enum.reject(&is_nil/1)
+  end
+
+  # Un tier best-effort (flex/spot) comparte la key con el lane Standard del
+  # mismo modelo: lo que él responde no puede costar la credencial. Un 401
+  # suyo enfria la OFERTA (y suelta el pin), no desactiva la key ni abre el
+  # breaker.
+  test "a best-effort offer's 401 never disables the shared credential", %{conn: conn} do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+
+    offer = Providers.get_provider_model!(f.model_provider.provider_model_id)
+    offer |> Ecto.Changeset.change(best_effort_tier: true) |> Repo.update!()
+
+    reject_api_key(401, f.credential)
+
+    conn
+    |> authed_conn(f.token)
+    |> post(~p"/v1/chat/completions", chat_body(f.model.name))
+
+    assert Providers.get_api_key!(f.credential.id).status == "active"
+    assert CircuitBreakerManager.status(f.credential.id) == :closed
+
+    # …y la falla se registró como del TIER: la oferta quedó en cooldown. Sin
+    # esto el test pasaría en vacío si el request nunca hubiera llegado al
+    # upstream.
+    assert Tokengate.Routing.TierCooldown.active?(offer.id)
   end
 end
