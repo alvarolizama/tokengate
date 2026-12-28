@@ -513,8 +513,10 @@ defmodule TokengateWeb.StatsExportControllerTest do
 
   describe "logs export period coverage" do
     # F40: the export used to build the whole CSV in memory (up to 50k rows plus
-    # preloads) and silently drop the tail past the cap. It now streams: the
-    # response is chunked and fed by a `Repo.stream/2` cursor.
+    # preloads) and silently drop the tail past the cap. It now walks the window
+    # in keyset batches (`Tokengate.Logs.ExportBatches`): the response is
+    # chunked and no transaction or pool connection is held while the client
+    # receives the file.
     test "streams the file in chunks and keeps every row of the window", %{conn: conn} do
       %{owner: owner, owner_password: password} = group_with_log()
 

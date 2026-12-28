@@ -40,18 +40,20 @@ defmodule TokengateWeb.StatsExportController do
 
   The response is written with `send_chunked/2` as the rows are produced:
 
-    * the log/error exports go through `Logs.stream_logs_for_export/1` — ONE
-      cursor query (`Repo.stream/2`) with the member/group/provider identity
-      resolved by joins, so a 30d window no longer materializes up to 50k rows
-      (plus every preloaded association) in memory;
+    * the log/error exports are walked in keyset batches
+      (`Tokengate.Logs.ExportBatches`, built on `Logs.stream_logs_for_export/1`)
+      — ONE shape of query with the member/group/provider identity resolved by
+      joins, so a 30d window no longer materializes up to 50k rows (plus every
+      preloaded association) in memory, and NO transaction or pool connection
+      is held while the client receives the file;
     * the aggregate exports (models, groups, providers, services) are already
       one row per dimension, so they are chunked from the list the rollup
-      returns.
+      returns — computed lazily, after the header is already on the wire.
 
   There is no row cap: a cap made the file LOOK complete while it silently
-  dropped the tail. The window (`period`) is the bound, and the DB cursor and
-  its transaction carry an explicit budget (ten minutes) so a long window is
-  not aborted mid-file by the default DBConnection timeout.
+  dropped the tail. The window (`period`) is the bound, and each batch query
+  carries an explicit budget (ten minutes) so a long window is not aborted
+  mid-file by the default DBConnection timeout.
 
   Returns a CSV file download with `Content-Disposition: attachment`.
   """
@@ -63,6 +65,7 @@ defmodule TokengateWeb.StatsExportController do
   alias Tokengate.Accounts
   alias Tokengate.Accounts.ApiKey
   alias Tokengate.Logs
+  alias Tokengate.Logs.ExportBatches
   alias Tokengate.Metrics.Activity
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.StatsQueries
@@ -73,7 +76,7 @@ defmodule TokengateWeb.StatsExportController do
   alias TokengateWeb.StatsLive.Agents, as: AgentsStats
   alias TokengateWeb.TimezoneHelper
 
-  # Rows per DB cursor fetch, and lines per socket chunk.
+  # Rows per keyset batch query, and lines per socket chunk.
   @chunk_rows 500
 
   # The Overview CSV mirrors the screen's requests card: the cost ranking
@@ -93,9 +96,9 @@ defmodule TokengateWeb.StatsExportController do
     cuando modelo proveedor)a
   @overview_header Enum.map(@overview_columns, &Atom.to_string/1)
 
-  # Explicit budget for one export: the cursor fetch and the transaction that
-  # owns it. The default 15s DBConnection timeout aborts a long window halfway
-  # through the file.
+  # Explicit budget for one batch query of an export. The default 15s
+  # DBConnection timeout aborts a long window halfway through the file; there
+  # is no transaction left to hold open between batches.
   @export_timeout_ms 600_000
 
   # Query-param vocabulary for `sort`: the SAME names the tables expose as
@@ -170,9 +173,10 @@ defmodule TokengateWeb.StatsExportController do
   ## Chunked CSV writer -----------------------------------------------------
 
   # Each export is `{:ok, {filename, header_cells, source}}` where source is
-  # either a DB cursor (`{:db, query, row_fun}`) or an in-memory list already
-  # bounded by its dimension (`{:mem, rows, row_fun}`). `row_fun` takes
-  # `(row, api_key_labels)` and returns the CSV cells for that row.
+  # either a keyset batch walk over the log window (`{:batches, filters,
+  # row_fun}`) or an in-memory list already bounded by its dimension
+  # (`{:mem, rows_or_closure, row_fun}`). `row_fun` takes `(row, api_key_labels)`
+  # and returns the CSV cells for that row.
   defp stream_csv(conn, filename, header, source) do
     conn =
       conn
@@ -183,28 +187,8 @@ defmodule TokengateWeb.StatsExportController do
     conn = chunk_line(conn, header)
 
     case source do
-      {:db, query, row_fun} ->
-        transaction =
-          Repo.transaction(
-            fn ->
-              stream = Repo.stream(query, max_rows: @chunk_rows, timeout: @export_timeout_ms)
-              write_rows(conn, stream, row_fun)
-            end,
-            timeout: @export_timeout_ms
-          )
-
-        case transaction do
-          {:ok, conn} ->
-            conn
-
-          {:error, reason} ->
-            # The status and the first rows are already on the wire: the file
-            # is truncated and there is no way to turn it into an error page.
-            # Log it loudly — a half CSV that nobody notices is the old silent
-            # truncation in a new dress.
-            Logger.error("stats export failed mid-stream: #{inspect(reason)}")
-            conn
-        end
+      {:batches, filters, row_fun} ->
+        write_batches(conn, filters, row_fun)
 
       {:mem, source, row_fun} ->
         case materialize(source) do
@@ -219,6 +203,41 @@ defmodule TokengateWeb.StatsExportController do
             Logger.error("stats export failed before writing rows: #{message}")
             chunk_line(conn, ["# export incompleto: " <> message])
         end
+    end
+  end
+
+  # The log/error exports walk the window batch by batch, OUTSIDE any
+  # transaction: every batch is a short `Repo.all/2`, so the pool connection is
+  # back in the pool while the client receives the file and no snapshot stays
+  # open for the whole download. `Tokengate.Logs.ExportBatches` builds each
+  # batch from the SAME query the single cursor used, with the keyset cursor
+  # `Logs.maybe_before/2` already provides — rows and their order are
+  # unchanged.
+  defp write_batches(conn, filters, row_fun) do
+    try do
+      {conn, _labels} =
+        filters
+        |> ExportBatches.batches(batch_rows: @chunk_rows, timeout: @export_timeout_ms)
+        |> Enum.reduce_while({conn, %{}}, fn batch, {conn, labels} ->
+          case write_batch(conn, batch, row_fun, labels) do
+            {:ok, conn, labels} -> {:cont, {conn, labels}}
+            {:error, conn, labels} -> {:halt, {conn, labels}}
+          end
+        end)
+
+      conn
+    rescue
+      error ->
+        # The status and the first rows are already on the wire: the file is
+        # truncated and there is no way to turn it into an error page. Log it
+        # loudly — a half CSV that nobody notices is the old silent truncation
+        # in a new dress.
+        Logger.error("stats export failed mid-stream: #{inspect(error)}")
+        conn
+    catch
+      kind, reason ->
+        Logger.error("stats export failed mid-stream: #{inspect({kind, reason})}")
+        conn
     end
   end
 
@@ -237,20 +256,29 @@ defmodule TokengateWeb.StatsExportController do
       rows
       |> Stream.chunk_every(@chunk_rows)
       |> Enum.reduce_while({conn, %{}}, fn batch, {conn, labels} ->
-        labels = merge_api_key_labels(batch, labels)
-
-        chunk =
-          batch
-          |> Enum.map(fn row -> row_fun.(row, labels) end)
-          |> Enum.map_join("\n", &Enum.join(&1, ","))
-
-        case Plug.Conn.chunk(conn, chunk <> "\n") do
-          {:ok, conn} -> {:cont, {conn, labels}}
-          {:error, _reason} -> {:halt, {conn, labels}}
+        case write_batch(conn, batch, row_fun, labels) do
+          {:ok, conn, labels} -> {:cont, {conn, labels}}
+          {:error, conn, labels} -> {:halt, {conn, labels}}
         end
       end)
 
     conn
+  end
+
+  # One chunk per batch: the cells of the batch joined by newlines, with the
+  # api_key labels cache carried from batch to batch.
+  defp write_batch(conn, batch, row_fun, labels) do
+    labels = merge_api_key_labels(batch, labels)
+
+    chunk =
+      batch
+      |> Enum.map(fn row -> row_fun.(row, labels) end)
+      |> Enum.map_join("\n", &Enum.join(&1, ","))
+
+    case Plug.Conn.chunk(conn, chunk <> "\n") do
+      {:ok, conn} -> {:ok, conn, labels}
+      {:error, _reason} -> {:error, conn, labels}
+    end
   end
 
   defp chunk_line(conn, cells) do
@@ -852,11 +880,14 @@ defmodule TokengateWeb.StatsExportController do
   # tier/score y su información básica del período. Sale del MISMO agregado que
   # pinta la tabla (`Rollup.provider_ranking/2`), así el CSV y la pantalla no
   # pueden decir cosas distintas — igual que el detalle de un proveedor.
+  # The read is lazy: the closure runs after the status, the filename and the
+  # header row are already on the wire.
   defp build_providers_csv(opts, timezone, period, params) do
-    rows =
+    rows = fn ->
       Rollup.provider_ranking(nil, opts)
       |> StatsHelpers.with_total_tokens()
       |> maybe_sort(params)
+    end
 
     header =
       ~w(proveedor tier score requests fallos latencia_ms p95_ms ttft_ms tokens_in tokens_out tokens_cache_read tokens_total)
@@ -899,10 +930,11 @@ defmodule TokengateWeb.StatsExportController do
   # (`Rollup.breakdown_by_service/1`): el CSV y la pantalla no pueden decir
   # cosas distintas — igual que proveedores.
   defp build_services_csv(opts, timezone, period, params) do
-    rows =
+    rows = fn ->
       Rollup.breakdown_by_service(opts)
       |> StatsHelpers.with_total_tokens()
       |> maybe_sort(params)
+    end
 
     header = ~w(servicio requests costo tokens_in tokens_out tps latencia_ms tokens_total)
 
@@ -936,10 +968,11 @@ defmodule TokengateWeb.StatsExportController do
   ## Users CSV ------------------------------------------------------------
 
   defp build_users_csv(opts, timezone, period, params) do
-    rows =
+    rows = fn ->
       StatsQueries.breakdown_by_user(opts)
       |> StatsHelpers.with_total_tokens()
       |> maybe_sort(params)
+    end
 
     header = ~w(usuario nombre perfiles requests costo tokens_in tokens_out tps tokens_total)
 
@@ -969,10 +1002,13 @@ defmodule TokengateWeb.StatsExportController do
   ## Agents CSV -----------------------------------------------------------
 
   defp build_agents_csv(user, opts, timezone, period, params) do
-    opts = Keyword.put(opts, :member_ids, Accounts.scope_member_ids(user))
-
-    rows =
-      AgentsStats.build_ranking(opts) |> StatsHelpers.with_total_tokens() |> maybe_sort(params)
+    rows = fn ->
+      opts
+      |> Keyword.put(:member_ids, Accounts.scope_member_ids(user))
+      |> AgentsStats.build_ranking()
+      |> StatsHelpers.with_total_tokens()
+      |> maybe_sort(params)
+    end
 
     header =
       ~w(agente familia requests costo share_pct tokens_in tokens_out latencia_ms errores error_pct tokens_total)
@@ -1001,8 +1037,9 @@ defmodule TokengateWeb.StatsExportController do
 
   defp build_models_csv(user, model_id, timezone, opts, period, params) do
     # Scoping: non-admin users only export consumption of their own scope
-    # (managed groups for managers, own memberships for regular users).
-    opts = Keyword.put(opts, :member_ids, Accounts.scope_member_ids(user))
+    # (managed groups for managers, own memberships for regular users). Resolved
+    # inside the closure so it does not delay the first byte either.
+    scoped_opts = fn -> Keyword.put(opts, :member_ids, Accounts.scope_member_ids(user)) end
 
     # `provider_id` viaja por la query (el filtro de proveedor de
     # `/stats/models`); un valor forjado o inválido simplemente no filtra.
@@ -1012,10 +1049,12 @@ defmodule TokengateWeb.StatsExportController do
       cond do
         model_id ->
           # Drill-down: per-provider breakdown for this model
-          rows =
-            Rollup.breakdown_by_provider_for_model(model_id, opts)
+          rows = fn ->
+            model_id
+            |> Rollup.breakdown_by_provider_for_model(scoped_opts.())
             |> StatsHelpers.with_total_tokens()
             |> maybe_sort(params)
+          end
 
           {rows, &model_row_to_csv/2,
            ~w(proveedor_modelo requests costo tokens_in tokens_out tps tokens_total pagadas gratis sin_precio) ++
@@ -1024,11 +1063,14 @@ defmodule TokengateWeb.StatsExportController do
         params["view"] == "model_provider" ->
           # Corte plano Model × Provider (el mismo `group_by` que pinta la
           # vista de proveedor de `/stats/models`).
-          rows =
-            StatsQueries.breakdown_by_model(nil, Keyword.put(opts, :group_by, :model_provider))
+          rows = fn ->
+            opts = scoped_opts.() |> Keyword.put(:group_by, :model_provider)
+
+            StatsQueries.breakdown_by_model(nil, opts)
             |> StatsHelpers.filter_models_by_provider(provider_id)
             |> StatsHelpers.with_total_tokens()
             |> maybe_sort(params)
+          end
 
           {rows, &model_provider_row_to_csv/2,
            ~w(modelo proveedor requests costo tokens_in tokens_out tps tokens_total pagadas gratis sin_precio) ++
@@ -1037,19 +1079,25 @@ defmodule TokengateWeb.StatsExportController do
         true ->
           # Full table: all models, with the per-provider summary attached so
           # the CSV can fill the `proveedores` column the screen renders.
-          rows =
+          rows = fn ->
+            scoped_opts = scoped_opts.()
+
             if provider_id do
               {_models, model_provider_rows} =
-                StatsQueries.breakdown_by_model_and_providers(nil, opts)
+                StatsQueries.breakdown_by_model_and_providers(nil, scoped_opts)
 
               model_provider_rows
               |> StatsHelpers.filter_models_by_provider(provider_id)
               |> StatsQueries.aggregate_models_from_provider_rows()
             else
-              StatsQueries.breakdown_by_model(nil, Keyword.put(opts, :include_providers, true))
+              StatsQueries.breakdown_by_model(
+                nil,
+                Keyword.put(scoped_opts, :include_providers, true)
+              )
             end
             |> StatsHelpers.with_total_tokens()
             |> maybe_sort(params)
+          end
 
           {rows, &model_row_providers_to_csv/2,
            ~w(modelo requests costo tokens_in tokens_out tps tokens_total pagadas gratis sin_precio) ++
@@ -1063,16 +1111,18 @@ defmodule TokengateWeb.StatsExportController do
   ## Groups CSV ------------------------------------------------------------
 
   defp build_groups_csv(user, group_id, timezone, opts, period, params) do
-    rows =
-      if group_id do
-        # Drill-down: members of this group
-        Rollup.breakdown_by_member(group_id, opts)
-      else
-        # Full table: all groups the user can see
-        load_group_breakdown(user, opts)
-      end
+    rows = fn ->
+      group_rows =
+        if group_id do
+          # Drill-down: members of this group
+          Rollup.breakdown_by_member(group_id, opts)
+        else
+          # Full table: all groups the user can see
+          load_group_breakdown(user, opts)
+        end
 
-    rows = rows |> StatsHelpers.with_total_tokens() |> maybe_sort(params)
+      group_rows |> StatsHelpers.with_total_tokens() |> maybe_sort(params)
+    end
 
     header =
       if group_id do
@@ -1095,7 +1145,7 @@ defmodule TokengateWeb.StatsExportController do
   # FinOps (`Rollup.finops_subject_scatter/1`), así el archivo y la pantalla no
   # pueden contar dos historias.
   defp build_finops_csv(opts, timezone, period, params) do
-    rows = Rollup.finops_subject_scatter(opts) |> maybe_sort(params)
+    rows = fn -> Rollup.finops_subject_scatter(opts) |> maybe_sort(params) end
 
     header =
       ~w(tipo sujeto requests costo_usd cost_per_req tokens_in tokens_out cache_pct errores error_waste_usd thinking_cost_usd topup_cost_usd)
@@ -1180,7 +1230,7 @@ defmodule TokengateWeb.StatsExportController do
   defp router_view(_), do: :use_cases
 
   defp router_use_cases_csv(opts, timezone, period) do
-    rows = Analytics.use_case_breakdown(opts)
+    rows = fn -> Analytics.use_case_breakdown(opts) end
 
     header =
       ~w(caso_uso effort_tier requests share_pct costo_usd costo_decision_usd baseline_usd ahorro_usd ahorro_pct cache_pct error_pct fallback_pct escalation_pct prompt_tokens completion_tokens decision_ms)
@@ -1211,7 +1261,7 @@ defmodule TokengateWeb.StatsExportController do
   end
 
   defp router_models_csv(opts, timezone, period) do
-    rows = Analytics.model_performance(opts)
+    rows = fn -> Analytics.model_performance(opts) end
 
     header =
       ~w(modelo requests costo_usd decision_usd ahorro_usd tokens_por_segundo ttft_p50_ms ttft_p95_ms latencia_p50_ms latencia_p95_ms tokens_por_request cache_pct error_pct fallback_pct)
@@ -1287,7 +1337,7 @@ defmodule TokengateWeb.StatsExportController do
       ~w(fecha estado modelo proveedor usuario perfil api_key error_reason prov_status latencia_ms costo_usd)
 
     {export_filename("errores", period, timezone), header,
-     {:db, Logs.stream_logs_for_export(filters), &row_to_csv_error/2}}
+     {:batches, filters, &row_to_csv_error/2}}
   end
 
   ## Logs CSV (full export) -----------------------------------------------
@@ -1303,7 +1353,7 @@ defmodule TokengateWeb.StatsExportController do
       ~w(fecha estado modelo usuario perfil agente api_key proveedor prov_key prov_status error_reason error_message streaming think effort effort_applied tokens_in tokens_out cache_read cache_creation latencia_ms ttft_ms costo_usd)
 
     {"logs_#{period}_#{Periods.local_today(timezone)}.csv", header,
-     {:db, Logs.stream_logs_for_export(filters), &row_to_csv_log/2}}
+     {:batches, filters, &row_to_csv_log/2}}
   end
 
   defp apply_export_log_filters(base, params, timezone) do
