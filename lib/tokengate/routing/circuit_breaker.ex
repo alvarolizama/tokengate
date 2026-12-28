@@ -149,10 +149,19 @@ defmodule Tokengate.Routing.CircuitBreaker do
     :gen_statem.call(breaker, {:release_probe, caller_pid})
   end
 
-  @doc "Records a successful request and resets the failure counter."
+  @doc """
+  Records a successful request and resets the failure counter.
+
+  Fire-and-forget: sends a `:cast`. In every state the success handler either
+  resets counters or is already idempotent, and a success never needs to be
+  ordered against the caller, so the request process never waits for the
+  breaker (which is a single process per credential and would otherwise
+  serialize every successful request of that key). Failures stay synchronous
+  through `record_failure/4` so the opening of the circuit is ordered.
+  """
   @spec record_success(breaker :: GenServer.server(), opts :: keyword()) :: :ok
   def record_success(breaker, opts \\ []) do
-    :gen_statem.call(breaker, {:record_success, opts})
+    :gen_statem.cast(breaker, {:record_success, opts})
   end
 
   @doc """

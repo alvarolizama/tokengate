@@ -183,10 +183,12 @@ defmodule Tokengate.Routing.CircuitBreakerManagerTest do
 
       assert_eventually(fn -> CircuitBreakerManager.status(credential) == :half_open end)
 
-      # Probe succeeds.
+      # Probe succeeds. `record_success/2` is a cast, so the breaker publishes
+      # the transition asynchronously and `status/1` may still read the
+      # pre-transition ETS row; poll until the state lands.
       assert CircuitBreakerManager.allow?(credential) == true
       CircuitBreakerManager.record_success(credential)
-      assert CircuitBreakerManager.status(credential) == :closed
+      assert_eventually(fn -> CircuitBreakerManager.status(credential) == :closed end)
     end
   end
 
