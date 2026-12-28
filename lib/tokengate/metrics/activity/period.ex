@@ -132,7 +132,7 @@ defmodule Tokengate.Metrics.Activity.Period do
   or `:raw` when the whole window must come from the raw logs.
 
   This is the decision half of `window_source/3` WITHOUT reading any rows: it
-  asks the exact same coverage guard (`StatsQueries.rollup_trusted?/4`), which
+  asks the exact same coverage guard (`StatsQueries.rollup_trusted?/3`), which
   is single-flighted per scope/span in `DashboardCache`.
 
   Series, subject peeks and the caller of `window_totals/3` share this one

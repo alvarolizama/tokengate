@@ -1741,7 +1741,7 @@ defmodule Tokengate.Logs do
       `service_id` dimension (migration 20261205061633) and every measure this
       aggregate sums; only the raw edges (the partial first hour plus the
       fresh tail) come from `request_logs`. The rollup half is only used when
-      the coverage guard (`StatsQueries.rollup_trusted?/4`) vouches for the
+      the coverage guard (`StatsQueries.rollup_trusted?/3`) vouches for the
       span and none of its buckets predates the FinOps dimensions
       (`HourlyAggregate.dimensions_populated?/2`); otherwise the WHOLE window
       is read raw, the same numbers this reader has always published. Integer
@@ -1828,7 +1828,7 @@ defmodule Tokengate.Logs do
   #      NULL bucket whose count the coverage guard would still pass, so the
   #      per-service sums would silently lose their closed hours;
   #   5. the coverage guard vouches for the span (the SAME
-  #      `StatsQueries.rollup_trusted?/4` the other hybrid reads ask,
+  #      `StatsQueries.rollup_trusted?/3` the other hybrid reads ask,
   #      watermarks included — reused, not rebuilt here).
   defp service_spend_rollup_span(from, to) do
     if rollup_hybrid?() and is_struct(from, DateTime) do

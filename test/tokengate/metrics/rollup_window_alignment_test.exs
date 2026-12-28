@@ -237,12 +237,11 @@ defmodule Tokengate.Metrics.RollupWindowAlignmentTest do
       # `RollupWatermark.forget/2` drops that hour's coverage stamp and the next
       # load reconciles it against the raw logs again.
       assert {from, to} == RollupWorker.refresh_range(to)
-      assert from == Rollup.reader_tail_floor(to)
+      assert from == to |> floor_hour() |> DateTime.add(-3600, :second)
+      assert DateTime.compare(from, Rollup.reader_tail_floor(to)) != :lt
       # `from` is floored to the hour and `to` is the live instant, so the
-      # window is the tail plus the fraction of an hour already elapsed.
-      assert DateTime.diff(to, from, :second) in (Rollup.reader_tail_hours() * 3600)..((Rollup.reader_tail_hours() +
-                                                                                          1) *
-                                                                                         3600)
+      # window is the last closed bucket plus the open one — never more.
+      assert DateTime.diff(to, from, :second) in 3600..(2 * 3600)
     end
 
     test "a failing cycle increments the counter, emits the error metric and backs off" do

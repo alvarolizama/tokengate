@@ -67,7 +67,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   # `request_logs` is append-only, so the only thing that can change the
   # answer mid-TTL is someone repairing the rollup (backfill). 60s keeps that
   # window short while removing the repeated COUNT from every viewer's read —
-  # see `rollup_trusted?/4`.
+  # see `rollup_trusted?/3`.
   # TTL of a coverage verdict. It has to be LONGER than the rollup worker's
   # 60s refresh cycle, or the cache never serves and every load re-asks; what
   # keeps it safe is `RollupWatermark.forget/2`, which drops the verdicts of the
@@ -121,7 +121,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   # `:raw` es la respuesta cuando la ventana no es híbrida O cuando el guard de
   # cobertura no vouch por el tramo cerrado: una mitad de rollup vacía o atrasada
   # NO puede responder como "el período casi no tuvo tráfico" — se cae a la
-  # ventana cruda completa. Ver `rollup_trusted?/4`.
+  # ventana cruda completa. Ver `rollup_trusted?/3`.
   defp split_summary(filters) do
     if hybrid?(filters) do
       from = Map.get(filters, :from)
@@ -129,17 +129,20 @@ defmodule Tokengate.Metrics.StatsQueries do
       bound = rollup_bound(to)
       rollup_from = ceil_hour(from)
 
-      rollup_summary =
-        Rollup.summary_from_rollup(
-          member_ids: filters[:member_ids] || filters[:group_member_ids],
-          user_ids: filters[:user_ids],
-          model_id: filters[:model_id],
-          provider_id: filters[:provider_id],
-          from: rollup_from,
-          to: bound
-        )
+      # Guard FIRST, exactly like `hybrid_breakdown/3`: the rollup read is
+      # thrown away when the guard refuses the span, so asking first keeps the
+      # degraded path from paying rollup + full raw window.
+      if rollup_trusted?(filters, rollup_from, bound) do
+        rollup_summary =
+          Rollup.summary_from_rollup(
+            member_ids: filters[:member_ids] || filters[:group_member_ids],
+            user_ids: filters[:user_ids],
+            model_id: filters[:model_id],
+            provider_id: filters[:provider_id],
+            from: rollup_from,
+            to: bound
+          )
 
-      if rollup_trusted?(filters, rollup_from, bound, rollup_summary.request_count) do
         {:hybrid,
          %{
            from: rollup_from,
@@ -576,7 +579,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   Hybrid: the rollup answers the hour buckets (dims `hour_utc` + `provider_id`
   are both in the rollup) and only the fresh tail is raw — in production this
   turns a multi-million-row month scan into a few thousand rollup rows. The
-  chart goes through the coverage guard (see `rollup_trusted?/4`): with a
+  chart goes through the coverage guard (see `rollup_trusted?/3`): with a
   rollup gap it answers the WHOLE window raw, so a chart can never draw a
   smaller total than the KPI card next to it.
   """
@@ -1943,7 +1946,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   end
 
   # Coverage verdict for the closed span of a hybrid read — one call site per
-  # aggregate, cached per (scope, span) inside `rollup_trusted?/4`.
+  # aggregate, cached per (scope, span) inside `rollup_trusted?/3`.
   defp coverage_ok?(opts) do
     {from, to} = rollup_window(opts)
     rollup_trusted?(opts, from, to)
@@ -2710,7 +2713,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   # hour. Public so the activity bundle asks the same question before trusting a
   # rollup span.
   @doc false
-  def rollup_trusted?(opts, rollup_from, rollup_to, known_rollup_requests \\ nil) do
+  def rollup_trusted?(opts, rollup_from, rollup_to) do
     case pre_resolved_coverage(opts, rollup_from, rollup_to) do
       {:ok, verdict} ->
         # The bundle already answered this span: no reconciliation, no cache.
@@ -2718,7 +2721,7 @@ defmodule Tokengate.Metrics.StatsQueries do
         verdict
 
       :miss ->
-        verdict = ask_coverage(opts, rollup_from, rollup_to, known_rollup_requests)
+        verdict = ask_coverage(opts, rollup_from, rollup_to)
         emit_coverage_ask(true, rollup_from, rollup_to)
         verdict
     end
@@ -2737,21 +2740,13 @@ defmodule Tokengate.Metrics.StatsQueries do
     end
   end
 
-  defp ask_coverage(opts, rollup_from, rollup_to, known_rollup_requests) do
+  defp ask_coverage(opts, rollup_from, rollup_to) do
     if DateTime.compare(rollup_to, rollup_from) != :gt do
       true
     else
-      key = guard_cache_key(opts, rollup_from, rollup_to)
-
-      case cached_verdict(key) do
-        {:ok, verdict} ->
-          verdict
-
-        :miss ->
-          verdict = verify_coverage(opts, rollup_from, rollup_to, known_rollup_requests)
-          cache_verdict(key, verdict)
-          verdict
-      end
+      cached_verdict(guard_cache_key(opts, rollup_from, rollup_to), fn ->
+        verify_coverage(opts, rollup_from, rollup_to)
+      end)
     end
   end
 
@@ -2805,7 +2800,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   defp coverage_opt_list(opts) when is_list(opts), do: opts
   defp coverage_opt_list(opts) when is_map(opts), do: Map.to_list(opts)
 
-  defp verify_coverage(opts, rollup_from, rollup_to, _known_rollup_requests) do
+  defp verify_coverage(opts, rollup_from, rollup_to) do
     scope = guard_scope_key(opts)
     stamps = span_stamps(scope, rollup_from, rollup_to)
 
@@ -3047,23 +3042,19 @@ defmodule Tokengate.Metrics.StatsQueries do
     end
   end
 
-  defp cached_verdict(key) do
+  # The verdict of a (scope, closed span), reconciled at most ONCE per TTL —
+  # even by concurrent viewers. `DashboardCache.fetch_or_compute/3` single-
+  # flights the miss: the first caller reconciles the span against
+  # `request_logs` and publishes, every other one waits for that answer
+  # instead of running the identical grouped pass. A reader that arrived on a
+  # cold span used to multiply the raw reconciliation by the number of
+  # viewers.
+  defp cached_verdict(key, compute) do
     if verdict_cache_enabled?() and DashboardCache.available?() do
-      case DashboardCache.fetch(key) do
-        {:ok, verdict} -> {:ok, verdict}
-        :miss -> :miss
-      end
+      DashboardCache.fetch_or_compute(key, compute, ttl: @guard_cache_ttl_ms)
     else
-      :miss
+      compute.()
     end
-  end
-
-  defp cache_verdict(key, verdict) do
-    if verdict_cache_enabled?() and DashboardCache.available?() do
-      DashboardCache.put(key, verdict, @guard_cache_ttl_ms)
-    end
-
-    verdict
   end
 
   # Per-hour request counts on the raw side, one grouped pass.

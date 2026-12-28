@@ -792,7 +792,7 @@ defmodule Tokengate.Metrics.Rollup do
   dimension and every measure this breakdown sums), and only the raw edges
   are aggregated — the partial first hour and the fresh tail, exactly the
   partition `StatsQueries.raw_breakdown/3` carves. The rollup half is only
-  used when the coverage guard (`StatsQueries.rollup_trusted?/4`) vouches
+  used when the coverage guard (`StatsQueries.rollup_trusted?/3`) vouches
   for the span and every bucket of it carries the FinOps dimensions;
   otherwise the WHOLE window is read raw, the same numbers this reader has
   always published.
@@ -852,7 +852,7 @@ defmodule Tokengate.Metrics.Rollup do
   #      one NULL bucket whose count the coverage guard would still pass,
   #      so the service rows would silently lose their closed hours;
   #   6. the coverage guard vouches for the span (the SAME
-  #      `StatsQueries.rollup_trusted?/4` the other breakdowns ask, watermarks
+  #      `StatsQueries.rollup_trusted?/3` the other breakdowns ask, watermarks
   #      included — reused, not rebuilt here).
   @service_rollup_keys [:from, :to, :provider_id]
 
@@ -1600,14 +1600,16 @@ defmodule Tokengate.Metrics.Rollup do
 
   @doc """
   One provider's ranking row — the SAME row `provider_ranking/2` returns for
-  `provider_id` in the window (`score` and `tier` included), without
-  aggregating the rest of the catalog.
+  `provider_id` in the window (`score` and `tier` included), read in ONE
+  statement instead of two.
 
-  The detail page only reads one row out of the ranking: this reader filters
-  by `provider_id` (index `request_logs_provider_inserted_idx`), so the
-  `percentile_cont` sorts only that provider's rows, and takes the global
-  `min_latency` the score normalizes against from a plain AVG GROUP BY over
-  the window (no percentile). Returns `nil` when the provider has no rows in
+  The score's `min_latency` is a minimum over EVERY provider's average
+  latency in the window, so the whole window has to be read anyway: the rows
+  are grouped by `provider_id` and the ordered-set aggregate carries a FILTER
+  on the requested provider, which keeps the `percentile_cont` sort on that
+  provider's samples only. The global minimum rides along as a
+  `MIN(...) OVER ()` window over the catalog-joined groups — the same set the
+  separate pass read before. Returns `nil` when the provider has no rows in
   the window. `opts[:group_id]` scopes it like the full ranking's first arg.
   """
   @spec provider_ranking_row(String.t() | nil, keyword()) :: map() | nil
@@ -1618,12 +1620,22 @@ defmodule Tokengate.Metrics.Rollup do
   def provider_ranking_row(provider_id, opts) when is_binary(provider_id) do
     group_id = Keyword.get(opts, :group_id)
 
-    case provider_ranking_rows(group_id, opts, provider_id) do
-      [] ->
+    case Enum.find(provider_ranking_scoped_rows(group_id, opts, provider_id), fn row ->
+           row.provider_id == provider_id
+         end) do
+      nil ->
         nil
 
-      [row] ->
-        score_ranking_row(row, provider_ranking_min_latency(group_id, opts), :provider)
+      row ->
+        # `min_latency` is the row's tag-along window value, not part of the
+        # ranking row: the score takes it as a separate argument.
+        {min_latency, row} = Map.pop(row, :min_latency)
+
+        score_ranking_row(
+          row,
+          if(is_nil(min_latency), do: nil, else: to_float!(min_latency)),
+          :provider
+        )
     end
   end
 
@@ -1688,10 +1700,18 @@ defmodule Tokengate.Metrics.Rollup do
     |> Repo.all(timeout: stats_timeout())
   end
 
-  # The global min the score's `speed` divides by, read with a plain AVG GROUP
-  # BY (no percentile) and the same catalog JOIN the ranking applies — so the
-  # scoped row's score/tier comes out equal to the full ranking's.
-  defp provider_ranking_min_latency(group_id, opts) do
+  # The scoped row AND the global min the score normalizes against, in ONE
+  # pass over the window — the second full-window pass this replaces read the
+  # very same rows only to take `MIN(avg_latency_ms)`.
+  #
+  # Grouping by `provider_id` already isolates every measure per provider, so
+  # only the ordered-set aggregate carries a FILTER: without it, every
+  # provider's samples would be sorted for a `p95` nobody reads. The outer
+  # `MIN(...) OVER ()` is computed after the catalog join, so it is a minimum
+  # over exactly the groups the separate pass joined — the row of a provider
+  # missing from the catalog never reaches the ranking and never moves the
+  # minimum either.
+  defp provider_ranking_scoped_rows(group_id, opts, provider_id) do
     from = Keyword.get(opts, :from)
     to = Keyword.get(opts, :to)
 
@@ -1704,19 +1724,52 @@ defmodule Tokengate.Metrics.Rollup do
       |> group_by([rl], rl.provider_id)
       |> select([rl], %{
         provider_id: rl.provider_id,
-        avg_latency_ms: fragment("AVG(?)", rl.latency_ms)
+        request_count: count(),
+        error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
+        cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
+        cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
+        cache_creation_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_creation_tokens),
+        total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms),
+        avg_latency_ms: fragment("AVG(?)", rl.latency_ms),
+        p95_latency_ms:
+          fragment(
+            "percentile_cont(0.95) WITHIN GROUP (ORDER BY ?) FILTER (WHERE ? = ?)",
+            rl.latency_ms,
+            rl.provider_id,
+            type(^provider_id, :binary_id)
+          ),
+        avg_ttft_ms: fragment("AVG(?)", rl.ttft_ms)
       })
 
     from(a in subquery(agg),
       join: p in Provider,
       on: a.provider_id == p.id,
-      select: fragment("MIN(?)", a.avg_latency_ms)
+      select: %{
+        provider_id: a.provider_id,
+        provider_name: p.name,
+        # Catalog identity travels with the row so the table and the detail
+        # can paint the logo and the provider data without a second query per
+        # row.
+        provider_key: p.key,
+        provider_logo_url: p.logo_url,
+        provider_doc_url: p.doc_url,
+        request_count: a.request_count,
+        error_count: a.error_count,
+        cost_usd: a.cost_usd,
+        prompt_tokens: a.prompt_tokens,
+        completion_tokens: a.completion_tokens,
+        cache_read_tokens: a.cache_read_tokens,
+        cache_creation_tokens: a.cache_creation_tokens,
+        total_latency_ms: a.total_latency_ms,
+        avg_latency_ms: a.avg_latency_ms,
+        p95_latency_ms: a.p95_latency_ms,
+        avg_ttft_ms: a.avg_ttft_ms,
+        min_latency: fragment("MIN(?) OVER ()", a.avg_latency_ms)
+      }
     )
-    |> Repo.one(timeout: stats_timeout())
-    |> case do
-      nil -> nil
-      value -> to_float!(value)
-    end
+    |> Repo.all(timeout: stats_timeout())
   end
 
   defp filter_provider_id(query, nil), do: query
@@ -3203,6 +3256,27 @@ defmodule Tokengate.Metrics.Rollup do
         if(is_nil(row.last_hour_utc), do: nil, else: to_utc_datetime(row.last_hour_utc)),
       buckets: row.buckets
     }
+  end
+
+  @doc """
+  Newest hour the rollup holds a bucket for, `nil` when it is empty.
+
+  Read as `ORDER BY hour_utc DESC LIMIT 1`: Postgres answers it with a
+  backward index scan over `request_metrics_hourly_hour_utc_idx`, so it costs
+  one index page instead of `coverage/0`'s whole-table `count(id)`. The
+  worker's gauge asks this once per tick, and nothing in that path consumes
+  `buckets`.
+  """
+  @spec newest_hour() :: DateTime.t() | nil
+  def newest_hour do
+    hour =
+      RequestMetricsHourly
+      |> order_by([m], desc: m.hour_utc)
+      |> limit(1)
+      |> select([m], m.hour_utc)
+      |> Repo.one(timeout: stats_timeout())
+
+    if(is_nil(hour), do: nil, else: to_utc_datetime(hour))
   end
 
   # -----------------------------------------------------------------------
@@ -4776,7 +4850,7 @@ defmodule Tokengate.Metrics.Rollup do
 
   # One closed, hour-aligned span the rollup may answer, or `nil` when the
   # window must be read raw. Mirrors `StatsQueries.rollup_window/1` +
-  # `rollup_trusted?/4`: whole hours only, at least `@rollup_tail_hours`
+  # `rollup_trusted?/3`: whole hours only, at least `@rollup_tail_hours`
   # behind the clock (the worker re-aggregates that tail every 60s), and
   # nothing the rollup cannot filter (`api_key_id` is not a rollup column).
   defp finops_rollup_span(%{from: from, to: to}, opts) do
@@ -4808,7 +4882,7 @@ defmodule Tokengate.Metrics.Rollup do
   #      service, so it would silently under-report a user/service slice);
   #   2. the span reconciles BY HOUR against the raw logs, decided from the
   #      per-hour stamps in `rollup_watermarks` — the same reconciliation
-  #      `StatsQueries.rollup_trusted?/4` uses, but over the FinOps guard's
+  #      `StatsQueries.rollup_trusted?/3` uses, but over the FinOps guard's
   #      OWN stamp scope. A stamped disagreement answers `false` straight
   #      from the table; only hours with no stamp yet are counted, one hour
   #      at a time, with the served-rows predicate. The old whole-span

@@ -8,7 +8,7 @@ defmodule Tokengate.Metrics.RollupWorker do
   had no backfill at boot, so:
 
     * a deploy / OOM that left a hole bigger than 3h made
-      `StatsQueries.rollup_trusted?/4` fail on EVERY hybrid read — permanently
+      `StatsQueries.rollup_trusted?/3` fail on EVERY hybrid read — permanently
       and silently, because nothing ever re-aggregated the hole (the manual
       `rollup-backfill` was the only fix);
     * rewriting 3-4h of buckets every minute was pure write amplification: the
@@ -130,7 +130,15 @@ defmodule Tokengate.Metrics.RollupWorker do
       heal_after_hours: Keyword.get(config, :heal_after_hours, Rollup.reader_tail_hours()),
       retention_days: Keyword.get(config, :retention_days),
       # Injectable for the failure-path test; defaults to the real aggregation.
-      refresh_fun: Keyword.get(config, :refresh_fun, &HourlyAggregate.aggregate_hours/2),
+      # The periodic refresh rewrites hours at or after the readers' cutoff
+      # (see `refresh_range/1`), which no reader can have stamped, so it skips
+      # the watermark sweep; backfill and repair keep the default.
+      refresh_fun:
+        Keyword.get(
+          config,
+          :refresh_fun,
+          fn from, to -> HourlyAggregate.aggregate_hours(from, to, forget_watermarks: false) end
+        ),
       boot_backfill?: Keyword.get(config, :boot_backfill, true),
       next_tick_at: nil,
       last_tick_at: nil,
@@ -284,24 +292,43 @@ defmodule Tokengate.Metrics.RollupWorker do
   end
 
   @doc """
-  The range one tail refresh re-aggregates: from the readers' cutoff to now.
+  The range one tail refresh re-aggregates: the last CLOSED bucket plus the
+  OPEN one (≤ 2 buckets per tick).
 
-  It starts EXACTLY where the readers stop (`Rollup.reader_tail_floor/1`), and
-  that is the invariant, not a coincidence: the writer must never rewrite an
-  hour the readers serve from the rollup, because `RollupWatermark.forget/2`
-  drops that hour's coverage stamp and the next load would reconcile it against
-  the raw logs again. Deriving both sides from one definition is what keeps the
-  guarantee when the constant moves.
+  `from` is `floor_hour(now) - 1h`, and it never falls below
+  `Rollup.reader_tail_floor/1` — that is the invariant, not a coincidence: the
+  writer must never rewrite an hour the readers serve from the rollup, because
+  `RollupWatermark.forget/2` drops that hour's coverage stamp and the next load
+  would reconcile it against the raw logs again. Deriving the floor from the
+  readers' own definition keeps the guarantee when
+  `Rollup.reader_tail_hours/0` moves: the refresh simply shrinks to the hours
+  the readers still refuse.
+
+  Each closed hour therefore stays inside the range for the whole hour after
+  it closes, so its last pass sees the complete bucket (`request_logs` is
+  appended by the `WriteBuffer`, flushed in ≤200ms). The hours behind that are
+  final; a hole bigger than the readers' tail is the backfill's job, not this
+  one.
   """
   @spec refresh_range(DateTime.t()) :: {DateTime.t(), DateTime.t()}
   def refresh_range(now \\ DateTime.utc_now()) do
     now = DateTime.truncate(now, :second)
-    {Rollup.reader_tail_floor(now), now}
+    {refresh_floor(now), now}
   end
 
+  defp refresh_floor(now) do
+    last_closed = now |> floor_hour() |> DateTime.add(-3600, :second)
+    tail_floor = Rollup.reader_tail_floor(now)
+
+    if DateTime.compare(last_closed, tail_floor) == :lt, do: tail_floor, else: last_closed
+  end
+
+  defp floor_hour(%DateTime{} = dt), do: %{dt | minute: 0, second: 0, microsecond: {0, 0}}
+
   # The readers ignore the rollup for anything at or past the tail floor, so the
-  # refresh covers exactly those hours: the boundary bucket included, which is
-  # what makes the flip instantaneous when it becomes readable.
+  # refresh rewrites hours they do not serve: the last closed bucket (whose
+  # flipped-side boundary is what makes the hour complete before it becomes
+  # readable) and the open one.
   defp safe_refresh_tail(state) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
     {from, to} = refresh_range(now)

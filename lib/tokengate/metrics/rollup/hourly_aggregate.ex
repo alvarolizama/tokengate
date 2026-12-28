@@ -73,20 +73,31 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
   window half-written.
 
   Returns `{:ok, rows_written}` with the Postgres command tag row count
-  (rows inserted).
+  (rows inserted). The count comes from the `INSERT` itself — the extra
+  `COUNT` over the rewritten range it replaces was a third statement per run
+  (once per tick for the tail refresh, once per day for the backfill).
+
+  ## Options
+
+    * `:forget_watermarks` — drop the coverage stamps of the range
+      (default `true`). The periodic tail refresh passes `false`: it only
+      rewrites hours at or after the readers' cutoff, which no reader can
+      have stamped, so the delete and the verdict-cache sweep would find
+      nothing. The backfill and the dimension repair keep the default — they
+      DO rewrite hours the readers already serve.
   """
-  @spec aggregate_hours(DateTime.t(), DateTime.t()) :: {:ok, non_neg_integer()}
-  def aggregate_hours(from, to) when is_struct(from, DateTime) and is_struct(to, DateTime) do
-    # `from` SIEMPRE al piso de la hora. El DELETE borra por `hour_utc >= from`
-    # y el INSERT re-agrega por `inserted_at >= from`: con un `from` a media
-    # hora (el worker pasa `now - 3h`, que casi nunca cae en borde) el bucket
-    # que CONTIENE `from` quedaba fuera del DELETE pero dentro del INSERT, así
-    # que el ON CONFLICT lo sobreescribía con el agregado parcial
-    # `[from, fin del bucket]`. Cuando la ventana de 3h se deslizaba y dejaba
-    # atrás ese bucket, el parcial quedaba congelado: cada hora del rollup
-    # terminaba con ~1 minuto de tráfico en lugar de la hora entera, y todas
-    # las lecturas híbridas (Resumen, dashboard, desgloses) caían contra el
-    # crudo (En vivo, tope diario global).
+  @spec aggregate_hours(DateTime.t(), DateTime.t(), keyword()) :: {:ok, non_neg_integer()}
+  def aggregate_hours(from, to, opts \\ [])
+      when is_struct(from, DateTime) and is_struct(to, DateTime) do
+    # `from` is ALWAYS the start of an hour. The DELETE filters on
+    # `hour_utc >= from` and the INSERT re-aggregates on `inserted_at >=
+    # from`: with a `from` in the middle of an hour, the bucket CONTAINING
+    # `from` fell outside the DELETE but inside the INSERT, so the ON CONFLICT
+    # overwrote it with the partial aggregate `[from, end of bucket]`. Once
+    # the sliding window moved past that bucket, the partial stayed frozen:
+    # every rollup hour ended up with ~1 minute of traffic and every hybrid
+    # read (Resumen, dashboard, breakdowns) fell back to raw (En vivo,
+    # global daily cap).
     from = from |> DateTime.truncate(:second) |> floor_hour()
     to = DateTime.truncate(to, :second)
 
@@ -284,32 +295,27 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
       updated_at = now()
     """
 
-    Repo.transaction(fn ->
-      Repo.query!(delete_sql, [from, to], log: false)
-      Repo.query!(insert_sql, [from, to], log: false)
-    end)
+    # The transaction's value is the INSERT's own result, so `rows_written` is
+    # the Postgres command tag — `ON CONFLICT DO UPDATE` counts inserted and
+    # updated rows alike, which is exactly the set the range holds once the
+    # DELETE above emptied it.
+    {:ok, %{num_rows: rows_written}} =
+      Repo.transaction(fn ->
+        Repo.query!(delete_sql, [from, to], log: false)
+        Repo.query!(insert_sql, [from, to], log: false)
+      end)
 
     # The rows of this window just changed: every coverage stamp covering them
     # is now a claim about data that no longer exists. Dropping them makes the
     # next reader re-verify (and re-stamp) instead of trusting a stale verdict —
-    # see `Tokengate.Metrics.RollupWatermark.forget/2`.
-    Tokengate.Metrics.RollupWatermark.forget(from, to)
+    # see `Tokengate.Metrics.RollupWatermark.forget/2`. The tail refresh skips
+    # it: its hours are at or after the readers' cutoff, so no stamp can cover
+    # them (see the `:forget_watermarks` option).
+    if Keyword.get(opts, :forget_watermarks, true) do
+      Tokengate.Metrics.RollupWatermark.forget(from, to)
+    end
 
-    {:ok, rows_written} = count_rows(from, to)
     {:ok, rows_written}
-  end
-
-  # Row count for the aggregated range — the INSERT tag under a transaction
-  # wrapper is not surfaced, so the count answers "rows written" explicitly.
-  defp count_rows(from, to) do
-    result =
-      Repo.one(
-        from m in Tokengate.Metrics.RequestMetricsHourly,
-          where: m.hour_utc >= ^from and m.hour_utc < ^to,
-          select: count(m.id)
-      )
-
-    {:ok, result}
   end
 
   @doc """
@@ -418,7 +424,7 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
   @spec gap_hours() :: float() | :empty
   def gap_hours do
     with %DateTime{} = raw <- newest_raw_hour(),
-         %{last_hour_utc: %DateTime{} = covered} <- Tokengate.Metrics.Rollup.coverage() do
+         %DateTime{} = covered <- Tokengate.Metrics.Rollup.newest_hour() do
       max(DateTime.diff(raw, covered, :second) / 3600, 0.0)
     else
       _ -> :empty
@@ -473,7 +479,7 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
             to = DateTime.add(raw_to, 3600, :second)
 
             from =
-              case Tokengate.Metrics.Rollup.coverage().last_hour_utc do
+              case Tokengate.Metrics.Rollup.newest_hour() do
                 nil -> DateTime.add(to, -retention_days * 86_400, :second)
                 covered -> covered
               end

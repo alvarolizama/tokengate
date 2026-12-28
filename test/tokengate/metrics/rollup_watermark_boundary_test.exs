@@ -3,10 +3,11 @@ defmodule Tokengate.Metrics.RollupWatermarkBoundaryTest do
   The boundary between the rollup WRITER and the rollup READERS.
 
   The readers serve the hourly rollup strictly before `Rollup.reader_tail_floor/1`;
-  the worker's tail refresh re-aggregates from that instant on. Those two halves
-  are adjacent but must never overlap, because `RollupWatermark.forget/2` drops
-  the coverage stamp of every hour the writer touches — and a stamp that
-  disappears is a span that has to be reconciled against `request_logs` again.
+  the worker's tail refresh re-aggregates INSIDE that unserved tail (the last
+  closed bucket plus the open one). The two halves are adjacent but must never
+  overlap, because `RollupWatermark.forget/2` drops the coverage stamp of every
+  hour the writer touches — and a stamp that disappears is a span that has to be
+  reconciled against `request_logs` again.
 
   Both sides used to carry their own `3` in different modules and agreed only by
   arithmetic coincidence. These cases pin the invariant and show the damage when
@@ -23,14 +24,22 @@ defmodule Tokengate.Metrics.RollupWatermarkBoundaryTest do
 
   @hour 3_600
 
-  test "the writer's refresh starts exactly where the readers stop" do
+  test "the writer's refresh stops short of the span the readers serve" do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
     {from, to} = RollupWorker.refresh_range(now)
 
-    assert from == Rollup.reader_tail_floor(now)
     assert to == now
 
-    # The readers' cutoff is the SAME instant, from the same definition.
+    # The LAST CLOSED bucket plus the OPEN one: two buckets, not the four the
+    # readers' cutoff used to make one tick rewrite.
+    assert from == now |> floor_hour() |> DateTime.add(-@hour, :second)
+    assert DateTime.diff(to, from, :second) in @hour..(2 * @hour)
+
+    # Invariant: the writer must never rewrite an hour the readers serve from
+    # the rollup, so `from` can never fall below the readers' cutoff.
+    assert DateTime.compare(from, Rollup.reader_tail_floor(now)) != :lt
+
+    # The readers' cutoff is still the SAME definition the writer floors at.
     assert StatsQueries.rollup_bound(nil) == Rollup.reader_tail_floor()
   end
 
@@ -39,8 +48,8 @@ defmodule Tokengate.Metrics.RollupWatermarkBoundaryTest do
     assert StatsQueries.rollup_trusted?([from: from, to: span_to(from)], from, span_to(from))
     assert stamps() == 4
 
-    # The worker's own refresh range: four hours of raw tail, none of them
-    # inside the closed span that was just stamped.
+    # The worker's own refresh range: the last closed bucket plus the open
+    # one, none of them inside the closed span that was just stamped.
     {refresh_from, refresh_to} = RollupWorker.refresh_range(DateTime.utc_now())
     {:ok, _rows} = HourlyAggregate.aggregate_hours(refresh_from, refresh_to)
 

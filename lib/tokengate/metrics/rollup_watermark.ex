@@ -2,7 +2,7 @@ defmodule Tokengate.Metrics.RollupWatermark do
   @moduledoc """
   One reconciled hour of the rollup, for one filter scope.
 
-  A row exists only when `StatsQueries.rollup_trusted?/4` verified that the raw
+  A row exists only when `StatsQueries.rollup_trusted?/3` verified that the raw
   logs and the hourly rollup carry the same number of requests for that hour
   and scope. The guard reads these rows instead of recounting `request_logs`,
   which is what made the check cost 500MB of buffers on a 30-day window.
