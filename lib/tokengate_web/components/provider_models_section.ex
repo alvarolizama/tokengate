@@ -983,7 +983,10 @@ defmodule TokengateWeb.ProviderModelsSection do
   # A new Fireworks offer asks for `priority` out of the box: its per-model
   # premium is usually cheaper than a failed request. Every other provider
   # starts on Standard — nothing is sent until the operator picks a tier.
-  defp new_offer_tier(%{key: "fireworks-ai"}), do: "priority"
+  # A paid tier is never the default of a new offer: `ServiceTiers.default_for/1`
+  # returns Standard ("") for every provider, so `priority` on Fireworks has to
+  # be picked on purpose.
+  defp new_offer_tier(%{key: key}), do: ServiceTiers.default_for(key)
   defp new_offer_tier(_provider), do: ""
 
   # Standard first, then the provider's tiers. A stored value this provider no

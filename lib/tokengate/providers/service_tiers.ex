@@ -47,4 +47,13 @@ defmodule Tokengate.Providers.ServiceTiers do
   @doc "Todos los tiers del catálogo: lo que el changeset acepta como valor."
   @spec known_values() :: [String.t()]
   def known_values, do: @tiers |> Map.values() |> List.flatten() |> Enum.uniq() |> Enum.sort()
+
+  @doc """
+  Tier a NEW offer of this provider opens with. Always Standard (`""`): a paid
+  tier (`priority` on Fireworks, `priority`/`ultrafast` on OpenRouter, `flex`
+  anywhere) is served ahead of Standard traffic and costs more, so it has to be
+  an explicit choice and never a default.
+  """
+  @spec default_for(String.t() | nil) :: String.t()
+  def default_for(_provider_key), do: ""
 end

@@ -841,22 +841,19 @@ defmodule TokengateWeb.ProviderModelsLiveTest do
       assert Providers.get_provider_model!(offer.id).extra_body == %{"service_tier" => "priority"}
     end
 
-    test "una oferta nueva arranca en Priority en Fireworks y en Standard en OpenRouter", %{
-      conn: conn
-    } do
+    test "una oferta nueva arranca en Standard, también en Fireworks", %{conn: conn} do
       conn = admin_session(conn)
 
-      {:ok, view, _html} = live(conn, models_path(catalog_provider("fireworks-ai")))
+      for key <- ["fireworks-ai", "openrouter"] do
+        {:ok, view, _html} = live(conn, models_path(catalog_provider(key)))
 
-      view |> element("#detail-new-model") |> render_click()
+        view |> element("#detail-new-model") |> render_click()
 
-      assert has_element?(view, "#pm-service-tier option[selected][value='priority']")
-
-      {:ok, view, _html} = live(conn, models_path(catalog_provider("openrouter")))
-
-      view |> element("#detail-new-model") |> render_click()
-
-      assert has_element?(view, "#pm-service-tier option[selected][value='']")
+        # Standard preseleccionado y NINGÚN tier pago: `priority` en Fireworks
+        # cuesta más y se sirve antes que Standard, así que va a elegirse a mano.
+        assert has_element?(view, "#pm-service-tier option[selected][value='']")
+        refute has_element?(view, "#pm-service-tier option[selected][value='priority']")
+      end
     end
 
     test "un tier fuera del catálogo no se guarda", %{conn: conn} do
