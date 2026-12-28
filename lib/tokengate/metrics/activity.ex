@@ -218,13 +218,19 @@ defmodule Tokengate.Metrics.Activity do
   the PREVIOUS window's ranking (the "what changed" table) still runs as its
   own part.
 
-  Returns `{bundle, previous_series, {current_consumers, previous_consumers}}`
+  Returns
+  `{bundle, previous_series, {current_consumers, previous_consumers}, {previous_users, previous_services}}`
   — the first two elements are exactly `period_with_previous_series/1`'s
   return, the third the two halves `Consumers.fetch_with_previous(:providers)`
-  would have returned.
+  would have returned, and the fourth the PREVIOUS halves of the users and
+  services breakdowns this very call already read (until now they were read
+  inside the bundle, attached to the current rows and dropped — and the
+  Overview then launched the same two breakdowns again only to keep those
+  halves).
   """
   @spec overview_with_providers(keyword()) ::
-          {t(), [Series.period_bucket()], {[Activity.Consumer.t()], [Activity.Consumer.t()]}}
+          {t(), [Series.period_bucket()], {[Activity.Consumer.t()], [Activity.Consumer.t()]},
+           {[Activity.Consumer.t()], [Activity.Consumer.t()]}}
   def overview_with_providers(opts \\ []) do
     from = Keyword.fetch!(opts, :from)
     to = Keyword.get(opts, :to)
@@ -235,10 +241,12 @@ defmodule Tokengate.Metrics.Activity do
     opts = with_coverage(opts, [{from, to}, {previous.from, previous.to}])
     coverage = coverage_of(opts)
 
-    ranked = Rollup.provider_ranking(nil, from: from, to: to)
-
-    parts =
-      (period_parts(opts, from, to, now, consumers_opts, ranked) ++
+    # First wave: everything that does NOT depend on the provider ranking, plus
+    # the ranking itself. It used to be read before the fan-out, so its cost
+    # (~450ms over a 30d window) was added to the load instead of overlapping
+    # with the totals, the breakdowns and the series.
+    first =
+      (period_parts(opts, from, to, now, consumers_opts, :deferred, true) ++
          [
            {:previous_series,
             fn ->
@@ -248,19 +256,40 @@ defmodule Tokengate.Metrics.Activity do
                 coverage: coverage
               )
             end},
-           {:providers_consumers,
-            fn ->
-              Consumers.fetch_with_previous(
-                :providers,
-                Keyword.put(opts, :current_ranking_rows, ranked)
-              )
-            end}
+           {:ranked, fn -> Rollup.provider_ranking(nil, from: from, to: to) end}
          ])
       |> run_parts()
 
-    bundle = build_period_bundle(parts, from, to || now, now)
+    # The ranking being a part does not make it optional: before, a ranking
+    # that raised took the whole call down, and the Overview's loader reported
+    # a failed part. It must not silently turn into an empty provider table.
+    ranked = require_part!(first, :ranked)
 
-    {bundle, Map.get(parts, :previous_series, []), Map.get(parts, :providers_consumers, {[], []})}
+    # Second wave: the two halves that read the SAME ranking rows.
+    second =
+      run_parts([
+        {:providers, fn -> Providers.period(from: from, to: to, ranked: ranked) end},
+        {:providers_consumers,
+         fn ->
+           Consumers.fetch_with_previous(
+             :providers,
+             Keyword.put(opts, :current_ranking_rows, ranked)
+           )
+         end}
+      ])
+
+    parts = merge_parts(first, second)
+    {users, previous_users} = halves(parts, :users)
+    {services, previous_services} = halves(parts, :services)
+
+    bundle =
+      parts
+      |> Map.put(:users, users)
+      |> Map.put(:services, services)
+      |> build_period_bundle(from, to || now, now)
+
+    {bundle, Map.get(parts, :previous_series, []), Map.get(parts, :providers_consumers, {[], []}),
+     {previous_users, previous_services}}
   end
 
   @doc """
@@ -337,22 +366,76 @@ defmodule Tokengate.Metrics.Activity do
   # once, and handed down as `:coverage`: totals, series and each consumer
   # breakdown read the same answer instead of asking the guard again (each ask
   # that missed could reconcile the whole window against the raw logs).
-  defp period_parts(opts, from, to, now, consumers_opts, ranked \\ nil)
+  defp period_parts(opts, from, to, now, consumers_opts, ranked \\ nil, with_halves? \\ false)
 
-  defp period_parts(opts, from, to, now, consumers_opts, ranked) do
+  defp period_parts(opts, from, to, now, consumers_opts, ranked, with_halves?) do
     previous = Period.previous_window(opts, from, to)
     opts = with_coverage(opts, [{from, to}, {previous.from, previous.to}])
     coverage = coverage_of(opts)
+    consumers_opts = Keyword.put(consumers_opts, :coverage, coverage)
+
+    # `with_halves?` makes the two breakdowns answer BOTH halves of their own
+    # two reads (`Consumers.fetch_with_previous_rows/2`); the current rows are
+    # exactly the ones `Consumers.fetch/2` returns, so the bundle is unchanged.
+    consumers = fn dimension ->
+      if with_halves? do
+        Consumers.fetch_with_previous_rows(dimension, consumers_opts)
+      else
+        Consumers.fetch(dimension, consumers_opts)
+      end
+    end
 
     [
       {:totals, fn -> Period.totals(opts) end},
-      {:users,
-       fn -> Consumers.fetch(:users, Keyword.put(consumers_opts, :coverage, coverage)) end},
-      {:services,
-       fn -> Consumers.fetch(:services, Keyword.put(consumers_opts, :coverage, coverage)) end},
-      {:providers, fn -> Providers.period(from: from, to: to, ranked: ranked) end},
-      {:series, fn -> Series.fetch_period(from: from, to: to || now, coverage: coverage) end}
-    ]
+      {:users, fn -> consumers.(:users) end},
+      {:services, fn -> consumers.(:services) end}
+    ] ++
+      providers_part(from, to, ranked) ++
+      [{:series, fn -> Series.fetch_period(from: from, to: to || now, coverage: coverage) end}]
+  end
+
+  # `:deferred` leaves the provider table out of the wave: the caller reads the
+  # ranking as one of its own parts and answers this part in a second wave, so
+  # the ranking no longer costs its whole duration in front of the fan-out.
+  defp providers_part(_from, _to, :deferred), do: []
+
+  defp providers_part(from, to, ranked),
+    do: [{:providers, fn -> Providers.period(from: from, to: to, ranked: ranked) end}]
+
+  # Two waves of `run_parts/1` over disjoint keys: the failures of both travel
+  # in the bundle, in the order they were launched.
+  defp merge_parts(first, second) do
+    failed = Map.get(first, :failed, []) ++ Map.get(second, :failed, [])
+
+    first |> Map.merge(second) |> Map.put(:failed, failed)
+  end
+
+  # A part that answered with {current, previous}; one that died stays out of
+  # the map and degrades to empty lists, exactly like `build_period_bundle/4`.
+  defp halves(parts, key) do
+    case Map.fetch(parts, key) do
+      {:ok, {current, previous}} -> {current, previous}
+      {:ok, rows} when is_list(rows) -> {rows, []}
+      :error -> {[], []}
+    end
+  end
+
+  # A part the rest of the call cannot work without: it has to fail the way it
+  # failed when it ran inline (the loader then reports the failed part and
+  # keeps the previous period on screen), never degrade into empty rows.
+  defp require_part!(parts, key) do
+    case Map.fetch(parts, key) do
+      {:ok, value} ->
+        value
+
+      :error ->
+        case List.keyfind(Map.get(parts, :failed, []), key, 0) do
+          {^key, exception} when is_exception(exception) -> raise exception
+          {^key, {kind, reason}} when kind in [:throw, :exit] -> :erlang.raise(kind, reason, [])
+          {^key, reason} -> raise "part #{inspect(key)} failed: #{inspect(reason)}"
+          nil -> raise "part #{inspect(key)} did not answer"
+        end
+    end
   end
 
   # Idempotent: a bundle that already resolved its coverage keeps that map, so

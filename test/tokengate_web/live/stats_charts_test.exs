@@ -166,6 +166,9 @@ defmodule TokengateWeb.StatsChartsTest do
       group_with_log(%{cost: Decimal.new("0.001"), inserted_at: DateTime.add(now, -70, :second)})
 
       {:ok, view, _html} = live(conn, ~p"/stats")
+      # The live band now arrives through `start_async`; wait for it before
+      # reading the chart.
+      _ = render_async(view, 2_000)
 
       html = chart_bars(view)
 
@@ -193,6 +196,9 @@ defmodule TokengateWeb.StatsChartsTest do
       insert.(DateTime.add(now, -70, :second))
 
       {:ok, view, _html} = live(conn, ~p"/stats")
+      # The live band now arrives through `start_async`; wait for it before
+      # reading the chart.
+      _ = render_async(view, 2_000)
 
       heights = view |> chart_bars() |> segment_heights()
       populated = Enum.reject(heights, &(&1 == 0.0))
@@ -212,6 +218,9 @@ defmodule TokengateWeb.StatsChartsTest do
       group_with_log(%{cost: Decimal.new("0.001"), inserted_at: DateTime.add(now, -10, :second)})
 
       {:ok, view, _html} = live(conn, ~p"/stats")
+      # The live band now arrives through `start_async`; wait for it before
+      # reading the chart.
+      _ = render_async(view, 2_000)
 
       html = chart_bars(view)
 
@@ -237,6 +246,9 @@ defmodule TokengateWeb.StatsChartsTest do
       service_log(%{inserted_at: DateTime.add(minute, 5, :second)})
 
       {:ok, view, _html} = live(conn, ~p"/stats")
+      # The live band now arrives through `start_async`; wait for it before
+      # reading the chart.
+      _ = render_async(view, 2_000)
 
       # Un usuario y un servicio en el mismo minuto: la barra se parte 50/50.
       assert has_element?(view, "#live-chart-bar-58-users[style*='height: 50.0%']")
@@ -258,6 +270,9 @@ defmodule TokengateWeb.StatsChartsTest do
       group_with_log(%{cost: Decimal.new("0.01"), inserted_at: DateTime.add(now, -10, :second)})
 
       {:ok, view, _html} = live(conn, ~p"/stats")
+      # The live band now arrives through `start_async`; wait for it before
+      # reading the chart.
+      _ = render_async(view, 2_000)
 
       assert has_element?(view, "#live-day-hour-chart .mt-3.mb-1 .w-12")
       assert has_element?(view, "#live-day-hour-chart-hours.mt-2.ml-14")

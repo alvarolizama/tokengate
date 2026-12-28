@@ -51,7 +51,7 @@ defmodule Tokengate.Metrics.ActivityOverviewWithProvidersTest do
       opts = [from: DateTime.add(now, -24 * 3600, :second), to: now]
 
       shared = Activity.overview_with_providers(opts)
-      {bundle, previous_series, consumers} = shared
+      {bundle, previous_series, consumers, {previous_users, previous_services}} = shared
 
       {old_bundle, old_previous_series} = Activity.period_with_previous_series(opts)
       old_consumers = Activity.Consumers.fetch_with_previous(:providers, opts)
@@ -69,6 +69,23 @@ defmodule Tokengate.Metrics.ActivityOverviewWithProvidersTest do
 
       assert previous_series == old_previous_series
       assert consumers == old_consumers
+
+      # The users and services breakdowns the package already read hand their
+      # PREVIOUS halves back: exactly what the Overview used to launch two
+      # more breakdowns for, so those two reads can leave `index_tasks`.
+      {_users_current, users_previous} = Activity.Consumers.fetch_with_previous(:users, opts)
+
+      {_services_current, services_previous} =
+        Activity.Consumers.fetch_with_previous(:services, opts)
+
+      assert previous_users == users_previous
+      assert previous_services == services_previous
+
+      # The current halves are still `Consumers.fetch/2`'s rows: the previous
+      # figures hang off every id of the whole previous ranking, not off its
+      # top ten, so this half is the one the bundle used to build.
+      assert bundle.consumers.users == Activity.Consumers.fetch(:users, opts)
+      assert bundle.consumers.services == Activity.Consumers.fetch(:services, opts)
     end
 
     test "the consumers tab's previous rows match what the tab rendered before" do
@@ -82,7 +99,8 @@ defmodule Tokengate.Metrics.ActivityOverviewWithProvidersTest do
 
       opts = [from: DateTime.add(now, -24 * 3600, :second), to: now]
 
-      {_bundle, _series, {current, previous}} = Activity.overview_with_providers(opts)
+      {_bundle, _series, {current, previous}, _previous_halves} =
+        Activity.overview_with_providers(opts)
 
       assert [%{requests: 1}] = current
       assert [%{requests: 1}] = previous

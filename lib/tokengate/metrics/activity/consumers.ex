@@ -56,6 +56,51 @@ defmodule Tokengate.Metrics.Activity.Consumers do
   end
 
   @doc """
+  `fetch/2` plus the previous window's ranking rows the comparison already read.
+
+  The Overview read a consumer breakdown TWICE: once inside the activity bundle
+  (`fetch/2`, whose previous half is attached to the current rows and then
+  dropped) and once more through `fetch_with_previous/2`, only to paint the
+  "what changed" table. This returns both halves out of the SAME two reads:
+
+      * `current_rows` — exactly `fetch/2`'s answer: every row carries its
+        `previous`/`deltas` figures (unless `:compare` is `false`)
+      * `previous_rows` — exactly `fetch_with_previous/2`'s second half: the
+        previous ranking, sorted by cost and cut to `:limit`
+
+  The previous ranking is read whole — attaching a row's previous figures is by
+  id over the whole window — and the half handed back is the sorted, cut view
+  the table renders.
+  """
+  @spec fetch_with_previous_rows(Consumer.dimension(), keyword()) ::
+          {[Consumer.t()], [Consumer.t()]}
+  def fetch_with_previous_rows(dimension, opts) when dimension in @dimensions do
+    from = Keyword.fetch!(opts, :from)
+    to = Keyword.get(opts, :to)
+    limit = Keyword.get(opts, :limit, @default_limit)
+    previous = Period.previous_window(opts, from, to)
+
+    rows =
+      dimension
+      |> ranking(from, to, opts)
+      |> normalize(dimension)
+      |> sort_by_cost()
+      |> Enum.take(limit)
+
+    if Keyword.get(opts, :compare, true) do
+      previous_rows =
+        dimension
+        |> ranking(previous.from, previous.to, opts)
+        |> normalize(dimension)
+
+      {attach_previous_rows(rows, previous_rows),
+       previous_rows |> sort_by_cost() |> Enum.take(limit)}
+    else
+      {rows, []}
+    end
+  end
+
+  @doc """
   Returns `{current_rows, previous_rows}` for one dimension.
 
   Both halves are ranked and normalized exactly like `fetch/2`, but both

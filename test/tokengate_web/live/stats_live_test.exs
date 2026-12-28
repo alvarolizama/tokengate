@@ -981,6 +981,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     html = render(view)
 
@@ -1004,6 +1007,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     refute has_element?(view, "#period-selector")
     refute has_element?(view, "#period-yesterday")
@@ -1019,6 +1025,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # Ocupa el lugar que los timeframes dejan vacío en el header.
     assert has_element?(view, "#live-status")
@@ -1039,6 +1048,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # El número mide el día UTC (Periods.period_bounds), así que el KPI lo
     # declara. Ya no hay tope diario: no hay reinicio que anunciar.
@@ -1152,6 +1164,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # El card duplicado `#live-org-budget` se consolidó en `#live-today-cost`
     # (S3: un solo card de gasto UTC del día).
@@ -1195,6 +1210,9 @@ defmodule TokengateWeb.StatsLiveTest do
     group_with_log(%{cost: "0.7500", inserted_at: edge})
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     assigns = :sys.get_state(view.pid).socket.assigns
     card_spend = assigns.org_budget.daily_spend_usd
@@ -1252,6 +1270,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # La gráfica única reemplaza a las tres por minuto (requests/tokens/costo).
     assert has_element?(view, "#live-chart")
@@ -1304,6 +1325,9 @@ defmodule TokengateWeb.StatsLiveTest do
     end
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # La serie es la misma; el clic sólo cambia con qué métrica se dibujan las
     # barras. Los datos del paquete no se recargan (ni hay consulta).
@@ -1336,6 +1360,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # Todas las listas llegan con el paquete: Usuarios es la pestaña inicial.
     assert has_element?(view, "#live-consumers")
@@ -1384,6 +1411,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     assert has_element?(view, "#live-providers")
     assert has_element?(view, "#live-providers-table")
@@ -1475,6 +1505,9 @@ defmodule TokengateWeb.StatsLiveTest do
     end
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # Las tres requests caen en el mismo minuto: su barra es el pico de la hora
     # (100%) y el reparto usuarios/servicios se apila dentro de ella.
@@ -1490,6 +1523,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     assert has_element?(view, "#live-chart-hint", "barras · 1 barra = 1 min · últimos 60 min")
   end
@@ -1509,6 +1545,9 @@ defmodule TokengateWeb.StatsLiveTest do
     hour = DateTime.utc_now().hour
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # Cabecera: el total del día (requests y costo), en el día UTC.
     assert has_element?(view, "#live-day-hour-chart-total", "3 req · $0.0175")
@@ -1557,6 +1596,9 @@ defmodule TokengateWeb.StatsLiveTest do
     group_with_log(%{cost: "0.005", inserted_at: DateTime.add(utc_start, -3600, :second)})
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     assert has_element?(view, "#live-day-hour-chart-total", "0 req")
     assert has_element?(view, "#live-day-hour-chart", "sin tráfico en el día UTC todavía")
@@ -1570,6 +1612,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # El tick de 3s sólo reasigna el conteo en curso (registry ETS): la
     # tarjeta del día se refresca por el bundle cacheado, no por el tick.
@@ -1631,6 +1676,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # La igualdad de alturas es un resultado de CSS: se midió en un navegador
     # real (misma altura exacta que #live-day-hour-chart en el rango de dos
@@ -1653,6 +1701,9 @@ defmodule TokengateWeb.StatsLiveTest do
     group_with_log(%{cost: "0.002", status_code: 200, provider_status_code: 429})
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # El número visible sigue siendo el del cliente…
     assert has_element?(view, "#live-feed-card", "200")
@@ -1668,6 +1719,9 @@ defmodule TokengateWeb.StatsLiveTest do
     group_with_log(%{cost: "0.002", status_code: 200, provider_status_code: 200})
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     assert has_element?(view, "#live-feed-card", "200")
     refute has_element?(view, "#live-feed-card", "prov 200")
@@ -1686,6 +1740,9 @@ defmodule TokengateWeb.StatsLiveTest do
     })
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # El badge del proveedor sigue ahí…
     assert has_element?(view, "#live-feed-card", "prov 401")
@@ -1701,6 +1758,9 @@ defmodule TokengateWeb.StatsLiveTest do
     group_with_log(%{cost: "0.002", status_code: 200, provider_status_code: 200})
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     refute has_element?(view, "#live-feed-card .badge-error")
   end
@@ -1713,6 +1773,9 @@ defmodule TokengateWeb.StatsLiveTest do
       group_with_log(%{cost: "0.002", with_api_key: true, key_label: "Laptop de Mario"})
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # El sujeto sigue ahí y, a un lado, el nombre de la key que consumió.
     assert has_element?(view, "#live-feed-key-#{log.id}", "Laptop de Mario")
@@ -1726,6 +1789,9 @@ defmodule TokengateWeb.StatsLiveTest do
       group_with_log(%{cost: "0.002", with_api_key: true, key_prefix: "tg-ab12cd34"})
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # El token sólo existe hasheado: lo que la base guarda es el prefijo.
     assert has_element?(view, "#live-feed-key-#{log.id}", "tg-ab12cd34")
@@ -1738,6 +1804,9 @@ defmodule TokengateWeb.StatsLiveTest do
     group_with_log(%{cost: "0.002"})
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     assert has_element?(view, "#live-feed-card", "200")
     refute has_element?(view, "#live-feed-card [id^='live-feed-key-']")
@@ -1749,6 +1818,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     # La columna de sujeto es nueva: la cabecera la nombra y cada fila la trae.
     assert has_element?(view, "#live-feed-header-subject", "Sujeto")
@@ -1770,6 +1842,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     filas_antes = feed_rows(view)
 
@@ -1789,6 +1864,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     view |> element("#live-feed-pause") |> render_click()
 
@@ -1815,6 +1893,9 @@ defmodule TokengateWeb.StatsLiveTest do
     conn = login(conn, admin, password)
 
     {:ok, view, _html} = live(conn, ~p"/stats")
+    # La banda (paquete de actividad + ranking de modelos) llega en una tarea
+    # async propia: se espera antes de afirmar sobre la markup de la banda.
+    _ = render_async(view, 2_000)
 
     antes = :sys.get_state(view.pid).socket.assigns.activity.totals.requests
 
@@ -1828,9 +1909,14 @@ defmodule TokengateWeb.StatsLiveTest do
     })
 
     # El camino real del refresco: `metrics:updated` coalesce en :reload_live,
-    # que vuelve a leer el paquete de actividad.
+    # que vuelve a lanzar la tarea de la banda. La banda vive ahora en UNA
+    # entrada compartida de 3s (un cómputo por ventana, no uno por visor), así
+    # que el refresco dentro de la misma ventana devuelve la entrada: el test
+    # la invalida para ejercitar el recálculo de verdad.
+    Tokengate.Metrics.DashboardCache.invalidate({:stats_live_activity})
     send(view.pid, :reload_live)
     _ = :sys.get_state(view.pid)
+    _ = render_async(view, 2_000)
 
     despues = :sys.get_state(view.pid).socket.assigns.activity.totals.requests
 

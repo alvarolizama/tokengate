@@ -78,6 +78,18 @@ defmodule TokengateWeb.StatsLive do
   # debajo del bundle de 5s que lo servía antes).
   @pulse_cache_ttl_ms 3_500
 
+  # TTL of the shared "En vivo" activity entry (global, sin scope): the
+  # activity package AND the models ranking are computed together in ONE entry,
+  # so N viewers of a window cost ONE computation instead of N × ~12 statements
+  # per tick. Single-flight comes with `DashboardCache.fetch_or_compute/3`.
+  @live_activity_cache_ttl_ms 3_000
+
+  # TTL of the peak-concurrency sweep. The peak is a MAXIMUM of the period, not
+  # a live counter, so it does not belong to the 60s structural path: the sweep
+  # sorts every event of the window (1.2s measured over 30d) and re-ran on
+  # every structural refresh. It lives in its own entry with a long TTL.
+  @peak_concurrency_cache_ttl 600_000
+
   # Overview requests table: the listing returns the newest rows of the window
   # in its own keyset order, so the cost ranking only sees the newest
   # `@overview_requests_limit` rows — `list_logs/1` clamps `:limit` to 500.
@@ -1057,6 +1069,30 @@ defmodule TokengateWeb.StatsLive do
     {:noreply, socket |> assign(data) |> assign(counters_error: failure != nil)}
   end
 
+  # La banda de "En vivo" (paquete de actividad + ranking de modelos) llega en
+  # su propia tarea, desde UNA entrada compartida. Sólo se aplica si la pestaña
+  # sigue siendo :live: el resto de las pestañas usa `@activity` para otra cosa
+  # y no debe recibir la ventana de minutos de la banda.
+  @impl true
+  def handle_async(:live_activity, {:ok, %{activity: activity, activity_models: models}}, socket) do
+    if socket.assigns.live_action == :live do
+      {:noreply,
+       socket
+       |> assign(:activity, activity)
+       |> assign(:activity_models, models)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  # La banda no pudo leerse: se conserva lo que ya había en pantalla (la
+  # ventana anterior) en vez de pintar una banda vacía.
+  def handle_async(:live_activity, {:exit, reason}, socket) do
+    require Logger
+    Logger.warning("live activity load failed: #{inspect(reason)}")
+    {:noreply, socket}
+  end
+
   # Los KPIs reventaron: el usuario veía ceros sin explicación. Mismo trato
   # honesto que el bundle estructural.
   def handle_async(:stats_counters, {:exit, reason}, socket) do
@@ -1881,16 +1917,20 @@ defmodule TokengateWeb.StatsLive do
   # it from two parallel tasks was the most expensive duplicated scan of the
   # load — the ranking is read once inside the bundle and handed to the
   # consumers tab.
-  defp index_tasks(_params, opts) do
+  defp index_tasks(params, opts) do
     [
       # Each task returns a composite value, because the results are folded
       # with `Map.new/1`; the composite values are unpacked by
       # `unpack_overview_bundles/1` into the assigns the template reads.
+      #
+      # The package already READS the users and services breakdowns (current
+      # and previous window) for its own consumers, so it hands their previous
+      # halves back: this list no longer launches the same two breakdowns again
+      # only to keep half of each. The models dimension is the one thing the
+      # package does not carry, so it keeps its single read.
       fn -> {:activity_overview, Activity.overview_with_providers(opts)} end,
-      fn -> {:consumers_users, Activity.Consumers.fetch_with_previous(:users, opts)} end,
-      fn -> {:consumers_services, Activity.Consumers.fetch_with_previous(:services, opts)} end,
       fn -> {:consumers_models, Activity.Consumers.fetch_with_previous(:models, opts)} end,
-      fn -> {:peak_concurrency, Rollup.peak_concurrency(nil, opts)} end,
+      fn -> {:peak_concurrency, cached_peak_concurrency(params, opts)} end,
       # Cobertura de coste del período (la LECTURA híbrida de Rollup): la
       # card responde cuánto del tráfico del período fue de pago, gratis,
       # sin precio o sin clasificar. El LiveView nunca consulta
@@ -1902,6 +1942,25 @@ defmodule TokengateWeb.StatsLive do
          overview_requests(opts, status_class: "errors", limit: @overview_failed_limit)}
       end
     ]
+  end
+
+  # `Rollup.peak_concurrency/2` sweeps every event of the window (two sorts
+  # that spill to disk at 30d: 1.2s measured) and it is a MAXIMUM of the period,
+  # not a live counter — it does not change with the traffic a refresh brings
+  # in. It left the 60s structural path behind: its own entry, long TTL. The
+  # key is what changes the answer (the period and the timezone that sets the
+  # window's bounds); the query itself reads no scope, so a single entry can
+  # serve every viewer of that period.
+  defp cached_peak_concurrency(params, opts) do
+    if structural_cache_enabled?() do
+      DashboardCache.fetch_or_compute(
+        {:stats_peak_concurrency, params.period, params.timezone},
+        fn -> Rollup.peak_concurrency(nil, opts) end,
+        ttl: @peak_concurrency_cache_ttl
+      )
+    else
+      Rollup.peak_concurrency(nil, opts)
+    end
   end
 
   # Expands the composite values of the Overview bundle into the flat assigns
@@ -1917,7 +1976,8 @@ defmodule TokengateWeb.StatsLive do
   defp unpack_activity_overview(
          %{
            activity_overview:
-             {activity, previous_series, {provider_consumers, previous_providers}}
+             {activity, previous_series, {provider_consumers, previous_providers},
+              {previous_users, previous_services}}
          } = data
        ) do
     data
@@ -1929,19 +1989,22 @@ defmodule TokengateWeb.StatsLive do
     |> Map.put(:previous_activity, %{empty_activity() | series: previous_series})
     |> Map.put(:activity_provider_consumers, provider_consumers)
     |> Map.put(:previous_provider_consumers, previous_providers)
+    # The previous halves of the two breakdowns the package already read.
+    # `unpack_consumers_bundle/1` takes them from here; it drops the key when
+    # the models half is missing, so nothing scratch reaches the assigns.
+    |> Map.put(:previous_users_services, {previous_users, previous_services})
   end
 
   defp unpack_activity_overview(data), do: data
 
   defp unpack_consumers_bundle(
          %{
-           consumers_users: {_users, previous_users},
-           consumers_services: {_services, previous_services},
-           consumers_models: {models, previous_models}
+           consumers_models: {models, previous_models},
+           previous_users_services: {previous_users, previous_services}
          } = data
        ) do
     data
-    |> Map.drop([:consumers_users, :consumers_services, :consumers_models])
+    |> Map.drop([:consumers_models, :previous_users_services])
     |> Map.put(:activity_models, models)
     # The provider consumers ride inside the activity overview
     # (`unpack_activity_overview/1`), which is what reads their rankings.
@@ -1956,7 +2019,11 @@ defmodule TokengateWeb.StatsLive do
     )
   end
 
-  defp unpack_consumers_bundle(data), do: data
+  # The overview part died or the models half did: nothing scratch may reach
+  # the assigns, and the load is a partial one anyway — the screen keeps the
+  # previous period's rows plus the error banner.
+  defp unpack_consumers_bundle(data),
+    do: Map.drop(data, [:previous_users_services, :consumers_models])
 
   # The requests table reuses the log listing as it is: the period bounds plus
   # the status filter. The classifier's own calls are not served traffic and
@@ -2309,10 +2376,12 @@ defmodule TokengateWeb.StatsLive do
   # and shared across connected live tabs via the DashboardCache TTL so a
   # busy proxy doesn't multiply Postgres load.
   #
-  # The dashboard itself is ONE `Activity.now/1` per refresh: the band, the
-  # attention list, the chart series and the provider rows all come out of it.
-  # The models ranking is the only dimension the package does not carry, and
-  # `Activity.consumers/2` answers it over the same 15 minute window.
+  # The activity package (`Activity.now/1` ~10 statements) and the models
+  # ranking (`Activity.consumers(:models, …)` over the same 15 minute window)
+  # were the only two reads of the band that ran per viewer, synchronously
+  # inside the LiveView process, every 3 seconds. They share ONE cache entry
+  # now and run in an async task, so the render never waits for them and N
+  # viewers of a window cost one computation instead of N.
   defp load_live_data(socket) do
     # El p95 del día ordena TODA la partición del día (y crece con ella):
     # fuera del camino de 5s, con TTL propio de 60s.
@@ -2359,10 +2428,6 @@ defmodule TokengateWeb.StatsLive do
         |> assign(:live_feed_loaded, true)
       end
 
-    now = DateTime.utc_now() |> DateTime.truncate(:second)
-    activity = Activity.now(now: now)
-    activity_models = Activity.consumers(:models, consumers_window(now))
-
     socket
     |> assign(:stats_loading, false)
     |> assign(:pulse, live_pulse())
@@ -2371,12 +2436,34 @@ defmodule TokengateWeb.StatsLive do
     # El p95 va aparte del bundle: vive en su propio cache de 60s y no se
     # congela dentro del bundle de 5s.
     |> assign(:today_metrics, Map.put(bundle.today_metrics, :p95_latency_ms, p95_latency_ms))
-    |> assign(:activity, activity)
-    |> assign(:activity_models, activity_models)
     |> assign(:org_budget, bundle.org_budget)
     |> assign(:inflight_count, Inflight.count())
     |> assign(:day_by_hour, bundle.day_by_hour)
     |> assign(:last_sync_at, DateTime.utc_now())
+    # The activity package and the models ranking are the two reads that are
+    # NOT cheap cache hits: they run in their own task (one shared entry), so
+    # this callback returns without waiting for ~12 statements.
+    |> start_async(:live_activity, &live_activity/0)
+  end
+
+  # ONE shared entry for the two reads the live band used to run per viewer
+  # and inline: `Activity.now/1` (the band, attention, chart series, provider
+  # rows) and the models ranking over the same 15 minute window. `now` is read
+  # inside the computation, so every viewer of the entry sees the same window
+  # it would have computed itself.
+  defp live_activity do
+    DashboardCache.fetch_or_compute(
+      {:stats_live_activity},
+      fn ->
+        now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+        %{
+          activity: Activity.now(now: now),
+          activity_models: Activity.consumers(:models, consumers_window(now))
+        }
+      end,
+      ttl: @live_activity_cache_ttl_ms
+    )
   end
 
   # The 15 minute window the package ranks its consumers over: the models
