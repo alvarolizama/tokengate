@@ -89,6 +89,45 @@ defmodule Tokengate.MCP.Cache do
     end
   end
 
+  @doc """
+  Rewrites the value of a LIVE key entry in place, keeping its expiry.
+
+  Used to publish a stamp that a writer already made durable (the
+  `last_used_at` throttle of `Tokengate.MCP.Auth`): the entry that was read a
+  moment ago must carry the new stamp, or the next hit compares against the
+  struct frozen at load time.
+
+  It only mutates an entry that is still present and unexpired: an entry that
+  was invalidated meanwhile (revocation, edit) must never be resurrected by a
+  stamp update, and the original expiry is preserved because a re-store would
+  extend the entry's TTL.
+  """
+  @spec update_key(binary(), (term() -> term())) :: :ok
+  def update_key(key_hash, fun) when is_binary(key_hash) and is_function(fun, 1) do
+    key = key_entry(key_hash)
+    table = Tokengate.Cache.table()
+
+    if :ets.whereis(table) != :undefined do
+      try do
+        case :ets.lookup(table, key) do
+          [{^key, value, expires_at}] ->
+            if now() < expires_at do
+              :ets.insert(table, {key, fun.(value), expires_at})
+            end
+
+          [] ->
+            :ok
+        end
+      rescue
+        # The table went away between the `whereis` and the `lookup` (owner
+        # died): degrade silently, never raise on the MCP read path.
+        ArgumentError -> :ok
+      end
+    end
+
+    :ok
+  end
+
   defp peek(key) do
     table = Tokengate.Cache.table()
 

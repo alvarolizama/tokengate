@@ -4,10 +4,18 @@ defmodule Tokengate.MCP.Tools.Subjects.TopupsList do
   it still grants credit.
 
   Readers: `Tokengate.Credits.Topups.list_for_user/1` / `list_for_service/1`,
-  plus `remaining_usd/1`, `consumed_usd/1` and `grants_credit?/1` on each row —
+  plus `Tokengate.Credits.Topups.consumed_by_topup_ids/1` over the whole list —
   the same functions the Credits screen draws. The remaining amount is the
   second spending path after the monthly cap, so it is reported per top-up and
   summed in `summary/1` of the same module.
+
+  The rows are read in ONE batch: consumption comes from the aggregate reader
+  (counter sweep for the whole list, plus ONE grouped log sum for the top-ups
+  without a counter row) and `remaining_usd`/`grants_credit?` are then derived
+  in memory with the same arithmetic `Tokengate.Credits.Topups` applies. The
+  per-row `consumed_usd/1` + `remaining_usd/1` + `grants_credit?/1` chain is
+  what this tool used to pay, and it re-read the same counter once per call:
+  3 queries per top-up.
   """
 
   use Anubis.Server.Component, type: :tool
@@ -28,6 +36,11 @@ defmodule Tokengate.MCP.Tools.Subjects.TopupsList do
          {:ok, id} <- subject_id(params) do
       kind = kind || "service"
       subject = subject(kind, id)
+      topups = topups(subject)
+      # One batch read for the WHOLE list: counters first, one grouped log sum
+      # for the top-ups without a counter row.
+      consumed = Topups.consumed_by_topup_ids(topups)
+      now = DateTime.utc_now()
 
       Common.reply(
         %{
@@ -35,15 +48,8 @@ defmodule Tokengate.MCP.Tools.Subjects.TopupsList do
           id: id,
           summary: Common.serialize(Topups.summary(subject)),
           topups:
-            subject
-            |> topups()
-            |> Enum.map(fn topup ->
-              %{
-                topup: Common.serialize(topup),
-                consumed_usd: Common.serialize(Topups.consumed_usd(topup)),
-                remaining_usd: Common.serialize(Topups.remaining_usd(topup)),
-                grants_credit?: Topups.grants_credit?(topup)
-              }
+            Enum.map(topups, fn topup ->
+              row(topup, Map.get(consumed, topup.id, Decimal.new(0)), now)
             end)
         },
         frame
@@ -51,6 +57,30 @@ defmodule Tokengate.MCP.Tools.Subjects.TopupsList do
     else
       {:error, message} -> Common.error_reply(message, frame)
     end
+  end
+
+  # Same shape and same arithmetic `Topups.remaining_usd/1` +
+  # `Topups.grants_credit?/2` apply, over the consumption already read once.
+  defp row(topup, consumed_usd, now) do
+    remaining = remaining_usd(topup, consumed_usd)
+
+    %{
+      topup: Common.serialize(topup),
+      consumed_usd: Common.serialize(consumed_usd),
+      remaining_usd: Common.serialize(remaining),
+      grants_credit?: grants_credit?(topup, remaining, now)
+    }
+  end
+
+  defp remaining_usd(topup, consumed_usd) do
+    remaining = Decimal.sub(topup.amount_usd, consumed_usd)
+    if Decimal.compare(remaining, 0) == :lt, do: Decimal.new(0), else: remaining
+  end
+
+  defp grants_credit?(topup, remaining, now) do
+    topup.status == "active" and
+      (is_nil(topup.expires_at) or DateTime.compare(topup.expires_at, now) == :gt) and
+      Decimal.compare(remaining, 0) == :gt
   end
 
   defp subject("service", id), do: {:service, id}

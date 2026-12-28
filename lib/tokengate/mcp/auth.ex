@@ -25,7 +25,10 @@ defmodule Tokengate.MCP.Auth do
 
   `last_used_at` is throttled to one write per minute: the cached entry
   carries the stamp, so the throttle lives inside the cache TTL instead of
-  paying a write per request.
+  paying a write per request. The write RE-STAMPS the cached entry, because a
+  throttle that compares against the struct frozen at load time degrades into
+  one `UPDATE mcp_api_keys` per request once that frozen stamp is older than
+  the grace.
   """
 
   import Ecto.Query, only: [from: 2]
@@ -77,7 +80,7 @@ defmodule Tokengate.MCP.Auth do
           if stale?(key) do
             :error
           else
-            touch_last_used(key)
+            touch_last_used(key, key_hash)
             {:ok, subject(key)}
           end
 
@@ -127,18 +130,19 @@ defmodule Tokengate.MCP.Auth do
   @spec now_second() :: DateTime.t()
   def now_second, do: DateTime.utc_now() |> DateTime.truncate(:second)
 
-  defp touch_last_used(%ApiKey{last_used_at: nil} = key), do: write_last_used(key, now_second())
+  defp touch_last_used(%ApiKey{last_used_at: nil} = key, key_hash),
+    do: write_last_used(key, key_hash, now_second())
 
-  defp touch_last_used(%ApiKey{} = key) do
+  defp touch_last_used(%ApiKey{} = key, key_hash) do
     now = now_second()
 
     if DateTime.diff(now, key.last_used_at) >= @last_used_grace,
-      do: write_last_used(key, now)
+      do: write_last_used(key, key_hash, now)
   end
 
   # El timestamp es el único write del hot path de lectura; se hace con el id
   # del key cacheado y NUNCA toca las columnas de acceso (no casteadas).
-  defp write_last_used(%ApiKey{} = key, now) do
+  defp write_last_used(%ApiKey{} = key, key_hash, now) do
     query =
       from(k in ApiKey,
         where: k.id == ^key.id,
@@ -146,6 +150,16 @@ defmodule Tokengate.MCP.Auth do
       )
 
     Repo.update_all(query, [])
+
+    # Publish the stamp we just made durable into the cached entry. Without it
+    # the next hits keep reading the struct frozen at load time, whose
+    # `last_used_at` is older than the grace, so EVERY request pays the UPDATE
+    # this throttle exists to avoid. `update_key/2` only touches a live entry,
+    # so an entry invalidated meanwhile (revocation) is never resurrected.
+    Cache.update_key(key_hash, fn
+      {:ok, %ApiKey{} = cached} -> {:ok, %{cached | last_used_at: now}}
+      other -> other
+    end)
 
     :ok
   end
