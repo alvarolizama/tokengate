@@ -3,6 +3,7 @@ defmodule TokengateWeb.ServiceStatsLiveTest do
 
   import Phoenix.LiveViewTest
   alias Tokengate.{Accounts, Logs}
+  alias Tokengate.Metrics.DashboardCache
 
   defp unique, do: System.unique_integer([:positive])
 
@@ -173,6 +174,33 @@ defmodule TokengateWeb.ServiceStatsLiveTest do
 
       assert html =~ "only-this-one"
       refute html =~ "other-service-model"
+    end
+  end
+
+  describe "live tick (logs:new)" do
+    test "logs:new refreshes only the 5-minute block, not the period summary", %{conn: conn} do
+      service = service_fixture()
+      %{user: admin, password: password} = register("admin")
+      conn = login(conn, admin, password)
+
+      {:ok, view, _html} = live(conn, ~p"/stats/services/#{service.id}")
+      wait_loaded(view)
+
+      # La página cargó antes del tráfico: el summary del período está en cero.
+      assert assigns_of(view).summary.request_count == 0
+
+      {:ok, log} = log_for(service, %{model_requested: "live-tick-model"})
+
+      # Forzar el cómputo real (no medir el TTL compartido de 5 s).
+      DashboardCache.invalidate_all()
+      Phoenix.PubSub.broadcast(Tokengate.PubSub, "logs:new", {:new_log, log})
+
+      # El tick coalescido (2 s) relee SOLO el bloque realtime de 5 min…
+      wait_for_assign(view, fn assigns -> assigns.summary.realtime_5min.request_count == 1 end)
+
+      # …y el summary del período sigue donde la página lo dejó.
+      assert assigns_of(view).summary.request_count == 0
+      refute assigns_of(view).summary_refresh_scheduled
     end
   end
 

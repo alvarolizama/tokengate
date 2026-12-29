@@ -581,6 +581,20 @@ defmodule TokengateWeb.MonitoringLiveTest do
     send(view.pid, :refresh_summary)
     html = render(view)
     assert html =~ "summary-req-per-min"
+
+    # El resumen vive en la entrada compartida de `RealtimeSummary`: el tick lee
+    # la misma `{:realtime_summary, 300, _}` que el pulso de /stats y el detalle
+    # de servicio, sin namespace propio del monitor.
+    summary = :sys.get_state(view.pid).socket.assigns.summary
+
+    assert Enum.any?(:ets.tab2list(:tokengate_dashboard_cache), fn
+             {{:realtime_summary, 300, _key}, data, _expires_at} -> data == summary
+             _other -> false
+           end)
+  end
+
+  test "the summary tick is pinned to 5 seconds" do
+    assert TokengateWeb.MonitoringLive.summary_refresh_interval_ms() == 5_000
   end
 
   ## Alerts --------------------------------------------------------------------

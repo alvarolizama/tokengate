@@ -54,8 +54,10 @@ defmodule TokengateWeb.UserStatsLive do
   alias Tokengate.Accounts
   alias Tokengate.Logs
   alias Tokengate.Metrics.DashboardCache
+  alias Tokengate.Metrics.RealtimeSummary
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Periods
+  alias TokengateWeb.StatsFreshness
   alias TokengateWeb.StatsHelpers, as: Stats
   alias TokengateWeb.StatsLive.FinopsCharts
 
@@ -209,7 +211,7 @@ defmodule TokengateWeb.UserStatsLive do
     {:noreply,
      socket
      |> assign(:summary_refresh_scheduled, false)
-     |> start_summary_load(false)}
+     |> start_realtime_refresh()}
   end
 
   def handle_info(_msg, socket), do: {:noreply, socket}
@@ -265,6 +267,9 @@ defmodule TokengateWeb.UserStatsLive do
     user_id = socket.assigns.user.id
     period = socket.assigns.period
     timezone = socket.assigns.timezone
+    # TTL por periodo (`StatsFreshness`): los agregados de "today", "week" y
+    # "30d" no se recalculan cada 5 s.
+    period_ttl = StatsFreshness.structural_ttl(period, DateTime.utc_now(), timezone)
 
     socket
     |> assign(:summary_loading, show_loading)
@@ -273,18 +278,26 @@ defmodule TokengateWeb.UserStatsLive do
       %{from: from, to: to} = Periods.period_bounds(period, timezone)
 
       # Stats por USUARIO (identidad durable): sobrevive a la rotación de la
-      # membresía. Wrap in shared DashboardCache ETS (5s TTL, keyed per
-      # user + period + timezone) so concurrent viewers share recomputes.
-      DashboardCache.fetch_or_compute({:user_stats, user_id, period, timezone}, fn ->
-        Logs.user_stats(user_id, from: from, to: to)
-      end)
+      # membresía. Wrap in shared DashboardCache ETS (keyed per user + period +
+      # timezone) so concurrent viewers share recomputes.
+      DashboardCache.fetch_or_compute(
+        {:user_stats, user_id, period, timezone},
+        fn ->
+          Logs.user_stats(user_id, from: from, to: to)
+        end,
+        ttl: period_ttl
+      )
     end)
     |> start_async(:user_breakdowns, fn ->
       %{from: from, to: to} = Periods.period_bounds(period, timezone)
 
-      DashboardCache.fetch_or_compute({:user_stats_breakdowns, user_id, period, timezone}, fn ->
-        Logs.user_breakdowns(user_id, from: from, to: to)
-      end)
+      DashboardCache.fetch_or_compute(
+        {:user_stats_breakdowns, user_id, period, timezone},
+        fn ->
+          Logs.user_breakdowns(user_id, from: from, to: to)
+        end,
+        ttl: period_ttl
+      )
     end)
     |> start_async(:user_series, fn ->
       %{from: from, to: to} = Periods.period_bounds(period, timezone)
@@ -292,9 +305,36 @@ defmodule TokengateWeb.UserStatsLive do
       # Rollup reads `request_metrics_hourly` and falls back to raw logs when
       # the tail bucket is not aggregated yet; the window stays bounded by the
       # period, so the trend never scans past the selected range.
-      DashboardCache.fetch_or_compute({:user_stats_series, user_id, period, timezone}, fn ->
-        Rollup.hourly_series_for_users([user_id], [from: from, to: to], timezone)
-      end)
+      DashboardCache.fetch_or_compute(
+        {:user_stats_series, user_id, period, timezone},
+        fn ->
+          Rollup.hourly_series_for_users([user_id], [from: from, to: to], timezone)
+        end,
+        ttl: period_ttl
+      )
+    end)
+  end
+
+  # Live tick from `logs:new`: refreshes ONLY the 5-minute realtime block. The
+  # period summary, the breakdowns and the trend keep the `StatsFreshness` TTL
+  # of their period caches — a new request must not re-run the whole period
+  # aggregate on every viewer. The filter carries the period's `from` (stable
+  # for the whole period) so the block stays the period-bounded intersection
+  # with the last 5 minutes; `to` is added ONLY for the closed `yesterday`
+  # period (in the first 5 minutes after midnight it is what excludes today's
+  # rows). For the open periods `to` is `now`, and putting it in the filters
+  # would change the shared cache key on every tick.
+  defp start_realtime_refresh(socket) do
+    user_id = socket.assigns.user.id
+    period = socket.assigns.period
+    timezone = socket.assigns.timezone
+
+    start_async(socket, :user_realtime, fn ->
+      %{from: from, to: to} = Periods.period_bounds(period, timezone)
+      filters = %{user_ids: [user_id], from: from}
+      filters = if period == "yesterday", do: Map.put(filters, :to, to), else: filters
+
+      RealtimeSummary.fetch(filters, 300)
     end)
   end
 
@@ -369,6 +409,17 @@ defmodule TokengateWeb.UserStatsLive do
 
   def handle_async(:user_series, {:exit, _reason}, socket) do
     {:noreply, assign(socket, :series, [])}
+  end
+
+  # The live tick updated ONLY the 5-minute block: the period summary, the
+  # breakdowns and the trend are untouched.
+  def handle_async(:user_realtime, {:ok, realtime}, socket) do
+    {:noreply, update(socket, :summary, fn s -> Map.put(s || %{}, :realtime_5min, realtime) end)}
+  end
+
+  def handle_async(:user_realtime, {:exit, reason}, socket) do
+    Logger.warning("user stats realtime refresh failed: #{inspect(reason)}")
+    {:noreply, socket}
   end
 
   def handle_async(:user_logs, {:ok, {mode, logs}}, socket) do

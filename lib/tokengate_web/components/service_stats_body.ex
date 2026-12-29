@@ -33,19 +33,17 @@ defmodule TokengateWeb.ServiceStatsBody do
 
   alias Tokengate.Logs
   alias Tokengate.Metrics.DashboardCache
+  alias Tokengate.Metrics.RealtimeSummary
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Periods
   alias TokengateWeb.KpiHelpers
+  alias TokengateWeb.StatsFreshness
   alias TokengateWeb.StatsHelpers
   alias TokengateWeb.StatsHelpers, as: Stats
   alias TokengateWeb.StatsLive.FinopsCharts
 
   @page_size 50
   @stats_task_timeout_ms 125_000
-  # El bloque realtime NO se lee dentro del agregado cacheado del periodo: su
-  # ventana de 5 minutos cambia más rápido que el TTL del summary, así que va
-  # en su propia query con su propio TTL corto.
-  @realtime_ttl_ms 2_000
 
   ## Panel ------------------------------------------------------------------
 
@@ -1020,6 +1018,9 @@ defmodule TokengateWeb.ServiceStatsBody do
     # its own KPI. One source for the pair — never two `period_bounds` calls.
     %{from: from, to: to} = Periods.period_bounds(period, timezone)
     range = [from: from, to: to]
+    # TTL de los agregados del periodo: por periodo (`StatsFreshness`), no el
+    # default global de 5 s. Un KPI de "30d" no cambia cada 5 segundos.
+    period_ttl = StatsFreshness.structural_ttl(period, DateTime.utc_now(), timezone)
 
     summary_opts =
       if key_filter == "all" do
@@ -1032,16 +1033,19 @@ defmodule TokengateWeb.ServiceStatsBody do
     # `$callers` so Ecto Sandbox allows it seamlessly in tests.
     key_stats_task =
       Task.async(fn ->
-        DashboardCache.fetch_or_compute({:service_key_stats, service_id, period, timezone}, fn ->
-          Logs.service_key_stats(service_id, [{:include_prefixes, false} | range])
-        end)
+        DashboardCache.fetch_or_compute(
+          {:service_key_stats, service_id, period, timezone},
+          fn -> Logs.service_key_stats(service_id, [{:include_prefixes, false} | range]) end,
+          ttl: period_ttl
+        )
       end)
 
     model_key_stats_task =
       Task.async(fn ->
         DashboardCache.fetch_or_compute(
           {:service_model_key_stats, service_id, period, timezone},
-          fn -> Logs.service_model_key_stats(service_id, range) end
+          fn -> Logs.service_model_key_stats(service_id, range) end,
+          ttl: period_ttl
         )
       end)
 
@@ -1051,22 +1055,24 @@ defmodule TokengateWeb.ServiceStatsBody do
           {:service_summary_core, service_id, period, timezone, key_filter},
           # `:realtime_5min` NO viaja dentro del agregado cacheado: su ventana
           # cambia cada segundo y el TTL del summary la congelaría. Se lee
-          # aparte (`realtime_5min/3`, TTL ~2s) y se inyecta abajo.
+          # aparte (`realtime_slice/2`, ventana compartida de 5 s) y se inyecta
+          # abajo.
           fn ->
             Logs.service_summary_core(service_id, summary_opts) |> Map.delete(:realtime_5min)
-          end
+          end,
+          ttl: period_ttl
         )
       end)
 
     # Query aparte para la ventana rodante de 5 min: mismo scope de servicio y
-    # key, TTL corto propio (2s), así el KPI "en 5 min" nunca queda pegado a la
-    # foto del periodo.
+    # key, servida por la entrada compartida de `RealtimeSummary`, así el KPI
+    # "en 5 min" nunca queda pegado a la foto del periodo.
     realtime_task =
-      Task.async(fn -> realtime_5min(service_id, timezone, key_filter) end)
+      Task.async(fn -> realtime_slice(service_id, key_filter) end)
 
     usage_series_task =
       Task.async(fn ->
-        usage_series_rows(service_id, period, timezone, range, key_filter)
+        usage_series_rows(service_id, period, timezone, range, key_filter, period_ttl)
       end)
 
     finops? = Map.get(params, :tab) == "finops"
@@ -1074,9 +1080,15 @@ defmodule TokengateWeb.ServiceStatsBody do
     finops_tasks =
       if finops? do
         [
-          Task.async(fn -> finops_summary(service_id, period, timezone, key_filter, range) end),
-          Task.async(fn -> finops_series(service_id, period, timezone, key_filter, range) end),
-          Task.async(fn -> finops_prev_overview(service_id, period, timezone, key_filter) end)
+          Task.async(fn ->
+            finops_summary(service_id, period, timezone, key_filter, range, period_ttl)
+          end),
+          Task.async(fn ->
+            finops_series(service_id, period, timezone, key_filter, range, period_ttl)
+          end),
+          Task.async(fn ->
+            finops_prev_overview(service_id, period, timezone, key_filter, period_ttl)
+          end)
         ]
       else
         []
@@ -1156,17 +1168,19 @@ defmodule TokengateWeb.ServiceStatsBody do
   # Todas las lecturas FinOps del tab comparten la MISMA ventana del periodo y
   # el mismo scope de key que el resto del cuerpo, y pasan por `DashboardCache`
   # (igual que el summary) para que dos vistas del mismo servicio no dupliquen
-  # las cuatro queries del agregado.
-  defp finops_summary(service_id, period, timezone, key_filter, range) do
+  # las cuatro queries del agregado. El TTL sale de `StatsFreshness` (por
+  # periodo), igual que el resto de los agregados del periodo.
+  defp finops_summary(service_id, period, timezone, key_filter, range, ttl) do
     DashboardCache.fetch_or_compute(
       {:service_finops_summary, service_id, period, timezone, key_filter},
       fn ->
         Rollup.service_finops_summary(service_id, Keyword.put(range, :api_key_id, key_filter))
-      end
+      end,
+      ttl: ttl
     )
   end
 
-  defp finops_series(service_id, period, timezone, key_filter, range) do
+  defp finops_series(service_id, period, timezone, key_filter, range, ttl) do
     granularity = if period in ["today", "yesterday"], do: :hour, else: :day
 
     opts =
@@ -1177,13 +1191,14 @@ defmodule TokengateWeb.ServiceStatsBody do
 
     DashboardCache.fetch_or_compute(
       {:service_finops_series, service_id, period, timezone, key_filter},
-      fn -> Rollup.service_finops_series(service_id, opts) end
+      fn -> Rollup.service_finops_series(service_id, opts) end,
+      ttl: ttl
     )
   end
 
   # Overview del periodo ANTERIOR: sólo para el delta de `$/req`. Una query
   # (GROUPING SETS) en vez del summary completo — el resto del tab no compara.
-  defp finops_prev_overview(service_id, period, timezone, key_filter) do
+  defp finops_prev_overview(service_id, period, timezone, key_filter, ttl) do
     %{from: from, to: to} = Periods.previous_period_bounds(period, timezone)
 
     DashboardCache.fetch_or_compute(
@@ -1195,26 +1210,26 @@ defmodule TokengateWeb.ServiceStatsBody do
           from: from,
           to: to
         ).overall
-      end
+      end,
+      ttl: ttl
     )
   end
 
-  # Ventana rodante de 5 minutos, fuera del agregado del periodo y con TTL
-  # propio de 2s: lo que pasó en los últimos 5 min no puede quedar congelado
-  # detrás de la foto del periodo (que se cachea 5s y sólo cambia con el
-  # periodo/key).
-  defp realtime_5min(service_id, timezone, key_filter) do
-    DashboardCache.fetch_or_compute(
-      {:service_realtime_5min, service_id, timezone, key_filter},
-      fn ->
-        filters =
-          %{"service_id" => service_id}
-          |> maybe_key_filter(key_filter)
+  @doc """
+  The 5-minute realtime block of a service (the "in 5 min" KPI).
 
-        Logs.realtime_summary(filters, 300)
-      end,
-      ttl: @realtime_ttl_ms
-    )
+  Same service/key scope the period reads use, served from
+  `Tokengate.Metrics.RealtimeSummary` — the ONE shared entry every live strip
+  reads — so the block never freezes behind the period snapshot. Public so the
+  detail LiveViews can refresh ONLY this slice on `logs:new` instead of
+  re-running the period bundle.
+  """
+  def realtime_slice(service_id, key_filter) do
+    filters =
+      %{"service_id" => service_id}
+      |> maybe_key_filter(key_filter)
+
+    RealtimeSummary.fetch(filters, 300)
   end
 
   # Promedio diario y days/bounds del período, para el sub de la KPI de costo
@@ -1230,7 +1245,7 @@ defmodule TokengateWeb.ServiceStatsBody do
     %{period_days: days, avg_daily_cost_usd: avg_daily}
   end
 
-  defp usage_series_rows(service_id, period, timezone, range, key_filter) do
+  defp usage_series_rows(service_id, period, timezone, range, key_filter, ttl) do
     granularity = if period in ["today", "yesterday"], do: :hour, else: :day
 
     opts =
@@ -1245,7 +1260,8 @@ defmodule TokengateWeb.ServiceStatsBody do
       {:service_usage_series, service_id, period, timezone, key_filter},
       fn ->
         Rollup.usage_series_by_model_for_service(service_id, opts)
-      end
+      end,
+      ttl: ttl
     )
   end
 

@@ -37,10 +37,12 @@ defmodule TokengateWeb.StatsLive do
   alias Tokengate.Metrics.Activity
   alias Tokengate.Metrics.Activity.Totals
   alias Tokengate.Metrics.DashboardCache
+  alias Tokengate.Metrics.RealtimeSummary
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.StatsQueries
   alias Tokengate.Periods
   alias Tokengate.SmartRouter.Analytics
+  alias TokengateWeb.StatsFreshness
   import TokengateWeb.StatsLive.Agent, only: [agent: 1]
   import TokengateWeb.StatsLive.Agents, only: [agents: 1]
   import TokengateWeb.StatsLive.Index, only: [index: 1]
@@ -71,12 +73,12 @@ defmodule TokengateWeb.StatsLive do
   # MonitoringLive's inflight cadence).
   @live_refresh_interval_ms 3_000
 
-  # TTL of the shared realtime-pulse entry (global, sin scope). Tiene que
+  # TTL of the shared "live cost drivers" entry (global, sin scope). Tiene que
   # sobrevivir al intervalo del tick (3s): con un TTL menor la entrada caduca
-  # ENTRE ticks y cada visor vuelve a calcular el suyo. 3.5s mantiene un
-  # cálculo por ventana para todos los visores (staleness máx. 3.5s, por
-  # debajo del bundle de 5s que lo servía antes).
-  @pulse_cache_ttl_ms 3_500
+  # ENTRE ticks y cada visor vuelve a calcular la suyo. El pulso realtime no
+  # vive aquí: va por `Metrics.RealtimeSummary` (una sola entrada compartida
+  # por todos los visores de la ventana de 5 min).
+  @drivers_cache_ttl_ms 3_500
 
   # TTL of the shared "En vivo" activity entry (global, sin scope): the
   # activity package AND the models ranking are computed together in ONE entry,
@@ -825,21 +827,16 @@ defmodule TokengateWeb.StatsLive do
 
   ## Data loading ---------------------------------------------------------
 
-  # TTL of the structural bundle of a stats tab: it describes the period, not
-  # the traffic of the instant (the KPIs of the Resumen live in the counters
-  # load, which has its own, shorter TTL). 60s ≈ what a cold long-window
-  # query takes; past the TTL the next viewer repopulates the cache.
+  # TTLs of the structural bundles and the Resumen counters come from
+  # `StatsFreshness` (per period). The counters TTL must outlive
+  # `@reload_interval_ms` (3s) so a viewer's next tick reads the entry the
+  # previous tick published instead of computing its own — with N viewers that
+  # is one aggregate per window instead of N every 3s. Same rationale as the
+  # 5s realtime pulse (`Metrics.RealtimeSummary`).
   #
   # In tests the cache is off (config :stats_structural_cache): specs share
   # the app's ETS table and would hand each other bundles.
-  @structural_cache_ttl 60_000
-
-  # TTL of the Resumen counters (current-window summary + the previous one).
-  # Must outlive `@reload_interval_ms` (3s) so a viewer's next tick reads the
-  # entry the previous tick published instead of computing its own — with N
-  # viewers that is one aggregate per window instead of N every 3s. Same
-  # rationale as the 3.5s realtime pulse.
-  @counters_cache_ttl 3_500
+  @period_prewarm_ttl 60_000
 
   defp structural_cache_enabled?,
     do: Application.get_env(:tokengate, :stats_structural_cache, enabled: true)[:enabled] != false
@@ -870,12 +867,31 @@ defmodule TokengateWeb.StatsLive do
     if structural_cache_enabled?(), do: DashboardCache.fetch(key), else: :miss
   end
 
-  defp cached_structural_bundle(key, compute_fn) do
+  defp cached_structural_bundle(key, period, compute_fn) do
     if structural_cache_enabled?() do
-      DashboardCache.fetch_or_compute(key, compute_fn, ttl: @structural_cache_ttl)
+      DashboardCache.fetch_or_compute(key, compute_fn,
+        ttl: StatsFreshness.structural_ttl(period),
+        stale_ttl: StatsFreshness.structural_stale_ttl(period)
+      )
     else
       compute_fn.()
     end
+  end
+
+  # Runs the structural load inside the async task and reports whether the
+  # compute actually ran (`cold?`). A stale-within-grace reply never invokes
+  # the compute closure, so it is not a cold load and must not kick the
+  # canonical-period prewarm.
+  defp load_structural_bundle(key, period, compute_fn) do
+    ran = :counters.new(1, [:atomics])
+
+    bundle =
+      cached_structural_bundle(key, period, fn ->
+        :counters.add(ran, 1, 1)
+        compute_fn.()
+      end)
+
+    {:counters.get(ran, 1) > 0, bundle}
   end
 
   # Kick off an async data load. The socket renders right away with the
@@ -916,7 +932,9 @@ defmodule TokengateWeb.StatsLive do
             :miss ->
               socket
               |> start_async(:stats_data, fn ->
-                cached_structural_bundle(key, fn -> compute_structural_assigns(params) end)
+                load_structural_bundle(key, params.period, fn ->
+                  compute_structural_assigns(params)
+                end)
               end)
               |> assign(:stats_loading, true)
           end
@@ -938,7 +956,7 @@ defmodule TokengateWeb.StatsLive do
           :miss ->
             socket
             |> start_async(:stats_data, fn ->
-              cached_structural_bundle(key, fn -> compute_router_assigns(params) end)
+              load_structural_bundle(key, params.period, fn -> compute_router_assigns(params) end)
             end)
             |> assign(:stats_loading, true)
         end
@@ -961,7 +979,7 @@ defmodule TokengateWeb.StatsLive do
           :miss ->
             socket
             |> start_async(:stats_data, fn ->
-              cached_structural_bundle(key, fn -> compute_data_assigns(params) end)
+              load_structural_bundle(key, params.period, fn -> compute_data_assigns(params) end)
             end)
             |> assign(:stats_loading, true)
         end
@@ -974,6 +992,94 @@ defmodule TokengateWeb.StatsLive do
     params = data_params(socket.assigns)
 
     start_async(socket, :stats_counters, fn -> compute_counter_assigns(params) end)
+  end
+
+  ## Canonical-period prewarm ------------------------------------------------
+  #
+  # After a genuinely COLD structural load of one period, warm the sibling
+  # canonical periods for the same action/filters/scope/zone in unlinked
+  # background tasks, so a period switch finds the bundle already cached.
+  # Throttled by a period-independent marker in `DashboardCache`: the marker
+  # key carries the action and every filter/scope/timezone that changes the
+  # bundle, but NOT the period — one cold load pays for the warmup once per
+  # marker TTL, not once per period click.
+
+  defp maybe_prewarm_canonical_periods(socket) do
+    params = data_params(socket.assigns)
+
+    if connected?(socket) and params.live_action != :live and structural_cache_enabled?() and
+         StatsFreshness.prewarm_enabled?() do
+      prewarm_canonical_periods(params)
+    end
+
+    :ok
+  end
+
+  defp prewarm_canonical_periods(params) do
+    marker_key = prewarm_marker_key(params)
+
+    case DashboardCache.fetch(marker_key) do
+      {:ok, _marker} ->
+        :ok
+
+      :miss ->
+        DashboardCache.put(marker_key, %{}, @period_prewarm_ttl)
+
+        for period <- StatsFreshness.other_canonical_periods(params.period) do
+          other_params = %{params | period: period}
+          key = structural_cache_key(other_params)
+
+          if DashboardCache.fetch(key) == :miss do
+            Task.start(fn -> prewarm_period(other_params, key) end)
+          end
+        end
+
+        :ok
+    end
+  end
+
+  # The prewarm marker key is period-independent on purpose: it throttles the
+  # warmup of ALL sibling periods, not one marker per period. Its first element
+  # is unique to the marker so it never collides with a structural/prev/current
+  # cache key (nor with the test helpers that tab2list key patterns).
+  defp prewarm_marker_key(params) do
+    {:stats_period_prewarm, params.live_action, params.model_filter, params.group_filter,
+     params.group_id, params.provider_id, params[:agent_key], params[:finops_user_id],
+     params[:finops_service_id], params[:shadow_config_id], params.timezone, cache_scope(params)}
+  end
+
+  # Unlinked background compute of ONE sibling period's structural bundle,
+  # through the same cached path (and the same compute_*_assigns the
+  # foreground uses for that live_action). A failure is logged and swallowed:
+  # prewarming is opportunistic and must never crash the LiveView.
+  defp prewarm_period(params, key) do
+    compute_fn =
+      case params.live_action do
+        :router -> fn -> compute_router_assigns(params) end
+        :index -> fn -> compute_structural_assigns(params) end
+        _ -> fn -> compute_data_assigns(params) end
+      end
+
+    cached_structural_bundle(key, params.period, compute_fn)
+    :ok
+  rescue
+    exception ->
+      require Logger
+
+      Logger.warning(
+        "stats period prewarm failed for #{params.period}: #{Exception.format(:error, exception)}"
+      )
+
+      :error
+  catch
+    kind, reason ->
+      require Logger
+
+      Logger.warning(
+        "stats period prewarm failed for #{params.period}: #{inspect({kind, reason})}"
+      )
+
+      :error
   end
 
   # Params de una carga: el socket ya trae todo lo que los loaders necesitan.
@@ -1022,7 +1128,7 @@ defmodule TokengateWeb.StatsLive do
   end
 
   @impl true
-  def handle_async(:stats_data, {:ok, data}, socket) do
+  def handle_async(:stats_data, {:ok, {cold?, data}}, socket) do
     {failure, data} = Map.pop(data, :stats_part_failed)
     if failure, do: log_part_failed("stats data load", failure)
 
@@ -1036,13 +1142,17 @@ defmodule TokengateWeb.StatsLive do
         Map.merge(empty_structural_assigns(socket.assigns.live_action), data)
       end
 
-    {:noreply,
-     socket
-     |> assign(:stats_loading, false)
-     |> assign(:load_error, failure != nil)
-     |> assign(:load_error_detail, describe_failure(failure))
-     |> assign(incoming)
-     |> assign(apply_sorting(data, socket.assigns.sorts))}
+    socket =
+      socket
+      |> assign(:stats_loading, false)
+      |> assign(:load_error, failure != nil)
+      |> assign(:load_error_detail, describe_failure(failure))
+      |> assign(incoming)
+      |> assign(apply_sorting(data, socket.assigns.sorts))
+
+    if cold? and is_nil(failure), do: maybe_prewarm_canonical_periods(socket)
+
+    {:noreply, socket}
   end
 
   # La tarea murió con una query real explotada: el motivo original ya está
@@ -1144,8 +1254,8 @@ defmodule TokengateWeb.StatsLive do
         # El evento NO recalcula el pulso: bajo carga esto corría
         # `realtime_summary/1` una vez por request y por visor conectado. Se
         # marca sucio y se programa UN :reload_pulse por intervalo; el valor
-        # sale del DashboardCache (clave global, TTL 3.5s), así que N visores
-        # comparten un solo cálculo.
+        # sale de la entrada compartida de `Metrics.RealtimeSummary`, así que N
+        # visores comparten un solo cálculo.
         #
         # With the log paused the new row does not enter the stream: it is
         # counted and kept aside to be inserted on resume. The loaded list is
@@ -1410,17 +1520,18 @@ defmodule TokengateWeb.StatsLive do
 
   # Both halves of the Resumen counters are shared between viewers: the
   # previous window for 60s (closed and immutable) and the current one for
-  # `@counters_cache_ttl` (long enough to outlive the per-viewer 3s reload).
-  # With N open overviews, the 3s tick used to run N pairs of hybrid
-  # summaries — each with its rollup coverage guard — against the same pool
-  # the proxy is using. Now it runs one pair per window.
+  # `StatsFreshness.counters_ttl/1` (long enough to outlive the per-viewer 3s
+  # reload; no stale grace — the counters stay fresh-or-miss). With N open
+  # overviews, the 3s tick used to run N pairs of hybrid summaries — each with
+  # its rollup coverage guard — against the same pool the proxy is using. Now
+  # it runs one pair per window.
   defp fetch_current_summary(params, opts) do
     if structural_cache_enabled?() do
       DashboardCache.fetch_or_compute(
         {:stats_current_summary, params.model_filter, params.group_filter, params.period,
          params.timezone, cache_scope(params)},
         fn -> fetch_summary(params, opts) end,
-        ttl: @counters_cache_ttl
+        ttl: StatsFreshness.counters_ttl(params.period)
       )
     else
       fetch_summary(params, opts)
@@ -2343,22 +2454,17 @@ defmodule TokengateWeb.StatsLive do
   end
 
   # El pulso es global (sin filtros de usuario): una entrada compartida sirve
-  # a todos los visores del tab. El TTL (3.5s) sobrevive al tick de 3s, así
-  # que todos los visores de una ventana leen el MISMO cálculo en vez de
-  # re-escanear la ventana cada uno.
+  # a todos los visores del tab, también a Monitoring y al detalle de
+  # servicio — todos leen la misma entrada de `Metrics.RealtimeSummary`.
   defp live_pulse do
-    DashboardCache.fetch_or_compute(
-      {:stats_live_pulse},
-      fn -> Logs.realtime_summary(%{}) end,
-      ttl: @pulse_cache_ttl_ms
-    )
+    RealtimeSummary.fetch(%{})
   end
 
   defp live_drivers do
     DashboardCache.fetch_or_compute(
       {:stats_live_drivers},
       fn -> Logs.live_cost_drivers(15, 5) end,
-      ttl: @pulse_cache_ttl_ms
+      ttl: @drivers_cache_ttl_ms
     )
   end
 

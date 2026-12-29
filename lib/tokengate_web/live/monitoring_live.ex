@@ -8,6 +8,7 @@ defmodule TokengateWeb.MonitoringLive do
   alias Tokengate.Accounts.ApiKey
   alias Tokengate.Logs.Inflight
   alias Tokengate.Metrics.DashboardCache
+  alias Tokengate.Metrics.RealtimeSummary
   alias Tokengate.Providers
   alias Tokengate.SmartRouter
   alias Tokengate.SmartRouter.Analytics
@@ -24,13 +25,18 @@ defmodule TokengateWeb.MonitoringLive do
   # Broadcast of `Tokengate.SmartRouter.ShadowEvaluator` when a Shadow version
   # finished re-deciding a request the Default already served.
   @shadow_topic "smart_router:shadow"
-  @summary_refresh_interval_ms 2_000
-  # El resumen vive en el DashboardCache global: el TTL tiene que sobrevivir
-  # al tick (2s) para que los visores de una misma ventana compartan UN
-  # cálculo; si caduca entre ticks, cada visor recalcula el suyo.
-  @summary_cache_ttl_ms 2_500
+  # Cadencia del resumen de 5 min: el resumen vive en la entrada compartida de
+  # `Metrics.RealtimeSummary` (TTL 5s con SWR), así que un tick cada 5 s lee la
+  # misma entrada para todos los visores en vez de re-calcular por visor.
+  @summary_refresh_interval_ms 5_000
   @inflight_refresh_interval_ms 3_000
-  @top_card_cache_ms 3_500
+  # Las cards de top models/users comparten la entrada global; su TTL tiene que
+  # sobrevivir al tick de inflight (3s) para que los visores de la misma ventana
+  # lean UN cálculo.
+  @top_card_cache_ms 6_000
+
+  @doc false
+  def summary_refresh_interval_ms, do: @summary_refresh_interval_ms
 
   @impl true
   def mount(_params, _session, socket) do
@@ -637,17 +643,15 @@ defmodule TokengateWeb.MonitoringLive do
   end
 
   # El resumen (ventana de 5 min con el scope/filtros del visor) se comparte
-  # entre visores con la misma forma de filtros: N monitores = 1 cálculo por
-  # ventana de TTL, no N. La clave lleva los filtros completos, así que dos
-  # visores con scopes distintos nunca leen el mismo número.
+  # entre visores de la misma forma de filtros: N monitores = 1 cálculo por
+  # ventana de TTL, no N. Vive en la entrada compartida de `RealtimeSummary`
+  # (misma que el pulso de `/stats` y el detalle de servicio). La clave lleva
+  # los filtros completos, así que dos visores con scopes distintos nunca leen
+  # el mismo número.
   defp summary_for(socket) do
     filters = build_filters(socket, include_limit: false, include_cursor: false)
 
-    DashboardCache.fetch_or_compute(
-      {:monitoring_summary, filters},
-      fn -> Logs.realtime_summary(filters) end,
-      ttl: @summary_cache_ttl_ms
-    )
+    RealtimeSummary.fetch(filters)
   end
 
   ## Scope resolution ------------------------------------------------------

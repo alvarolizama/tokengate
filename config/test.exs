@@ -70,6 +70,10 @@ config :tokengate, :stats_rollup, hybrid: false
 # comparten la app y su ETS — dos tests de admin con el mismo período
 # dentro del TTL se pasarían el bundle del otro (datos cruzados).
 config :tokengate, :stats_structural_cache, enabled: false
+# El prewarm de periodos canónicos tras una carga fría se apaga en tests: el
+# ETS del cache se comparte y los visores de un mismo caso no deben disparar
+# cálculos de otros periodos.
+config :tokengate, :stats_period_prewarm, enabled: false
 
 # Disable swoosh api client as it is only required for production adapters
 config :swoosh, :api_client, false

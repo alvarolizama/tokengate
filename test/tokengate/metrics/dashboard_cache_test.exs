@@ -303,6 +303,285 @@ defmodule Tokengate.Metrics.DashboardCacheTest do
     end
   end
 
+  describe "stale-while-revalidate" do
+    test "returns the stale value within the grace window and refreshes in the background" do
+      key = {:stale_within_grace, System.unique_integer([:positive])}
+      parent = self()
+      call_count = :counters.new(1, [:atomics])
+
+      assert DashboardCache.fetch_or_compute(key, fn -> %{v: :old} end,
+               ttl: 60_000,
+               stale_ttl: 30_000
+             ) == %{v: :old}
+
+      # The primary expiry passes; the side record is still inside its grace.
+      age_primary(key)
+
+      compute = fn ->
+        :counters.add(call_count, 1, 1)
+        send(parent, {:refresh_started, self()})
+
+        receive do
+          :release -> :ok
+        after
+          5_000 -> :ok
+        end
+
+        %{v: :new}
+      end
+
+      {elapsed, result} =
+        :timer.tc(fn ->
+          DashboardCache.fetch_or_compute(key, compute, ttl: 60_000, stale_ttl: 30_000)
+        end)
+
+      # Immediate answer: the refresh is blocked on :release, so a blocking
+      # path could never have returned at all.
+      assert result == %{v: :old}
+      assert elapsed < 1_000_000
+      assert_receive {:refresh_started, pid}, 1_000
+      assert :counters.get(call_count, 1) == 1
+
+      send(pid, :release)
+
+      wait_until(fn -> DashboardCache.fetch(key) == {:ok, %{v: :new}} end)
+      assert :counters.get(call_count, 1) == 1
+
+      assert [{^key, %{v: :new}, expires_at}] = :ets.lookup(:tokengate_dashboard_cache, key)
+      assert expires_at > System.monotonic_time(:millisecond)
+
+      assert [{_stale, %{v: :new}, side_deadline}] =
+               :ets.lookup(:tokengate_dashboard_cache, stale_key(key))
+
+      assert side_deadline == expires_at + 30_000
+    end
+
+    test "concurrent stale readers trigger exactly ONE background refresh" do
+      key = {:stale_concurrent, System.unique_integer([:positive])}
+      parent = self()
+      call_count = :counters.new(1, [:atomics])
+
+      assert DashboardCache.fetch_or_compute(key, fn -> %{v: :old} end,
+               ttl: 60_000,
+               stale_ttl: 30_000
+             ) == %{v: :old}
+
+      age_primary(key)
+
+      compute = fn ->
+        :counters.add(call_count, 1, 1)
+        send(parent, {:refresh_started, self()})
+
+        receive do
+          :release -> :ok
+        after
+          5_000 -> :ok
+        end
+
+        %{v: :new}
+      end
+
+      results =
+        1..8
+        |> Enum.map(fn _ ->
+          Task.async(fn ->
+            DashboardCache.fetch_or_compute(key, compute, ttl: 60_000, stale_ttl: 30_000)
+          end)
+        end)
+        |> Task.await_many(5_000)
+
+      assert Enum.uniq(results) == [%{v: :old}]
+      assert_receive {:refresh_started, pid}, 1_000
+      refute_receive {:refresh_started, _other}, 200
+      assert :counters.get(call_count, 1) == 1
+
+      send(pid, :release)
+      wait_until(fn -> DashboardCache.fetch(key) == {:ok, %{v: :new}} end)
+      assert :counters.get(call_count, 1) == 1
+    end
+
+    test "past the stale grace the miss computes synchronously and returns the new value" do
+      key = {:stale_expired, System.unique_integer([:positive])}
+      call_count = :counters.new(1, [:atomics])
+
+      assert DashboardCache.fetch_or_compute(key, fn -> %{v: :old} end,
+               ttl: 60_000,
+               stale_ttl: 30_000
+             ) == %{v: :old}
+
+      expired = System.monotonic_time(:millisecond) - 1
+      :ets.insert(:tokengate_dashboard_cache, {key, %{v: :old}, expired})
+      :ets.insert(:tokengate_dashboard_cache, {stale_key(key), %{v: :old}, expired})
+
+      compute = fn ->
+        :counters.add(call_count, 1, 1)
+        Process.sleep(100)
+        %{v: :new}
+      end
+
+      {elapsed, result} =
+        :timer.tc(fn ->
+          DashboardCache.fetch_or_compute(key, compute, ttl: 60_000, stale_ttl: 30_000)
+        end)
+
+      assert result == %{v: :new}
+      # :timer.tc measures microseconds. The caller waited out the compute
+      # instead of receiving the expired stale value back immediately.
+      assert elapsed >= 80_000
+      assert :counters.get(call_count, 1) == 1
+      assert DashboardCache.fetch(key) == {:ok, %{v: :new}}
+
+      assert [{^key, %{v: :new}, expires_at}] = :ets.lookup(:tokengate_dashboard_cache, key)
+
+      assert [{_stale, %{v: :new}, side_deadline}] =
+               :ets.lookup(:tokengate_dashboard_cache, stale_key(key))
+
+      assert side_deadline == expires_at + 30_000
+    end
+
+    test "invalidate/1 clears the stale side record along with the primary" do
+      key = {:stale_invalidate, System.unique_integer([:positive])}
+
+      assert DashboardCache.fetch_or_compute(key, fn -> %{v: 1} end,
+               ttl: 60_000,
+               stale_ttl: 30_000
+             ) == %{v: 1}
+
+      assert match?([_], :ets.lookup(:tokengate_dashboard_cache, stale_key(key)))
+
+      assert :ok = DashboardCache.invalidate(key)
+
+      assert :ets.lookup(:tokengate_dashboard_cache, key) == []
+      assert :ets.lookup(:tokengate_dashboard_cache, stale_key(key)) == []
+      assert DashboardCache.fetch(key) == :miss
+    end
+
+    test "put/3 clears the stale side record" do
+      key = {:stale_put, System.unique_integer([:positive])}
+
+      assert DashboardCache.fetch_or_compute(key, fn -> %{v: 1} end,
+               ttl: 60_000,
+               stale_ttl: 30_000
+             ) == %{v: 1}
+
+      assert match?([_], :ets.lookup(:tokengate_dashboard_cache, stale_key(key)))
+
+      assert :ok = DashboardCache.put(key, %{v: 2}, 60_000)
+
+      assert :ets.lookup(:tokengate_dashboard_cache, stale_key(key)) == []
+      assert DashboardCache.fetch(key) == {:ok, %{v: 2}}
+    end
+
+    test "sweep_expired/0 reaps a side record at its own deadline" do
+      key = {:stale_sweep, System.unique_integer([:positive])}
+
+      assert DashboardCache.fetch_or_compute(key, fn -> %{v: 1} end,
+               ttl: 60_000,
+               stale_ttl: 30_000
+             ) == %{v: 1}
+
+      # Only the side record is aged past its deadline; the primary stays fresh.
+      expired = System.monotonic_time(:millisecond) - 1
+      :ets.insert(:tokengate_dashboard_cache, {stale_key(key), %{v: 1}, expired})
+
+      _ = DashboardCache.sweep_expired()
+
+      assert DashboardCache.fetch(key) == {:ok, %{v: 1}}
+      assert :ets.lookup(:tokengate_dashboard_cache, stale_key(key)) == []
+    end
+
+    test "invalidating while a background refresh is in flight never resurrects the entry" do
+      key = {:stale_invalidate_inflight, System.unique_integer([:positive])}
+      parent = self()
+
+      assert DashboardCache.fetch_or_compute(key, fn -> %{v: :old} end,
+               ttl: 60_000,
+               stale_ttl: 30_000
+             ) == %{v: :old}
+
+      age_primary(key)
+
+      compute = fn ->
+        send(parent, {:refresh_started, self()})
+
+        receive do
+          :release -> :ok
+        after
+          5_000 -> :ok
+        end
+
+        %{v: :new}
+      end
+
+      assert DashboardCache.fetch_or_compute(key, compute, ttl: 60_000, stale_ttl: 30_000) ==
+               %{v: :old}
+
+      assert_receive {:refresh_started, pid}, 1_000
+      ref = Process.monitor(pid)
+
+      # The key (and the side record the refresh was bound to) is dropped while
+      # the refresh still holds the compute.
+      assert :ok = DashboardCache.invalidate(key)
+      assert :ets.lookup(:tokengate_dashboard_cache, stale_key(key)) == []
+
+      send(pid, :release)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 5_000
+
+      assert DashboardCache.fetch(key) == :miss
+      assert :ets.lookup(:tokengate_dashboard_cache, key) == []
+      assert :ets.lookup(:tokengate_dashboard_cache, stale_key(key)) == []
+      assert :ets.lookup(:tokengate_dashboard_cache, {:__computing__, key}) == []
+    end
+
+    test "invalidate_matching/1 forgets the primary key and its stale side record" do
+      u = System.unique_integer([:positive])
+      k1 = {:stale_match, :a, u}
+      k2 = {:stale_match, :b, u}
+      other = {:stale_other, u}
+
+      for key <- [k1, k2, other] do
+        assert DashboardCache.fetch_or_compute(key, fn -> %{key: key} end,
+                 ttl: 60_000,
+                 stale_ttl: 30_000
+               ) == %{key: key}
+      end
+
+      assert DashboardCache.invalidate_matching(&match?({:stale_match, _, _}, &1)) == 2
+
+      assert :ets.lookup(:tokengate_dashboard_cache, k1) == []
+      assert :ets.lookup(:tokengate_dashboard_cache, stale_key(k1)) == []
+      assert :ets.lookup(:tokengate_dashboard_cache, k2) == []
+      assert :ets.lookup(:tokengate_dashboard_cache, stale_key(k2)) == []
+      assert DashboardCache.fetch(other) == {:ok, %{key: other}}
+      assert match?([_], :ets.lookup(:tokengate_dashboard_cache, stale_key(other)))
+    end
+
+    test "stale_ttl absent or zero writes no stale side record" do
+      absent_key = {:no_stale_absent, System.unique_integer([:positive])}
+      zero_key = {:no_stale_zero, System.unique_integer([:positive])}
+
+      assert DashboardCache.fetch_or_compute(absent_key, fn -> %{v: 1} end, ttl: 60_000) ==
+               %{v: 1}
+
+      assert DashboardCache.fetch_or_compute(zero_key, fn -> %{v: 2} end,
+               ttl: 60_000,
+               stale_ttl: 0
+             ) == %{v: 2}
+
+      assert :ets.lookup(:tokengate_dashboard_cache, stale_key(absent_key)) == []
+      assert :ets.lookup(:tokengate_dashboard_cache, stale_key(zero_key)) == []
+
+      # Exactly the two primary rows: no extra ETS entries.
+      keys =
+        :tokengate_dashboard_cache
+        |> :ets.tab2list()
+        |> Enum.map(&elem(&1, 0))
+        |> Enum.sort()
+
+      assert keys == Enum.sort([absent_key, zero_key])
+    end
+  end
+
   describe "build_key/3" do
     test "returns a 3-tuple" do
       key = DashboardCache.build_key("user-1", "7d", "America/Merida")
@@ -366,6 +645,18 @@ defmodule Tokengate.Metrics.DashboardCacheTest do
 
       assert DashboardCache.fetch(key) == {:ok, rows}
     end
+  end
+
+  # Keys and age helpers for the stale-while-revalidate tests: the side record
+  # lives under the cache's `{:__stale__, key}` namespace, and aging the primary
+  # means rewriting its deadline to `now - 1` while leaving the side record
+  # inside its grace window.
+  defp stale_key(key), do: {:__stale__, key}
+
+  defp age_primary(key) do
+    [{^key, data, _expires_at}] = :ets.lookup(:tokengate_dashboard_cache, key)
+    expired = System.monotonic_time(:millisecond) - 1
+    :ets.insert(:tokengate_dashboard_cache, {key, data, expired})
   end
 
   defp wait_until(fun, tries \\ 100)

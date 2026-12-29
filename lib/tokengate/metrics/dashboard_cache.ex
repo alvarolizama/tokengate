@@ -45,6 +45,22 @@ defmodule Tokengate.Metrics.DashboardCache do
   a per-entry `:ttl` in milliseconds; the expiry is baked into the entry at
   write time, so a 60s entry coexists with the 5s default in the same table
   and the sweep honors each entry's own deadline.
+
+  ## Stale-while-revalidate
+
+  `fetch_or_compute/3` accepts an opt-in `:stale_ttl` in milliseconds. When
+  it is absent or 0, the cache behaves exactly as before: no side record is
+  ever written or read. When it is positive, a write also stores a side
+  record under `{:__stale__, key}` — a plain 3-tuple
+  `{stale_key, data, fresh_expires_at + stale_ttl}` — so an expired entry
+  can still be served within its grace window while exactly one unlinked
+  background refresh (`Task.start/1`) recomputes it under the same
+  single-flight lock `{:__computing__, key}`. The refresh publishes through
+  an internal writer and only if the side record it was triggered from is
+  still there unchanged, so an invalidation during the refresh never gets
+  resurrected by the write that lands after it. `fetch/1`, `put/3`,
+  `invalidate/1` and `invalidate_matching/1` keep their fresh-only contract
+  and drop the side record along with the primary.
   """
 
   use GenServer
@@ -99,7 +115,12 @@ defmodule Tokengate.Metrics.DashboardCache do
   cached data. On miss, calls `compute_fn.()`, stores the result, and
   returns it. Runs entirely in the caller's process.
 
-  Accepts a per-entry `:ttl` in milliseconds (default: the global TTL).
+  Accepts a per-entry `:ttl` in milliseconds (default: the global TTL), and an
+  opt-in `:stale_ttl` in milliseconds for stale-while-revalidate (default: 0,
+  i.e. today's fresh-or-miss contract). With `stale_ttl > 0` an expired entry
+  whose side record is still inside the grace window is returned immediately
+  and one unlinked background refresh replaces it under the single-flight
+  lock; past the grace window the miss computes synchronously.
 
   ## Single-flight
 
@@ -132,25 +153,31 @@ defmodule Tokengate.Metrics.DashboardCache do
   @spec fetch_or_compute(term(), (-> map()), keyword()) :: map()
   def fetch_or_compute(key, compute_fn, opts) do
     ttl = Keyword.get(opts, :ttl, ttl_ms())
+    stale_ttl = stale_ttl_opt(opts)
 
     case read(key) do
-      {:ok, data} -> data
-      :miss -> compute_once(key, compute_fn, ttl)
+      {:ok, data} ->
+        data
+
+      :miss when stale_ttl > 0 ->
+        stale_or_compute(key, compute_fn, ttl, stale_ttl)
+
+      :miss ->
+        compute_once(key, compute_fn, ttl)
     end
   end
 
   @doc "Stores `data` under `key` with a custom TTL in milliseconds."
   @spec put(term(), map(), non_neg_integer()) :: :ok
   def put(key, data, ttl_ms) do
-    expires_at = System.monotonic_time(:millisecond) + ttl_ms
-    :ets.insert(@table, {key, data, expires_at})
-    :ok
+    write_entry(key, data, ttl_ms, 0)
   end
 
-  @doc "Invalidates a single cache entry."
+  @doc "Invalidates a single cache entry (and its stale side record)."
   @spec invalidate(term()) :: :ok
   def invalidate(key) do
     :ets.delete(@table, key)
+    :ets.delete(@table, stale_key(key))
     :ok
   end
 
@@ -160,7 +187,8 @@ defmodule Tokengate.Metrics.DashboardCache do
   Used by the rollup writer to drop the coverage verdicts of the spans it just
   rewrote: a verdict is a claim about specific hours, so a long TTL stays safe
   only if rewriting those hours drops it instead of waiting for the clock.
-  Reads keys only — never the cached values.
+  Reads keys only — never the cached values. A key's `{:__stale__, key}` side
+  record is dropped with it.
   """
   @spec invalidate_matching((term() -> boolean())) :: non_neg_integer()
   def invalidate_matching(predicate) when is_function(predicate, 1) do
@@ -169,8 +197,13 @@ defmodule Tokengate.Metrics.DashboardCache do
     else
       @table
       |> :ets.select([{{:"$1", :_, :_}, [], [:"$1"]}])
+      |> Enum.map(&primary_key/1)
+      |> Enum.uniq()
       |> Enum.filter(predicate)
-      |> Enum.count(fn key -> :ets.delete(@table, key) end)
+      |> Enum.count(fn key ->
+        :ets.delete(@table, key)
+        :ets.delete(@table, stale_key(key))
+      end)
     end
   end
 
@@ -252,14 +285,14 @@ defmodule Tokengate.Metrics.DashboardCache do
   # fixed window was the stampede — a 30s cold stats bundle meant every
   # viewer past the first 1.5s ran the same ~12 queries against the same
   # pool. The holder's own DB timeouts bound the wait; its exit signals it.
-  defp compute_once(key, compute_fn, ttl) do
+  defp compute_once(key, compute_fn, ttl, stale_ttl \\ 0) do
     case read(key) do
       {:ok, data} -> data
-      :miss -> contend(key, compute_fn, ttl, @max_recontends)
+      :miss -> contend(key, compute_fn, ttl, stale_ttl, @max_recontends)
     end
   end
 
-  defp contend(key, compute_fn, ttl, recontends) do
+  defp contend(key, compute_fn, ttl, stale_ttl, recontends) do
     # Re-read first: the previous round may have waited behind a holder that
     # has just published this very value.
     case read(key) do
@@ -267,14 +300,14 @@ defmodule Tokengate.Metrics.DashboardCache do
         data
 
       :miss ->
-        do_contend(key, compute_fn, ttl, recontends)
+        do_contend(key, compute_fn, ttl, stale_ttl, recontends)
     end
   end
 
-  defp do_contend(key, compute_fn, ttl, recontends) do
+  defp do_contend(key, compute_fn, ttl, stale_ttl, recontends) do
     case acquire(key) do
       :acquired ->
-        hold_and_compute(key, compute_fn, ttl)
+        hold_and_compute(key, compute_fn, ttl, stale_ttl)
 
       {:wait, holder} ->
         case await_value(key, holder) do
@@ -286,7 +319,7 @@ defmodule Tokengate.Metrics.DashboardCache do
           # instead of computing here, so a crash spawns one new holder and
           # not one computation per waiter.
           :miss when recontends > 0 ->
-            contend(key, compute_fn, ttl, recontends - 1)
+            contend(key, compute_fn, ttl, stale_ttl, recontends - 1)
 
           # Pathological only (a compute that can never publish): answer the
           # caller instead of looping forever. Not cached — the next caller
@@ -297,16 +330,107 @@ defmodule Tokengate.Metrics.DashboardCache do
     end
   end
 
-  defp hold_and_compute(key, compute_fn, ttl) do
+  defp hold_and_compute(key, compute_fn, ttl, stale_ttl) do
     try do
       data = compute_fn.()
-      put(key, data, ttl)
+      write_entry(key, data, ttl, stale_ttl)
       data
     after
       # Releases on normal return AND on raise/exit: a crashing computer
       # must not leave the key wedged.
       release(key)
     end
+  end
+
+  # Stale-while-revalidate miss path: only reached with `stale_ttl > 0`.
+  # A live side record inside its grace window answers immediately and kicks
+  # one background refresh; past the grace window the miss computes
+  # synchronously like a plain miss, and the write also seeds the side record.
+  defp stale_or_compute(key, compute_fn, ttl, stale_ttl) do
+    case read_stale(key) do
+      {:ok, data, deadline} ->
+        maybe_refresh(key, compute_fn, ttl, stale_ttl, {stale_key(key), data, deadline})
+        data
+
+      :miss ->
+        compute_once(key, compute_fn, ttl, stale_ttl)
+    end
+  end
+
+  # Starts at most one unlinked background refresh for `key`. The lock is
+  # only taken INSIDE the task (the lock carries the computing pid, which
+  # waiters monitor); the cheap `lookup` here just avoids spawning a task per
+  # stale reader when someone is already refreshing. Losing the `acquire`
+  # race is a no-op: the reader already got its stale value.
+  defp maybe_refresh(key, compute_fn, ttl, stale_ttl, source) do
+    if :ets.lookup(@table, lock_key(key)) == [] do
+      Task.start(fn -> background_refresh(key, compute_fn, ttl, stale_ttl, source) end)
+    end
+
+    :ok
+  end
+
+  defp background_refresh(key, compute_fn, ttl, stale_ttl, source) do
+    case acquire(key) do
+      :acquired ->
+        try do
+          data = compute_fn.()
+          publish_refresh(key, data, ttl, stale_ttl, source)
+        after
+          release(key)
+        end
+
+      # A fresh miss or another stale reader's refresh already owns the
+      # compute: this reader already has its stale value, so just leave.
+      {:wait, _holder} ->
+        :ok
+    end
+  end
+
+  # Publishes the background refresh through the internal writer only if the
+  # side record it was triggered from is still there unchanged. If the key
+  # was invalidated while the refresh was in flight — `invalidate/1`,
+  # `invalidate_all/0`, `invalidate_matching/1`, `put/3` — the side record is
+  # gone (or a newer refresh replaced it), so the write is skipped instead of
+  # resurrecting data the caller dropped.
+  defp publish_refresh(key, data, ttl, stale_ttl, source) do
+    case :ets.lookup(@table, elem(source, 0)) do
+      [^source] -> write_entry(key, data, ttl, stale_ttl)
+      _ -> :skipped
+    end
+  end
+
+  defp read_stale(key) do
+    stale = stale_key(key)
+
+    case :ets.lookup(@table, stale) do
+      [{^stale, data, deadline}] ->
+        if System.monotonic_time(:millisecond) < deadline do
+          {:ok, data, deadline}
+        else
+          :miss
+        end
+
+      [] ->
+        :miss
+    end
+  end
+
+  # Internal writer shared by `put/3`, the synchronous compute and the
+  # background refresh: writes the primary entry and maintains the stale side
+  # record. Public `put/3` is this with `stale_ttl: 0`, which drops any side
+  # record since the new value supersedes it.
+  defp write_entry(key, data, ttl, stale_ttl) do
+    expires_at = System.monotonic_time(:millisecond) + ttl
+    :ets.insert(@table, {key, data, expires_at})
+
+    if stale_ttl > 0 do
+      :ets.insert(@table, {stale_key(key), data, expires_at + stale_ttl})
+    else
+      :ets.delete(@table, stale_key(key))
+    end
+
+    :ok
   end
 
   # Drops our own placeholder. Never a stranger's: `invalidate_all/0` can
@@ -391,6 +515,21 @@ defmodule Tokengate.Metrics.DashboardCache do
   end
 
   defp lock_key(key), do: {:__computing__, key}
+
+  # Namespace of the stale side record: same 3-tuple shape as a primary entry
+  # so `invalidate_matching/1` sees it and `sweep_expired/0` reaps it by its
+  # own integer deadline.
+  defp stale_key(key), do: {:__stale__, key}
+
+  defp primary_key({:__stale__, key}), do: key
+  defp primary_key(key), do: key
+
+  defp stale_ttl_opt(opts) do
+    case Keyword.get(opts, :stale_ttl, 0) do
+      ttl when is_integer(ttl) and ttl > 0 -> ttl
+      _ -> 0
+    end
+  end
 
   defp read(key) do
     case :ets.lookup(@table, key) do

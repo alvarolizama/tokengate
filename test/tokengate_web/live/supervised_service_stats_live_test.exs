@@ -631,13 +631,17 @@ defmodule TokengateWeb.SupervisedServiceStatsLiveTest do
       # …y sólo hay un refresh pendiente.
       assert assigns_of(view).summary_refresh_scheduled
 
-      # El TTL corto del DashboardCache es la ventana de staleness documentada
-      # del summary; aquí se fuerza el recompute para no medir el TTL.
+      # El tick en vivo refresca SOLO el bloque realtime de 5 min (una entrada
+      # compartida de 5 s); el resumen del período no se re-ejecuta. Se invalida
+      # la caché para ejercitar el cómputo de verdad en vez de medir el TTL.
       DashboardCache.invalidate_all()
 
-      wait_for_assign(view, fn assigns -> assigns.summary.request_count == 2 end)
+      wait_for_assign(view, fn assigns -> assigns.summary.realtime_5min.request_count == 2 end)
 
-      assert assigns_of(view).summary.request_count == 2
+      assert assigns_of(view).summary.realtime_5min.request_count == 2
+      # El summary del período (cargado antes del tráfico) sigue en cero: el
+      # tick no lo re-calcula.
+      assert assigns_of(view).summary.request_count == 0
       refute assigns_of(view).summary_refresh_scheduled
     end
 

@@ -187,6 +187,67 @@ defmodule TokengateWeb.StatsPrevSummaryCacheTest do
     refute Enum.any?(queries, &summary_query?/1)
   end
 
+  test "a stale-within-grace structural entry is served on the period switch", %{conn: conn} do
+    %{user: user, password: password} = register_admin()
+    conn = login(conn, user, password)
+
+    {:ok, view, _html} = live(conn, ~p"/stats/providers?period=today")
+    wait_assign(view, &(!&1.stats_loading))
+
+    assert [
+             {{:stats_structural, :providers, "today", _tz, _, _, _, _, _, _, _, _} = today_key,
+              _bundle, _expires_at}
+           ] = structural_entries(:providers)
+
+    # Build the sibling period's key from the real key (same tz/filters/scope),
+    # then seed an EXPIRED primary entry plus a live stale side record: the
+    # stale-within-grace shape `DashboardCache.fetch_or_compute/3` serves.
+    yesterday_key = put_elem(today_key, 2, "yesterday")
+    now = System.monotonic_time(:millisecond)
+    poison = %{provider_ranking: [], poisoned: true}
+
+    :ets.insert(@table, {yesterday_key, poison, now - 1_000})
+    :ets.insert(@table, {{:__stale__, yesterday_key}, poison, now + 600_000})
+
+    {caller_queries, _result} =
+      count_queries_for(view.pid, fn ->
+        render_patch(view, ~p"/stats/providers?period=yesterday")
+      end)
+
+    wait_assign(view, fn assigns -> assigns[:poisoned] == true and !assigns.stats_loading end)
+
+    # The load answered from the stale side record: the poisoned bundle is on
+    # screen and the LiveView's own load path issued no log/rollup query.
+    assert caller_queries == []
+  end
+
+  test "a cold structural load prewarms the other canonical periods", %{conn: conn} do
+    previous = Application.get_env(:tokengate, :stats_period_prewarm)
+    Application.put_env(:tokengate, :stats_period_prewarm, enabled: true)
+
+    on_exit(fn ->
+      if previous do
+        Application.put_env(:tokengate, :stats_period_prewarm, previous)
+      else
+        Application.delete_env(:tokengate, :stats_period_prewarm)
+      end
+    end)
+
+    %{user: user, password: password} = register_admin()
+    conn = login(conn, user, password)
+
+    {:ok, view, _html} = live(conn, ~p"/stats/providers?period=today")
+    wait_assign(view, &(!&1.stats_loading))
+
+    wait_until(fn ->
+      periods =
+        structural_entries(:providers)
+        |> Enum.map(fn {key, _bundle, _expires_at} -> elem(key, 2) end)
+
+      Enum.all?(["today", "yesterday", "week", "30d"], &(&1 in periods))
+    end)
+  end
+
   defp structural_entries(live_action) do
     :ets.tab2list(@table)
     |> Enum.filter(fn
@@ -212,6 +273,36 @@ defmodule TokengateWeb.StatsPrevSummaryCacheTest do
         sql = metadata[:query] || ""
 
         if String.contains?(sql, ["request_logs", "request_metrics_hourly"]) do
+          send(parent, {ref, sql})
+        end
+      end,
+      nil
+    )
+
+    result = fun.()
+    :telemetry.detach(handler_id)
+
+    {drain_queries(ref, []), result}
+  end
+
+  # Same as `count_queries/1`, but only queries issued BY `pid`. A telemetry
+  # handler runs in the process that issued the Repo query, so `self()` inside
+  # the handler is the querying process (Ecto metadata carries no pid). This
+  # keeps a background stale refresh (its own unlinked task) out of the count.
+  defp count_queries_for(pid, fun) do
+    parent = self()
+    ref = make_ref()
+    handler_id = {__MODULE__, ref}
+
+    :telemetry.attach(
+      handler_id,
+      [:tokengate, :repo, :query],
+      fn _event, _measurements, metadata, _config ->
+        sql = metadata[:query] || ""
+        emitter = self()
+
+        if (emitter == pid or metadata[:pid] == pid) and
+             String.contains?(sql, ["request_logs", "request_metrics_hourly"]) do
           send(parent, {ref, sql})
         end
       end,

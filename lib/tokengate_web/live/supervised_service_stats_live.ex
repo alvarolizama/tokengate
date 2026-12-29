@@ -57,6 +57,7 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
   """
 
   use TokengateWeb, :live_view
+  require Logger
 
   # The period selector is the SAME canonical one as /stats and the personal
   # dashboard: one source for the four windows and their labels.
@@ -322,7 +323,7 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
     {:noreply,
      socket
      |> assign(:summary_refresh_scheduled, false)
-     |> load_stats_async()}
+     |> refresh_realtime_slice()}
   end
 
   def handle_info(_msg, socket), do: {:noreply, socket}
@@ -420,11 +421,15 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
     end)
   end
 
-  defp load_stats_async(socket) do
-    stats_params = ServiceStatsBody.stats_params(socket.assigns)
+  # Live tick from `logs:new`: refreshes ONLY the 5-minute realtime block. The
+  # period bundle (summary core, key stats, model pivot, trend, FinOps) keeps
+  # its `StatsFreshness` TTL and is not re-run here.
+  defp refresh_realtime_slice(socket) do
+    service_id = socket.assigns.service.id
+    key_filter = socket.assigns.key_filter
 
-    start_async(socket, :service_stats, fn ->
-      ServiceStatsBody.compute_stats_assigns(stats_params)
+    start_async(socket, :supervised_realtime, fn ->
+      ServiceStatsBody.realtime_slice(service_id, key_filter)
     end)
   end
 
@@ -511,8 +516,18 @@ defmodule TokengateWeb.SupervisedServiceStatsLive do
   end
 
   def handle_async(:service_stats, {:exit, reason}, socket) do
-    require Logger
     Logger.warning("supervised service stats refresh failed: #{inspect(reason)}")
+    {:noreply, socket}
+  end
+
+  # The live tick updated ONLY the 5-minute block: the period summary, the key
+  # table, the model pivot, the trend and FinOps are untouched.
+  def handle_async(:supervised_realtime, {:ok, realtime}, socket) do
+    {:noreply, update(socket, :summary, fn s -> Map.put(s || %{}, :realtime_5min, realtime) end)}
+  end
+
+  def handle_async(:supervised_realtime, {:exit, reason}, socket) do
+    Logger.warning("supervised service stats realtime refresh failed: #{inspect(reason)}")
     {:noreply, socket}
   end
 
