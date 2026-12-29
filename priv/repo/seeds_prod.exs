@@ -89,7 +89,23 @@ case Tokengate.Release.reset_password_from_env() do
     )
 
   {:error, {:invalid_password, email, errors}} ->
-    raise "TOKENGATE_RESET_PASSWORD rejected for #{email}: #{inspect(errors)}"
+    # The changeset messages are templates (`should be at least %{count}…`):
+    # interpolate them so the boot log says the actual rule and not the raw
+    # tuple — the container crash-loops on this raise, and the operator has to
+    # read the reason straight off the deploy log.
+    reasons =
+      errors
+      |> Enum.map(fn {message, opts} ->
+        Regex.replace(~r/%{(\w+)}/, message, fn _, key ->
+          opts |> Keyword.get(String.to_existing_atom(key), "") |> to_string()
+        end)
+      end)
+      |> Enum.join(", ")
+
+    raise "TOKENGATE_RESET_PASSWORD rejected for #{email}: #{reasons}. " <>
+            "A password is 12-72 characters with at least one letter and one digit; " <>
+            "fix it in the deploy environment or unset TOKENGATE_RESET_PASSWORD_EMAIL " <>
+            "and TOKENGATE_RESET_PASSWORD."
 end
 
 # ---------------------------------------------------------------------------
