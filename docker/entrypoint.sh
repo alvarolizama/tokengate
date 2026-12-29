@@ -25,10 +25,10 @@ if [ "$SKIP_MIGRATIONS" = "1" ]; then
   echo "[entrypoint] SKIP_MIGRATIONS=1, skipping setup."
 else
   echo "[entrypoint] running setup (create DB → migrate → seed admin)..."
-  # A bad env var or a broken migration aborts the boot on purpose (the deploy
-  # has to go red instead of serving against an un-migrated schema). Say so
-  # plainly — the container restart-loops on this exit and the next person
-  # reads only the tail of the log.
+  # A failed setup (broken migration, unreachable DB) aborts the boot on purpose
+  # — the deploy has to go red instead of serving against an un-migrated schema.
+  # Say so plainly — the container restart-loops on this exit and the next
+  # person reads only the tail of the log.
   if ! bin/tokengate eval "Tokengate.Release.setup"; then
     echo "[entrypoint] setup failed — the container will not start. Fix the error above (SKIP_MIGRATIONS=1 skips setup)." >&2
     exit 1
