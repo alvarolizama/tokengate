@@ -683,17 +683,17 @@ defmodule TokengateWeb.ProvidersLiveTest do
       |> Enum.map(&List.last/1)
 
     # OpenRouter y Fireworks encabezan en el orden fijado; después sigue el
-    # espejo alfabético (302.AI es el primero por nombre). RunInfra y RightNow
-    # salieron de los recomendados: ya no encabezan.
-    assert Enum.take(keys, 3) == ["openrouter", "fireworks-ai", "nan"]
-    assert Enum.at(keys, 3) == "302ai"
+    # espejo alfabético (302.AI es el primero por nombre). RunInfra, RightNow
+    # y Nan salieron de los recomendados: ya no encabezan.
+    assert Enum.take(keys, 3) == ["openrouter", "fireworks-ai", "302ai"]
 
-    # Marcador de recomendado en los tres, y en ningún otro.
-    for key <- ["openrouter", "fireworks-ai", "nan"] do
+    # Marcador de recomendado en los dos, y en ningún otro.
+    for key <- ["openrouter", "fireworks-ai"] do
       assert has_element?(view, "#catalog-row-#{key}", "recomendado")
     end
 
     refute has_element?(view, "#catalog-row-302ai", "recomendado")
+    refute has_element?(view, "#catalog-row-nan", "recomendado")
     refute has_element?(view, "#catalog-row-rightnow", "recomendado")
 
     # Y el logo de RightNow se pinta con la copia propia en negro: el chip es
