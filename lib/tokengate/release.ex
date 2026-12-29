@@ -101,7 +101,9 @@ defmodule Tokengate.Release do
   `TOKENGATE_RESET_PASSWORD` carries the replacement. Both must be present
   (non-blank); either one alone is a no-op. The password obeys the same
   complexity rules as the admin forms and an invalid one comes back as
-  `{:error, {:invalid_password, email, errors, length}}` so the seed can raise.
+  `{:error, {:invalid_password, email, errors, length}}` so the seed can report
+  it (the seed logs the reason and continues — an invalid recovery var never
+  blocks a boot).
   `length` is the number of characters the container actually received for the
   variable — never the value: it is what tells a truncated / shell-expanded env
   var apart from a plain typo in the deploy settings.

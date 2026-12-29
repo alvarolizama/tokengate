@@ -150,18 +150,41 @@ defmodule Tokengate.ProdSeedTest do
       assert Repo.aggregate(User, :count) == 1
     end
 
-    test "una contraseña inválida aborta con el motivo y sin filtrar el valor" do
+    test "una contraseña inválida se reporta y se ignora: el boot sigue y no filtra el valor" do
+      eval_prod_seed()
+      before = Repo.get_by(User, email: @admin_email)
+
       System.put_env("TOKENGATE_RESET_PASSWORD_EMAIL", @admin_email)
       System.put_env("TOKENGATE_RESET_PASSWORD", "corta")
 
-      error = assert_raise RuntimeError, fn -> eval_prod_seed() end
-      assert error.message =~ "TOKENGATE_RESET_PASSWORD rejected"
-      assert error.message =~ "should be at least 12 character(s)"
-      assert error.message =~ "received 5 character(s)"
-      assert error.message =~ "12-72 characters"
-      refute error.message =~ "corta"
-      refute error.message =~ "%{count}"
+      output =
+        ExUnit.CaptureIO.capture_io(fn -> eval_prod_seed() end)
+
+      assert output =~ "TOKENGATE_RESET_PASSWORD for #{@admin_email} ignored"
+      assert output =~ "should be at least 12 character(s)"
+      assert output =~ "received 5 character(s)"
+      assert output =~ "password NOT changed"
+      refute output =~ "corta"
+      refute output =~ "%{count}"
+
+      after_run = Repo.get_by(User, email: @admin_email)
+      assert after_run.password_hash == before.password_hash
+      assert {:ok, _} = Tokengate.Accounts.authenticate_user(@admin_email, @admin_password)
     end
+  end
+
+  test "un TOKENGATE_ADMIN_PASSWORD inválido se reporta y se ignora: no crea usuario ni tumba el boot" do
+    long_email = "admin-corto@example.com"
+    System.put_env("TOKENGATE_ADMIN_EMAIL", long_email)
+    System.put_env("TOKENGATE_ADMIN_PASSWORD", "corta")
+
+    output =
+      ExUnit.CaptureIO.capture_io(fn -> eval_prod_seed() end)
+
+    assert output =~ "admin NOT created"
+    assert output =~ "should be at least 12 character(s)"
+    refute output =~ "corta"
+    assert Repo.get_by(User, email: long_email) == nil
   end
 
   test "rerank is no longer served or seeded" do

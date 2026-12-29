@@ -29,12 +29,34 @@
 # user's email) and TOKENGATE_RESET_PASSWORD (the new password) are set, that
 # user's password is replaced on boot — the way to recover a locked-out account
 # from the deploy environment. The new password obeys the same complexity rules
-# as the admin forms (12-72 chars, a letter and a digit); an invalid one raises
-# so the boot log shows it. Idempotent: if the user already authenticates with
-# that password nothing is written, so a deploy does not revoke live sessions.
+# as the admin forms (12-72 chars, a letter and a digit); an invalid one is
+# reported and IGNORED (boot continues with the password untouched) so a wrong
+# recovery var can never block a deploy. Idempotent: if the user already
+# authenticates with that password nothing is written, so a deploy does not
+# revoke live sessions.
 # Unset both once the recovery is done.
 
 alias Tokengate.Accounts
+
+# Changeset messages are templates (`should be at least %{count}…`): fill in
+# their placeholders so the boot log states the rule instead of the raw tuple.
+# Never include the submitted value — these messages end up in the deploy log.
+# Accepts both shapes this file sees: `changeset.errors` (`{field, {msg, opts}}`)
+# and `Keyword.get_values(changeset.errors, :password)` (`{msg, opts}`).
+humanize_errors = fn errors ->
+  interpolate = fn message, opts ->
+    Regex.replace(~r/%{(\w+)}/, message, fn _, key ->
+      opts |> Keyword.get(String.to_existing_atom(key), "") |> to_string()
+    end)
+  end
+
+  errors
+  |> Enum.map(fn
+    {field, {message, opts}} when is_atom(field) -> "#{field} #{interpolate.(message, opts)}"
+    {message, opts} when is_binary(message) -> interpolate.(message, opts)
+  end)
+  |> Enum.join(", ")
+end
 
 admin_email = System.get_env("TOKENGATE_ADMIN_EMAIL") || "admin@tokengate.local"
 admin_password = System.get_env("TOKENGATE_ADMIN_PASSWORD")
@@ -54,16 +76,26 @@ cond do
     IO.puts("[seeds_prod] admin user #{existing.email} already exists — left untouched")
 
   true ->
-    {:ok, user} =
-      Accounts.admin_create_user(%{
-        email: admin_email,
-        name: "Admin",
-        password: admin_password,
-        global_role: "admin",
-        status: "active"
-      })
+    case Accounts.admin_create_user(%{
+           email: admin_email,
+           name: "Admin",
+           password: admin_password,
+           global_role: "admin",
+           status: "active"
+         }) do
+      {:ok, user} ->
+        IO.puts("[seeds_prod] seeded admin user: #{user.email}")
 
-    IO.puts("[seeds_prod] seeded admin user: #{user.email}")
+      # Bootstrap only: an invalid value is reported and IGNORED so the deploy
+      # still lands (the owner can sign in through /onboarding instead).
+      {:error, changeset} ->
+        IO.puts(
+          "[seeds_prod] admin NOT created — TOKENGATE_ADMIN_PASSWORD/TOKENGATE_ADMIN_EMAIL " <>
+            "rejected: #{humanize_errors.(changeset.errors)}. Boot continues; fix the vars " <>
+            "(a password is 12-72 characters with at least one letter and one digit) " <>
+            "or leave TOKENGATE_ADMIN_PASSWORD unset to onboard from /onboarding."
+        )
+    end
 end
 
 # ---------------------------------------------------------------------------
@@ -89,26 +121,17 @@ case Tokengate.Release.reset_password_from_env() do
     )
 
   {:error, {:invalid_password, email, errors, length}} ->
-    # The changeset messages are templates (`should be at least %{count}…`):
-    # interpolate them so the boot log says the actual rule and not the raw
-    # tuple — the container crash-loops on this raise, and the operator has to
-    # read the reason straight off the deploy log. The length of what the
-    # container received (never the value) separates a short typo from a value
-    # the deploy platform mangled (`$` expansion, trailing newline).
-    reasons =
-      errors
-      |> Enum.map(fn {message, opts} ->
-        Regex.replace(~r/%{(\w+)}/, message, fn _, key ->
-          opts |> Keyword.get(String.to_existing_atom(key), "") |> to_string()
-        end)
-      end)
-      |> Enum.join(", ")
-
-    raise "TOKENGATE_RESET_PASSWORD rejected for #{email}: #{reasons} " <>
-            "(the container received #{length} character(s)). " <>
-            "A password is 12-72 characters with at least one letter and one digit; " <>
-            "fix it in the deploy environment or unset TOKENGATE_RESET_PASSWORD_EMAIL " <>
-            "and TOKENGATE_RESET_PASSWORD."
+    # Break-glass only: an invalid value is reported and IGNORED — it must never
+    # take the boot down (a deploy has to land even when this recovery var is
+    # wrong). The received length (never the value) tells a short typo apart
+    # from a value the deploy platform mangled (`$` expansion, newline).
+    IO.puts(
+      "[seeds_prod] TOKENGATE_RESET_PASSWORD for #{email} ignored — " <>
+        "#{humanize_errors.(errors)} (the container received #{length} character(s)); " <>
+        "password NOT changed, boot continues. A password is 12-72 characters with at " <>
+        "least one letter and one digit. Fix the var in the deploy environment or unset " <>
+        "TOKENGATE_RESET_PASSWORD_EMAIL and TOKENGATE_RESET_PASSWORD."
+    )
 end
 
 # ---------------------------------------------------------------------------
