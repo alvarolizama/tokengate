@@ -47,6 +47,28 @@ RUN mix deps.get --only prod
 # and the Erlang VM starts one scheduler per core. +S 1:1 limits it to one.
 RUN ERL_AFLAGS="+S 1:1" mix deps.compile
 
+# --- Asset toolchains (cached; fetched with curl) --------------------------
+# `mix tailwind` and `mix esbuild` download their binaries themselves through
+# :httpc, and OTP's TLS client rejects GitHub's certificate chain from inside
+# this image (`bad_cert, max_path_length_reached`) — `mix assets.deploy` dies
+# before compiling any CSS. curl validates the same chain fine, and dropping
+# the binaries at the paths the mix tasks look for (`_build/tailwind-*`,
+# `_build/esbuild-*`) skips the download. Cacheable layer: only changes when
+# the versions in config/config.exs or the base image do.
+RUN set -eu; \
+    TW=$(sed -n '/^config :tailwind,/,/^$/s/.*version: "\([0-9.]*\)".*/\1/p' config/config.exs | head -1); \
+    ES=$(sed -n '/^config :esbuild,/,/^$/s/.*version: "\([0-9.]*\)".*/\1/p' config/config.exs | head -1); \
+    test -n "$TW" && test -n "$ES"; \
+    case "$(uname -m)" in aarch64|arm64) ARCH=arm64 ;; *) ARCH=x64 ;; esac; \
+    curl -fsSL -o "/app/_build/tailwind-linux-${ARCH}-${TW}" \
+      "https://github.com/tailwindlabs/tailwindcss/releases/download/v${TW}/tailwindcss-linux-${ARCH}"; \
+    curl -fsSL -o /tmp/esbuild.tgz \
+      "https://registry.npmjs.org/@esbuild/linux-${ARCH}/-/linux-${ARCH}-${ES}.tgz"; \
+    tar -xzf /tmp/esbuild.tgz -C /tmp package/bin/esbuild; \
+    mv /tmp/package/bin/esbuild "/app/_build/esbuild-linux-${ARCH}"; \
+    chmod +x "/app/_build/tailwind-linux-${ARCH}-${TW}" "/app/_build/esbuild-linux-${ARCH}"; \
+    rm -rf /tmp/esbuild.tgz /tmp/package
+
 # --- Application + assets --------------------------------------------------
 COPY lib lib
 COPY priv priv
