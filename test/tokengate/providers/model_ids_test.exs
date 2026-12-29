@@ -25,6 +25,12 @@ defmodule Tokengate.Providers.ModelIdsTest do
     test "model_type_hint reads the id, and the operator confirms it" do
       assert ModelIds.model_type_hint("google/gemini-embedding-001") == "embedding"
       assert ModelIds.model_type_hint("openai/gpt-5-nano") == "llm"
+      assert ModelIds.model_type_hint("typesafe/jev") == "decision"
+      # Alias `~` de OpenRouter: marca de alias, no parte del id.
+      assert ModelIds.model_type_hint("~typesafe/jev-latest") == "decision"
+      # El router de chat de TypeSafe declara salida `text`: no es decision.
+      assert ModelIds.model_type_hint("typesafe/jev-router") == "llm"
+      assert ModelIds.model_type_hint("typesafe/jev-router:free") == "llm"
     end
   end
 end

@@ -67,12 +67,69 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       assert ServiceModels.classify("openrouter", "microsoft/mai-transcribe-2") == "stt"
       assert ServiceModels.classify("openrouter", "openai/gpt-4o-mini-tts-2025-12-15") == "tts"
       assert ServiceModels.classify("openrouter", "microsoft/mai-voice-2") == "tts"
+
+      # Familias SIN token obvio, verificadas contra los listados en vivo de
+      # OpenRouter (2026-12-28: 45 transcription y 56 speech): antes caían a
+      # `llm` y se colaban en el picker de chat.
+      for id <- ~w(
+        elevenlabs/scribe-v3
+        assemblyai/universal-3-6-pro
+        nvidia/parakeet-tdt-0.6b-v3
+        qwen/qwen3-asr-1.7b
+        x-ai/grok-stt-2.0
+        microsoft/azure-llm-speech
+        mistralai/voxtral-mini-3b-2507
+      ) do
+        assert ServiceModels.classify("openrouter", id) == "stt",
+               "expected #{id} to be stt"
+      end
+
+      for id <- ~w(
+        resembleai/chatterbox-turbo
+        bytedance-seed/seed-audio-1-5
+        fish-audio/s2-pro
+        elevenlabs/eleven-v4
+        deepgram/aura-2
+        canopylabs/orpheus-3b-0.1-ft
+        sesame/csm-1b
+        speechify/simba-3.5
+      ) do
+        assert ServiceModels.classify("openrouter", id) == "tts",
+               "expected #{id} to be tts"
+      end
     end
 
     test "image (verificado contra /images/models)" do
       assert ServiceModels.classify("openrouter", "qwen/qwen-image-3") == "image"
       assert ServiceModels.classify("openrouter", "black-forest-labs/flux.2-pro") == "image"
       assert ServiceModels.classify("openrouter", "openai/gpt-image-2") == "image"
+      assert ServiceModels.classify("openrouter", "sourceful/riverflow-v2.7-pro") == "image"
+      assert ServiceModels.classify("openrouter", "google/gemini-nano-banana-3") == "image"
+      assert ServiceModels.classify("openrouter", "tencent/hy-world-2.1-panorama") == "image"
+    end
+
+    test "embedding gana sobre `image`: titan-embed-image-v1 es embedding" do
+      assert ServiceModels.classify("openrouter", "amazon/titan-embed-image-v1") == "embedding"
+      assert ServiceModels.type_of("openrouter", "amazon/titan-embed-image-v1") == "embedding"
+
+      # Ramas sin token `embed`: voyage, e5/gte, bge y los sentence-transformers.
+      for id <- ~w(
+        mongodb/voyage-4-large
+        mongodb/voyage-multimodal-3.5
+        intfloat/multilingual-e5-large
+        thenlper/gte-base
+        baai/bge-m3
+        sentence-transformers/all-minilm-l6-v2
+        sentence-transformers/multi-qa-mpnet-base-dot-v1
+      ) do
+        assert ServiceModels.classify("openrouter", id) == "embedding",
+               "expected #{id} to classify as embedding"
+      end
+    end
+
+    test "el router auto de chat NO es image aunque salga en ?output_modalities=image" do
+      assert ServiceModels.type_of("openrouter", "openrouter/auto") == "llm"
+      assert ServiceModels.type_of("openrouter", "openrouter/auto-code") == "llm"
     end
 
     test "un modelo de chat con salida de audio NO es tts (es llm)" do
@@ -86,15 +143,21 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       assert ServiceModels.classify("typesafe", "jev-latest") == "decision"
       assert ServiceModels.classify("typesafe", "jev-1.13.0") == "decision"
       assert ServiceModels.type_of("typesafe", "jev-latest") == "decision"
+
+      # El router de chat de TypeSafe no es un alias de decision.
+      assert ServiceModels.classify("typesafe", "jev-router") == nil
+      assert ServiceModels.type_of("typesafe", "jev-router") == "llm"
     end
 
-    # Decision models (System One) en OpenRouter: clef, decid/decis y d1.
-    # Familias verificadas contra ?output_modalities=decisions (48 ids,
-    # 2026-12-11) y el catálogo general (466 filas): ningún id de chat casa.
+    # Decision models (System One) en OpenRouter: clef, clairic, decid/decis,
+    # d1 y las familias propias. Verificado contra
+    # ?output_modalities=decisions (54 ids, 2026-12-28) y el catálogo general
+    # (491 filas): ningún id de chat casa.
     test "las familias de decision clasifican sin tocar los chat" do
       assert ServiceModels.classify("openrouter", "cloudflare/clef") == "decision"
       assert ServiceModels.classify("openrouter", "cloudflare/clef-flash") == "decision"
       assert ServiceModels.classify("openrouter", "cloudflare/clef-omni") == "decision"
+      assert ServiceModels.classify("openrouter", "cloudflare/clairic") == "decision"
       assert ServiceModels.classify("openrouter", "liquid/d1-ultra") == "decision"
       assert ServiceModels.classify("openrouter", "liquid/d1.2") == "decision"
       assert ServiceModels.classify("openrouter", "openai/gpt-6-luna-decisions") == "decision"
@@ -104,6 +167,36 @@ defmodule Tokengate.Providers.ServiceModelsTest do
 
       assert ServiceModels.classify("openrouter", "perplexity/pplx-decider-v1.2") == "decision"
       assert ServiceModels.type_of("openrouter", "cloudflare/clef") == "decision"
+
+      for id <- ~w(
+        baseten/bison-1
+        baseten/mammoth-1
+        morph/prism
+        morph/reflex
+        respan/span-01-lite
+        scaledown/classify-1
+        subquadratic/subq-snap-1.3
+        levanto/sage2
+        nace-ai/drex-max-v2
+        langchain/raven-1:free
+        jaredpalmer/kev-4b
+        typesafe/jev-1.14
+        ~typesafe/jev-latest
+      ) do
+        assert ServiceModels.type_of("openrouter", id) == "decision",
+               "expected #{id} to be decision, not llm"
+      end
+
+      # Los chats con el mismo namespace NO se arrastran:
+      for id <- ~w(morph/morph-v3-large scaledown/toolcall-fast subquadratic/subq-savant-1.5) do
+        assert ServiceModels.type_of("openrouter", id) == "llm", "expected #{id} to stay llm"
+      end
+    end
+
+    test "el router de Jev es chat, no decision" do
+      assert ServiceModels.classify("openrouter", "typesafe/jev-router") == nil
+      assert ServiceModels.type_of("openrouter", "typesafe/jev-router") == "llm"
+      assert ServiceModels.type_of("openrouter", "typesafe/jev-router:free") == "llm"
     end
 
     test "un chat cualquiera no se clasifica como servicio" do
@@ -179,10 +272,10 @@ defmodule Tokengate.Providers.ServiceModelsTest do
   end
 
   describe "classify/2 — NaN families" do
-    # El catálogo REAL de api.nan.builders/v1/models (20 ids, verificado contra
-    # la API). Esa respuesta trae un campo `mode`, pero el listado del gateway
-    # sólo extrae ids, así que lo que ata cada id a su tipo es el patrón del
-    # proveedor: este mapa es el contrato.
+    # El catálogo REAL de api.nan.builders + su docs/models (26 ids,
+    # verificado 2026-12-28). La API trae un campo `mode`, pero el listado del
+    # gateway sólo extrae ids, así que lo que ata cada id a su tipo es el
+    # patrón del proveedor: este mapa es el contrato.
     test "cada id del catálogo cae en su tipo" do
       catalogue = %{
         "whisper" => "stt",
@@ -190,26 +283,40 @@ defmodule Tokengate.Providers.ServiceModelsTest do
         "flux-2-klein" => "image",
         "qwen-image-2.1" => "image",
         "qwen3-embedding" => "embedding",
-        # Los trece de chat: ninguno casa con los patrones de media.
+        # Los veinte de chat: ninguno casa con los patrones de media.
         "glm5.3" => "llm",
         "glm5.3-flash" => "llm",
+        "glm5.4" => "llm",
         "deepseek-v4-flash" => "llm",
         "deepseek-v4-pro" => "llm",
         "qwen3.8-flash" => "llm",
         "qwen3.8-max" => "llm",
-        "qwen3.6" => "llm",
         "qwen4-max" => "llm",
+        "qwen4-35b-a3b" => "llm",
         "kimi-k3.1-pro" => "llm",
         "hy4" => "llm",
         "hy4-flash" => "llm",
         "gemma4" => "llm",
-        "mimo-v2.6-flash" => "llm"
+        "mimo-v2.6-flash" => "llm",
+        "gpt-6.1-terra" => "llm",
+        "gpt-6.1-sol" => "llm",
+        "gpt-6-astra" => "llm",
+        "claude-haiku-5-5" => "llm",
+        "claude-sonnet-5-5" => "llm",
+        "claude-opus-5-5" => "llm",
+        # `rerank` (Qwen3-Reranker-8B): el tipo está retirado del gateway, así
+        # que ni decide ni es embedding; cae al hint por defecto.
+        "rerank" => "llm"
       }
 
       for {id, type} <- catalogue do
         assert ServiceModels.type_of("nan", id) == type,
                "nan/#{id} debería ser #{type}, fue #{inspect(ServiceModels.type_of("nan", id))}"
       end
+    end
+
+    test "el embedding se declara en el patrón, no sólo por el hint" do
+      assert ServiceModels.classify("nan", "qwen3-embedding") == "embedding"
     end
 
     test "un chat omnimodal NO es tts: la entrada de audio no es el endpoint de voz" do
@@ -239,6 +346,7 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       assert ServiceModels.classify("helmcode", "whisper") == "stt"
       assert ServiceModels.classify("helmcode", "kokoro") == "tts"
       assert ServiceModels.classify("helmcode", "flux-2-klein") == "image"
+      assert ServiceModels.classify("helmcode", "qwen3-embedding") == "embedding"
 
       assert ServiceModels.classify("helmcode", "deepseek-v4-flash") == nil
       assert ServiceModels.classify("helmcode", "qwen3.6") == nil

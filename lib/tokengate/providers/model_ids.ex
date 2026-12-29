@@ -102,19 +102,37 @@ defmodule Tokengate.Providers.ModelIds do
       iex> Tokengate.Providers.ModelIds.model_type_hint("typesafe/jev")
       "decision"
 
+      iex> Tokengate.Providers.ModelIds.model_type_hint("~typesafe/jev-latest")
+      "decision"
+
+      iex> Tokengate.Providers.ModelIds.model_type_hint("typesafe/jev-router")
+      "llm"
+
       iex> Tokengate.Providers.ModelIds.model_type_hint("openai/gpt-5-nano")
       "llm"
   """
   @spec model_type_hint(String.t()) :: String.t()
   def model_type_hint(id) when is_binary(id) do
+    # OpenRouter publica alias con `~` delante (`~typesafe/jev-latest`): el
+    # `~` es marca de alias, no parte del id.
+    id = String.trim_leading(id, "~")
+
     cond do
       Regex.match?(@embedding_hint, id) -> "embedding"
-      String.starts_with?(id, "typesafe/") -> "decision"
+      typesafe_decision?(id) -> "decision"
       true -> "llm"
     end
   end
 
   def model_type_hint(_), do: "llm"
+
+  # TypeSafe sirve decisiones (`/systemone`), pero también publica un router
+  # de chat (`typesafe/jev-router` en OpenRouter, salida `text`): el prefijo
+  # `typesafe/` no basta para marcarlo decision. El sufijo puede venir seguido
+  # de `:` (`jev-router:free`).
+  defp typesafe_decision?(id) do
+    String.starts_with?(id, "typesafe/") and not Regex.match?(~r/-router(:|$)/, id)
+  end
 
   defp plausible_lab?(lab), do: Regex.match?(@lab_id_format, lab)
 end

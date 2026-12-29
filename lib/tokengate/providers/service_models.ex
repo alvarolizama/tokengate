@@ -87,31 +87,58 @@ defmodule Tokengate.Providers.ServiceModels do
     #   * image  → POST /api/v1/images/generations   (descubrible: /images/models)
     #   * stt    → POST /api/v1/audio/transcriptions (SIN endpoint de listado)
     #   * tts    → POST /api/v1/audio/speech         (SIN endpoint de listado)
-    # Verificado contra /api/v1/models (446 filas): NINGÚN modelo de chat lleva
-    # "image" en el id fuera del set de generación, así que ese patrón es seguro;
-    # y `gpt-audio` (chat con salida de audio) NO casa con `tts|speech|voice|
-    # kokoro` a propósito — es un llm, no el endpoint de voz.
+    # Familias verificadas contra los listados en vivo de OpenRouter
+    # (2026-12-28: 491 del catálogo general, 45 transcription, 56 speech,
+    # 79 image, 47 embeddings, 54 decisions — 759 ids únicos): con estos
+    # patrones la clasificación clava el listado en vivo, 0 falsos positivos
+    # sobre los ids de chat. Lo que antes caía a `llm` (el hint sólo ve
+    # `embed`/`typesafe/`) son las familias sin token obvio: `scribe`,
+    # `parakeet`, `asr`, `stt`, `assemblyai/universal`, `azure-llm-speech`,
+    # `voxtral-mini-3b` (stt); `chatterbox`, `seed-audio`,
+    # `fish-audio/(sN|drama)`, `elevenlabs/eleven`, `deepgram/aura`,
+    # `orpheus`, `sesame/csm`, `simba` (tts); `riverflow`, `nano-banana`,
+    # `hy-world` (image); `clairic`, `baseten/`, `morph/(prism|reflex)`,
+    # `respan/`, `scaledown/classify`, `subq-snap`, `levanto/`,
+    # `nace-ai/drex`, `drex`, `langchain/raven`, `kev-4b` (decision).
+    # `gpt-audio` (chat con salida de audio) NO casa con
+    # `tts|speech|voice|kokoro` a propósito — es un llm, no el endpoint de voz.
+    # `embedding` va ANTES de `image`: `amazon/titan-embed-image-v1` lleva
+    # `image` en el nombre y es un embedding.
+    # `openrouter/auto*` aparece en el listado `?output_modalities=image`
+    # (output `text+image`) pero es el router de chat: queda en `llm`.
+    # Los alias `~<id>` (p. ej. `~typesafe/jev-latest`) los resuelve el
+    # hint en `ModelIds.model_type_hint/1`, que recorta el `~`.
     "openrouter" => [
-      {~r/whisper|transcribe|deepgram\/nova|chirp/i, "stt"},
-      {~r/kokoro|tts|speech|voice/i, "tts"},
-      {~r/image|flux|seedream|recraft|krea|mai-image|muse-image/i, "image"},
+      {~r/whisper|transcribe|deepgram\/nova|chirp|scribe|parakeet|(^|[-_\/])asr([-_.\/]|$)|assemblyai\/universal|azure-llm-speech|voxtral-mini-3b|(^|[-_\/])stt([-_.\/]|$)/i,
+       "stt"},
+      {~r/kokoro|tts|speech|voice|chatterbox|seed-audio|fish-audio\/(s\d|drama)|elevenlabs\/eleven|deepgram\/aura|orpheus|sesame\/csm|simba/i,
+       "tts"},
+      {~r/(^|[-_\/])embed|(^|[-_\/])voyage[-_\/](?!.*rerank)|(^|[-_\/])(e5|gte)[-_]|(^|[-_\/])bge[-_](?!.*rerank)|mini[-_]?lm|mpnet/i,
+       "embedding"},
+      {~r/image|flux|seedream|recraft|krea|mai-image|muse-image|riverflow|nano-banana|hy-world/i,
+       "image"},
       # Decision models (System One): las familias con señal en el id —
-      # `clef` (Cloudflare), `decid`/`decis` (decide, decider, decision,
-      # decisions: OpenAI, Microsoft, Google, HeyGen, Perplexity, Parallel) y
-      # `d1` anclado a un segmento (Liquid). Verificado contra
-      # /api/v1/models?output_modalities=decisions (48 ids, 2026-12-11) y
-      # /api/v1/models (466 filas): 0 falsos positivos — ningún id de chat casa.
-      # Los ids SIN señal (baseten/*, drex-*, span-*, kev, tev1) sólo se
-      # descubren en vivo vía `@discovery`: el patrón no es el vocabulario.
-      # `typesafe/jev-*` lo resuelve el hint de prefijo
-      # (`ModelIds.model_type_hint/1`), no se declara aquí.
-      {~r/clef|decid|decis|(^|[-\/])d1([-.\/:]|$)/i, "decision"}
+      # `clef` (Cloudflare), `clairic` (Cloudflare), `decid`/`decis`
+      # (decide, decider, decision, decisions: OpenAI, Microsoft, Google,
+      # HeyGen, Perplexity, Parallel) y `d1` anclado a un segmento (Liquid).
+      # El resto son familias propias verificadas contra
+      # `?output_modalities=decisions` (54 ids, 2026-12-28): baseten/* (hoy
+      # sólo decisiones en OR), morph/{prism,reflex}, respan/span-*,
+      # scaledown/classify-1, subquadratic/subq-snap-*, levanto/sage2,
+      # nace-ai/drex-max-v2, langchain/raven-1, jaredpalmer/kev-4b.
+      # `typesafe/jev-*` y su alias `~typesafe/jev-latest` los resuelve el
+      # hint de prefijo; el `typesafe/jev-router` es CHAT y el hint lo
+      # excluye.
+      {~r/clef|clairic|decid|decis|(^|[-_\/])d1([-_.\/:]|$)|baseten\/|morph\/(prism|reflex)|respan\/span|scaledown\/classify|subq-snap|levanto\/sage|(^|[-_\/])drex([-_.\/]|$)|langchain\/raven|(^|[-_\/])kev([-_.\/]|$)/i,
+       "decision"}
     ],
     # TypeSafe publica SÓLO el endpoint de decisiones (`/v1/systemone`); sus ids
     # son aliases de Jev (`jev-latest`, `jev-1.13.0`), que sin este patrón
     # caerían a `llm` y el paso 2 no los ofrecería para el tipo `decision`.
+    # `jev-router` (y su variante con `:` tipo `jev-router:free`) es el router
+    # de CHAT de TypeSafe: queda fuera del patrón.
     "typesafe" => [
-      {~r/jev/i, "decision"}
+      {~r/jev(?!-router)/i, "decision"}
     ],
     # Fireworks sirve modelos de decisión System One en `/inference/v1/decisions`
     # y `/inference/v1/systemone` (chat contra ellos = 400): `rune` (Surogate),
@@ -133,24 +160,29 @@ defmodule Tokengate.Providers.ServiceModels do
     ],
     # NaN publica UN solo catálogo (`/models`) con un campo `mode` que el
     # listado no lee —sólo extrae ids—, así que el tipo sale de la familia.
-    # Verificado contra api.nan.builders/v1/models: `whisper`
-    # (audio_transcription), `kokoro` (audio_speech), `flux-2-klein` y
-    # `qwen-image-2.1` (image), y NINGÚN id de chat (glm5.3, qwen3.8-flash,
-    # deepseek-v4-*, hy4*, kimi-k3.1-pro, mimo-v2.6-flash, gemma4, qwen3.6,
-    # qwen4-max) lleva esas palabras. `mimo-v2.6-flash` es omnimodal con
+    # Verificado contra https://nan.builders/docs/models (26 ids, 2026-12-28):
+    # `whisper`, `kokoro`, `flux-2-klein`, `qwen-image-2.1`, `qwen3-embedding`,
+    # y NINGÚN id de chat (glm5.3, glm5.4, deepseek-v4-*, qwen3.8-flash,
+    # qwen4-max, qwen4-35b-a3b, hy4*, kimi-k3.1-pro, mimo-v2.6-flash, gemma4,
+    # gpt-6*, claude-*) lleva esas palabras. `mimo-v2.6-flash` es omnimodal con
     # entrada de audio y aun así es un `llm`: el patrón de tts no lo toca.
+    # Su catálogo NO tiene decisiones; el id `rerank` (Qwen3-Reranker-8B) cae
+    # a `llm` porque el tipo `rerank` está retirado del gateway y no se sirve
+    # en ninguna ruta.
     "nan" => [
       {~r/whisper|transcri/i, "stt"},
       {~r/kokoro|tts/i, "tts"},
+      {~r/embed/i, "embedding"},
       {~r/flux|qwen-image|image/i, "image"}
     ],
     # Helmcode sirve el MISMO stack de modelos abiertos que NaN (whisper,
-    # kokoro, flux-2-klein) en su propio host, así que hereda las mismas
-    # familias: el tipo sale del id y ningún modelo de chat casa con ellas
-    # (`deepseek-v4-flash`, `qwen3.6`, `gemma4`).
+    # kokoro, flux-2-klein, qwen3-embedding) en su propio host, así que hereda
+    # las mismas familias: el tipo sale del id y ningún modelo de chat casa con
+    # ellas (`deepseek-v4-flash`, `qwen3.6`, `gemma4`).
     "helmcode" => [
       {~r/whisper|transcri/i, "stt"},
       {~r/kokoro|tts/i, "tts"},
+      {~r/embed/i, "embedding"},
       {~r/flux|qwen-image|image/i, "image"}
     ],
     # Mistral: voxtral-mini-tts-* es TTS (va antes de voxtral-mini), mientras
@@ -253,8 +285,8 @@ defmodule Tokengate.Providers.ServiceModels do
   # existe (mejor que cualquier semilla).
   #
   # OpenRouter expone cada servicio con SU propia consulta sobre `/models`
-  # (`?output_modalities=`), verificado: transcription 21, speech 18, image 54,
-  # embeddings 37 y decisions 48 (2026-12-11).
+  # (`?output_modalities=`), verificado 2026-12-28: transcription 45,
+  # speech 56, image 79, embeddings 47 y decisions 54.
   #
   # Un proveedor sin entrada aquí (Alibaba/DashScope, que no publica catálogo por
   # servicio) se apoya en la semilla + el texto libre del paso 2.
