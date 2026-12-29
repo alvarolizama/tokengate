@@ -157,6 +157,7 @@ defmodule Tokengate.ProdSeedTest do
       error = assert_raise RuntimeError, fn -> eval_prod_seed() end
       assert error.message =~ "TOKENGATE_RESET_PASSWORD rejected"
       assert error.message =~ "should be at least 12 character(s)"
+      assert error.message =~ "received 5 character(s)"
       assert error.message =~ "12-72 characters"
       refute error.message =~ "corta"
       refute error.message =~ "%{count}"
