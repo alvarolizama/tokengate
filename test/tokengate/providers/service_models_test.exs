@@ -272,8 +272,8 @@ defmodule Tokengate.Providers.ServiceModelsTest do
   end
 
   describe "classify/2 — NaN families" do
-    # El catálogo REAL de api.nan.builders + su docs/models (26 ids,
-    # verificado 2026-12-28). La API trae un campo `mode`, pero el listado del
+    # El catálogo REAL de api.nan.builders + su docs/models (27 ids,
+    # verificado 2026-12-29). La API trae un campo `mode`, pero el listado del
     # gateway sólo extrae ids, así que lo que ata cada id a su tipo es el
     # patrón del proveedor: este mapa es el contrato.
     test "cada id del catálogo cae en su tipo" do
@@ -283,7 +283,9 @@ defmodule Tokengate.Providers.ServiceModelsTest do
         "flux-2-klein" => "image",
         "qwen-image-2.1" => "image",
         "qwen3-embedding" => "embedding",
-        # Los veinte de chat: ninguno casa con los patrones de media.
+        # El único modelo de decisiones: /v1/decisions (OpenAI) y /v1/systemone.
+        "qwen4-35b-a3b-decide" => "decision",
+        # Los veinte de chat: ninguno casa con los patrones de media/decision.
         "glm5.3" => "llm",
         "glm5.3-flash" => "llm",
         "glm5.4" => "llm",
@@ -319,6 +321,12 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       assert ServiceModels.classify("nan", "qwen3-embedding") == "embedding"
     end
 
+    test "el modelo de decisiones se declara en el patrón y su chat hermano sigue llm" do
+      assert ServiceModels.classify("nan", "qwen4-35b-a3b-decide") == "decision"
+      assert ServiceModels.classify("nan", "qwen4-35b-a3b") == nil
+      assert ServiceModels.type_of("nan", "qwen4-35b-a3b") == "llm"
+    end
+
     test "un chat omnimodal NO es tts: la entrada de audio no es el endpoint de voz" do
       assert ServiceModels.classify("nan", "mimo-v2.6-flash") == nil
     end
@@ -335,6 +343,7 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       assert ServiceModels.known_ids("nan", "tts") == ~w(kokoro)
       assert ServiceModels.known_ids("nan", "image") == ~w(flux-2-klein qwen-image-2.1)
       assert ServiceModels.known_ids("nan", "embedding") == ~w(qwen3-embedding)
+      assert ServiceModels.known_ids("nan", "decision") == ~w(qwen4-35b-a3b-decide)
       assert ServiceModels.known_ids("nan", "rerank") == []
     end
   end

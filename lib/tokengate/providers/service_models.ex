@@ -160,16 +160,21 @@ defmodule Tokengate.Providers.ServiceModels do
     ],
     # NaN publica UN solo catálogo (`/models`) con un campo `mode` que el
     # listado no lee —sólo extrae ids—, así que el tipo sale de la familia.
-    # Verificado contra https://nan.builders/docs/models (26 ids, 2026-12-28):
-    # `whisper`, `kokoro`, `flux-2-klein`, `qwen-image-2.1`, `qwen3-embedding`,
-    # y NINGÚN id de chat (glm5.3, glm5.4, deepseek-v4-*, qwen3.8-flash,
+    # Verificado contra https://nan.builders/docs/models y
+    # /docs/api#tag/decisions (27 ids, 2026-12-29): `whisper`, `kokoro`,
+    # `flux-2-klein`, `qwen-image-2.1`, `qwen3-embedding`,
+    # `qwen4-35b-a3b-decide` (decision, `mode: "decision"`, served on
+    # POST /v1/decisions OpenAI shape and POST /v1/systemone Clef shape) y
+    # NINGÚN id de chat (glm5.3, glm5.4, deepseek-v4-*, qwen3.8-flash,
     # qwen4-max, qwen4-35b-a3b, hy4*, kimi-k3.1-pro, mimo-v2.6-flash, gemma4,
     # gpt-6*, claude-*) lleva esas palabras. `mimo-v2.6-flash` es omnimodal con
     # entrada de audio y aun así es un `llm`: el patrón de tts no lo toca.
-    # Su catálogo NO tiene decisiones; el id `rerank` (Qwen3-Reranker-8B) cae
-    # a `llm` porque el tipo `rerank` está retirado del gateway y no se sirve
-    # en ninguna ruta.
+    # El id `rerank` (Qwen3-Reranker-8B) cae a `llm` porque el tipo `rerank`
+    # está retirado del gateway y no se sirve en ninguna ruta.
+    # `decide` anclado a segmento: `qwen4-35b-a3b` (chat) no casa; sólo su
+    # variante `-decide` es el modelo de decisiones.
     "nan" => [
+      {~r/(^|[-_\/])(decide|decision)([-_.\/]|$)/i, "decision"},
       {~r/whisper|transcri/i, "stt"},
       {~r/kokoro|tts/i, "tts"},
       {~r/embed/i, "embedding"},
@@ -353,11 +358,15 @@ defmodule Tokengate.Providers.ServiceModels do
     # el suelo del paso 3 sin key. Los ids son EXACTAMENTE los que publica
     # (no hay variantes con fecha en este proveedor) y `qwen3-embedding` entra
     # porque el id no lleva prefijo de lab y el hint lo clasifica solo.
+    # `qwen4-35b-a3b-decide` es el único decision (docs/models + docs/api
+    # #tag/decisions, 2026-12-29): se sirve en /v1/decisions (shape OpenAI)
+    # y /v1/systemone (Clef).
     "nan" => %{
       "stt" => ~w(whisper),
       "tts" => ~w(kokoro),
       "image" => ~w(flux-2-klein qwen-image-2.1),
-      "embedding" => ~w(qwen3-embedding)
+      "embedding" => ~w(qwen3-embedding),
+      "decision" => ~w(qwen4-35b-a3b-decide)
     },
     # Helmcode: los ids que publica su documentación (2026-11-17), sin
     # variantes con fecha.

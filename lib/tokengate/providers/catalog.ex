@@ -344,6 +344,11 @@ defmodule Tokengate.Providers.Catalog do
     # whisper en `/audio/transcriptions` (multipart, 25 MB), kokoro en
     # `/audio/speech` (audio/mpeg), flux-2-klein y qwen-image-2.1 en
     # `/images/generations`, qwen3-embedding en `/embeddings`.
+    # Decisiones: `qwen4-35b-a3b-decide` se sirve en POST /v1/decisions con el
+    # shape OpenAI GA (predicate/choice/score → answers + usage con
+    # input_tokens_details.cached_tokens) — el path default `/decisions` y el
+    # shape default :openai cubren verbatim, sin override. También publica
+    # POST /v1/systemone (Clef-compatible) en el mismo modelo.
     #
     # NaN y Helmcode son la MISMA casa (F66: helmcode.com enlaza los binarios
     # de `helmcode/nan-desktop` y el catálogo del clúster coincide modelo por
@@ -355,9 +360,9 @@ defmodule Tokengate.Providers.Catalog do
     # los alias (`thinking.type`, `reasoning.enabled`, `enable_thinking`) a
     # `none`, pero esos alias NO se mapean en `kimi-k3.1-pro` ni
     # `deepseek-v4-pro` — normalizar todo al escalar es lo único que sirve
-    # para los trece modelos de chat.
+    # para los veinte modelos de chat.
     "nan" => %{
-      capabilities: ~w(llm embedding stt tts image),
+      capabilities: ~w(llm embedding stt tts image decision),
       reasoning_dialect: :scalar
     },
     "nearai" => %{capabilities: ~w(llm embedding image stt)},

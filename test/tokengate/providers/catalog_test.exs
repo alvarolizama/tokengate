@@ -81,11 +81,13 @@ defmodule Tokengate.Providers.CatalogTest do
       assert Catalog.capabilities("alibaba") == ~w(llm embedding image stt tts)
       assert Catalog.capabilities("alibaba-cn") == ~w(llm embedding image stt tts)
 
-      # NaN: las superficies que el gateway sirve hoy.
-      assert Catalog.capabilities("nan") == ~w(llm embedding stt tts image)
+      # NaN: las superficies que el gateway sirve hoy, incluido su modelo de
+      # decisiones (qwen4-35b-a3b-decide en /v1/decisions shape OpenAI).
+      assert Catalog.capabilities("nan") == ~w(llm embedding stt tts image decision)
       assert Catalog.declares?("nan", "stt")
       assert Catalog.declares?("nan", "tts")
-      refute Catalog.declares?("nan", "decision")
+      assert Catalog.declares?("nan", "decision")
+      assert Catalog.decisions_shape("nan") == :openai
 
       # Alibaba Token Plan: chat + los tres servicios nativos de media (sus
       # endpoints NO son los de `dashscope`, ver TokenPlanAdapter) + el modelo
@@ -124,7 +126,7 @@ defmodule Tokengate.Providers.CatalogTest do
       refute Catalog.declares?("nan", "rerank")
       refute Catalog.declares?("helmcode", "rerank")
       refute Catalog.declares?("openrouter", "rerank")
-      assert Catalog.capabilities("nan") == ~w(llm embedding stt tts image)
+      assert Catalog.capabilities("nan") == ~w(llm embedding stt tts image decision)
     end
 
     test "decisions: el shape del wire se declara por proveedor" do
