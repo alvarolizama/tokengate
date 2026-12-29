@@ -50,6 +50,7 @@ defmodule TokengateWeb.Endpoint do
     from: :tokengate,
     gzip: not code_reloading?,
     only: TokengateWeb.static_paths(),
+    only_matching: TokengateWeb.static_prefixes(),
     raise_on_missing_only: code_reloading?
 
   # Code reloading can be explicitly enabled under the

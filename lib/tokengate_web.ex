@@ -17,7 +17,14 @@ defmodule TokengateWeb do
   those modules here.
   """
 
+  # Root-level files that `plug Plug.Static` must also serve in their digested
+  # form: in prod `~p` rewrites them through `cache_static_manifest` to
+  # `name-<md5>.ext`, and `only/1` matches exact names only — so a digested
+  # favicon was rejected with 403 and the tab showed no icon. `only_matching`
+  # compares by prefix, which is the documented way to serve digested root files.
   def static_paths, do: ~w(assets fonts images favicon.ico favicon.svg robots.txt apis.md)
+
+  def static_prefixes, do: ~w(favicon robots apis)
 
   def router do
     quote do
