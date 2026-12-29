@@ -112,6 +112,72 @@ defmodule Tokengate.Providers.ServiceModelsTest do
     end
   end
 
+  describe "classify/2 — Fireworks families" do
+    # Fireworks sirve decisiones System One en `/inference/v1/decisions` (y
+    # `/systemone`); chat contra esos ids = 400. Sin patrón del proveedor caen a
+    # `llm` (el hint sólo reconoce `typesafe/`): el picker de `decision` sale
+    # vacío y el alta los tipa como chat. Ids verificados contra el Model
+    # Library de fireworks.ai (367 ids, 2026-12-28).
+    test "los modelos de decisión son `decision`, no `llm`" do
+      for id <- ~w(
+        accounts/fireworks/models/rune
+        accounts/fireworks/models/drex
+        accounts/fireworks/models/drex-v2-0
+        accounts/fireworks/models/kalshi-glimmer-decision-v1
+        rune
+        drex-v2-0
+      ) do
+        assert ServiceModels.classify("fireworks-ai", id) == "decision",
+               "expected #{id} to classify as decision"
+
+        assert ServiceModels.type_of("fireworks-ai", id) == "decision",
+               "expected #{id} to be typed decision, not llm"
+      end
+    end
+
+    test "los embeddings son `embedding` y los rerankers no entran al picker de embedding" do
+      for id <- ~w(
+        accounts/fireworks/models/qwen3-embedding-8b
+        accounts/fireworks/models/qwen3-embedding-4b
+        accounts/fireworks/models/qwen3-embedding-0p6b
+        accounts/fireworks/models/voyage-4
+        accounts/fireworks/models/voyage-4-large
+        accounts/fireworks/models/voyage-4-lite
+        accounts/fireworks/models/voyage-4-nano
+        accounts/fireworks/models/voyage-multimodal-3-5
+        accounts/fireworks/models/bge-m3
+        accounts/fireworks/models/nemotron-3-embed-8b-bf16
+      ) do
+        assert ServiceModels.classify("fireworks-ai", id) == "embedding",
+               "expected #{id} to classify as embedding"
+
+        assert ServiceModels.type_of("fireworks-ai", id) == "embedding",
+               "expected #{id} to be typed embedding"
+      end
+
+      # `rerank` está retirado del gateway: el reranker no es embedding ni decision.
+      assert ServiceModels.type_of("fireworks-ai", "accounts/fireworks/models/qwen3-reranker-8b") ==
+               "llm"
+
+      assert ServiceModels.type_of(
+               "fireworks-ai",
+               "accounts/fireworks/models/voyage-rerank-2-5"
+             ) == "llm"
+    end
+
+    test "los modelos de chat de Fireworks siguen siendo llm" do
+      for id <- ~w(
+        accounts/fireworks/models/glm-5p3
+        accounts/fireworks/models/kimi-k3
+        accounts/fireworks/models/deepseek-v4p1-flash-1017
+        accounts/fireworks/routers/glm-5p3-flex
+      ) do
+        assert ServiceModels.classify("fireworks-ai", id) == nil
+        assert ServiceModels.type_of("fireworks-ai", id) == "llm"
+      end
+    end
+  end
+
   describe "classify/2 — NaN families" do
     # El catálogo REAL de api.nan.builders/v1/models (20 ids, verificado contra
     # la API). Esa respuesta trae un campo `mode`, pero el listado del gateway

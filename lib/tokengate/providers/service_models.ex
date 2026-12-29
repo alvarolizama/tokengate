@@ -113,6 +113,24 @@ defmodule Tokengate.Providers.ServiceModels do
     "typesafe" => [
       {~r/jev/i, "decision"}
     ],
+    # Fireworks sirve modelos de decisión System One en `/inference/v1/decisions`
+    # y `/inference/v1/systemone` (chat contra ellos = 400): `rune` (Surogate),
+    # los `drex` de Nace (`drex`, `drex-v2-0`) y `kalshi-glimmer-decision-v1`.
+    # Sin este patrón caen a `llm`: el hint del id (`ModelIds.model_type_hint/1`)
+    # sólo reconoce el prefijo `typesafe/`, así que el picker de `decision` sale
+    # vacío y el alta los tipa como chat.
+    # Familias verificadas contra el Model Library de fireworks.ai (367 ids,
+    # 2026-12-28): ningún id de chat lleva `rune`/`drex` ni el segmento `decision`.
+    # Embeddings: Qwen3 Embedding, Voyage 4/multimodal, BERT (`bge-m3`) y
+    # Nemotron Embed (el hint del id ya los cubre; la cláusula los declara a
+    # nivel proveedor). Rerankers (`qwen3-reranker-*`, `voyage-rerank-2-5`) NO
+    # casan: el gateway no sirve `rerank` (tipo retirado) y no deben entrar al
+    # picker de embedding.
+    "fireworks-ai" => [
+      {~r/(^|[-_\/])(rune|drex)([-_.\/]|$)|(^|[-_\/])decision([-_.\/]|$)/i, "decision"},
+      {~r/(^|[-_\/])embed|(^|[-_\/])voyage[-_\/](?!.*rerank)|(^|[-_\/])bge[-_](?!.*rerank)/i,
+       "embedding"}
+    ],
     # NaN publica UN solo catálogo (`/models`) con un campo `mode` que el
     # listado no lee —sólo extrae ids—, así que el tipo sale de la familia.
     # Verificado contra api.nan.builders/v1/models: `whisper`
