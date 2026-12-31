@@ -1256,39 +1256,44 @@ defmodule Tokengate.Metrics.Rollup do
     from = Keyword.get(opts, :from)
     to = Keyword.get(opts, :to)
 
-    query =
+    # Two-pass aggregation (the recipe `provider_ranking_rows/3` and
+    # `model_ranking_rows/3` already use): the raw scan aggregates by the
+    # columns of `request_logs` that determine the final group — its own FKs
+    # plus the two text columns the COALESCEs fall back to — with NO catalog
+    # joins. The catalog joins and the GROUP BY over the resolved labels then
+    # run over those buckets (tens of rows), so the big sort is no longer
+    # widened by `providers.name`, `providers.logo_url`,
+    # `provider_api_keys.name` or `provider_models.upstream_model`.
+    #
+    # Every join is 1:1 from a column of `request_logs` (each matches a primary
+    # key of the catalog table), so pre-aggregating by `(model_provider_id,
+    # provider_model_id, provider_id, model_responded, credential_id,
+    # credential_name)` and re-grouping by `COALESCE(pm.upstream_model,
+    # model_responded)` / `COALESCE(ak.name, credential_name)` partitions the
+    # rows exactly like the single-pass GROUP BY did: rows that differ only in
+    # `model_responded` collapse into one group when the offer has an
+    # `upstream_model`, and stay in separate groups when it does not.
+    buckets =
       RequestLog
       |> where([rl], rl.model_id == ^model_id)
       |> maybe_member_ids(Keyword.get(opts, :member_ids))
-      |> join(:left, [rl], p in Provider, on: rl.provider_id == p.id)
-      |> join(:left, [rl], ak in ProviderApiKey, on: ak.id == rl.credential_id)
-      # La ruta histórica (`model_provider_id`) conserva el id de la vieja
-      # `model_providers`, y la oferta de la fila nueva viene en
-      # `provider_model_id`. El COALESCE resuelve ambas generaciones.
-      |> join(:left, [rl], mr in ModelRoute, on: mr.id == rl.model_provider_id)
-      |> join(:left, [rl, _p, _ak, mr], pm in ProviderModel,
-        on: pm.id == fragment("COALESCE(?, ?)", rl.provider_model_id, mr.provider_model_id)
-      )
       |> maybe_from(from)
       |> maybe_to(to)
-      |> group_by([rl, p, ak, mr, pm], [
+      |> group_by([rl], [
         rl.model_provider_id,
-        pm.id,
-        p.id,
-        p.name,
-        p.logo_url,
-        fragment("COALESCE(?, ?)", pm.upstream_model, rl.model_responded),
-        fragment("COALESCE(?, ?)", ak.name, rl.credential_name)
+        rl.provider_model_id,
+        rl.provider_id,
+        rl.model_responded,
+        rl.credential_id,
+        rl.credential_name
       ])
-      |> order_by([rl], desc: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd))
-      |> select([rl, p, ak, mr, pm], %{
+      |> select([rl], %{
         model_provider_id: rl.model_provider_id,
-        provider_model_id: pm.id,
-        provider_id: p.id,
-        provider_name: p.name,
-        provider_logo_url: p.logo_url,
-        provider_model: fragment("COALESCE(?, ?)", pm.upstream_model, rl.model_responded),
-        credential_name: fragment("COALESCE(?, ?)", ak.name, rl.credential_name),
+        provider_model_id: rl.provider_model_id,
+        provider_id: rl.provider_id,
+        model_responded: rl.model_responded,
+        credential_id: rl.credential_id,
+        credential_name: rl.credential_name,
         request_count: count(rl.id),
         billable_request_count:
           fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
@@ -1346,23 +1351,98 @@ defmodule Tokengate.Metrics.Rollup do
           ),
         error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
         cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
-        prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
-        completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
-        cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
-        cache_creation_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_creation_tokens),
-        total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms),
-        avg_latency_ms: fragment("AVG(?)", rl.latency_ms),
-        avg_ttft_ms: fragment("AVG(?)", rl.ttft_ms)
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.completion_tokens),
+        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.cache_read_tokens),
+        cache_creation_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.cache_creation_tokens),
+        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", rl.latency_ms),
+        latency_count: fragment("COUNT(?)", rl.latency_ms),
+        ttft_sum_ms: fragment("COALESCE(SUM(?), 0)::bigint", rl.ttft_ms),
+        ttft_count: fragment("COUNT(?)", rl.ttft_ms)
+      })
+      |> subquery()
+
+    query =
+      from(s in buckets,
+        left_join: p in Provider,
+        on: s.provider_id == p.id,
+        left_join: ak in ProviderApiKey,
+        on: ak.id == s.credential_id,
+        # The historical route (`model_provider_id`) keeps the id of the old
+        # `model_providers` row; the offer of the new row travels in
+        # `provider_model_id`. The COALESCE resolves both generations.
+        left_join: mr in ModelRoute,
+        on: mr.id == s.model_provider_id,
+        left_join: pm in ProviderModel,
+        on: pm.id == fragment("COALESCE(?, ?)", s.provider_model_id, mr.provider_model_id)
+      )
+      |> group_by([s, p, ak, _mr, pm], [
+        s.model_provider_id,
+        pm.id,
+        p.id,
+        p.name,
+        fragment("COALESCE(?, ?)", pm.upstream_model, s.model_responded),
+        fragment("COALESCE(?, ?)", ak.name, s.credential_name)
+      ])
+      |> order_by([s], desc: fragment("COALESCE(SUM(?), 0)", s.cost_usd))
+      |> select([s, p, ak, _mr, pm], %{
+        model_provider_id: s.model_provider_id,
+        provider_model_id: pm.id,
+        provider_id: p.id,
+        provider_name: p.name,
+        provider_model: fragment("COALESCE(?, ?)", pm.upstream_model, s.model_responded),
+        credential_name: fragment("COALESCE(?, ?)", ak.name, s.credential_name),
+        request_count: fragment("COALESCE(SUM(?), 0)::bigint", s.request_count),
+        billable_request_count: fragment("COALESCE(SUM(?), 0)::bigint", s.billable_request_count),
+        zero_cost_request_count:
+          fragment("COALESCE(SUM(?), 0)::bigint", s.zero_cost_request_count),
+        unpriced_request_count: fragment("COALESCE(SUM(?), 0)::bigint", s.unpriced_request_count),
+        billable_prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", s.billable_prompt_tokens),
+        billable_completion_tokens:
+          fragment("COALESCE(SUM(?), 0)::bigint", s.billable_completion_tokens),
+        zero_cost_prompt_tokens:
+          fragment("COALESCE(SUM(?), 0)::bigint", s.zero_cost_prompt_tokens),
+        zero_cost_completion_tokens:
+          fragment("COALESCE(SUM(?), 0)::bigint", s.zero_cost_completion_tokens),
+        unpriced_prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", s.unpriced_prompt_tokens),
+        unpriced_completion_tokens:
+          fragment("COALESCE(SUM(?), 0)::bigint", s.unpriced_completion_tokens),
+        error_count: fragment("COALESCE(SUM(?), 0)::bigint", s.error_count),
+        cost_usd: fragment("COALESCE(SUM(?), 0)", s.cost_usd),
+        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", s.prompt_tokens),
+        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", s.completion_tokens),
+        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", s.cache_read_tokens),
+        cache_creation_tokens: fragment("COALESCE(SUM(?), 0)::bigint", s.cache_creation_tokens),
+        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", s.total_latency_ms),
+        # AVG over the group is the sum of the bucket sums divided by the sum of
+        # the bucket counts — the same numeric division Postgres' AVG(int) runs.
+        avg_latency_ms:
+          fragment(
+            "SUM(?)::numeric / NULLIF(SUM(?), 0)",
+            s.total_latency_ms,
+            s.latency_count
+          ),
+        avg_ttft_ms: fragment("SUM(?)::numeric / NULLIF(SUM(?), 0)", s.ttft_sum_ms, s.ttft_count)
       })
 
-    Repo.all(query, timeout: stats_timeout())
-    |> Enum.map(fn row ->
+    rows = Repo.all(query, timeout: stats_timeout())
+
+    # `logo_url` is resolved after the aggregate (one read for the providers
+    # present) instead of widening the GROUP BY with a long text column.
+    logos =
+      rows
+      |> Enum.map(& &1.provider_id)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+      |> provider_logo_urls_by_id()
+
+    Enum.map(rows, fn row ->
       %{
         model_provider_id: row.model_provider_id,
         provider_model_id: row.provider_model_id,
         provider_id: row.provider_id,
         provider_name: row.provider_name || "—",
-        provider_logo_url: row.provider_logo_url,
+        provider_logo_url: Map.get(logos, row.provider_id),
         provider_model: row.provider_model,
         credential_name: row.credential_name,
         request_count: row.request_count,
@@ -1391,6 +1471,16 @@ defmodule Tokengate.Metrics.Rollup do
         avg_ttft_ms: row.avg_ttft_ms && round(to_float!(row.avg_ttft_ms))
       }
     end)
+  end
+
+  defp provider_logo_urls_by_id([]), do: %{}
+
+  defp provider_logo_urls_by_id(provider_ids) do
+    Provider
+    |> where([p], p.id in ^provider_ids)
+    |> select([p], {p.id, p.logo_url})
+    |> Repo.all()
+    |> Map.new()
   end
 
   # -----------------------------------------------------------------------
