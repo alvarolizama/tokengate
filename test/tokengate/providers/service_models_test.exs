@@ -248,14 +248,14 @@ defmodule Tokengate.Providers.ServiceModelsTest do
                "expected #{id} to be typed embedding"
       end
 
-      # `rerank` está retirado del gateway: el reranker no es embedding ni decision.
+      # Rerankers son `rerank` (su propia superficie `/v1/rerank`), nunca embedding.
       assert ServiceModels.type_of("fireworks-ai", "accounts/fireworks/models/qwen3-reranker-8b") ==
-               "llm"
+               "rerank"
 
       assert ServiceModels.type_of(
                "fireworks-ai",
                "accounts/fireworks/models/voyage-rerank-2-5"
-             ) == "llm"
+             ) == "rerank"
     end
 
     test "los modelos de chat de Fireworks siguen siendo llm" do
@@ -306,9 +306,8 @@ defmodule Tokengate.Providers.ServiceModelsTest do
         "claude-haiku-5-5" => "llm",
         "claude-sonnet-5-5" => "llm",
         "claude-opus-5-5" => "llm",
-        # `rerank` (Qwen3-Reranker-8B): el tipo está retirado del gateway, así
-        # que ni decide ni es embedding; cae al hint por defecto.
-        "rerank" => "llm"
+        # `rerank` (Qwen3-Reranker-8B): superficie `/v1/rerank` restaurada.
+        "rerank" => "rerank"
       }
 
       for {id, type} <- catalogue do
@@ -344,7 +343,7 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       assert ServiceModels.known_ids("nan", "image") == ~w(flux-2-klein qwen-image-2.1)
       assert ServiceModels.known_ids("nan", "embedding") == ~w(qwen3-embedding)
       assert ServiceModels.known_ids("nan", "decision") == ~w(qwen4-35b-a3b-decide)
-      assert ServiceModels.known_ids("nan", "rerank") == []
+      assert ServiceModels.known_ids("nan", "rerank") == ~w(rerank)
     end
   end
 
@@ -367,9 +366,9 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       assert ServiceModels.known_ids("helmcode", "tts") == ~w(kokoro)
       assert ServiceModels.known_ids("helmcode", "image") == ~w(flux-2-klein)
       assert ServiceModels.known_ids("helmcode", "embedding") == ~w(qwen3-embedding)
-
-      # `rerank` (Qwen3-Reranker-8B) queda fuera: el gateway no lo sirve.
-      assert ServiceModels.known_ids("helmcode", "rerank") == []
+      assert ServiceModels.known_ids("helmcode", "decision") == ~w(qwen4-35b-a3b-decide)
+      assert ServiceModels.type_of("helmcode", "qwen4-35b-a3b-decide") == "decision"
+      assert ServiceModels.known_ids("helmcode", "rerank") == ~w(rerank)
     end
   end
 
@@ -447,7 +446,8 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       assert ServiceModels.classify(nil, "qwen3-asr-flash") == nil
       # El hint del id sí aplica: un embedding local se lista como embedding.
       assert ServiceModels.type_of(nil, "mlx-community/Qwen3-Embedding-0.6B-4bit") == "embedding"
-      assert ServiceModels.type_of(nil, "bge-reranker-v2-m3") == "llm"
+      # El hint global del id también reconoce rerankers locales como `rerank`.
+      assert ServiceModels.type_of(nil, "bge-reranker-v2-m3") == "rerank"
     end
   end
 
@@ -558,7 +558,8 @@ defmodule Tokengate.Providers.ServiceModelsTest do
       keys = ServiceModels.provider_keys()
       assert "alibaba" in keys
       assert "openrouter" in keys
-      refute "fireworks-ai" in keys
+      assert "fireworks-ai" in keys
+      assert "helmcode" in keys
       refute "alibaba-cn" in keys
     end
   end
@@ -650,8 +651,9 @@ defmodule Tokengate.Providers.ServiceModelsTest do
                "expected #{id} to classify as embedding"
       end
 
-      assert ServiceModels.type_of(nil, "bge-reranker-v2-m3") == "llm"
-      assert ServiceModels.type_of("vercel", "voyage/rerank-3") == "llm"
+      # El hint global del id también reconoce rerankers locales como `rerank`.
+      assert ServiceModels.type_of(nil, "bge-reranker-v2-m3") == "rerank"
+      assert ServiceModels.type_of("vercel", "voyage/rerank-3") == "rerank"
     end
   end
 end

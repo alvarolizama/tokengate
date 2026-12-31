@@ -984,6 +984,7 @@ defmodule TokengateWeb.ProvidersLive do
         "stt" -> [{gettext("Transcription"), value, "hero-microphone"}]
         "tts" -> [{gettext("Speech"), value, "hero-speaker-wave"}]
         "image" -> [{gettext("Images"), value, "hero-photo"}]
+        "rerank" -> [{gettext("Rerank"), value, "hero-bars-arrow-down"}]
         _ -> []
       end
     end)

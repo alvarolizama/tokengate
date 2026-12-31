@@ -288,6 +288,7 @@ defmodule TokengateWeb.Router do
     post "/images/generations", ProxyController, :image_generations
     post "/decisions", ProxyController, :decisions
     post "/systemone", ProxyController, :systemone
+    post "/rerank", ProxyController, :rerank
   end
 
   # MCP over Streamable HTTP (docs/mcp.md). Own surface, own bearer gate: the

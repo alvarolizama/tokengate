@@ -62,11 +62,17 @@ defmodule Tokengate.Proxy.ServiceUsage do
 
   ## Por tipo ##################################################################
 
-  # Chat, embeddings y decisiones se facturan por tokens: lo que
-  # reported el upstream, o el estimado de la request (mismo criterio que ya
-  # usaba el proxy para estos caminos).
+  # Chat, embeddings, decisiones y rerank se facturan por tokens de entrada:
+  # lo que reportó el upstream, o el estimado de la request.
   defp per_type(type, payload, body) when type in ["llm", "embedding", "decision"] do
     tokens = reported_tokens(body) || estimated_tokens(payload)
+    %{"per_1m_tokens" => tokens, "per_1k_tokens" => tokens}
+  end
+
+  # Rerank nunca factura tokens de salida; el texto de la request vive en
+  # `query` + `documents`, no en `input`/`prompt` (`@text_fields`).
+  defp per_type("rerank", payload, body) do
+    tokens = reported_tokens(body) || rerank_estimated_tokens(payload)
     %{"per_1m_tokens" => tokens, "per_1k_tokens" => tokens}
   end
 
@@ -264,6 +270,16 @@ defmodule Tokengate.Proxy.ServiceUsage do
   defp text_fields(payload) do
     Enum.flat_map(@text_fields, fn field -> List.wrap(payload[field]) end)
   end
+
+  defp rerank_estimated_tokens(payload) do
+    query = List.wrap(payload["query"])
+    docs = List.wrap(payload["documents"]) |> Enum.map(&document_text/1)
+    Enum.reduce(query ++ docs, 0, &(characters(&1) + &2))
+  end
+
+  defp document_text(%{"text" => t}) when is_binary(t), do: t
+  defp document_text(t) when is_binary(t), do: t
+  defp document_text(_), do: ""
 
   defp characters(value) when is_binary(value), do: String.length(value)
   defp characters(_value), do: 0

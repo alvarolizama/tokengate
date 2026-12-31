@@ -23,12 +23,12 @@ defmodule Tokengate.Providers.Model do
   # (the OpenAI Decisions shape, translated for System One providers), with
   # the chat path kept for compatibility — its own type so pickers and
   # grants distinguish it.
-  @model_types ~w(llm embedding decision stt tts image)
+  @model_types ~w(llm embedding decision stt tts image rerank)
 
   # Tipos donde el gateway LEE `context_window`: SmartRouter compara la ventana
-  # con los tokens del prompt para descartar candidatos. En `stt`, `tts` e
-  # `image` no existe: exigirlo obligaba a inventar un número que luego se
-  # pintaba como "8K ctx".
+  # con los tokens del prompt para descartar candidatos. En `stt`, `tts`,
+  # `image` y `rerank` no se exige aquí (cada reranker tiene su propio límite por
+  # documento, no una ventana de generación que pintar como "8K ctx").
   @context_window_types ~w(llm embedding decision)
 
   # Operator effort policy vocabulary (`models.effort_default` /

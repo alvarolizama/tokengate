@@ -85,6 +85,7 @@ defmodule TokengateWeb.ProxyController do
     ProviderAdapter,
     PromptOptimizer,
     RawResponse,
+    Rerank,
     ResponseCache,
     ServiceUsage,
     SessionId,
@@ -848,6 +849,23 @@ defmodule TokengateWeb.ProxyController do
   @doc "Image generation at the provider's images service."
   def image_generations(conn, _params), do: service_passthrough(conn, :image)
 
+  @doc "Document relevance reranking at the canonical `/v1/rerank` surface."
+  def rerank(conn, _params) do
+    payload = conn.body_params
+
+    with :ok <- Rerank.validate(payload) do
+      simple_proxy(
+        conn,
+        payload,
+        "rerank",
+        &Rerank.post(&1, &2, &3, &4),
+        :rerank
+      )
+    else
+      {:error, message} -> render_proxy_error(conn, {:invalid_request, message})
+    end
+  end
+
   # Shared entry point for the three non-chat services: same gates, routing,
   # fallback matrix, budget hold and accounting as embeddings — the only
   # difference is the path the adapter resolves for `service`.
@@ -1314,7 +1332,7 @@ defmodule TokengateWeb.ProxyController do
       case adapter_fun.(provider, route.api_key, payload, adapter_opts) do
         {:ok, body, latency_ms, resp_headers} ->
           record_attempt_outcome(route, :success, latency_ms: latency_ms, streaming: false)
-          body_json = encode_cacheable_body(body)
+          body_json = encode_cacheable_body(cacheable_service_body(body, kind))
           cache_store(cache_key, body_json)
 
           finalize_simple_success(
@@ -1650,10 +1668,23 @@ defmodule TokengateWeb.ProxyController do
 
     Process.put(:tg_final_client_status, 200)
 
+    # Rerank: keep the internal upstream cost fields (`cost` / `usage.cost`)
+    # out of the public canonical response while still using them above for
+    # `provider_reported` pricing (only read them BEFORE stripping). The exact
+    # same `cacheable_service_body/2` view was written to the cache above so a
+    # cache hit serves the identical scrubbed body.
+    {client_body, client_body_json} =
+      if kind == :rerank and is_map(body) do
+        clean = cacheable_service_body(body, kind)
+        {clean, Jason.encode!(clean)}
+      else
+        {body, body_json}
+      end
+
     conn =
       conn
       |> put_resp_header("x-tokengate-cost", Decimal.to_string(cost, :normal))
-      |> send_service_response(body, body_json)
+      |> send_service_response(client_body, client_body_json)
 
     # El log durable se encola DESPUÉS de que la respuesta ya salió. Con engine
     # Basic, `Oban.insert/1` es un INSERT en el proceso caller; hacerlo antes de
@@ -1674,6 +1705,20 @@ defmodule TokengateWeb.ProxyController do
   # contribute beyond the headers, so it is normalized to an empty map.
   defp reportable_body(%RawResponse{}), do: %{}
   defp reportable_body(body), do: body
+
+  defp cacheable_service_body(body, :rerank) when is_map(body),
+    do: strip_rerank_cost_fields(body)
+
+  defp cacheable_service_body(body, _kind), do: body
+
+  defp strip_rerank_cost_fields(body) do
+    clean = Map.delete(body, "cost")
+
+    case clean["usage"] do
+      %{} = usage -> Map.put(clean, "usage", Map.delete(usage, "cost"))
+      _ -> clean
+    end
+  end
 
   # Renders a 2xx service response. A JSON body keeps the historical `json/1`
   # path — body included, since a service answer travels untouched — except
@@ -1707,6 +1752,29 @@ defmodule TokengateWeb.ProxyController do
   defp simple_usage(payload, body, :embedding, resp_headers) do
     usage =
       UsageNormalizer.normalize(:openai, body, resp_headers) || estimate_embedding_usage(payload)
+
+    {usage, body}
+  end
+
+  # Rerank bills input tokens only (query + documents). The canonical body
+  # carries normalized `usage.prompt_tokens` when the upstream reported them;
+  # when it did not, estimate over the request's own text.
+  defp simple_usage(payload, body, :rerank, resp_headers) do
+    reported = UsageNormalizer.normalize(:openai, body, resp_headers)
+
+    usage =
+      if reported != nil and not zero_usage?(reported) do
+        reported
+      else
+        %{
+          prompt_tokens:
+            estimate_strings(payload["query"]) +
+              estimate_strings(Rerank.document_texts(payload["documents"])),
+          completion_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0
+        }
+      end
 
     {usage, body}
   end

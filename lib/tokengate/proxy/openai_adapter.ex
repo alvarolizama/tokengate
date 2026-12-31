@@ -670,6 +670,7 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
   defp default_service_path(:chat), do: "/chat/completions"
   defp default_service_path(:models), do: "/models"
   defp default_service_path(:embeddings), do: "/embeddings"
+  defp default_service_path(:rerank), do: "/rerank"
   defp default_service_path(_service), do: "/"
 
   defp base_url(provider) do

@@ -26,6 +26,7 @@ defmodule Tokengate.Providers.ModelIds do
   # (`voyage-*`, `bge-m3`, `e5-*`, `gte-*`, `all-mini-lm`, `mpnet`). Rerankers
   # (`bge-reranker-*`, `voyage/rerank-*`) are explicitly excluded so they stay out
   # of the embedding picker.
+  @rerank_hint ~r/(^|[-_\/])rerank/i
   @embedding_hint ~r/(^|[-_\/])embed|(^|[-_\/])voyage[-_\/](?!.*rerank)|(^|[-_\/])(e5|gte)[-_]|(^|[-_\/])bge[-_](?!.*rerank)|mini[-_]?lm|mpnet/i
 
   # What a lab id looks like (models.dev lab ids are lowercase slugs, and the
@@ -89,12 +90,13 @@ defmodule Tokengate.Providers.ModelIds do
   def lab_key(_), do: nil
 
   @doc """
-  HINT for `models.model_type` based on the id: `"embedding"`, `"decision"`
-  or `"llm"`.
+  HINT for `models.model_type` based on the id: `"embedding"`, `"rerank"`,
+  `"decision"` or `"llm"`.
 
-  Es el ÚLTIMO recurso de la clasificación: los tres servicios de media salen de
+  Es el ÚLTIMO recurso de la clasificación: los servicios de media salen de
   los patrones de `ServiceModels`, y aquí sólo se distingue lo que un id
-  delata — un embedding, un modelo de decisiones de TypeSafe, o chat.
+  delata — un reranker, un embedding, un modelo de decisiones de TypeSafe,
+  o chat.
 
       iex> Tokengate.Providers.ModelIds.model_type_hint("google/gemini-embedding-001")
       "embedding"
@@ -118,6 +120,7 @@ defmodule Tokengate.Providers.ModelIds do
     id = String.trim_leading(id, "~")
 
     cond do
+      Regex.match?(@rerank_hint, id) -> "rerank"
       Regex.match?(@embedding_hint, id) -> "embedding"
       typesafe_decision?(id) -> "decision"
       true -> "llm"

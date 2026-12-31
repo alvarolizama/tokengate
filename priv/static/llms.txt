@@ -1,0 +1,318 @@
+# TokenGate
+
+> TokenGate is an OpenAI-compatible multi-provider LLM gateway with a canonical model-type surface, a canonical `/v1/rerank` endpoint, and a Streamable HTTP MCP server (`/mcp`) for inspecting and administering spend, budgets, requests, catalog and provider health.
+
+TokenGate exposes TWO separate surfaces with DIFFERENT credentials. Do not mix their API keys:
+
+1. **Inference HTTP API (`/v1/...`)** — OpenAI-compatible traffic for LLMs, embeddings, image generation, speech synthesis, transcription, typed decisions and document reranking. Authenticates with a **proxy API key** (`Authorization: Bearer <PROXY_API_KEY>`, keys typically prefixed `tg-`), created in the dashboard for a group member/service. An API key only reaches models granted to its group.
+2. **Administration MCP (`/mcp`)** — Model Context Protocol server for agents that query costs, budgets, requests, limits, provider/model configuration and operational health (or perform limited admin actions with the right scope). Authenticates with a **dedicated MCP API key** (`tgmc_...` prefix, managed at dashboard path `/operations/mcp`, or the bootstrap env key). Proxy keys do not authorize MCP calls, and MCP keys do not authorize `/v1` inference.
+3. **Public unauthenticated endpoints** — `GET /health` (container liveness check, no DB), `GET /llms.txt` (this file) and `GET /apis.md` (compact HTTP endpoint reference).
+
+## Base URLs and common headers
+
+Replace `https://<your-tokengate-host>` with your instance origin.
+
+- HTTP inference base URL: `https://<your-tokengate-host>/v1`
+- MCP endpoint URL: `https://<your-tokengate-host>/mcp`
+- Every `/v1` and `/mcp` request: `Authorization: Bearer <KEY>` and `Content-Type: application/json` (except `/v1/audio/transcriptions` multipart uploads).
+- Successful non-streaming `/v1` service responses (chat without `"stream": true`, embeddings, rerank, decisions and path-routed media, plus cache hits) carry `X-Tokengate-Cost` (cost in USD for that request). Streaming chat sends the cost in an SSE cost frame before `data: [DONE]` instead. `X-Tokengate-Cache` is `hit` (with cost `0`) when served from cache. `GET /v1/models` does not include `X-Tokengate-Cost`.
+
+## How to choose a model and call the right endpoint
+
+Each TokenGate model has a single `model_type` and is ONLY reachable from its matching `/v1` endpoint. Routing enforces the model's `model_type` (anything else returns HTTP `400` `model_type_mismatch`); separately, the provider's configured `capabilities` control which model types the dashboard's offer modal and wizard let you configure under that provider:
+
+| `model_type` | Public endpoint(s) | Purpose |
+|---|---|---|
+| `llm` | `POST /v1/chat/completions` (also supports alias `model: "router"` for SmartRouter) | Chat completions, streaming SSE, tools, reasoning knobs |
+| `embedding` | `POST /v1/embeddings` | Vector embeddings |
+| `image` | `POST /v1/images/generations` | Image generation / editing per upstream |
+| `stt` | `POST /v1/audio/transcriptions` | Speech-to-text transcription |
+| `tts` | `POST /v1/audio/speech` | Text-to-speech audio |
+| `decision` | `POST /v1/decisions` (OpenAI shape) and `POST /v1/systemone` (System One shape) | Structured calibrated decisions (choice / boolean / score) |
+| `rerank` | `POST /v1/rerank` | Re-rank candidate documents by relevance to a query |
+
+**Always call `GET /v1/models` first with your Bearer key** to discover which model ids are enabled for your key, their `model_type` and their `context_window` (when applicable). Calling a model from an endpoint of another type fails with HTTP `400` and code `model_type_mismatch` — never use chat models for `rerank` or vice versa.
+
+Example model discovery:
+
+```bash
+curl -s https://<your-tokengate-host>/v1/models \
+  -H "Authorization: Bearer $TOKENGATE_API_KEY"
+```
+
+Example response:
+
+```json
+{"data": [{"id": "qwen3-rerank", "object": "model", "model_type": "rerank"}]}
+```
+
+## POST /v1/chat/completions
+
+Standard OpenAI Chat Completions format. Pass `"stream": true` for Server-Sent Events (`text/event-stream`), tool calling via `tools`/`tool_choice`, and reasoning parameters (`reasoning_effort`, `reasoning` or `thinking` — the gateway reshapes them into each upstream's documented dialect). Use `"model": "router"` to let TokenGate's SmartRouter pick the best eligible model for the prompt.
+
+```bash
+curl -s https://<your-tokengate-host>/v1/chat/completions \
+  -H "Authorization: Bearer $TOKENGATE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "Say hello in Spanish"}], "stream": false}'
+```
+
+## POST /v1/embeddings
+
+Standard OpenAI embeddings. Only `model_type: "embedding"` models. Input is a string or array of strings (OpenAI contract); TokenGate estimates input tokens if the upstream omits usage so `per_1m_tokens` lanes bill proportionally.
+
+```bash
+curl -s https://<your-tokengate-host>/v1/embeddings \
+  -H "Authorization: Bearer $TOKENGATE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "text-embedding-v4", "input": ["hello world", "hola mundo"]}'
+```
+
+## POST /v1/rerank
+
+Canonical document reranking. Only `model_type: "rerank"` models. Contract is canonical on both sides — TokenGate translates per upstream (Cohere-style `results[]`, Fireworks `data[]`+`usage`, or Alibaba Model Studio `/compatible-api/v1/reranks` flat body) so callers use ONE shape everywhere.
+
+Request fields:
+- `model` (string, required): model id from `GET /v1/models` whose `model_type` is `"rerank"`.
+- `query` (string, required, non-blank): search query.
+- `documents` (non-empty array, required): each item is either a non-empty string or an object with a non-empty `"text"` string (extra keys such as `metadata` are kept on your side only — TokenGate forwards the text and returns `index` referring to the position in YOUR `documents` array, so you map results back yourself).
+- `top_n` (positive integer, optional): how many top-ranked results to return. Omit to receive all ranked.
+
+Response:
+- `results` (array of objects, sorted most-relevant first): `{"index": <int original position>, "relevance_score": <number>}`. Vendor echo fields are stripped. An empty array is only returned when the upstream returned an empty ranking (e.g. `top_n` or no matches), never on an unreadable body.
+
+```bash
+curl -s https://<your-tokengate-host>/v1/rerank \
+  -H "Authorization: Bearer $TOKENGATE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3-rerank",
+    "query": "What is the capital of France?",
+    "documents": ["Berlin is the capital of Germany.", "Paris is the capital of France."],
+    "top_n": 2
+  }'
+```
+
+Example response:
+
+```json
+{
+  "results": [
+    {"index": 1, "relevance_score": 0.98},
+    {"index": 0, "relevance_score": 0.05}
+  ],
+  "usage": {"prompt_tokens": 36, "completion_tokens": 0, "total_tokens": 36}
+}
+```
+
+Pricing notes for rerank lanes: lanes typically bill `per_1m_tokens` (input tokens only) or `per_request` (`unit_cost` per call). Billing uses upstream-reported input tokens when present and falls back to estimating query + document tokens. For token-priced rerank offers only an input rate is needed (output price is 0, as rerankers produce no output tokens). The public JSON response contains `results` (and `usage` token counters when present; internal upstream cost fields are never exposed in the client JSON — request cost is reported in `X-Tokengate-Cost` on live responses and `0` on cache hits). Built-in supported rerank upstreams are Alibaba (`qwen3-rerank`, `qwen3.7-text-rerank` via `/compatible-api/v1/reranks`, overridable in provider Capabilities), OpenRouter (models with `output_modalities` including `rerank`, e.g. `cohere/rerank-v3.5`), NaN (`rerank`), Helmcode (`rerank`) and Fireworks (`accounts/fireworks/models/qwen3-reranker-8b`).
+
+## POST /v1/decisions and POST /v1/systemone
+
+Only `model_type: "decision"` models. Both endpoints reach every `decision` model regardless of what wire the upstream speaks — TokenGate translates between OpenAI Decisions and TypeSafe System One.
+
+### `POST /v1/decisions` (OpenAI Decisions shape)
+
+Send `input` (string or array of role/`input_text`/`input_json` message parts) and a non-empty `questions` array. Question types:
+- `predicate` (true/false probability) → answered with `probability`.
+- `choice` with `choices: [{"value": ..., "description": ...}]` → answered with `choice` and `probabilities` per option `value`.
+- `score` with `levels: [{"label": ..., "description": ...}]` ordered lowest-first → answered with probability-weighted `score` index and per-level `probabilities`.
+
+```bash
+curl -s https://<your-tokengate-host>/v1/decisions \
+  -H "Authorization: Bearer $TOKENGATE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "decision-model",
+    "input": "Customer says they were charged twice and demand a refund today.",
+    "questions": [
+      {"type": "predicate", "name": "angry", "instructions": "Is the customer angry?"},
+      {"type": "choice", "name": "team", "instructions": "Which team?",
+       "choices": [{"value": "billing"}, {"value": "support"}]}
+    ]
+  }'
+```
+
+Note on image inputs: `input_image` parts are rejected (`400`) for System One providers in v1; they pass through only on OpenAI-shape upstreams that support them.
+
+### `POST /v1/systemone` (TypeSafe System One shape)
+
+Send `state` and `questions` object keyed by question name with `type` `noul` (yes/no), `choice` (`criteria` map) or `score` (`criteria` list). Answers come back keyed by the same question names (`noul` for true probability).
+
+## Path-routed media services
+
+Each only serves its own model type (`stt`, `tts`, `image`):
+
+- **`POST /v1/audio/transcriptions`** (`stt`): send `multipart/form-data` with fields `model` and `file` (audio file bytes). Returns JSON with transcription `text`.
+  ```bash
+  curl -s https://<your-tokengate-host>/v1/audio/transcriptions \
+    -H "Authorization: Bearer $TOKENGATE_API_KEY" \
+    -F model="whisper" \
+    -F file="@audio.mp3"
+  ```
+- **`POST /v1/audio/speech`** (`tts`): send JSON `{"model": "...", "input": "text to speak", "voice": "...", "response_format": "mp3"}`. `response_format` accepted values: `mp3`, `wav`, `flac`, `aac`, `pcm`, `opus`. Returns raw audio bytes with the audio content type (or upstream URL envelope where the upstream returns an audio URL).
+- **`POST /v1/images/generations`** (`image`): send JSON `{"model": "...", "prompt": "...", "size": "1024x1024", "n": 1}`. Returns OpenAI images shape `{"data": [...]}`.
+
+## Error format and codes
+
+Errors return JSON `{"error": {"code": "...", "message": "...", "type": "..."}}` (plus `request_id` when logged — include `request_id` when reporting an issue). Upstream raw vendor secrets/messages are not leaked.
+
+| HTTP | `code` values |
+|---|---|
+| 401 | `missing_api_key`, `invalid_api_key` |
+| 402 | `budget_exceeded`, `no_credit` |
+| 403 | `membership_inactive`, `router_access_disabled` |
+| 400 | `invalid_request`, `model_type_mismatch`, `missing_audio`, `missing_voice`, `unsupported_response_format`, `invalid_image_parameter` |
+| 404 | `model_not_found` |
+| 429 | `rate_limited` (honor `Retry-After` header when present), `daily_limit_exhausted` (offer daily capacity reached; resets at UTC midnight), `concurrency_exceeded` |
+| 503 | `service_unavailable`, `router_disabled` |
+| 504 | `timeout` |
+| 500 | `internal_error` |
+
+Retry guidance: retry `429` (`rate_limited` — honor `Retry-After` when present) and transient `5xx` with exponential backoff and jitter. Do not retry `400`/`401`/`402`/`403`/`404` unchanged. TokenGate generates its own UUID `Idempotency-Key` per client request (shared across internal retries and provider fallbacks of that one gateway request) and sends it upstream; any client-supplied `idempotency-key` header is ignored.
+
+## MCP Server (`/mcp`)
+
+TokenGate's MCP server lets agents query and manage the TokenGate instance itself. Use it to answer questions like "how much did we spend today vs yesterday?", "who is burning budget?", "which provider credentials are failing?", "set the monthly spend cap for service X" or "refresh the model catalog".
+
+### What MCP is for — and what it is NOT for
+
+- **For**: cost analytics, FinOps, request log inspection, subject/service budgets and top-ups, proxy API key rotation (admin scopes), provider/model catalog status, SmartRouter status/analytics, maintenance and health checks.
+- **NOT for**: model inference. Do NOT try to generate text, embeddings or rerank documents over MCP — call `/v1/...` for inference.
+- **Privacy/secrets**: MCP tools never return upstream provider API keys, proxy keys in plaintext or other secrets. Request logs do not store prompts or responses. User emails (PII) only appear when the key has `pii` tag access. Write actions leave an audit trail with `origin: "mcp"`.
+
+### MCP transport, authentication and headers
+
+- Endpoint URL: `https://<your-tokengate-host>/mcp` (Streamable HTTP transport, MCP server name `tokengate`).
+- Auth: `Authorization: Bearer <MCP_KEY>` where `<MCP_KEY>` starts with `tgmc_` (create and manage MCP keys in the TokenGate dashboard at `/operations/mcp`). Default rate limit is 120 requests/min per key. Keys can also be restricted by IP CIDR allowlist.
+- Required HTTP headers on every POST:
+  - `Authorization: Bearer <MCP_KEY>`
+  - `Content-Type: application/json`
+  - `Accept: application/json, text/event-stream`
+- After `initialize`, send back the `mcp-session-id` header returned by the server on subsequent requests along with `mcp-protocol-version` matching the negotiated version (`2025-06-18`). Responses may come back either as a single JSON body or as an SSE stream (`text/event-stream`, lines starting with `data: `) — parse either.
+
+Handshake and call sequence (works with plain curl):
+
+```bash
+# 1) initialize and capture the session id header
+curl -si https://<your-tokengate-host>/mcp \
+  -H "Authorization: Bearer $TOKENGATE_MCP_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"my-agent","version":"1.0.0"}}}'
+# -> read `mcp-session-id` from the response headers
+
+# 2) list tools visible to this key's scope
+curl -s https://<your-tokengate-host>/mcp \
+  -H "Authorization: Bearer $TOKENGATE_MCP_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "mcp-session-id: $MCP_SESSION_ID" \
+  -H "mcp-protocol-version: 2025-06-18" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+
+# 3) call a tool (example: period summary)
+curl -s https://<your-tokengate-host>/mcp \
+  -H "Authorization: Bearer $TOKENGATE_MCP_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "mcp-session-id: $MCP_SESSION_ID" \
+  -H "mcp-protocol-version: 2025-06-18" \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tokengate_analytics__period_summary","arguments":{"period":"30d"}}}'
+```
+
+Always call `tools/list` before calling tools: the server filters `tools/list` by the key's scopes and allowlist, so a tool missing from `tools/list` is not permitted for your key. Prefer using standard MCP clients/SDKs (Claude Desktop, Cursor, Python/TypeScript MCP SDK with Streamable HTTP transport) which handle session ids and SSE decoding automatically.
+
+### MCP key scopes
+
+Keys carry a scope plus optional resource allowlists and per-tool switches (managed on `/operations/mcp` or via bootstrap configuration). Scope hierarchy in effect:
+
+| Scope | Tags granted |
+|---|---|
+| `read` | `:read` |
+| `write` | `:read`, `:write` |
+| `admin` | `:read`, `:write`, `:destructive`, `:pii` |
+| `pii` | `:read`, `:pii` |
+
+Tools tagged `:destructive` additionally require passing `"confirm": "<phrase>"` in the tool `arguments` with the exact phrase listed below.
+
+### MCP tools catalog (exact tool names)
+
+Call via `tools/call` with `params: {"name": "<tool_name>", "arguments": {...}}`. Parameter names mirror each tool's schema in `tools/list` (common parameters: `period` — valid values are `"today"`, `"yesterday"`, `"week"`, `"30d"`, `"7d"`, `"month"`, `"last_month"` or `"custom"` — and when `period` is `"custom"`, pass ISO-8601 datetime bounds (`YYYY-MM-DDTHH:MM:SSZ`) in `from` and `to`, NOT `start`/`end` — plus `service`, `provider`, `model`, `limit` per tool schema).
+
+**Analytics (`:read`)** — cost and usage aggregations:
+- `tokengate_analytics__period_summary` — KPI summary for a period (requests, cost, tokens, errors, latency/TTFT).
+- `tokengate_analytics__period_bundle` — full overview bundle in one call (totals, deltas, breakdowns).
+- `tokengate_analytics__cost_by_dimension` — cost breakdown along one dimension (`service`, `user`, `group`, `provider`, `model`, etc.).
+- `tokengate_analytics__cost_series` — time series of cost, requests and tokens (hourly/daily buckets).
+- `tokengate_analytics__compare_periods` — explicit A/B comparison between two arbitrary windows.
+- `tokengate_analytics__finops` — anatomy of the dollar (useful spend vs thinking/waste vs overhead).
+- `tokengate_analytics__cost_coverage` — share of period spend with known prices vs estimated.
+- `tokengate_analytics__top_spenders` — top N spenders along a dimension with period-over-period change.
+- `tokengate_analytics__budget_risk` — subjects approaching their monthly spend cap.
+- `tokengate_analytics__load_profile` — peak concurrency and busiest hours of the window.
+- `tokengate_analytics__errors` — top error codes and wasted cost per error.
+- `tokengate_analytics__latency` — p50/p95 latency, TTFT and throughput per provider/model.
+- `tokengate_analytics__efficiency` — efficiency metrics (cost per 1k tokens, tiers of consumption).
+- `tokengate_analytics__agent_usage` — usage grouped by agent type x client agent.
+
+**Requests (`:read`)** — individual request evidence (no prompts/responses stored):
+- `tokengate_requests__list` — filtered rows of requests over a window (same filters as `/logs`).
+- `tokengate_requests__get` — one request row by `id`.
+- `tokengate_requests__top` — outliers in the window (most expensive or most failures).
+- `tokengate_requests__live` — live traffic summary over the last N minutes.
+- `tokengate_requests__compare_yesterday` — today so far vs the same elapsed stretch of yesterday.
+
+**Subjects, limits and keys** — services/users budgets and keys:
+- `tokengate_subjects__list` (`:read`) — services/users with spend and monthly cap.
+- `tokengate_subjects__get` (`:read`) — one subject with effective limits and key summary.
+- `tokengate_subjects__set_limit` (`:write`) — set monthly spend cap (`monthly_spend_limit_usd` or `unlimited_spend`) of a subject.
+- `tokengate_topups__list` (`:read`) — credit top-ups of a subject (bought, remaining, expiry).
+- `tokengate_apikeys__list` (`:read`) — proxy keys of a subject (prefix, label, status — never full keys).
+- `tokengate_apikeys__revoke` (`:write`) — **CAUTION: revokes a proxy key and discards the replacement secret.** It marks the old proxy key `status: "revoked"` and inserts a replacement row, returning `{"ok": true, "rotated_key_id", "replacement": {"id", "label", "key_prefix", "status", "subject_type", "inserted_at"}, "token_delivery": ...}`. The new plaintext token is NEVER returned via MCP and is NOT stored anywhere (`Accounts.revoke_and_replace_api_key` generates it once and the tool discards it via `_token`). **Ignore the tool's `token_delivery` message**: it mentions `/operations/mcp`, but `/operations/mcp` manages MCP keys (`tgmc_`), not proxy keys, and the new proxy secret is NOT recoverable there. Calling this leaves NO retrievable working token. To issue a usable key whose secret is displayed once, rotate/create keys from the web dashboard.
+
+**Catalog, providers, models and router**:
+- `tokengate_providers__list` (`:read`) — providers with health and configured limits.
+- `tokengate_providers__get` (`:read`) — one provider's models, routes and credential state.
+- `tokengate_providers__toggle_key` (`:write`) — enable or disable one provider credential.
+- `tokengate_models__list` (`:read`) — models with market pricing.
+- `tokengate_models__get` (`:read`) — one model's routes, targets and breakdown.
+- `tokengate_router__status` (`:read`) — active SmartRouter configuration.
+- `tokengate_router__analytics` (`:read`) — estimated savings of SmartRouter vs direct routing.
+- `tokengate_catalog__state` (`:read`) — last catalog sync timestamp and model count.
+
+**Maintenance**:
+- `tokengate_maintenance__status` (`:read`) — rollup coverage and retention policy in force.
+- `tokengate_maintenance__refresh_catalog` (`:write`) — trigger a live catalog refresh.
+- `tokengate_maintenance__flush_cache` (`:write`) — invalidate internal caches.
+- `tokengate_maintenance__rebuild_rollup` (`:destructive`, requires `"confirm": "REBUILD"`) — re-aggregate a rollup window.
+- `tokengate_maintenance__purge_logs` (`:destructive`, requires `"confirm": "PURGE"`) — purge expired log retention.
+- `tokengate_maintenance__reset_counters` (`:destructive`, requires `"confirm": "RESET"`) — reset monthly spend counters.
+- `tokengate_maintenance__reset_sticky` (`:destructive`, requires `"confirm": "RESET"`) — clear sticky router sessions.
+
+**Health, alerts and audit (`:read`)**:
+- `tokengate_health__status` — deployment health (DB reachability, Oban, version, uptime).
+- `tokengate_health__providers` — degraded provider credentials and open circuit breakers.
+- `tokengate_health__queues` — Oban job queues (running, available, failed, retrying).
+- `tokengate_health__traffic` — live requests/min, error rate and in-flight count.
+- `tokengate_alerts__list` — recent alerts/notifications and their delivery status.
+- `tokengate_audit__list` — who changed what and when (includes MCP writes with `origin: "mcp"`).
+
+### MCP resources and prompts
+
+Read resources with `resources/read` (`params: {"uri": "..."}`):
+- `tg://glossary/metrics` — glossary defining every metric and term used by the tools.
+- `tg://catalog/models` — current model catalog snapshot.
+- `tg://config/limits` — limits currently in force.
+
+Fetch guided tool sequences with `prompts/get` (`params: {"name": "...", "arguments": {...}}`):
+- `weekly_cost_report` — sequence for a weekly spend report.
+- `budget_risk_review` — sequence for reviewing subjects at risk of hitting caps.
+- `incident_triage` — sequence for triaging latency/error spikes.
+- `provider_optimization` — sequence for provider/cost optimization analysis.
+
+## Reference links
+
+- [Compact HTTP API reference](apis.md) — quick `/v1` endpoint and error-code reference
+- [Full LLM/agent guide](llms.txt) — this file
+- [Health check](health) — unauthenticated liveness endpoint returning 200 OK
