@@ -438,6 +438,17 @@ defmodule Tokengate.MCP do
           required(:allowlist) => [binary()] | nil
         }
 
+  @doc """
+  Whether the subject carries the `:read` tag — the exact requirement
+  `visible_tools/1` enforces for a tool whose only tag is `:read`. The
+  resource and prompt surfaces of `/mcp` are read-only and gated with this
+  predicate; `tool_allowlist` only filters tool names and does not apply to
+  them.
+  """
+  @spec read_allowed?(subject()) :: boolean()
+  def read_allowed?(%{tags: %MapSet{} = tags}), do: MapSet.member?(tags, :read)
+  def read_allowed?(_subject), do: false
+
   @typep actor :: %User{} | ApiKey.t()
 
   # Cada write eficaz pasa por aquí una sola vez: `origin`/`actor` salen

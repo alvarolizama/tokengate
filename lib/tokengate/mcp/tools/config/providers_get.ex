@@ -20,6 +20,7 @@ defmodule Tokengate.MCP.Tools.Config.ProvidersGet do
   use Anubis.Server.Component, type: :tool
 
   alias Tokengate.MCP.Tools.Analytics.Common
+  alias Tokengate.MCP.Tools.UUIDParam
   alias Tokengate.Providers
   alias Tokengate.Routing.CircuitBreakerManager
   alias Tokengate.Routing.CredentialHealth
@@ -68,9 +69,6 @@ defmodule Tokengate.MCP.Tools.Config.ProvidersGet do
   end
 
   defp provider_id(params) do
-    case Common.param(params, :id) do
-      id when is_binary(id) and id != "" -> {:ok, id}
-      _ -> {:error, "`id` is required: the provider_id to describe"}
-    end
+    UUIDParam.required(params, :id, "the provider_id to describe")
   end
 end

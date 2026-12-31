@@ -15,6 +15,7 @@ defmodule Tokengate.MCP.Tools.Config.ProvidersToggleKey do
   use Anubis.Server.Component, type: :tool
 
   alias Tokengate.MCP.Tools.Analytics.Common
+  alias Tokengate.MCP.Tools.UUIDParam
   alias Tokengate.Providers
 
   schema do
@@ -67,10 +68,7 @@ defmodule Tokengate.MCP.Tools.Config.ProvidersToggleKey do
   end
 
   defp credential_id(params) do
-    case Common.param(params, :credential_id) do
-      id when is_binary(id) and id != "" -> {:ok, id}
-      _ -> {:error, "`credential_id` is required: the provider credential to toggle"}
-    end
+    UUIDParam.required(params, :credential_id, "the provider credential to toggle")
   end
 
   # `false` es una respuesta válida y no puede confundirse con "no vino": un
