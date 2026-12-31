@@ -89,6 +89,9 @@ defmodule Tokengate.SmartRouter.Classifier do
   defp lane_for(%{lane: %{} = lane}, _opts), do: {:ok, lane}
 
   defp lane_for(decision_model, opts) do
+    # Snapshot-loaded decision models carry the pre-resolved `lane` and match
+    # the first clause; a hand-built map with an invalid/nil lane still falls
+    # back to the resolver.
     lane_fun = Keyword.get(opts, :lane_fun, &Tokengate.SmartRouter.resolve_decision_lane/1)
 
     case decision_model do

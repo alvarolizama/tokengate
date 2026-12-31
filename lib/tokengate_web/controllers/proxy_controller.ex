@@ -81,6 +81,7 @@ defmodule TokengateWeb.ProxyController do
     AudioMultipart,
     CostCalculator,
     DecisionsTranslator,
+    OpenAIAdapter,
     ProviderAdapter,
     PromptOptimizer,
     RawResponse,
@@ -192,6 +193,10 @@ defmodule TokengateWeb.ProxyController do
     # prompt pre-flight memo (`prompt_preflight/2`) are per-request state.
     Process.delete(:tg_attempt_body)
     Process.delete(:tg_prompt_preflight)
+    Process.delete(:tg_preflight_base)
+    Process.delete(:tg_prompt_estimate)
+    Process.delete(:tg_group_slot)
+    Process.delete(:tg_group_slot_held)
 
     with :ok <- require_model(model),
          :ok <- acquire_group_limits(key_id, limits) do
@@ -226,7 +231,7 @@ defmodule TokengateWeb.ProxyController do
           end
         end
       after
-        Limits.release(key_id)
+        release_group_slot()
       end
     else
       {:error, error} ->
@@ -443,7 +448,7 @@ defmodule TokengateWeb.ProxyController do
          true <- Map.get(meta, :cache_hit) != true,
          true <- is_map(usage),
          model_id when is_binary(model_id) <- model_id,
-         {:ok, lane} <- SmartRouter.resolve_decision_lane(model_id) do
+         {:ok, lane} <- decision_lane(model_id) do
       prompt = Map.get(usage, "prompt_tokens") || Map.get(usage, "input_tokens") || 0
       completion = Map.get(usage, "completion_tokens") || Map.get(usage, "output_tokens") || 0
       mp = lane.model_provider
@@ -474,6 +479,16 @@ defmodule TokengateWeb.ProxyController do
       end
     else
       _ -> nil
+    end
+  end
+
+  # The decision model's lane lives pre-resolved in the cached snapshot (built
+  # once per snapshot load). Only an old/partial snapshot without it falls back
+  # to the database resolver.
+  defp decision_lane(model_id) do
+    case Map.get(router_snapshot(), :decision_model) do
+      %{id: ^model_id, lane: %{} = lane} -> {:ok, lane}
+      _ -> SmartRouter.resolve_decision_lane(model_id)
     end
   end
 
@@ -1119,6 +1134,10 @@ defmodule TokengateWeb.ProxyController do
     Process.delete(:tg_inflight_id)
     Process.delete(:tg_router)
     Process.delete(:tg_prompt_tokens_saved)
+    Process.delete(:tg_prompt_estimate)
+    Process.delete(:tg_simple_attempt)
+    Process.delete(:tg_group_slot)
+    Process.delete(:tg_group_slot_held)
 
     with :ok <- require_model(model),
          # The alias is a chat-only destination: every non-chat surface
@@ -1176,7 +1195,7 @@ defmodule TokengateWeb.ProxyController do
             )
         end
       after
-        Limits.release(key_id)
+        release_group_slot()
       end
     else
       {:error, error} ->
@@ -1263,22 +1282,12 @@ defmodule TokengateWeb.ProxyController do
          provider_retries: provider_retries
        ) do
     provider = route.provider
-    payload = Map.put(payload, "model", route.model_responded)
 
-    # Gateway-local response cache: identical non-streaming requests hit
-    # the local ETS copy instead of paying upstream again.
-    #
-    # A request carrying a raw body (a multipart audio upload — where the
-    # payload's own fields are `MediaFile` metadata, or a body rebuilt from
-    # base64) is never cached: its cache key would be built from a payload that
-    # does not carry the bytes, so two different uploads would hash EQUAL and the
-    # second would get the first one's answer.
-    cache_key =
-      if Keyword.get(route_opts, :raw_body) do
-        nil
-      else
-        ResponseCache.cache_key(conn.assigns.api_key_hash, route.model_responded, payload)
-      end
+    # Payload + cache key + encoded body for THIS route, memoized per request:
+    # a same-key retry reuses them instead of re-encoding the body / re-hashing
+    # the cache key. The memo key carries the route's model/provider ids so a
+    # fallback to another model never reuses the previous model's cache key.
+    {payload, cache_key, encoded_body} = simple_attempt(conn, payload, route, kind, route_opts)
 
     with :miss <-
            cache_lookup(conn, cache_key, :passthrough, %{
@@ -1298,6 +1307,7 @@ defmodule TokengateWeb.ProxyController do
         ]
         |> Keyword.merge(Keyword.take(route_opts, [:raw_body, :content_type]))
         |> retarget_model(conn.body_params["model"], route.model_responded)
+        |> maybe_put_encoded_body(encoded_body)
 
       Process.delete(:tg_upstream_retry_after_ms)
 
@@ -1536,6 +1546,64 @@ defmodule TokengateWeb.ProxyController do
     end
   end
 
+  # Gateway-local response cache: identical non-streaming requests hit the
+  # local ETS copy instead of paying upstream again. A request carrying a raw
+  # body (a multipart audio upload — where the payload's own fields are
+  # `MediaFile` metadata, or a body rebuilt from base64) is never cached: its
+  # cache key would be built from a payload that does not carry the bytes, so
+  # two different uploads would hash EQUAL and the second would get the first
+  # one's answer.
+  defp simple_attempt(conn, payload, route, kind, route_opts) do
+    key = {
+      route.model && route.model.id,
+      route.model_responded,
+      route.provider_model && route.provider_model.id,
+      kind,
+      raw_body?(route_opts)
+    }
+
+    memo = Process.get(:tg_simple_attempt) || %{}
+
+    case memo do
+      %{^key => {^payload, result}} ->
+        result
+
+      _ ->
+        result = build_simple_attempt(conn, payload, route, kind, route_opts)
+        Process.put(:tg_simple_attempt, Map.put(memo, key, {payload, result}))
+        result
+    end
+  end
+
+  defp build_simple_attempt(conn, payload, route, kind, route_opts) do
+    payload = Map.put(payload, "model", route.model_responded)
+    raw_body? = raw_body?(route_opts)
+
+    cache_key =
+      if raw_body? do
+        nil
+      else
+        ResponseCache.cache_key(conn.assigns.api_key_hash, route.model_responded, payload)
+      end
+
+    # Embeddings delegate straight to the OpenAI adapter (same payload), so the
+    # encoded body is shared across retries too. Services translate their own
+    # payload per dialect and keep encoding from their transformed map.
+    encoded_body =
+      if not raw_body? and kind == :embedding do
+        OpenAIAdapter.encode_body(payload)
+      end
+
+    {payload, cache_key, encoded_body}
+  end
+
+  defp raw_body?(route_opts), do: is_binary(Keyword.get(route_opts, :raw_body))
+
+  defp maybe_put_encoded_body(opts, encoded_body) when is_binary(encoded_body),
+    do: Keyword.put(opts, :encoded_body, encoded_body)
+
+  defp maybe_put_encoded_body(opts, _encoded_body), do: opts
+
   defp finalize_simple_success(
          conn,
          route,
@@ -1753,9 +1821,65 @@ defmodule TokengateWeb.ProxyController do
            rpm_limit: limits.rpm_limit,
            concurrency_limit: limits.concurrency_limit
          }) do
-      :ok -> :ok
-      {:error, :rate_limited, retry_after_ms} -> {:error, {:rate_limited, retry_after_ms}}
-      {:error, :concurrency_exceeded} -> {:error, :concurrency_exceeded}
+      :ok ->
+        # The request owns one concurrency slot on the client's API key until
+        # the outer `after` releases it; pacing yields/reacquires it around a
+        # retry sleep so the client's own quota is not held while idle.
+        Process.put(:tg_group_slot, {key_id, limits.concurrency_limit})
+        Process.put(:tg_group_slot_held, true)
+        :ok
+
+      {:error, :rate_limited, retry_after_ms} ->
+        {:error, {:rate_limited, retry_after_ms}}
+
+      {:error, :concurrency_exceeded} ->
+        {:error, :concurrency_exceeded}
+    end
+  end
+
+  # Releases the group concurrency slot once (outer `after`), honoring the
+  # ownership flag: a slot yielded for a retry sleep was already released and
+  # must not be decremented a second time.
+  defp release_group_slot do
+    case Process.delete(:tg_group_slot) do
+      {key_id, _limit} ->
+        if Process.delete(:tg_group_slot_held), do: Limits.release_concurrency(key_id)
+        :ok
+
+      _none ->
+        Process.delete(:tg_group_slot_held)
+        :ok
+    end
+  end
+
+  defp yield_group_slot do
+    case {Process.get(:tg_group_slot), Process.get(:tg_group_slot_held)} do
+      {{key_id, _limit}, true} ->
+        # Flip the flag BEFORE the decrement: if anything raises in between,
+        # the outer `after` sees `false` and never double-decrements.
+        Process.put(:tg_group_slot_held, false)
+        Limits.release_concurrency(key_id)
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp reacquire_group_slot do
+    case {Process.get(:tg_group_slot), Process.get(:tg_group_slot_held)} do
+      {{key_id, limit}, false} ->
+        case Limits.acquire_concurrency(key_id, limit) do
+          :ok ->
+            Process.put(:tg_group_slot_held, true)
+            :ok
+
+          {:error, :concurrency_exceeded} ->
+            {:error, :concurrency_exceeded}
+        end
+
+      _ ->
+        :ok
     end
   end
 
@@ -1945,8 +2069,13 @@ defmodule TokengateWeb.ProxyController do
     case same_key_wait_ms(provider_retries) do
       ms when is_integer(ms) and ms > 0 ->
         yield_offer_limits()
+        yield_group_slot()
         sleep_ms(ms)
-        reacquire_offer_limits(route, member.api_key.id, payload)
+
+        with :ok <- reacquire_offer_limits(route, member.api_key.id, payload),
+             :ok <- reacquire_group_slot() do
+          :ok
+        end
 
       _no_wait ->
         :ok
@@ -1965,8 +2094,13 @@ defmodule TokengateWeb.ProxyController do
       case key_switch_wait_ms() do
         ms when is_integer(ms) and ms > 0 ->
           yield_offer_limits()
+          yield_group_slot()
           sleep_ms(ms)
-          reacquire_offer_limits(new_route, member.api_key.id, payload)
+
+          with :ok <- reacquire_offer_limits(new_route, member.api_key.id, payload),
+               :ok <- reacquire_group_slot() do
+            :ok
+          end
 
         _no_wait ->
           :ok
@@ -2155,7 +2289,7 @@ defmodule TokengateWeb.ProxyController do
   # conservative default when the client did not send one. Dollars: the same
   # per-request ceiling the subject budget already holds.
   defp estimate_daily_budget(:tokens, payload) do
-    prompt = TokenEstimator.estimate_messages(payload["messages"] || [])
+    prompt = prompt_token_estimate(payload["messages"] || [])
 
     completion =
       case payload["max_tokens"] || payload["max_completion_tokens"] do
@@ -2167,6 +2301,27 @@ defmodule TokengateWeb.ProxyController do
   end
 
   defp estimate_daily_budget(:usd, _payload), do: max_request_cost_usd()
+
+  # Per-request memo of `TokenEstimator.estimate_messages/1` keyed by the exact
+  # `messages` list. With the byte_size estimator the call is already O(number
+  # of messages), and this still avoids re-walking the list on same-route
+  # retries and across routes that share the same messages (e.g. daily-budget
+  # reservation re-checked after a retry wait).
+  defp prompt_token_estimate(messages) when is_list(messages) do
+    memo = Process.get(:tg_prompt_estimate) || %{}
+
+    case memo do
+      %{^messages => estimate} ->
+        estimate
+
+      _ ->
+        estimate = TokenEstimator.estimate_messages(messages)
+        Process.put(:tg_prompt_estimate, Map.put(memo, messages, estimate))
+        estimate
+    end
+  end
+
+  defp prompt_token_estimate(_messages), do: 0
 
   # Real consumption of the request, stashed by the finalize step for the
   # settle: the same tokens the log row carries (`prompt_tokens` already
@@ -2604,6 +2759,8 @@ defmodule TokengateWeb.ProxyController do
   end
 
   defp record_attempt_outcome(route, outcome, opts \\ []) do
+    outcome = redact_outcome_error(route, outcome)
+
     epoch =
       case Process.delete(:tg_active_probe) do
         {cred_id, ep} when cred_id == route.api_key.id -> ep
@@ -2623,6 +2780,21 @@ defmodule TokengateWeb.ProxyController do
       end)
 
     Router.record_outcome(route, classify_tier_outcome(route, outcome), full_opts)
+  end
+
+  # Redacts the credential's real API key (and known prefix shapes) from any
+  # upstream error message before it reaches the breaker or a request_logs row.
+  defp redact_outcome_error(route, {:failure, reason, message}) do
+    {:failure, reason, redact_error_message(message, route)}
+  end
+
+  defp redact_outcome_error(_route, outcome), do: outcome
+
+  defp redact_error_message(nil, _route), do: nil
+
+  defp redact_error_message(message, route) when is_binary(message) do
+    api_key = route.api_key && Map.get(route.api_key, :api_key_encrypted)
+    OpenAIAdapter.scrub_error_message(message, api_key)
   end
 
   # A best-effort tier (flex/spot) answers 429/5xx when its capacity is gone:
@@ -2701,15 +2873,26 @@ defmodule TokengateWeb.ProxyController do
   # con ella dentro de este request y enfriar la oferta sacaría también a las
   # sanas de la rotación. Ante un error de lectura se asume que sí (no
   # enfriar): nunca es peor reintentar que sacar una oferta con keys sanas.
-  # Se lee la oferta de la base (camino de error, no el caliente) porque
-  # `effective_api_keys/1` devuelve `[]` —no lanza— cuando los links no están
-  # precargados, y un `[]` se leería como "no queda otra key" y enfriaría una
-  # oferta que sí tiene keys sanas.
+  #
+  # The route's `provider_model` comes from the routing cache already preloaded
+  # with `provider: [:default_api_key, :api_keys]` and `api_key_links: :api_key`
+  # (`Router.route_preloads/0`), so the common path evaluates the keys in
+  # memory with ZERO DB queries. Only a hand-built route without those
+  # associations (some isolated tests) falls back to the old DB preload;
+  # `effective_api_keys/1` returning `[]` on missing preloads is what the
+  # fallback protects against.
   defp other_active_key?(route) do
     offer =
-      route.provider_model.id
-      |> Providers.get_provider_model!()
-      |> Tokengate.Repo.preload(provider: [:api_keys, :default_api_key], api_key_links: :api_key)
+      if offer_keys_loaded?(route.provider_model) do
+        route.provider_model
+      else
+        route.provider_model.id
+        |> Providers.get_provider_model!()
+        |> Tokengate.Repo.preload(
+          provider: [:api_keys, :default_api_key],
+          api_key_links: :api_key
+        )
+      end
 
     offer
     |> Providers.ProviderModel.effective_api_keys()
@@ -2717,6 +2900,15 @@ defmodule TokengateWeb.ProxyController do
   rescue
     _ -> true
   end
+
+  defp offer_keys_loaded?(%{provider: %_{} = provider, api_key_links: links})
+       when is_list(links) do
+    keys = Map.get(provider, :api_keys)
+    default = Map.get(provider, :default_api_key)
+    is_list(keys) and (keys != [] or match?(%_{}, default))
+  end
+
+  defp offer_keys_loaded?(_), do: false
 
   # Un auth error ya no desactiva nada, asi que el log es lo unico que dice
   # cuando una oferta se enfria por una key que el proveedor rechazo.
@@ -3121,7 +3313,7 @@ defmodule TokengateWeb.ProxyController do
     # cada intento se reescribe desde cero con las reglas de SU upstream.
     conn = assign_router_effort(conn, route)
 
-    {attempt_payload, prompt_tokens_saved, cache_key} =
+    {attempt_payload, prompt_tokens_saved, cache_key, encoded_body} =
       attempt_body(conn, payload, route, false)
 
     # The effort value THIS attempt sends to the wire: consumed by the log
@@ -3147,7 +3339,8 @@ defmodule TokengateWeb.ProxyController do
 
       case adapter_chat_completion(adapter, provider, route.api_key, attempt_payload,
              receive_timeout: receive_timeout,
-             forwarded_headers: extract_forwarded_headers(conn, route)
+             forwarded_headers: extract_forwarded_headers(conn, route),
+             encoded_body: encoded_body
            ) do
         {:ok, body, latency_ms, resp_headers} ->
           record_attempt_outcome(route, :success, latency_ms: latency_ms, streaming: false)
@@ -3375,7 +3568,7 @@ defmodule TokengateWeb.ProxyController do
     # body ORIGINAL del cliente (nunca desde el del intento anterior).
     conn = assign_router_effort(conn, route)
 
-    {attempt_payload, prompt_tokens_saved, _no_cache_key} =
+    {attempt_payload, prompt_tokens_saved, _no_cache_key, encoded_body} =
       attempt_body(conn, payload, route, true)
 
     # Same contract as `execute/7`: the applied effort of THIS attempt, for
@@ -3423,7 +3616,8 @@ defmodule TokengateWeb.ProxyController do
                route.api_key,
                attempt_payload,
                receive_timeout: receive_timeout,
-               forwarded_headers: extract_forwarded_headers(conn, route)
+               forwarded_headers: extract_forwarded_headers(conn, route),
+               encoded_body: encoded_body
              ) do
           {:ok, pid} ->
             ref = Process.monitor(pid)
@@ -3446,8 +3640,7 @@ defmodule TokengateWeb.ProxyController do
                   # `enqueue_log` del cierre la estampa en la fila.
                   cost_source: nil,
                   completion: [],
-                  prompt_estimate:
-                    TokenEstimator.estimate_messages(attempt_payload["messages"] || []),
+                  prompt_estimate: prompt_token_estimate(attempt_payload["messages"] || []),
                   ttft_ms: ttft_ms,
                   latency_start: System.monotonic_time(:millisecond),
                   resp_headers: resp_headers
@@ -3718,73 +3911,65 @@ defmodule TokengateWeb.ProxyController do
   # undocumented body fields; affinity travels in the session HEADER only.
   # Non-LLM models (and embeddings routes, which never call this function)
   # pass through unchanged.
-  defp maybe_optimize(payload, %{model_type: "llm"} = route_ctx) do
-    {payload, saved} = prompt_preflight(payload, route_ctx)
 
-    payload =
-      payload
-      |> drop_strict_fields(provider_key(route_ctx))
-      |> normalize_reasoning(route_ctx)
-      # Operator overrides run LAST so they can strip/replace anything the
-      # gateway or the client put in the body (a per-row `omit_body_fields`
-      # can pull a client field back out, and `extra_body` can add/replace).
-      |> apply_request_overrides(route_ctx)
+  # The route-independent half of the pre-flight pipeline is memoized on the
+  # CLIENT messages: `lazy_cleanup` (a regex per message), `strip_reasoning`
+  # and the token estimates depend only on the conversation, never on the
+  # destination model. A fallback to another model reuses this base and only
+  # re-runs the cheap system-block + policy half.
+  defp preflight_base(messages) do
+    case Process.get(:tg_preflight_base) do
+      {^messages, base} ->
+        base
 
-    {payload, saved}
+      _ ->
+        base = PromptOptimizer.preflight_base(messages)
+        Process.put(:tg_preflight_base, {messages, base})
+        base
+    end
   end
 
-  defp maybe_optimize(payload, _model_model), do: {payload, nil}
+  # Per-route pre-flight: memoized by {policy, pinned, guard_rails} so a
+  # same-key retry or a fallback to a model with the same guard rails reuses
+  # the exact messages/saved pair. Only a different guard rails value pays for
+  # the system block + policy pass again (the non-system cleanup is shared).
+  defp preflight_messages_for_route(messages, model, route_ctx) do
+    base = preflight_base(messages)
+    guard_rails = model && model.guard_rails
 
-  # The route-INDEPENDENT half of the pre-flight pipeline: `stable_prefix`,
-  # `lazy_cleanup` (a regex per message), `strip_reasoning` and the router
-  # use-case policy (two token estimates + two coarse estimates) depend only
-  # on the payload that reaches this point and on the DECISION's knobs — never
-  # on the route — and the cascade used to re-run all of it on every attempt,
-  # i.e. seconds of CPU per retry over a long conversation (A10).
-  #
-  # Memoized per request process: the entry carries the exact payload it was
-  # computed from, so a hit hands back the very terms the first pass produced
-  # (byte-identical body, same `saved`) and a different input in the same
-  # process never hits it.
-  defp prompt_preflight(payload, route_ctx) do
-    key = {Map.get(route_ctx, :prompt_policy), Map.get(route_ctx, :router_pinned) == true}
+    key =
+      {Map.get(route_ctx, :prompt_policy), Map.get(route_ctx, :router_pinned) == true,
+       guard_rails}
+
     memo = Process.get(:tg_prompt_preflight) || %{}
 
     case memo do
-      %{^key => {^payload, result}} ->
+      %{^key => result} ->
         result
 
       _ ->
-        result = run_prompt_preflight(payload, route_ctx)
-        Process.put(:tg_prompt_preflight, Map.put(memo, key, {payload, result}))
+        result =
+          PromptOptimizer.preflight_messages(
+            base,
+            guard_rails,
+            Map.get(route_ctx, :prompt_policy),
+            pinned: Map.get(route_ctx, :router_pinned) == true
+          )
+
+        Process.put(:tg_prompt_preflight, Map.put(memo, key, result))
         result
     end
   end
 
-  defp run_prompt_preflight(payload, route_ctx) do
-    messages = payload["messages"] || []
-
-    payload =
-      payload
-      |> Map.put("messages", PromptOptimizer.stable_prefix(messages))
-      |> Map.update!("messages", &PromptOptimizer.lazy_cleanup/1)
-      |> Map.update!("messages", &PromptOptimizer.strip_reasoning/1)
-
-    PromptOptimizer.apply_router_policy(payload, Map.get(route_ctx, :prompt_policy),
-      pinned: Map.get(route_ctx, :router_pinned) == true
-    )
-  end
-
-  # The body ONE attempt sends to the wire, plus its prompt saving and (for a
-  # non-streaming attempt) the `ResponseCache` key of that body.
-  #
-  # It is rebuilt from the CLIENT payload on every attempt — never from the
-  # previous attempt's body — because the guard rails, the reasoning dialect
-  # and the operator overrides are per-upstream. What the cascade must not do
-  # is pay for it twice: every pass below is a pure function of the client
-  # payload (constant for the whole request), the route and the decision
-  # knobs, so a same-key retry re-derives a byte-identical body. The memo
-  # returns the term the first attempt computed, canonical hash included.
+  # The body ONE attempt sends to the wire, plus its prompt saving, the
+  # `ResponseCache` key of that body (non-streaming only) and its pre-encoded
+  # JSON body. It is rebuilt from the CLIENT payload on every attempt — never
+  # from the previous attempt's body — because the guard rails, the reasoning
+  # dialect and the operator overrides are per-upstream. What the cascade must
+  # not pay for twice: every pass is a pure function of the client payload,
+  # the route and the decision knobs, so the memo returns the term the first
+  # attempt computed (byte-identical body, hash included), and the encoded
+  # body is produced once per route instead of once per retry.
   defp attempt_body(conn, payload, route, stream?) do
     route_ctx = optimize_ctx(conn, route)
 
@@ -3812,12 +3997,33 @@ defmodule TokengateWeb.ProxyController do
     end
   end
 
-  defp build_attempt_body(conn, payload, route, route_ctx, false) do
-    {attempt_payload, prompt_tokens_saved} =
+  defp build_attempt_body(conn, payload, route, route_ctx, stream?) do
+    base_payload =
       payload
       |> Map.put("model", route.model_responded)
-      |> inject_guard_rails(route.model)
-      |> maybe_optimize(route_ctx)
+      |> maybe_ensure_stream_options(stream?)
+
+    {attempt_payload, prompt_tokens_saved} =
+      case route_ctx.model_type do
+        "llm" ->
+          messages = payload["messages"] || []
+          {messages, saved} = preflight_messages_for_route(messages, route.model, route_ctx)
+
+          payload =
+            base_payload
+            |> Map.put("messages", messages)
+            |> drop_strict_fields(provider_key(route_ctx))
+            |> normalize_reasoning(route_ctx)
+            # Operator overrides run LAST so they can strip/replace anything the
+            # gateway or the client put in the body (a per-row `omit_body_fields`
+            # can pull a client field back out, and `extra_body` can add/replace).
+            |> apply_request_overrides(route_ctx)
+
+          {payload, saved}
+
+        _other ->
+          {inject_guard_rails(base_payload, route.model), nil}
+      end
 
     # Gateway-local response cache (non-streaming chat only): identical
     # requests served from ETS. The key is the body THIS upstream receives, so
@@ -3825,21 +4031,45 @@ defmodule TokengateWeb.ProxyController do
     # rebuild the same body for the same route) and never picks up another
     # route's overrides.
     cache_key =
-      ResponseCache.cache_key(conn.assigns.api_key_hash, route.model_responded, attempt_payload)
+      if stream? do
+        nil
+      else
+        ResponseCache.cache_key(conn.assigns.api_key_hash, route.model_responded, attempt_payload)
+      end
 
-    {attempt_payload, prompt_tokens_saved, cache_key}
+    encoded_body = encode_attempt_body(route, attempt_payload, stream?)
+
+    {attempt_payload, prompt_tokens_saved, cache_key, encoded_body}
   end
 
-  defp build_attempt_body(_conn, payload, route, route_ctx, true) do
-    {attempt_payload, prompt_tokens_saved} =
-      payload
-      |> Map.put("model", route.model_responded)
-      |> ensure_stream_options()
-      |> inject_guard_rails(route.model)
-      |> maybe_optimize(route_ctx)
+  defp maybe_ensure_stream_options(payload, true), do: ensure_stream_options(payload)
+  defp maybe_ensure_stream_options(payload, false), do: payload
 
-    # Streaming requests bypass the response cache entirely.
-    {attempt_payload, prompt_tokens_saved, nil}
+  # Byte-identical to what the adapter would encode per attempt: the non-stream
+  # path is `strip_nulls |> Jason.encode!`; the stream path also enforces
+  # `stream: true` (the `stream_options` the controller injects are already in
+  # the payload). Adapters that translate the payload themselves (TypeSafe)
+  # must keep encoding from their own transformed map, so they get no
+  # `encoded_body`.
+  defp encode_attempt_body(route, attempt_payload, stream?) do
+    if adapter_accepts_encoded_body?(route) do
+      if stream? do
+        OpenAIAdapter.build_stream_body(attempt_payload)
+      else
+        OpenAIAdapter.encode_body(attempt_payload)
+      end
+    end
+  end
+
+  defp adapter_accepts_encoded_body?(route) do
+    adapter = ProviderAdapter.dispatch(route.provider)
+
+    adapter in [
+      OpenAIAdapter,
+      Tokengate.Proxy.OpenRouterAdapter,
+      Tokengate.Proxy.DashScopeAdapter,
+      Tokengate.Proxy.TokenPlanAdapter
+    ]
   end
 
   # Body keys the gateway owns (model mapping, passthrough body, usage
@@ -4673,7 +4903,7 @@ defmodule TokengateWeb.ProxyController do
       end
 
     %{
-      prompt_tokens: TokenEstimator.estimate_messages(payload["messages"] || []),
+      prompt_tokens: prompt_token_estimate(payload["messages"] || []),
       completion_tokens: TokenEstimator.estimate_completion(completion_text),
       cache_read_tokens: 0,
       cache_creation_tokens: 0
@@ -5063,7 +5293,7 @@ defmodule TokengateWeb.ProxyController do
       "status_code" => Keyword.get(opts, :client_status),
       "provider_status_code" => Keyword.get(opts, :provider_status),
       "error_reason" => Keyword.get(opts, :error_reason),
-      "error_message" => Keyword.get(opts, :error_message),
+      "error_message" => redact_error_message(Keyword.get(opts, :error_message), route),
       "prompt_tokens" => 0,
       "completion_tokens" => 0,
       "cache_read_tokens" => 0,

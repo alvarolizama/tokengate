@@ -5236,9 +5236,17 @@ defmodule TokengateWeb.ProxyControllerTest do
       with_retry_pacing(
         [same_key_retry_waits_ms: [500, 500], key_switch_retry_wait_ms: 100],
         fn ->
+          # A sizeable prompt keeps the first attempt inside the offer slot for
+          # several ms, so the 1 ms sampler reliably observes the hold (the
+          # local mock answers a tiny request in under one sample).
+          body =
+            Map.put(chat_body(f.model.name), "messages", [
+              %{"role" => "user", "content" => String.duplicate("hola ", 50_000)}
+            ])
+
           conn
           |> authed_conn(f.token)
-          |> post(~p"/v1/chat/completions", chat_body(f.model.name))
+          |> post(~p"/v1/chat/completions", body)
         end
       )
 
@@ -5285,6 +5293,140 @@ defmodule TokengateWeb.ProxyControllerTest do
 
     assert length(bodies) > 1
     assert Enum.uniq(bodies) == [hd(bodies)]
+  end
+
+  test "streaming retries send one byte-identical stream body with stream_options", %{conn: conn} do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+    %{keys: [first, _second]} = mount_extra_keys(f, extra_members: 1)
+    reject_api_key(500, first)
+
+    body =
+      Map.merge(chat_body(f.model.name), %{
+        "stream" => true,
+        "stream_options" => %{"include_usage" => true},
+        "max_tokens" => nil
+      })
+
+    conn =
+      with_retry_pacing([same_key_retry_waits_ms: [10, 10], key_switch_retry_wait_ms: 10], fn ->
+        conn
+        |> authed_conn(f.token)
+        |> post(~p"/v1/chat/completions", body)
+      end)
+
+    assert conn.status in [200, 503]
+
+    bodies = collect_upstream_raw_bodies()
+    assert length(bodies) > 1
+    assert Enum.uniq(bodies) == [hd(bodies)]
+
+    decoded = Jason.decode!(hd(bodies))
+    assert decoded["stream"] == true
+    assert decoded["stream_options"] == %{"include_usage" => true}
+    refute Map.has_key?(decoded, "max_tokens")
+    assert decoded["model"] =~ "gpt-4o-real"
+  end
+
+  test "a 401 with a sibling active key checks the loaded offer without DB reads", %{
+    conn: conn
+  } do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+    %{keys: [first, _second]} = mount_extra_keys(f, extra_members: 1)
+
+    # Warm the routing + API-key caches with a healthy request, so the measured
+    # request cannot charge the routing table preloads to `other_active_key?/1`.
+    warm =
+      build_conn()
+      |> authed_conn(f.token)
+      |> post(~p"/v1/chat/completions", chat_body(f.model.name))
+
+    assert json_response(warm, 200)
+
+    reject_api_key(401, first)
+
+    # `providers` is intentionally not asserted: the request path fetches the
+    # minimal (id, name, logo_url) projection for auth telemetry regardless.
+    sources = ~w(provider_models provider_model_api_keys provider_api_keys)
+    counters = Map.new(sources, &{&1, :counters.new(1, [:atomics])})
+    handler_id = {__MODULE__, make_ref()}
+
+    :telemetry.attach(
+      handler_id,
+      [:tokengate, :repo, :query],
+      fn _event, _measurements, metadata, _config ->
+        case Map.fetch(counters, metadata[:source]) do
+          {:ok, counter} -> :counters.add(counter, 1, 1)
+          :error -> :ok
+        end
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    conn =
+      conn
+      |> authed_conn(f.token)
+      |> post(
+        ~p"/v1/chat/completions",
+        Map.put(chat_body(f.model.name), "messages", [
+          %{"role" => "user", "content" => "measured-#{unique()}"}
+        ])
+      )
+
+    assert json_response(conn, 200)
+
+    counts = Map.new(counters, fn {source, counter} -> {source, :counters.get(counter, 1)} end)
+    assert counts == Map.new(sources, &{&1, 0})
+  end
+
+  test "a 401 with no sibling active key still cools the offer without offer DB reads", %{
+    conn: conn
+  } do
+    f = proxy_fixture(%{provider_path: "keyfail-#{unique()}"})
+
+    warm =
+      build_conn()
+      |> authed_conn(f.token)
+      |> post(~p"/v1/chat/completions", chat_body(f.model.name))
+
+    assert json_response(warm, 200)
+
+    reject_api_key(401, f.credential)
+
+    sources = ~w(provider_models provider_model_api_keys provider_api_keys)
+    counters = Map.new(sources, &{&1, :counters.new(1, [:atomics])})
+    handler_id = {__MODULE__, make_ref()}
+
+    :telemetry.attach(
+      handler_id,
+      [:tokengate, :repo, :query],
+      fn _event, _measurements, metadata, _config ->
+        case Map.fetch(counters, metadata[:source]) do
+          {:ok, counter} -> :counters.add(counter, 1, 1)
+          :error -> :ok
+        end
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    conn =
+      conn
+      |> authed_conn(f.token)
+      |> post(
+        ~p"/v1/chat/completions",
+        Map.put(chat_body(f.model.name), "messages", [
+          %{"role" => "user", "content" => "measured-#{unique()}"}
+        ])
+      )
+
+    assert json_response(conn, 503)
+    assert Tokengate.Routing.TierCooldown.active?(f.model_provider.provider_model_id)
+
+    counts = Map.new(counters, fn {source, counter} -> {source, :counters.get(counter, 1)} end)
+    assert counts == Map.new(sources, &{&1, 0})
   end
 
   # Samples `gate`'s in-flight counter every 5 ms for `duration_ms` and sends

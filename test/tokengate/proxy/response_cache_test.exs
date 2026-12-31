@@ -167,4 +167,88 @@ defmodule Tokengate.Proxy.ResponseCacheTest do
     assert :ets.info(:tokengate_response_cache_expiry, :size) ==
              :ets.info(:tokengate_response_cache, :size)
   end
+
+  describe "byte budget" do
+    defp reset_cache_tables do
+      for table <- [
+            :tokengate_response_cache,
+            :tokengate_response_cache_expiry,
+            :tokengate_response_cache_bytes
+          ] do
+        if :ets.whereis(table) != :undefined, do: :ets.delete_all_objects(table)
+      end
+
+      if :ets.whereis(:tokengate_response_cache_stats) != :undefined do
+        :ets.insert(:tokengate_response_cache_stats, {:total_bytes, 0})
+      end
+
+      :ok
+    end
+
+    defp with_cache_env(config, fun) do
+      previous = Application.get_env(:tokengate, :response_cache)
+
+      Application.put_env(:tokengate, :response_cache, config)
+
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:tokengate, :response_cache, previous),
+          else: Application.delete_env(:tokengate, :response_cache)
+      end)
+
+      reset_cache_tables()
+      fun.()
+    end
+
+    test "max_bytes evicts the oldest entries even below max_entries" do
+      with_cache_env([max_bytes: 1_000, max_body_bytes: 500], fn ->
+        keys = for i <- 1..3, do: {"k-bytes", "m", "entry-#{i}"}
+        body = ~s({"pad":"#{String.duplicate("x", 400)}"})
+
+        for key <- keys, do: :ok = ResponseCache.store(key, body)
+        _ = :sys.get_state(Process.whereis(ResponseCache))
+
+        assert :ets.info(:tokengate_response_cache, :size) < 3
+        assert ResponseCache.lookup(hd(keys)) == :miss
+        assert {:ok, ^body, _age} = ResponseCache.lookup(List.last(keys))
+
+        total = :ets.lookup_element(:tokengate_response_cache_stats, :total_bytes, 2, 0)
+        assert total <= 1_000
+      end)
+    end
+
+    test "a body above max_body_bytes is never stored" do
+      with_cache_env([max_bytes: 100_000, max_body_bytes: 500], fn ->
+        key = {"k-too-big", "m", "big"}
+        body = ~s({"pad":"#{String.duplicate("y", 600)}"})
+
+        assert :ok = ResponseCache.store(key, body)
+        _ = :sys.get_state(Process.whereis(ResponseCache))
+
+        assert ResponseCache.lookup(key) == :miss
+        assert :ets.info(:tokengate_response_cache, :size) == 0
+      end)
+    end
+
+    test "bytes counter drops when entries expire or are evicted" do
+      with_cache_env([max_bytes: 1_000_000, max_body_bytes: 500], fn ->
+        key = {"k-expire-bytes", "m", "one"}
+        body = ~s({"pad":"#{String.duplicate("z", 300)}"})
+
+        :ok = ResponseCache.store(key, body)
+        _ = :sys.get_state(Process.whereis(ResponseCache))
+        assert :ets.lookup_element(:tokengate_response_cache_stats, :total_bytes, 2, 0) > 0
+
+        # Backdate the entry and run the sweep: the body AND its byte count go.
+        now = System.monotonic_time(:millisecond)
+        :ets.insert(:tokengate_response_cache, {key, body, now - 10_000, 1_000})
+        :ets.insert(:tokengate_response_cache_expiry, {{now - 9_000, key}, key})
+        send(Process.whereis(ResponseCache), :sweep)
+        _ = :sys.get_state(Process.whereis(ResponseCache))
+
+        assert ResponseCache.lookup(key) == :miss
+        assert :ets.lookup_element(:tokengate_response_cache_stats, :total_bytes, 2, 0) == 0
+      end)
+    end
+  end
 end
