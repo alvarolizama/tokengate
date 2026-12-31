@@ -942,7 +942,7 @@ defmodule TokengateWeb.UsersLiveTest do
     view |> element("#delete-#{target.id}") |> render_click()
     html = view |> element("#confirm-delete-user") |> render_click()
 
-    assert html =~ "Usuario eliminado permanentemente"
+    assert html =~ "Audit log entries are kept without user attribution"
 
     # User is gone
     assert Accounts.get_user(target.id) == nil
