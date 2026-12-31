@@ -111,7 +111,7 @@ defmodule Tokengate.MCP.Registry do
     {"tokengate_apikeys__list", :subjects, [:read], "Keys del proxy de un sujeto",
      module: Tokengate.MCP.Tools.Subjects.ApiKeysList},
     {"tokengate_apikeys__revoke", :subjects, [:write],
-     "Rota la key del proxy (revoca y emite nueva)",
+     "Revoca la key del proxy (sin emitir reemplazo; llaves nuevas se emiten en la web)",
      module: Tokengate.MCP.Tools.Subjects.ApiKeysRevoke},
     # -- 4.4 Configuración ----------------------------------------------------
     {"tokengate_providers__list", :providers, [:read], "Proveedores con salud y límites",

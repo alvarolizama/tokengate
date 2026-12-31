@@ -1,17 +1,17 @@
 defmodule Tokengate.MCP.Tools.Subjects.ApiKeysRevoke do
   @moduledoc """
-  **Write.** Rotates a proxy key: revokes it and issues its replacement, through
-  `Tokengate.Accounts.revoke_and_replace_api_key/1` — the same transaction the
-  UI uses, so the revoke and the replacement never half-apply.
+  **Write.** Revokes an ACTIVE proxy API key (`status` becomes `"revoked"`) via
+  `Tokengate.Accounts.revoke_api_key/1`. Does NOT issue a replacement key and
+  NEVER returns any secret.
 
-  The new token does NOT travel in this answer. `Tokengate.MCP` keys are the
-  gate for this very endpoint, and a service key that can both rotate a
-  credential AND read the fresh secret turns one leaked token into a permanent
-  foothold: it would mint itself a new one on demand. The answer carries the
-  replacement's `id`/`key_prefix`/`status`, and the secret is collected once
-  from `/operations/mcp`, by a human, in an audited screen. That is the same
-  rule the rest of the catalog follows — no tool returns a secret, only prefix
-  and state.
+  Why revoke-only: proxy key secrets are generated in memory, returned once to
+  the caller that creates them and never stored. Issuing a replacement from MCP
+  while withholding its secret would create an active key whose secret nobody
+  knows; returning the secret over MCP would let one leaked MCP key mint itself
+  permanent proxy credentials. Revoking via MCP immediately cuts off a
+  compromised key; to give the subject a new working key, a human rotates or
+  creates one from the web dashboard (`/dashboard`, `/services` or `/users`),
+  where the new token is shown once.
   """
 
   use Anubis.Server.Component, type: :tool
@@ -23,7 +23,7 @@ defmodule Tokengate.MCP.Tools.Subjects.ApiKeysRevoke do
   schema do
     field(:api_key_id, :string,
       required: true,
-      description: "id of the ACTIVE proxy key to rotate"
+      description: "id of the ACTIVE proxy API key to revoke (revoked, not rotated)"
     )
   end
 
@@ -38,49 +38,48 @@ defmodule Tokengate.MCP.Tools.Subjects.ApiKeysRevoke do
           )
 
         key ->
-          rotate(key, frame)
+          revoke(key, frame)
       end
     else
       {:error, message} -> Common.error_reply(message, frame)
     end
   end
 
-  defp rotate(key, frame) do
-    case Accounts.revoke_and_replace_api_key(key) do
-      {:ok, replacement, _token} ->
-        Common.reply(
-          %{
-            ok: true,
-            rotated_key_id: replacement.id,
-            replacement: %{
-              id: replacement.id,
-              label: replacement.label,
-              key_prefix: replacement.key_prefix,
-              status: replacement.status,
-              subject_type: replacement.subject_type,
-              inserted_at: Common.serialize(replacement.inserted_at)
+  defp revoke(key, frame) do
+    if key.status != "active" do
+      Common.error_reply(
+        "api_key_id `#{key.id}` is not active (status: #{key.status}): only active keys can be revoked",
+        frame
+      )
+    else
+      case Accounts.revoke_api_key(key) do
+        {:ok, revoked} ->
+          Common.reply(
+            %{
+              ok: true,
+              revoked_key_id: revoked.id,
+              revoked_key: %{
+                id: revoked.id,
+                label: revoked.label,
+                key_prefix: revoked.key_prefix,
+                status: revoked.status,
+                subject_type: revoked.subject_type
+              },
+              token_delivery:
+                "no new token issued: MCP revokes keys only; create or rotate a new key in the web dashboard to see its secret once",
+              next_step:
+                "This key can no longer authenticate. If the subject needs a new working key, a human must rotate or create one in the web dashboard (/dashboard, /services or /users), where its token is shown once."
             },
-            token_delivery:
-              "not returned by MCP: the new secret is read once from /operations/mcp by a human"
-          },
-          frame
-        )
+            frame
+          )
 
-      {:error, :not_found} ->
-        Common.error_reply("unknown or hidden api_key_id `#{key.id}`", frame)
-
-      {:error, :not_active} ->
-        Common.error_reply(
-          "api_key_id `#{key.id}` is not active (already revoked): rotate an active key instead",
-          frame
-        )
-
-      {:error, %Ecto.Changeset{} = changeset} ->
-        Common.error_reply("refused: #{inspect(changeset.errors)}", frame)
+        {:error, %Ecto.Changeset{} = changeset} ->
+          Common.error_reply("refused: #{inspect(changeset.errors)}", frame)
+      end
     end
   end
 
   defp api_key_id(params) do
-    UUIDParam.required(params, :api_key_id, "the active proxy key to rotate")
+    UUIDParam.required(params, :api_key_id, "the active proxy key to revoke")
   end
 end

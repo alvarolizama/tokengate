@@ -256,23 +256,31 @@ defmodule Tokengate.MCP.Tools.SubjectsTest do
   end
 
   describe "tokengate_apikeys__revoke" do
-    test "rotates the key and does NOT return the new secret" do
+    test "revokes the active key without issuing a replacement or returning a secret" do
       service = service_fixture()
       key = api_key_fixture({:service, service})
 
+      {:ok, before_list} = call(ApiKeysList, %{"kind" => "service", "id" => service.id})
+      before_ids = Enum.map(before_list["api_keys"], & &1["id"])
+
       assert {:ok, payload} = call(ApiKeysRevoke, %{"api_key_id" => key.id})
       assert payload["ok"] == true
-      assert payload["rotated_key_id"] != key.id
-      assert payload["replacement"]["status"] == "active"
-      assert payload["token_delivery"] =~ "not returned by MCP"
+      assert payload["revoked_key_id"] == key.id
+      assert payload["revoked_key"]["id"] == key.id
+      assert payload["revoked_key"]["status"] == "revoked"
+      assert payload["token_delivery"] =~ "no new token"
 
-      # Ni el token ni nada que lo parezca en la respuesta.
+      # Ni el token ni nada que lo parezca en la respuesta, ni reemplazo fantasma.
       serialized = Jason.encode!(payload)
       refute serialized =~ "key_hash"
       refute Map.has_key?(payload, "token")
+      refute Map.has_key?(payload, "replacement")
 
-      # Y la rotación es real: la vieja quedó revocada.
+      # La llave quedó revocada y NO se creó ninguna fila nueva en api_keys.
       assert Accounts.get_service_api_key(key.id).status == "revoked"
+
+      {:ok, after_list} = call(ApiKeysList, %{"kind" => "service", "id" => service.id})
+      assert Enum.map(after_list["api_keys"], & &1["id"]) == before_ids
     end
 
     test "refuses an already revoked key" do

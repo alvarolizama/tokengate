@@ -287,7 +287,7 @@ dentro de la retención.
 | `tokengate_subjects__set_limit` | **Escritura**: fija `monthly_spend_limit_usd` / `unlimited_spend` de service, user o group | `kind`, `id`, `monthly_spend_limit_usd`, `unlimited_spend` | `Accounts.update_service/2`, `admin_update_user/2`, `update_group/2` | write |
 | `tokengate_topups__list` | Top-ups del período con saldo y consumo | `service_id`/`user_id`, comunes | `Credits` (`list_*`), `Topup` | read |
 | `tokengate_apikeys__list` | Keys del proxy de un sujeto, con último uso y estado | `kind`, `id` | `Accounts.list_api_keys_for_user_all/1`, `list_api_keys_for_service_all/1` | read |
-| `tokengate_apikeys__revoke` | **Escritura**: rota la key (revoca + emite nueva; el token nuevo se devuelve una vez) | `api_key_id` | `Accounts.revoke_and_replace_api_key/1` | write |
+| `tokengate_apikeys__revoke` | **Escritura**: revoca la key activa (sin emitir reemplazo; no devuelve secretos — las llaves nuevas se emiten desde la UI web) | `api_key_id` | `Accounts.revoke_api_key/1` | write |
 
 ### 4.4 Configuración (catálogo y routing)
 
