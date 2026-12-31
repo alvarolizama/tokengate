@@ -617,7 +617,7 @@ defmodule TokengateWeb.DashboardLive do
     }
   end
 
-  @model_type_order ~w(llm decision embedding stt tts image)
+  @model_type_order ~w(llm decision embedding stt tts image rerank)
 
   defp build_accessible_models([], _groups), do: []
 

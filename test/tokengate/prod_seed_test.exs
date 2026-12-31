@@ -187,10 +187,10 @@ defmodule Tokengate.ProdSeedTest do
     assert Repo.get_by(User, email: long_email) == nil
   end
 
-  test "rerank is no longer served or seeded" do
+  test "rerank is served by /v1/rerank and is not a legacy oMLX builtin" do
     alias Tokengate.Providers.Catalog
 
     refute "omlx" in Catalog.code_provider_keys()
-    refute "rerank" in Catalog.served_capabilities()
+    assert "rerank" in Catalog.served_capabilities()
   end
 end

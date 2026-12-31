@@ -4,12 +4,12 @@ defmodule Tokengate.Providers.ServiceModels do
 
   ## Por qué existe
 
-  `models.dev` sólo publica la mitad de la superficie del gateway: sus ids son
-  de chat, embeddings o, en el caso de TypeSafe, decisiones. Los **tres
-  servicios de media** (`stt`, `tts`, `image`) no existen ahí, así que el único
-  marcado que había —`ModelIds.model_type_hint/1`, un regex sobre el id— no
-  puede clasificarlos: un `qwen3-tts-flash` o un `gpt-image-2` caen todos a
-  `"llm"`.
+  `models.dev` sólo publica parte de la superficie del gateway: sus ids son
+  sobre todo de chat (y algo de embeddings). Los **tres servicios de media**
+  (`stt`, `tts`, `image`) y los modelos de `rerank` / `decision` de clústeres
+  propios no existen o no se distinguen ahí, así que el único marcado que había
+  —`ModelIds.model_type_hint/1`, un regex sobre el id— no puede clasificarlos:
+  un `qwen3-tts-flash`, un `rerank` pelado o un `gpt-image-2` caen a `"llm"`.
 
   Este módulo es la mitad que falta. Es DATA code-owned, como
   `Catalog.@code_providers` o `ModelIds.@code_models`: viaja con el release,
@@ -79,8 +79,9 @@ defmodule Tokengate.Providers.ServiceModels do
   #   flux-*, qwen-image-*
   @patterns %{
     "alibaba" => [
-      # `embed` first (e.g. `qwen3.7-text-embedding`) and `decision-model`
-      # (DashScope System One decision model) before the chat/media patterns.
+      # `rerank` first (`qwen3-rerank`, `qwen3.7-text-rerank`, `gte-rerank-v2`),
+      # then `embed` (`qwen3.7-text-embedding`) and `decision-model`.
+      {~r/rerank/i, "rerank"},
       {~r/embed/i, "embedding"},
       {~r/^decision-model/i, "decision"},
       {~r/asr|paraformer/i, "stt"},
@@ -113,6 +114,7 @@ defmodule Tokengate.Providers.ServiceModels do
     # Los alias `~<id>` (p. ej. `~typesafe/jev-latest`) los resuelve el
     # hint en `ModelIds.model_type_hint/1`, que recorta el `~`.
     "openrouter" => [
+      {~r/rerank/i, "rerank"},
       {~r/whisper|transcribe|deepgram\/nova|chirp|scribe|parakeet|(^|[-_\/])asr([-_.\/]|$)|assemblyai\/universal|azure-llm-speech|voxtral-mini-3b|(^|[-_\/])stt([-_.\/]|$)/i,
        "stt"},
       {~r/kokoro|tts|speech|voice|chatterbox|seed-audio|fish-audio\/(s\d|drama)|elevenlabs\/eleven|deepgram\/aura|orpheus|sesame\/csm|simba/i,
@@ -154,10 +156,11 @@ defmodule Tokengate.Providers.ServiceModels do
     # 2026-12-28): ningún id de chat lleva `rune`/`drex` ni el segmento `decision`.
     # Embeddings: Qwen3 Embedding, Voyage 4/multimodal, BERT (`bge-m3`) y
     # Nemotron Embed (el hint del id ya los cubre; la cláusula los declara a
-    # nivel proveedor). Rerankers (`qwen3-reranker-*`, `voyage-rerank-2-5`) NO
-    # casan: el gateway no sirve `rerank` (tipo retirado) y no deben entrar al
-    # picker de embedding.
+    # nivel proveedor). Rerankers (`qwen3-reranker-*`, `voyage-rerank-2-5`,
+    # `bge-reranker-*`) son `rerank` (superficie `/v1/rerank` restaurada en
+    # 2026-12-31), nunca embeddings de retrieval.
     "fireworks-ai" => [
+      {~r/rerank/i, "rerank"},
       {~r/(^|[-_\/])(rune|drex)([-_.\/]|$)|(^|[-_\/])decision([-_.\/]|$)/i, "decision"},
       {~r/(^|[-_\/])embed|(^|[-_\/])voyage[-_\/](?!.*rerank)|(^|[-_\/])bge[-_](?!.*rerank)/i,
        "embedding"}
@@ -173,11 +176,11 @@ defmodule Tokengate.Providers.ServiceModels do
     # qwen4-max, qwen4-35b-a3b, hy4*, kimi-k3.1-pro, mimo-v2.6-flash, gemma4,
     # gpt-6*, claude-*) lleva esas palabras. `mimo-v2.6-flash` es omnimodal con
     # entrada de audio y aun así es un `llm`: el patrón de tts no lo toca.
-    # El id `rerank` (Qwen3-Reranker-8B) cae a `llm` porque el tipo `rerank`
-    # está retirado del gateway y no se sirve en ninguna ruta.
+    # El id `rerank` (Qwen3-Reranker-8B) es el modelo de `rerank` del cluster.
     # `decide` anclado a segmento: `qwen4-35b-a3b` (chat) no casa; sólo su
     # variante `-decide` es el modelo de decisiones.
     "nan" => [
+      {~r/rerank/i, "rerank"},
       {~r/(^|[-_\/])(decide|decision)([-_.\/]|$)/i, "decision"},
       {~r/whisper|transcri/i, "stt"},
       {~r/kokoro|tts/i, "tts"},
@@ -185,10 +188,13 @@ defmodule Tokengate.Providers.ServiceModels do
       {~r/flux|qwen-image|image/i, "image"}
     ],
     # Helmcode sirve el MISMO stack de modelos abiertos que NaN (whisper,
-    # kokoro, flux-2-klein, qwen3-embedding) en su propio host, así que hereda
-    # las mismas familias: el tipo sale del id y ningún modelo de chat casa con
-    # ellas (`deepseek-v4-flash`, `qwen3.6`, `gemma4`).
+    # kokoro, flux-2-klein, qwen3-embedding, `rerank`, `qwen4-35b-a3b-decide`)
+    # en su propio host, así que hereda las mismas familias: el tipo sale del
+    # id y ningún modelo de chat casa con ellas (`deepseek-v4-flash`,
+    # `qwen3.6`, `gemma4`).
     "helmcode" => [
+      {~r/rerank/i, "rerank"},
+      {~r/(^|[-_\/])(decide|decision)([-_.\/]|$)/i, "decision"},
       {~r/whisper|transcri/i, "stt"},
       {~r/kokoro|tts/i, "tts"},
       {~r/embed/i, "embedding"},
@@ -305,7 +311,8 @@ defmodule Tokengate.Providers.ServiceModels do
       "tts" => "/models?output_modalities=speech",
       "image" => "/models?output_modalities=image",
       "embedding" => "/models?output_modalities=embeddings",
-      "decision" => "/models?output_modalities=decisions"
+      "decision" => "/models?output_modalities=decisions",
+      "rerank" => "/models?output_modalities=rerank"
     }
   }
 
@@ -354,7 +361,10 @@ defmodule Tokengate.Providers.ServiceModels do
       "embedding" => ~w(qwen3.7-text-embedding text-embedding-v4 text-embedding-v3),
       # `decision-model` speaks System One at `/systemone` on Model Studio
       # workspace hosts (`decision-model-api`, 2026-12-28).
-      "decision" => ~w(decision-model)
+      "decision" => ~w(decision-model),
+      # Text rerankers on `/compatible-api/v1/reranks` (`text-rerank-api`,
+      # 2026-12-31; `gte-rerank` discontinued 2026-05-30, omitted).
+      "rerank" => ~w(qwen3-rerank qwen3.7-text-rerank)
     },
     "openrouter" => %{
       "stt" => ~w(openai/whisper-1 openai/gpt-4o-transcribe),
@@ -363,7 +373,10 @@ defmodule Tokengate.Providers.ServiceModels do
       # Los tres verificados contra el catálogo en vivo
       # `?output_modalities=decisions` (2026-12-11). El resto de los 48 ids de
       # decisiones se descubre en vivo (`@discovery`), no se siembran.
-      "decision" => ~w(cloudflare/clef cloudflare/clef-flash liquid/d1-ultra)
+      "decision" => ~w(cloudflare/clef cloudflare/clef-flash liquid/d1-ultra),
+      # Rest of the live `?output_modalities=rerank` catalog comes via
+      # `@discovery` (13 ids verified live 2026-12-31).
+      "rerank" => ~w(cohere/rerank-v3.5 cohere/rerank-4-pro qwen/qwen3-reranker-8b)
     },
     # TypeSafe: el alias `jev-latest` es el default de sus SDKs y `jev-1.13.0`
     # la versión pinnable. `decision` es el ÚNICO tipo que sirve, así que su
@@ -379,20 +392,28 @@ defmodule Tokengate.Providers.ServiceModels do
     # `qwen4-35b-a3b-decide` es el único decision (docs/models + docs/api
     # #tag/decisions, 2026-12-29): se sirve en /v1/decisions (shape OpenAI)
     # y /v1/systemone (Clef).
+    "fireworks-ai" => %{
+      "rerank" => ~w(accounts/fireworks/models/qwen3-reranker-8b)
+    },
     "nan" => %{
       "stt" => ~w(whisper),
       "tts" => ~w(kokoro),
       "image" => ~w(flux-2-klein qwen-image-2.1),
       "embedding" => ~w(qwen3-embedding),
-      "decision" => ~w(qwen4-35b-a3b-decide)
+      "decision" => ~w(qwen4-35b-a3b-decide),
+      "rerank" => ~w(rerank)
     },
-    # Helmcode: los ids que publica su documentación (2026-11-17), sin
-    # variantes con fecha.
+    # Helmcode: los ids que publica su documentación (OpenAPI
+    # https://helmcode.com/docs/api, verificado 2026-12-31), sin variantes con
+    # fecha: `qwen4-35b-a3b-decide` en `/v1/decisions` (OpenAI) y `rerank` en
+    # `/v1/rerank`.
     "helmcode" => %{
       "stt" => ~w(whisper),
       "tts" => ~w(kokoro),
       "image" => ~w(flux-2-klein),
-      "embedding" => ~w(qwen3-embedding)
+      "embedding" => ~w(qwen3-embedding),
+      "decision" => ~w(qwen4-35b-a3b-decide),
+      "rerank" => ~w(rerank)
     },
     # Alibaba Token Plan: el plan sirve un SUBCONJUNTO de Model Studio, así que
     # no hereda la semilla de `alibaba` (que incluye cosyvoice, wan*-t2i y

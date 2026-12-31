@@ -56,7 +56,7 @@ defmodule Tokengate.Providers.ProviderPathsTest do
 
     test "returns nil for a service outside the vocabulary (caller keeps its default)" do
       assert ProviderPaths.resolve(%{}, :moderation) == nil
-      assert ProviderPaths.resolve(%{}, :rerank) == nil
+      assert ProviderPaths.resolve(%{}, :nonexistent_service) == nil
     end
 
     test "a provider with no key at all still resolves the generic default" do

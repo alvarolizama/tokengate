@@ -74,12 +74,12 @@ defmodule Tokengate.Providers.CatalogTest do
   describe "code customizations" do
     test "capabilities are declared per provider, in code" do
       # Fireworks: decisions en shape OpenAI nativo (rune sólo sirve esa API).
-      assert Catalog.capabilities("fireworks-ai") == ~w(llm embedding decision)
+      assert Catalog.capabilities("fireworks-ai") == ~w(llm embedding decision rerank)
 
       # Alibaba (DashScope): chat/embeddings OpenAI, image/stt/tts nativos y
       # `decision-model` en System One (`/systemone`) — ambos, intl y cn.
-      assert Catalog.capabilities("alibaba") == ~w(llm embedding image stt tts decision)
-      assert Catalog.capabilities("alibaba-cn") == ~w(llm embedding image stt tts decision)
+      assert Catalog.capabilities("alibaba") == ~w(llm embedding image stt tts decision rerank)
+      assert Catalog.capabilities("alibaba-cn") == ~w(llm embedding image stt tts decision rerank)
       assert Catalog.decisions_shape("alibaba") == :systemone
       assert Catalog.decisions_shape("alibaba-cn") == :systemone
       assert Catalog.declares?("alibaba", "decision")
@@ -96,10 +96,11 @@ defmodule Tokengate.Providers.CatalogTest do
 
       # NaN: las superficies que el gateway sirve hoy, incluido su modelo de
       # decisiones (qwen4-35b-a3b-decide en /v1/decisions shape OpenAI).
-      assert Catalog.capabilities("nan") == ~w(llm embedding stt tts image decision)
+      assert Catalog.capabilities("nan") == ~w(llm embedding stt tts image decision rerank)
       assert Catalog.declares?("nan", "stt")
       assert Catalog.declares?("nan", "tts")
       assert Catalog.declares?("nan", "decision")
+      assert Catalog.declares?("nan", "rerank")
       assert Catalog.decisions_shape("nan") == :openai
 
       # Alibaba Token Plan: chat + los tres servicios nativos de media (sus
@@ -136,10 +137,20 @@ defmodule Tokengate.Providers.CatalogTest do
         assert Catalog.capabilities(key) -- served == []
       end
 
-      refute Catalog.declares?("nan", "rerank")
-      refute Catalog.declares?("helmcode", "rerank")
-      refute Catalog.declares?("openrouter", "rerank")
-      assert Catalog.capabilities("nan") == ~w(llm embedding stt tts image decision)
+      assert Catalog.declares?("nan", "rerank")
+      assert Catalog.declares?("helmcode", "rerank")
+      assert Catalog.declares?("openrouter", "rerank")
+      assert Catalog.declares?("fireworks-ai", "rerank")
+      assert Catalog.declares?("alibaba", "rerank")
+      assert Catalog.declares?("helmcode", "decision")
+      assert Catalog.rerank_shape("alibaba") == :dashscope
+      assert Catalog.rerank_shape("alibaba-cn") == :dashscope
+      assert Catalog.rerank_shape("fireworks-ai") == :fireworks
+      assert Catalog.rerank_shape("openrouter") == :results
+      assert Catalog.rerank_shape("nan") == :results
+      assert Catalog.rerank_shape("helmcode") == :results
+      assert Catalog.rerank_shape("custom-oMLX") == :results
+      assert Catalog.capabilities("nan") == ~w(llm embedding stt tts image decision rerank)
     end
 
     test "decisions: el shape del wire se declara por proveedor" do
@@ -178,7 +189,7 @@ defmodule Tokengate.Providers.CatalogTest do
 
     test "the vocabulary covers the modalities the catalog publishes" do
       assert Catalog.capabilities() ==
-               ~w(llm embedding decision stt tts image)
+               ~w(llm embedding decision stt tts image rerank)
     end
 
     test "dialect resolves from npm, and a code customization wins over it" do
@@ -318,7 +329,7 @@ defmodule Tokengate.Providers.CatalogTest do
       assert hc.logo_url == "/images/providers/helmcode.png"
       assert hc.status == "active"
       assert Catalog.dialect(hc) == {:ok, "openai"}
-      assert Catalog.capabilities("helmcode") == ~w(llm embedding stt tts image)
+      assert Catalog.capabilities("helmcode") == ~w(llm embedding stt tts image decision rerank)
 
       # Y las keys son consultables para que el refresh no las barra a stale.
       assert Catalog.code_provider_keys() == Enum.sort(~w(helmcode rightnow typesafe))

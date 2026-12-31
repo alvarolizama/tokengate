@@ -46,7 +46,7 @@ defmodule Tokengate.Providers.Catalog do
 
   ## Capabilities
 
-  `#{inspect(~w(llm embedding decision stt tts image))}` — what a
+  `#{inspect(~w(llm embedding decision stt tts image rerank))}` — what a
   provider can serve, declared per provider IN CODE. models.dev has no field
   for it: an embedding model and a chat model both report
   `modalities: %{input: ["text"], output: ["text"]}` and only `family` or the
@@ -55,9 +55,9 @@ defmodule Tokengate.Providers.Catalog do
 
   The vocabulary here is what a provider may DECLARE. What the proxy routes is
   `/v1/chat/completions`, `/v1/models`, `/v1/embeddings`, `/v1/decisions`,
-  and the three path-routed services (`stt`, `tts`, `image` — see
-  `ProviderPaths`); a model's `model_type` IS the routing capability for
-  those.
+  `/v1/systemone`, `/v1/rerank` and the three path-routed services (`stt`, `tts`,
+  `image` — see `ProviderPaths`); a model's `model_type` IS the routing
+  capability for those.
 
   ## Custom provider capabilities
 
@@ -90,7 +90,7 @@ defmodule Tokengate.Providers.Catalog do
   # embedding model installed answers 404 "Available models: (none)" — must not
   # be declared. The catalog cannot know what a custom host has installed, so
   # the declaration is the operator's, and the wizard's type step reads it as-is.
-  @served_capabilities ~w(llm embedding decision stt tts image)
+  @served_capabilities ~w(llm embedding decision stt tts image rerank)
   @capabilities @served_capabilities
 
   # models.dev npm package -> dialect. Anything absent is unsupported until a
@@ -174,19 +174,24 @@ defmodule Tokengate.Providers.Catalog do
     #     Habla el envelope System One (sirve Jev/Clef), así que la superficie
     #     pública /v1/decisions del gateway pasa por el traductor.
     "openrouter" => %{
-      capabilities: ~w(llm embedding stt tts image decision),
+      capabilities: ~w(llm embedding stt tts image decision rerank),
       dialect: "openrouter",
       paths: %{image: "/images", decisions: "https://openrouter.ai/api/alpha/decisions"},
       decisions_shape: :systemone,
+      rerank_shape: :results,
       reasoning_dialect: :openrouter_nested
     },
     # Fireworks: decisions en shape OpenAI nativo (`POST
     # /inference/v1/decisions`, y el mismo contenido en /systemone) — la
     # superficie pública pasa verbatim. Su modelo público `rune` sólo sirve
-    # esta API: chat contra él responde 400.
+    # esta API: chat contra él responde 400. Rerank en `POST {base}/rerank`
+    # devuelve `data[]` + `usage` (`rerank_shape: :fireworks`). Imagen y audio
+    # en serverless NO se declaran: deprecados por Fireworks desde 2026-06-15
+    # y `/images/generations` ya da 404 en vivo.
     "fireworks-ai" => %{
-      capabilities: ~w(llm embedding decision),
+      capabilities: ~w(llm embedding decision rerank),
       decisions_shape: :openai,
+      rerank_shape: :fireworks,
       reasoning_dialect: :scalar
     },
     # DashScope (Model Studio):
@@ -200,16 +205,18 @@ defmodule Tokengate.Providers.Catalog do
     #     (verificado HTTP 401 sin key); en los hosts legacy `dashscope-intl` y
     #     `dashscope` da 404 en vivo, y `Decisions` explica el remédio si cae ahí.
     "alibaba" => %{
-      capabilities: ~w(llm embedding image stt tts decision),
+      capabilities: ~w(llm embedding image stt tts decision rerank),
       dialect: "dashscope",
       decisions_shape: :systemone,
-      paths: %{decisions: "/systemone"}
+      paths: %{decisions: "/systemone", rerank: "/compatible-api/v1/reranks"},
+      rerank_shape: :dashscope
     },
     "alibaba-cn" => %{
-      capabilities: ~w(llm embedding image stt tts decision),
+      capabilities: ~w(llm embedding image stt tts decision rerank),
       dialect: "dashscope",
       decisions_shape: :systemone,
-      paths: %{decisions: "/systemone"}
+      paths: %{decisions: "/systemone", rerank: "/compatible-api/v1/reranks"},
+      rerank_shape: :dashscope
     },
     # Model Studio **Token Plan** (sk-sp- keys): el plan con créditos por
     # suscripción, host propio y DOS superficies. Chat en compatible-mode
@@ -327,8 +334,9 @@ defmodule Tokengate.Providers.Catalog do
     # either from). Reasoning is the SCALAR `reasoning_effort`
     # (low/medium/high/max) like NaN, which is the same platform.
     "helmcode" => %{
-      capabilities: ~w(llm embedding stt tts image),
+      capabilities: ~w(llm embedding stt tts image decision rerank),
       dialect: "openai",
+      rerank_shape: :results,
       reasoning_dialect: :scalar
     },
     # RightNow no lo publica models.dev: sin npm del que derivar, el dialecto se
@@ -370,7 +378,8 @@ defmodule Tokengate.Providers.Catalog do
     # `deepseek-v4-pro` — normalizar todo al escalar es lo único que sirve
     # para los veinte modelos de chat.
     "nan" => %{
-      capabilities: ~w(llm embedding stt tts image decision),
+      capabilities: ~w(llm embedding stt tts image decision rerank),
+      rerank_shape: :results,
       reasoning_dialect: :scalar
     },
     "nearai" => %{capabilities: ~w(llm embedding image stt)},
@@ -633,7 +642,7 @@ defmodule Tokengate.Providers.Catalog do
   construction.
 
       iex> Tokengate.Providers.Catalog.capabilities("fireworks-ai")
-      ["llm", "embedding", "decision"]
+      ["llm", "embedding", "decision", "rerank"]
 
       iex> Tokengate.Providers.Catalog.capabilities("anthropic")
       []
@@ -706,6 +715,28 @@ defmodule Tokengate.Providers.Catalog do
     case option(key, :decisions_shape, :openai) do
       :systemone -> :systemone
       _ -> :openai
+    end
+  end
+
+  @doc """
+  The upstream wire of the rerank surface (request-side; `Proxy.Rerank`
+  normalizes both `results[]` and `data[]` responses):
+
+    * `:results` (default) — canonical Cohere-style `{query, documents, top_n}`
+      posted to `base_url` + `/rerank` (OpenRouter, NaN, Helmcode, oMLX).
+    * `:fireworks` — same canonical request with `return_documents: false` to
+      `{base_url}/rerank` (Fireworks answers `data[]` + `usage`).
+    * `:dashscope` — flat canonical body posted to
+      `origin_url(base_url) + /compatible-api/v1/reranks` (Alibaba Model Studio
+      OpenAI-compatible rerank surface; segment `compatible-api`, not
+      `compatible-mode`).
+  """
+  @spec rerank_shape(String.t() | nil) :: :results | :fireworks | :dashscope
+  def rerank_shape(key) do
+    case option(key, :rerank_shape, :results) do
+      :fireworks -> :fireworks
+      :dashscope -> :dashscope
+      _ -> :results
     end
   end
 

@@ -11885,3 +11885,9 @@ msgstr "No puedes quitarte tu propio rol de administrador."
 
 msgid "You cannot suspend or activate your own account."
 msgstr "No puedes suspender ni activar tu propia cuenta."
+
+#: lib/tokengate_web/live/models_live.ex:350
+#: lib/tokengate_web/live/providers_live.ex:987
+#: lib/tokengate_web/model_picker.ex:217
+msgid "Rerank"
+msgstr "Reordenamiento"

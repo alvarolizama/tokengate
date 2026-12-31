@@ -184,6 +184,7 @@ defmodule Tokengate.Providers.ProviderModel do
     # The form only offers the provider's own tiers; this rejects any other
     # value that reaches the changeset ("" casts to nil and is skipped).
     |> validate_inclusion(:service_tier, ServiceTiers.known_values())
+    |> default_rerank_output_cost()
     |> validate_number(:max_rpm, greater_than: 0)
     |> validate_number(:max_concurrent, greater_than: 0)
     |> validate_number(:max_concurrent_per_user, greater_than: 0)
@@ -206,6 +207,22 @@ defmodule Tokengate.Providers.ProviderModel do
       name: :provider_models_provider_id_upstream_model_index,
       message: "this model is already offered by this provider"
     )
+  end
+
+  @doc false
+  def default_rerank_output_cost(%Ecto.Changeset{} = changeset) do
+    type = get_field(changeset, :model_type)
+    unit = get_field(changeset, :pricing_unit) || Pricing.default_unit_for_type(type)
+
+    if type == "rerank" and Pricing.token_unit?(unit) and
+         is_nil(get_field(changeset, :output_cost_per_million)) do
+      # Rerankers never emit output tokens: CostCalculator.token_pricing/3 and
+      # `pricing_state/1` require input AND output rates on token units, so a
+      # rerank lane with only an input rate would otherwise book $0 (`:unpriced`).
+      put_change(changeset, :output_cost_per_million, Decimal.new(0))
+    else
+      changeset
+    end
   end
 
   @doc """

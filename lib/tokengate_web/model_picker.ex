@@ -118,13 +118,13 @@ defmodule TokengateWeb.ModelPicker do
   # without a per-service discovery endpoint. Chat (`llm`) keeps its exact
   # upstream-filtered behavior. Callers reach here only when `discovery/2` is nil.
   defp merge_curated_seed(provider_key, type, live_ids)
-       when type in ["stt", "tts", "image", "embedding", "decision"],
+       when type in ["stt", "tts", "image", "embedding", "decision", "rerank"],
        do: Enum.uniq(live_ids ++ ServiceModels.known_ids(provider_key, type))
 
   defp merge_curated_seed(_provider_key, _type, live_ids), do: live_ids
 
   defp curated_seed(provider_key, type)
-       when type in ["stt", "tts", "image", "embedding", "decision"],
+       when type in ["stt", "tts", "image", "embedding", "decision", "rerank"],
        do: ServiceModels.known_ids(provider_key, type)
 
   defp curated_seed(_provider_key, _type), do: []
@@ -179,7 +179,8 @@ defmodule TokengateWeb.ModelPicker do
     "embedding" => "POST /v1/embeddings",
     "stt" => "POST /v1/audio/transcriptions",
     "tts" => "POST /v1/audio/speech",
-    "image" => "POST /v1/images/generations"
+    "image" => "POST /v1/images/generations",
+    "rerank" => "POST /v1/rerank"
   }
 
   @type_endpoint_paths %{
@@ -188,7 +189,8 @@ defmodule TokengateWeb.ModelPicker do
     "embedding" => "/v1/embeddings",
     "stt" => "/v1/audio/transcriptions",
     "tts" => "/v1/audio/speech",
-    "image" => "/v1/images/generations"
+    "image" => "/v1/images/generations",
+    "rerank" => "/v1/rerank"
   }
 
   @doc "The /v1 endpoint that serves a model type (nil when unknown)."
@@ -212,6 +214,7 @@ defmodule TokengateWeb.ModelPicker do
   def model_type_label("stt"), do: gettext("Transcription")
   def model_type_label("tts"), do: gettext("Speech")
   def model_type_label("image"), do: gettext("Images")
+  def model_type_label("rerank"), do: gettext("Rerank")
   def model_type_label(other), do: other || "—"
 
   @doc "Número compacto para la UI: 1.5B, 128.0K, 200."

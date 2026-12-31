@@ -193,7 +193,10 @@ defmodule Tokengate.Proxy.ServiceUsageTest do
       "tts" => {%{"input" => "hola"}, %{}},
       "stt" =>
         {%{"input_audio" => %{"data" => "data:audio/mpeg;base64," <> @ten_second_audio}},
-         %{"text" => "hola"}}
+         %{"text" => "hola"}},
+      "rerank" =>
+        {%{"query" => "q", "documents" => ["doc one", "doc two"]},
+         %{"usage" => %{"prompt_tokens" => 12}}}
     }
 
     test "cada unidad ofrecida para un tipo la sabe medir el extractor" do

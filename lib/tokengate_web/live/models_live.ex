@@ -181,7 +181,7 @@ defmodule TokengateWeb.ModelsLive do
 
   # Orden canónico de tipos = el del picker de alta (`model_type_choices/0`),
   # crudo porque un atributo de módulo no puede evaluar gettext.
-  @type_order ~w(llm embedding decision stt tts image)
+  @type_order ~w(llm embedding decision stt tts image rerank)
 
   @sort_fields %{
     "name" => :name,
@@ -347,7 +347,8 @@ defmodule TokengateWeb.ModelsLive do
       {gettext("Decisions"), "decision", "hero-scale"},
       {gettext("Transcription"), "stt", "hero-microphone"},
       {gettext("Speech"), "tts", "hero-speaker-wave"},
-      {gettext("Images"), "image", "hero-photo"}
+      {gettext("Images"), "image", "hero-photo"},
+      {gettext("Rerank"), "rerank", "hero-bars-arrow-down"}
     ]
   end
 

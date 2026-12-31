@@ -8,9 +8,10 @@ Authorization: Bearer <API_KEY>
 ```
 
 Base URL: `https://<your-tokengate-host>/v1`. Requests and responses are JSON
-except where noted. Every **successful** response carries the real provider
-cost in `X-Tokengate-Cost` (USD); a cache hit reports `X-Tokengate-Cost: 0`
-and `X-Tokengate-Cache: hit`.
+except where noted. Successful non-streaming service responses carry the
+request cost in `X-Tokengate-Cost` (USD); `GET /v1/models` omits it and
+streaming chat reports cost in a cost frame before `data: [DONE]`. A cache
+hit reports `X-Tokengate-Cost: 0` and `X-Tokengate-Cache: hit`.
 
 ## GET /v1/models
 
@@ -120,6 +121,32 @@ names.
 caller speaks, the gateway translates to the provider's wire and back. Both
 endpoints reach every `decision` model, whatever the provider speaks.
 
+## POST /v1/rerank
+
+Document reranking, canonical on both sides. Only `model_type: "rerank"` models
+are reachable. Send `query` (non-blank string), `documents` (non-empty array of
+strings or `{"text": "..."}` objects) and optional `top_n` (positive integer).
+Each result `index` is the position in the `documents` array you sent.
+
+```json
+{
+  "model": "qwen3-rerank",
+  "query": "What is the capital of France?",
+  "documents": ["Berlin is the capital of Germany.", "Paris is the capital of France."],
+  "top_n": 2
+}
+```
+
+```json
+{
+  "results": [
+    {"index": 1, "relevance_score": 0.98},
+    {"index": 0, "relevance_score": 0.05}
+  ],
+  "usage": {"prompt_tokens": 36, "completion_tokens": 0, "total_tokens": 36}
+}
+```
+
 ## Path-routed services
 
 `POST /v1/audio/transcriptions` (multipart audio → text),
@@ -140,7 +167,7 @@ answered with and its error text are never part of the response.
 | 400 | `invalid_request`, `model_type_mismatch`, `missing_audio`, `missing_voice`, `unsupported_response_format`, `invalid_image_parameter` |
 | 402 | `budget_exceeded`, `no_credit` |
 | 404 | `model_not_found` |
-| 429 | `rate_limited`, `concurrency_exceeded` |
+| 429 | `rate_limited`, `daily_limit_exhausted`, `concurrency_exceeded` |
 | 503 | `service_unavailable`, `router_disabled` |
 | 504 | `timeout` |
 | 500 | `internal_error` |

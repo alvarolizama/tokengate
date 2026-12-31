@@ -22,9 +22,10 @@ defmodule TokengateWeb do
   # `name-<md5>.ext`, and `only/1` matches exact names only — so a digested
   # favicon was rejected with 403 and the tab showed no icon. `only_matching`
   # compares by prefix, which is the documented way to serve digested root files.
-  def static_paths, do: ~w(assets fonts images favicon.ico favicon.svg robots.txt apis.md)
+  def static_paths,
+    do: ~w(assets fonts images favicon.ico favicon.svg robots.txt apis.md llms.txt)
 
-  def static_prefixes, do: ~w(favicon robots apis)
+  def static_prefixes, do: ~w(favicon robots apis llms)
 
   def router do
     quote do

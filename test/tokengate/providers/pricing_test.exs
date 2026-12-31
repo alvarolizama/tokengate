@@ -9,7 +9,7 @@ defmodule Tokengate.Providers.PricingTest do
   alias Tokengate.Providers.Pricing
   alias Tokengate.Providers.ProviderModel
 
-  @all_types ~w(llm embedding decision stt tts image)
+  @all_types ~w(llm embedding decision stt tts image rerank)
 
   describe "vocabulario" do
     test "las unidades son las ocho del CHECK de la migración" do

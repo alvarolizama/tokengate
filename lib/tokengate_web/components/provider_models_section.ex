@@ -1321,6 +1321,7 @@ defmodule TokengateWeb.ProviderModelsSection do
                   placeholder="0.15"
                 />
                 <.input
+                  :if={@form[:model_type].value != "rerank"}
                   field={@form[:output_cost_per_million]}
                   type="number"
                   step="any"

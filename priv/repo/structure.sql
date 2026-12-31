@@ -560,7 +560,7 @@ CREATE TABLE public.models (
     market_cache_price_per_1m numeric(12,6),
     market_price_source character varying(255),
     market_price_synced_at timestamp(0) without time zone,
-    CONSTRAINT models_model_type_check CHECK (((model_type)::text = ANY (ARRAY[('llm'::character varying)::text, ('embedding'::character varying)::text, ('decision'::character varying)::text, ('stt'::character varying)::text, ('tts'::character varying)::text, ('image'::character varying)::text])))
+    CONSTRAINT models_model_type_check CHECK (((model_type)::text = ANY (ARRAY[('llm'::character varying)::text, ('embedding'::character varying)::text, ('decision'::character varying)::text, ('stt'::character varying)::text, ('tts'::character varying)::text, ('image'::character varying)::text, ('rerank'::character varying)::text])))
 );
 
 
@@ -779,7 +779,7 @@ CREATE TABLE public.provider_models (
     CONSTRAINT provider_models_max_concurrent_check CHECK (((max_concurrent IS NULL) OR (max_concurrent > 0))),
     CONSTRAINT provider_models_max_concurrent_per_user_check CHECK (((max_concurrent_per_user IS NULL) OR (max_concurrent_per_user > 0))),
     CONSTRAINT provider_models_max_rpm_check CHECK (((max_rpm IS NULL) OR (max_rpm > 0))),
-    CONSTRAINT provider_models_model_type_check CHECK (((model_type)::text = ANY ((ARRAY['llm'::character varying, 'embedding'::character varying, 'decision'::character varying, 'stt'::character varying, 'tts'::character varying, 'image'::character varying])::text[]))),
+    CONSTRAINT provider_models_model_type_check CHECK (((model_type)::text = ANY (ARRAY[('llm'::character varying)::text, ('embedding'::character varying)::text, ('decision'::character varying)::text, ('stt'::character varying)::text, ('tts'::character varying)::text, ('image'::character varying)::text, ('rerank'::character varying)::text]))),
     CONSTRAINT provider_models_pricing_unit_check CHECK (((pricing_unit)::text = ANY ((ARRAY['per_1m_tokens'::character varying, 'per_1k_tokens'::character varying, 'per_request'::character varying, 'per_image'::character varying, 'per_megapixel'::character varying, 'per_second'::character varying, 'per_minute'::character varying, 'per_1k_characters'::character varying])::text[]))),
     CONSTRAINT provider_models_receive_timeout_ms_check CHECK (((receive_timeout_ms IS NULL) OR (receive_timeout_ms > 0)))
 );
@@ -3701,3 +3701,4 @@ INSERT INTO public."schema_migrations" (version) VALUES (20261212170759);
 INSERT INTO public."schema_migrations" (version) VALUES (20261217034031);
 INSERT INTO public."schema_migrations" (version) VALUES (20261231050716);
 INSERT INTO public."schema_migrations" (version) VALUES (20261231050718);
+INSERT INTO public."schema_migrations" (version) VALUES (20261231072244);

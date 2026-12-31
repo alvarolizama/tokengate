@@ -77,17 +77,16 @@ defmodule Tokengate.Providers.ModelTest do
   end
 
   describe "changeset — model_type" do
-    test "rerank ya no es un tipo válido" do
-      refute "rerank" in Model.model_types()
+    test "rerank vuelve a ser un tipo válido (sin context_window obligatorio)" do
+      assert "rerank" in Model.model_types()
 
       changeset =
         Model.changeset(%Model{}, %{
           name: "qwen3-reranker-8b",
-          context_window: 32_768,
           model_type: "rerank"
         })
 
-      refute changeset.valid?
+      assert changeset.valid?
     end
 
     test "un tipo fuera del vocabulario sigue siendo inválido" do
