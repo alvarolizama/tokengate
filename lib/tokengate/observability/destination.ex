@@ -49,14 +49,31 @@ defmodule Tokengate.Observability.Destination do
 
   defp validate_http_url(changeset, field) do
     validate_change(changeset, field, fn ^field, value ->
-      case URI.parse(value) do
-        %URI{scheme: scheme, host: host}
-        when scheme in ["http", "https"] and is_binary(host) and host != "" ->
-          []
-
-        _ ->
-          [{field, "must be a valid http(s) URL"}]
+      if valid_http_url?(value) do
+        []
+      else
+        [{field, "must be a valid http(s) URL"}]
       end
     end)
   end
+
+  # http(s) with a host is accepted (local and internal destinations are a
+  # real deployment shape), but whitespace/control characters and embedded
+  # userinfo are rejected so a malformed or secret-bearing URL is never stored.
+  defp valid_http_url?(value) when is_binary(value) do
+    if String.match?(value, ~r/[\s[:cntrl:]]/) do
+      false
+    else
+      case URI.parse(value) do
+        %URI{scheme: scheme, host: host, userinfo: userinfo}
+        when scheme in ["http", "https"] and is_binary(host) and host != "" and is_nil(userinfo) ->
+          true
+
+        _ ->
+          false
+      end
+    end
+  end
+
+  defp valid_http_url?(_value), do: false
 end

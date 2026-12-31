@@ -216,11 +216,40 @@ defmodule TokengateWeb.Plugs.MCPAuth do
       {"tools/call", _malformed} ->
         tool_error(conn, "tools/call requires params.name as a string")
 
+      {"resources/list", _any} ->
+        gate_read(conn, subject)
+
+      {"resources/read", %{} = _params} ->
+        gate_read(conn, subject)
+
+      {"resources/read", _malformed} ->
+        tool_error(conn, "resources/read requires params as an object")
+
+      {"prompts/list", _any} ->
+        gate_read(conn, subject)
+
+      {"prompts/get", %{} = _params} ->
+        gate_read(conn, subject)
+
+      {"prompts/get", _malformed} ->
+        tool_error(conn, "prompts/get requires params as an object")
+
       _other ->
-        # initialize / notifications / DELETE / GET-SSE / recursos — el
-        # transporte los lleva; la autenticación ya se resolvió y el
-        # subject queda disponible para el resto de la request.
+        # initialize / notifications / DELETE / GET-SSE — the transport
+        # handles them; authentication is already resolved and the subject is
+        # available for the rest of the request.
         assign(conn, :mcp_subject, subject)
+    end
+  end
+
+  # Resources and prompts are read-only surfaces, so they demand the same
+  # `:read` tag a `[:read]` tool does. The per-key `tool_allowlist` filters
+  # tool names only and does not gate them.
+  defp gate_read(conn, subject) do
+    if Tokengate.MCP.read_allowed?(subject) do
+      assign(conn, :mcp_subject, subject)
+    else
+      tool_error(conn, "This key is not allowed to read MCP resources or prompts")
     end
   end
 

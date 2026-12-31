@@ -19,6 +19,7 @@ defmodule Tokengate.MCP.Tools.Requests.ListTool do
 
   alias Tokengate.Logs
   alias Tokengate.MCP.Tools.Analytics.Common
+  alias Tokengate.MCP.Tools.UUIDParam
 
   # docs/mcp.md §4.2: the MCP is not an exporter.
   @max_rows 200
@@ -55,19 +56,12 @@ defmodule Tokengate.MCP.Tools.Requests.ListTool do
   def execute(params, frame) do
     with {:ok, window} <- Common.resolve_window(params, "today"),
          {:ok, limit} <- row_limit(params),
-         {:ok, cursor} <- cursor(params) do
+         {:ok, cursor} <- cursor(params),
+         {:ok, uuid_filters} <- uuid_filters(params) do
       filters =
         %{from: window.from, to: window.to, limit: limit}
-        |> put_present(params, [
-          :model_id,
-          :provider_id,
-          :service_id,
-          :group_id,
-          :user_ids,
-          :agent_type,
-          :status_code,
-          :status_class
-        ])
+        |> put_present(params, [:agent_type, :status_code, :status_class])
+        |> Map.merge(uuid_filters)
         |> put_search(Common.param(params, :search))
         |> put_cursor(cursor)
 
@@ -143,6 +137,27 @@ defmodule Tokengate.MCP.Tools.Requests.ListTool do
       end
     end)
   end
+
+  # UUID filters are cast before the query: a non-UUID reaches the `:binary_id`
+  # column as an `Ecto.Query.CastError`, not as an empty result.
+  defp uuid_filters(params) do
+    with {:ok, model_id} <- UUIDParam.optional(params, :model_id),
+         {:ok, provider_id} <- UUIDParam.optional(params, :provider_id),
+         {:ok, service_id} <- UUIDParam.optional(params, :service_id),
+         {:ok, group_id} <- UUIDParam.optional(params, :group_id),
+         {:ok, user_ids} <- UUIDParam.list_optional(params, :user_ids) do
+      {:ok,
+       %{}
+       |> put_if(:model_id, model_id)
+       |> put_if(:provider_id, provider_id)
+       |> put_if(:service_id, service_id)
+       |> put_if(:group_id, group_id)
+       |> put_if(:user_ids, user_ids)}
+    end
+  end
+
+  defp put_if(filters, _key, nil), do: filters
+  defp put_if(filters, key, value), do: Map.put(filters, key, value)
 
   defp put_search(filters, nil), do: filters
   defp put_search(filters, ""), do: filters

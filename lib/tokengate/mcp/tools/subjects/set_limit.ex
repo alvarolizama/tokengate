@@ -21,6 +21,7 @@ defmodule Tokengate.MCP.Tools.Subjects.SetLimit do
   alias Tokengate.Accounts
   alias Tokengate.Budgets
   alias Tokengate.MCP.Tools.Analytics.Common
+  alias Tokengate.MCP.Tools.UUIDParam
   alias Tokengate.Periods
 
   @kinds ~w(service user group)
@@ -127,10 +128,7 @@ defmodule Tokengate.MCP.Tools.Subjects.SetLimit do
   end
 
   defp subject_id(params) do
-    case Common.param(params, :id) do
-      id when is_binary(id) and id != "" -> {:ok, id}
-      _ -> {:error, "`id` is required: the subject whose cap is being set"}
-    end
+    UUIDParam.required(params, :id, "the subject whose cap is being set")
   end
 
   # Al menos un campo, y nunca el par que deja al sujeto sin cap ni bandera.

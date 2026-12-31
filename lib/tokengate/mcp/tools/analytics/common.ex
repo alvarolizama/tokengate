@@ -18,6 +18,7 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Metrics.StatsQueries
   alias Tokengate.Periods
+  alias Tokengate.MCP.Tools.UUIDParam
 
   # The MCP is not an exporter (docs/mcp.md §4.2): a hard cap keeps any single
   # call from scanning a whole period to rank it.
@@ -79,10 +80,41 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
   horizon, so the caller asked for a period that cannot be answered.
   """
   def resolve_window(params, default_period \\ "week") do
-    with {:ok, tz} <- timezone_param(params),
+    with :ok <- validate_scope_uuids(params),
+         {:ok, tz} <- timezone_param(params),
          {:ok, window} <- window_param(params, tz, default_period) do
       {:ok, window}
     end
+  end
+
+  # Scope filters travel to `:binary_id` columns; a present but malformed UUID
+  # is a domain error here instead of an `Ecto.Query.CastError` inside a reader.
+  @uuid_scope_keys [:group_id, :model_id, :service_id, :provider_id]
+  @uuid_list_scope_keys [:user_ids, :member_ids]
+
+  defp validate_scope_uuids(params) do
+    with :ok <- validate_uuid_scopes(params),
+         :ok <- validate_uuid_list_scopes(params) do
+      :ok
+    end
+  end
+
+  defp validate_uuid_scopes(params) do
+    Enum.reduce_while(@uuid_scope_keys, :ok, fn key, :ok ->
+      case UUIDParam.optional(params, key) do
+        {:ok, _value} -> {:cont, :ok}
+        {:error, _message} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp validate_uuid_list_scopes(params) do
+    Enum.reduce_while(@uuid_list_scope_keys, :ok, fn key, :ok ->
+      case UUIDParam.list_optional(params, key) do
+        {:ok, _value} -> {:cont, :ok}
+        {:error, _message} = error -> {:halt, error}
+      end
+    end)
   end
 
   @doc "Subscriber-friendly period label set."
@@ -245,17 +277,19 @@ defmodule Tokengate.MCP.Tools.Analytics.Common do
   deserves a refusal, not an empty population).
   """
   def resolve_scopes(params) do
-    scopes = %{
-      group_id: param(params, :group_id),
-      user_ids: param(params, :user_ids),
-      member_ids: param(params, :member_ids),
-      model_id: param(params, :model_id),
-      service_id: param(params, :service_id),
-      provider_id: param(params, :provider_id)
-    }
+    with :ok <- validate_scope_uuids(params) do
+      scopes = %{
+        group_id: param(params, :group_id),
+        user_ids: param(params, :user_ids),
+        member_ids: param(params, :member_ids),
+        model_id: param(params, :model_id),
+        service_id: param(params, :service_id),
+        provider_id: param(params, :provider_id)
+      }
 
-    with {:ok, member_ids} <- member_population(scopes.group_id, scopes.member_ids) do
-      {:ok, scopes |> Map.put(:member_ids, member_ids) |> Map.take(@population_scopes)}
+      with {:ok, member_ids} <- member_population(scopes.group_id, scopes.member_ids) do
+        {:ok, scopes |> Map.put(:member_ids, member_ids) |> Map.take(@population_scopes)}
+      end
     end
   end
 
