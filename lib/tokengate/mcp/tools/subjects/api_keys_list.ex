@@ -17,6 +17,7 @@ defmodule Tokengate.MCP.Tools.Subjects.ApiKeysList do
 
   alias Tokengate.Accounts
   alias Tokengate.MCP.Tools.Analytics.Common
+  alias Tokengate.MCP.Tools.UUIDParam
 
   @kinds ~w(service user)
 
@@ -63,9 +64,6 @@ defmodule Tokengate.MCP.Tools.Subjects.ApiKeysList do
   end
 
   defp subject_id(params) do
-    case Common.param(params, :id) do
-      id when is_binary(id) and id != "" -> {:ok, id}
-      _ -> {:error, "`id` is required: the service_id or user_id whose keys to list"}
-    end
+    UUIDParam.required(params, :id, "the service_id or user_id whose keys to list")
   end
 end

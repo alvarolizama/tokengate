@@ -16,6 +16,7 @@ defmodule Tokengate.MCP.Tools.Health.AuditList do
 
   alias Tokengate.Auditing
   alias Tokengate.MCP.Tools.Analytics.Common
+  alias Tokengate.MCP.Tools.UUIDParam
 
   @max_rows 200
 
@@ -32,13 +33,15 @@ defmodule Tokengate.MCP.Tools.Health.AuditList do
 
   @impl true
   def execute(params, frame) do
-    with {:ok, bounds} <- bounds(params) do
+    with {:ok, bounds} <- bounds(params),
+         {:ok, user_id} <- UUIDParam.optional(params, :user_id) do
       limit = params |> Common.integer_param(:limit, 50) |> max(1) |> min(@max_rows)
       offset = params |> Common.integer_param(:offset, 0) |> max(0)
 
       filters =
         %{limit: limit, offset: offset}
-        |> put_present(params, [:entity_type, :entity_id, :action, :user_id])
+        |> put_present(params, [:entity_type, :entity_id, :action])
+        |> put_if_present(:user_id, user_id)
         |> Map.merge(bounds)
 
       Common.reply(
@@ -87,4 +90,7 @@ defmodule Tokengate.MCP.Tools.Health.AuditList do
       end
     end)
   end
+
+  defp put_if_present(filters, _key, nil), do: filters
+  defp put_if_present(filters, key, value), do: Map.put(filters, key, value)
 end

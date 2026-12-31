@@ -1123,6 +1123,7 @@ defmodule TokengateWeb.UserStatsLive do
               field={@form[:model_search]}
               type="text"
               label={gettext("Model")}
+              phx-debounce="400"
             />
             <.input
               field={@form[:from]}

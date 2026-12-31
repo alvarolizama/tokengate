@@ -154,6 +154,10 @@ defmodule Tokengate.Metrics.Collector do
     broadcast_metrics_updated()
 
     :ok
+  rescue
+    # ETS table missing (owner restarting / hot upgrade): metrics are an
+    # optimization and must never take a proxy request down.
+    ArgumentError -> :ok
   end
 
   # `nil` (unknown caller) writes nothing; a known type passes through; any
@@ -210,6 +214,8 @@ defmodule Tokengate.Metrics.Collector do
       cost_usd: micro_to_decimal(cost_micro),
       latency: %{count: count, avg_ms: avg_ms, p95_ms: p95_ms}
     }
+  rescue
+    ArgumentError -> empty_snapshot()
   end
 
   @doc """
@@ -223,6 +229,21 @@ defmodule Tokengate.Metrics.Collector do
       requests_total: read_counter({:requests, :total}),
       errors_total: read_counter({:requests, :errors})
     }
+  rescue
+    ArgumentError -> %{requests_total: 0, errors_total: 0}
+  end
+
+  defp empty_snapshot do
+    %{
+      requests_total: 0,
+      errors_total: 0,
+      error_rate: 0.0,
+      by_agent: %{},
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      cost_usd: micro_to_decimal(0),
+      latency: %{count: 0, avg_ms: 0.0, p95_ms: 0}
+    }
   end
 
   @doc """
@@ -235,6 +256,8 @@ defmodule Tokengate.Metrics.Collector do
     # it (which would race with the owner).
     :ets.delete_all_objects(@table)
     :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   ## GenServer callbacks ------------------------------------------------------

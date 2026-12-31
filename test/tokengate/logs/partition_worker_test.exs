@@ -281,4 +281,62 @@ defmodule Tokengate.Logs.PartitionWorkerTest do
       assert :ok = PartitionWorker.perform(%Oban.Job{})
     end
   end
+
+  describe "time budget (OTP-6)" do
+    test "an expired deadline stops prune and backfill between batches" do
+      # Backfill: the only stray row is in the future, so it is the one day the
+      # backfill works on.
+      raw_log_insert(@future_a)
+
+      past = System.monotonic_time(:millisecond) - 1
+
+      assert {:ok, []} =
+               PartitionWorker.backfill_default_partitions(retention_days: 90, deadline: past)
+
+      refute partition_exists?(PartitionWorker.partition_name(@future_a))
+      assert rows_in_default_between(@future_a, Date.add(@future_a, 1)) == 1
+
+      assert {:ok, results} = PartitionWorker.backfill_default_partitions(retention_days: 90)
+      assert {@future_a, _} = Enum.find(results, fn {d, _} -> d == @future_a end)
+      assert partition_exists?(PartitionWorker.partition_name(@future_a))
+
+      # Prune: an expired day stranded in the default partition.
+      expired = ~D[2020-05-01]
+      bulk_log_insert(expired, 10)
+
+      assert {:ok, %{days: 0, deleted: 0}} =
+               PartitionWorker.prune_default_partition(
+                 retention_days: 90,
+                 max_days: 1,
+                 deadline: past
+               )
+
+      assert rows_in_default_between(expired, Date.add(expired, 1)) == 10
+
+      assert {:ok, %{days: 1, deleted: 10}} =
+               PartitionWorker.prune_default_partition(retention_days: 90, max_days: 1)
+
+      assert rows_in_default_between(expired, Date.add(expired, 1)) == 0
+    end
+
+    test "perform/1 with max_run_ms: 0 finishes :ok without deleting expired rows" do
+      previous = Application.get_env(:tokengate, :log_partition_worker)
+      Application.put_env(:tokengate, :log_partition_worker, max_run_ms: 0)
+
+      on_exit(fn ->
+        if previous == nil do
+          Application.delete_env(:tokengate, :log_partition_worker)
+        else
+          Application.put_env(:tokengate, :log_partition_worker, previous)
+        end
+      end)
+
+      expired = ~D[2020-07-01]
+      bulk_log_insert(expired, 5)
+
+      assert :ok = PartitionWorker.perform(%Oban.Job{})
+
+      assert rows_in_default_between(expired, Date.add(expired, 1)) == 5
+    end
+  end
 end

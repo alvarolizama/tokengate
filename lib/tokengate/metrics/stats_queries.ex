@@ -1091,27 +1091,29 @@ defmodule Tokengate.Metrics.StatsQueries do
   # INNER JOINs so a bucket whose membership, group or user no longer exists
   # is dropped exactly like the raw row it stands for.
   defp rollup_member_for_model_rows(model_id, from, to) do
-    from(m in RequestMetricsHourly,
-      where: m.hour_utc >= ^from and m.hour_utc < ^to,
-      where: m.model_id == ^model_id,
-      join: tm in GroupMember,
-      on: m.group_member_id == tm.id,
-      join: g in assoc(tm, :group),
-      join: u in assoc(tm, :user),
-      group_by: [tm.id, g.id, u.id],
-      select: %{
-        group_member_id: tm.id,
-        user_id: u.id,
-        group_id: g.id,
-        group_name: g.name,
-        user_email: u.email,
-        request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
-        cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
-        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
-        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
-        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms)
-      }
-    )
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> where([m], m.model_id == ^model_id)
+    # `day` is the UTC date of `hour_utc` and leads `request_metrics_hourly_model_idx`
+    # (day, hour_utc, model_id): without it the model filter cannot seek and the
+    # read scans every bucket of the window.
+    |> rollup_day_bounds(from, to)
+    |> join(:inner, [m], tm in GroupMember, on: m.group_member_id == tm.id)
+    |> join(:inner, [m, tm], g in assoc(tm, :group))
+    |> join(:inner, [m, tm, g], u in assoc(tm, :user))
+    |> group_by([_m, tm, g, u], [tm.id, g.id, u.id])
+    |> select([m, tm, g, u], %{
+      group_member_id: tm.id,
+      user_id: u.id,
+      group_id: g.id,
+      group_name: g.name,
+      user_email: u.email,
+      request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+      cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+      prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+      completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+      total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms)
+    })
     |> Repo.all(timeout: stats_query_timeout())
     |> Enum.map(fn row ->
       %{
@@ -1132,23 +1134,22 @@ defmodule Tokengate.Metrics.StatsQueries do
   # Same population as `Rollup.breakdown_by_group_for_model/2`: the membership
   # and its group, no user join (a membership keeps counting for its profile).
   defp rollup_group_for_model_rows(model_id, from, to) do
-    from(m in RequestMetricsHourly,
-      where: m.hour_utc >= ^from and m.hour_utc < ^to,
-      where: m.model_id == ^model_id,
-      join: tm in GroupMember,
-      on: m.group_member_id == tm.id,
-      join: g in assoc(tm, :group),
-      group_by: [g.id],
-      select: %{
-        group_id: g.id,
-        group_name: g.name,
-        request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
-        cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
-        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
-        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
-        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms)
-      }
-    )
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> where([m], m.model_id == ^model_id)
+    |> rollup_day_bounds(from, to)
+    |> join(:inner, [m], tm in GroupMember, on: m.group_member_id == tm.id)
+    |> join(:inner, [m, tm], g in assoc(tm, :group))
+    |> group_by([_m, _tm, g], [g.id])
+    |> select([m, _tm, g], %{
+      group_id: g.id,
+      group_name: g.name,
+      request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+      cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+      prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+      completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+      total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms)
+    })
     |> Repo.all(timeout: stats_query_timeout())
     |> Enum.map(fn row ->
       %{
@@ -1166,24 +1167,23 @@ defmodule Tokengate.Metrics.StatsQueries do
   # `service_id` is a rollup column: same INNER JOIN onto the service row the
   # raw reader uses, so a bucket of a deleted service drops on both sides.
   defp rollup_service_for_model_rows(model_id, from, to) do
-    from(m in RequestMetricsHourly,
-      where: m.hour_utc >= ^from and m.hour_utc < ^to,
-      where: m.model_id == ^model_id,
-      join: s in Service,
-      on: m.service_id == s.id,
-      group_by: [s.id],
-      select: %{
-        service_id: s.id,
-        service_name: s.name,
-        request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
-        error_count: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
-        cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
-        prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
-        completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
-        cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
-        total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms)
-      }
-    )
+    RequestMetricsHourly
+    |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
+    |> where([m], m.model_id == ^model_id)
+    |> rollup_day_bounds(from, to)
+    |> join(:inner, [m], s in Service, on: m.service_id == s.id)
+    |> group_by([_m, s], [s.id])
+    |> select([m, s], %{
+      service_id: s.id,
+      service_name: s.name,
+      request_count: fragment("COALESCE(SUM(?), 0)::bigint", m.request_count),
+      error_count: fragment("COALESCE(SUM(?), 0)::bigint", m.error_count),
+      cost_micro: fragment("COALESCE(SUM(?), 0)::bigint", m.cost_micro),
+      prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.prompt_tokens),
+      completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.completion_tokens),
+      cache_read_tokens: fragment("COALESCE(SUM(?), 0)::bigint", m.cache_read_tokens),
+      total_latency_ms: fragment("COALESCE(SUM(?), 0)::bigint", m.total_latency_ms)
+    })
     |> Repo.all(timeout: stats_query_timeout())
     |> Enum.map(fn row ->
       %{
@@ -1213,10 +1213,11 @@ defmodule Tokengate.Metrics.StatsQueries do
       RequestMetricsHourly
       |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
       |> where([m], m.model_id == ^model_id)
+      |> rollup_day_bounds(from, to)
       |> select([m], %{
         bucket:
           fragment(
-            "date_trunc('day', (? AT TIME ZONE 'Etc/UTC') AT TIME ZONE ?) AT TIME ZONE ?",
+            "date_trunc('day', ? AT TIME ZONE ?) AT TIME ZONE ?",
             m.hour_utc,
             ^timezone,
             ^timezone

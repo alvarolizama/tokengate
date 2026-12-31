@@ -93,6 +93,12 @@ defmodule Tokengate.Budgets.Manager do
            period: current_period_stamp(:monthly)
          }}
     end
+  rescue
+    # ETS table missing (owner restarting / hot upgrade): fail open with the
+    # normal hold shape so the proxy request is not taken down by a cache.
+    ArgumentError ->
+      fail_open_table()
+      {:ok, %{monthly_micro: 0, period: current_period_stamp(:monthly)}}
   end
 
   @doc """
@@ -121,6 +127,10 @@ defmodule Tokengate.Budgets.Manager do
     maybe_enqueue_sync(subject_id)
 
     :ok
+  rescue
+    ArgumentError ->
+      fail_open_table()
+      :ok
   end
 
   @doc """
@@ -140,6 +150,10 @@ defmodule Tokengate.Budgets.Manager do
     end
 
     :ok
+  rescue
+    ArgumentError ->
+      fail_open_table()
+      :ok
   end
 
   # ---------------------------------------------------------------------------
@@ -175,21 +189,30 @@ defmodule Tokengate.Budgets.Manager do
     requested = to_micro(requested_cost_usd)
 
     result =
-      case pick_layer(plan) do
-        :unlimited ->
+      try do
+        case pick_layer(plan) do
+          :unlimited ->
+            {:ok, no_credit_hold()}
+
+          {:limit, _subject} ->
+            hold_limit(plan, requested)
+
+          {:topup, topup} ->
+            hold_topup(plan, topup, requested)
+
+          :no_credit ->
+            {:error, {:budget_exceeded, %{layer: :no_credit}}}
+
+          :subject ->
+            {:error, {:budget_exceeded, %{layer: :subject}}}
+        end
+      rescue
+        # ETS table missing (owner restarting / hot upgrade): fail open with the
+        # pass-through hold shape (`kind: :no_credit` holds nothing, and
+        # settle_credits/release_credits are no-ops on it).
+        ArgumentError ->
+          fail_open_table()
           {:ok, no_credit_hold()}
-
-        {:limit, _subject} ->
-          hold_limit(plan, requested)
-
-        {:topup, topup} ->
-          hold_topup(plan, topup, requested)
-
-        :no_credit ->
-          {:error, {:budget_exceeded, %{layer: :no_credit}}}
-
-        :subject ->
-          {:error, {:budget_exceeded, %{layer: :subject}}}
       end
 
     # Aviso de Telegram en la TRANSICIÓN (un rechazo es raro; el cooldown del
@@ -248,6 +271,10 @@ defmodule Tokengate.Budgets.Manager do
     end
 
     :ok
+  rescue
+    ArgumentError ->
+      fail_open_table()
+      :ok
   end
 
   # Los holds de top-up no cargan `subject` (solo `topup`): la reconciliación
@@ -282,6 +309,8 @@ defmodule Tokengate.Budgets.Manager do
     end
 
     :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   # Oban deduplica por `unique` (ventana de 60 s): si el job ya existe —o está
@@ -311,6 +340,10 @@ defmodule Tokengate.Budgets.Manager do
     consumed = Tokengate.Credits.spend_debited_to_limit(subject)
 
     seed_credit_force(key, to_micro(consumed), nil, current_period_stamp(:monthly), nil, true)
+  rescue
+    ArgumentError ->
+      fail_open_table()
+      :ok
   end
 
   @doc """
@@ -332,6 +365,10 @@ defmodule Tokengate.Budgets.Manager do
     end
 
     :ok
+  rescue
+    ArgumentError ->
+      fail_open_table()
+      :ok
   end
 
   # Which layer the plan debits, in order. `:subject` = el límite existe y está
@@ -495,21 +532,34 @@ defmodule Tokengate.Budgets.Manager do
   # Seeds
   # ---------------------------------------------------------------------------
 
-  # The limit counter seeds from the durable log: what the subject already spent
-  # against its limit this month (top-up debits don't count against the limit).
-  #
-  # Es **mensual**: se re-siembra cuando el ciclo guardado no es el mes en curso.
-  # Antes solo se sembraba si la clave no existía, y `cycle_start` se guardaba
-  # `nil` y no se leía en ningún sitio — así que un sujeto que agotó su límite
-  # un mes quedaba bloqueado (402 `:subject`) todo el mes siguiente, con gasto 0,
-  # hasta reiniciar el nodo (que es lo único que vaciaba la tabla ETS).
+  # Cold-start single-flight coordinated by the GenServer (never runs SQL itself):
+  # the first caller runs `loader_fun` in its OWN process; followers block in
+  # `GenServer.call` until the seeded value is written to ETS. The leader is
+  # monitored, so a `:kill` wakes followers to retry instead of leaving a stale
+  # marker behind forever.
+  @seed_call_timeout_ms 15_000
+  @seed_max_retries 3
+
   defp ensure_limit_loaded(subject) do
     key = limit_key(subject)
     cycle = current_period_stamp(:monthly)
 
     if limit_stale?(key, cycle) do
-      consumed = Tokengate.Credits.spend_debited_to_limit(subject)
-      seed_credit(key, to_micro(consumed), nil, cycle, nil, true)
+      run_single_flight(key, @seed_max_retries, fn ->
+        consumed = Tokengate.Credits.spend_debited_to_limit(subject)
+        seed_credit(key, to_micro(consumed), nil, cycle, nil, true)
+      end)
+
+      # Safety belt: only return after the counter row for this cycle exists;
+      # if an extreme race left it absent, load it directly here.
+      if limit_stale?(key, cycle) do
+        consumed = Tokengate.Credits.spend_debited_to_limit(subject)
+        seed_credit(key, to_micro(consumed), nil, cycle, nil, true)
+      end
+
+      :ok
+    else
+      :ok
     end
   end
 
@@ -528,9 +578,60 @@ defmodule Tokengate.Budgets.Manager do
     key = topup_key(topup)
 
     if :ets.lookup(@credits_table, key) == [] do
-      consumed = Tokengate.Credits.Topups.consumed_usd(topup)
-      seed_credit(key, to_micro(consumed), to_micro(topup.amount_usd), nil, nil, false)
+      loader = fn ->
+        consumed = Tokengate.Credits.Topups.consumed_usd(topup)
+        seed_credit(key, to_micro(consumed), to_micro(topup.amount_usd), nil, nil, false)
+      end
+
+      run_single_flight(key, @seed_max_retries, loader)
+
+      if :ets.lookup(@credits_table, key) == [] do
+        loader.()
+      end
+
+      :ok
+    else
+      :ok
     end
+  end
+
+  defp run_single_flight(_key, retries_left, loader) when retries_left <= 0 do
+    _ = loader.()
+    :ok
+  end
+
+  defp run_single_flight(key, retries_left, loader) do
+    case credit_seed_call({:join_credit_seed, key}) do
+      :run_seed ->
+        try do
+          _ = loader.()
+          _ = credit_seed_call({:credit_seed_finished, key, :ok})
+          :ok
+        catch
+          kind, reason ->
+            stack = __STACKTRACE__
+
+            _ = credit_seed_call({:credit_seed_finished, key, :error})
+
+            :erlang.raise(kind, reason, stack)
+        end
+
+      :run_local ->
+        _ = loader.()
+        :ok
+
+      :ok ->
+        :ok
+
+      :retry ->
+        run_single_flight(key, retries_left - 1, loader)
+    end
+  end
+
+  defp credit_seed_call(request) do
+    GenServer.call(__MODULE__, request, @seed_call_timeout_ms)
+  catch
+    :exit, _reason -> :run_local
   end
 
   # Semilla perezosa (ensure_*): NUNCA pisa un contador vivo del ciclo en
@@ -574,6 +675,8 @@ defmodule Tokengate.Budgets.Manager do
       _ ->
         nil
     end
+  rescue
+    ArgumentError -> nil
   end
 
   @doc """
@@ -590,6 +693,8 @@ defmodule Tokengate.Budgets.Manager do
       _ ->
         nil
     end
+  rescue
+    ArgumentError -> nil
   end
 
   # Pass-through hold: unlimited subjects have no subject gate to charge, so
@@ -659,6 +764,10 @@ defmodule Tokengate.Budgets.Manager do
       daily_usd: from_micro(read_counter({subject_id, :daily})),
       monthly_usd: from_micro(read_counter({subject_id, :monthly}))
     }
+  rescue
+    ArgumentError ->
+      fail_open_table()
+      %{daily_usd: from_micro(0), monthly_usd: from_micro(0)}
   end
 
   # ---------------------------------------------------------------------------
@@ -761,6 +870,8 @@ defmodule Tokengate.Budgets.Manager do
       end
 
     spend + credits
+  rescue
+    ArgumentError -> 0
   end
 
   @doc """
@@ -783,6 +894,8 @@ defmodule Tokengate.Budgets.Manager do
         {{{:topup, :_}, :_, :_, :_, :_, :_, :_}, [], [true]}
       ])
     end
+  rescue
+    ArgumentError -> 0
   end
 
   @doc false
@@ -798,11 +911,19 @@ defmodule Tokengate.Budgets.Manager do
   def init(_opts) do
     ensure_table()
     ensure_credits_table()
-    {:ok, %{}}
+    {:ok, %{loading: %{}}}
+  end
+
+  @impl true
+  def handle_call(:ensure_tables, _from, state) do
+    ensure_table()
+    ensure_credits_table()
+    {:reply, :ok, state}
   end
 
   @impl true
   def handle_call({:seed, subject_id, period, micro}, _from, state) do
+    ensure_table()
     key = {subject_id, period}
     obj = {key, micro, true, current_period_stamp(period)}
     :ets.insert(@table, obj)
@@ -811,6 +932,8 @@ defmodule Tokengate.Budgets.Manager do
 
   @impl true
   def handle_call({:set_from_db, subject_id, monthly_micro}, _from, state) do
+    ensure_table()
+
     :ets.insert(
       @table,
       {{subject_id, :monthly}, monthly_micro, true, current_period_stamp(:monthly)}
@@ -826,6 +949,8 @@ defmodule Tokengate.Budgets.Manager do
         _from,
         state
       ) do
+    ensure_credits_table()
+
     # Guard anti-clobber: escribe solo si la clave falta (primera siembra),
     # su ciclo guardado difiere del entrante (re-siembra legítima de
     # rollover) o la semilla es forzada (re-seed del SyncWorker). Un contador
@@ -848,6 +973,51 @@ defmodule Tokengate.Budgets.Manager do
     end
 
     {:reply, :ok, state}
+  end
+
+  @impl true
+  def handle_call({:join_credit_seed, key}, from, state) do
+    loading = Map.get(state, :loading, %{})
+
+    case Map.fetch(loading, key) do
+      {:ok, {ref, waiters}} ->
+        {:noreply, %{state | loading: Map.put(loading, key, {ref, [from | waiters]})}}
+
+      :error ->
+        {leader_pid, _} = from
+        ref = Process.monitor(leader_pid)
+        {:reply, :run_seed, %{state | loading: Map.put(loading, key, {ref, []})}}
+    end
+  end
+
+  @impl true
+  def handle_call({:credit_seed_finished, key, outcome}, _from, state) do
+    loading = Map.get(state, :loading, %{})
+
+    case Map.pop(loading, key) do
+      {{ref, waiters}, rest} ->
+        Process.demonitor(ref, [:flush])
+        reply = if outcome == :ok, do: :ok, else: :retry
+        Enum.each(waiters, &GenServer.reply(&1, reply))
+        {:reply, :ok, %{state | loading: rest}}
+
+      {nil, rest} ->
+        {:reply, :ok, %{state | loading: rest}}
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    loading = Map.get(state, :loading, %{})
+
+    case Enum.find(loading, fn {_key, {stored_ref, _waiters}} -> stored_ref == ref end) do
+      {key, {_ref, waiters}} ->
+        Enum.each(waiters, &GenServer.reply(&1, :retry))
+        {:noreply, %{state | loading: Map.delete(loading, key)}}
+
+      nil ->
+        {:noreply, state}
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -881,6 +1051,19 @@ defmodule Tokengate.Budgets.Manager do
         read_concurrency: true
       ])
     end
+  end
+
+  # Best-effort table repair after a caller hit `ArgumentError` on a missing
+  # table. Asks the owner GenServer (short timeout, never raises) to recreate
+  # both tables so the next call finds them again.
+  defp fail_open_table do
+    try do
+      GenServer.call(__MODULE__, :ensure_tables, 1_000)
+    catch
+      :exit, _ -> :unavailable
+    end
+
+    :ok
   end
 
   # ---------------------------------------------------------------------------
@@ -961,7 +1144,11 @@ defmodule Tokengate.Budgets.Manager do
   defp wait_for_load(key, attempts) do
     case :ets.lookup(@table, key) do
       [] ->
-        Process.sleep(5)
+        receive do
+        after
+          5 -> :ok
+        end
+
         wait_for_load(key, attempts + 1)
 
       [_] ->
@@ -1043,6 +1230,8 @@ defmodule Tokengate.Budgets.Manager do
     end
 
     :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   @doc false

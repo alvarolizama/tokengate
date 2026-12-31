@@ -2,10 +2,10 @@
 -- PostgreSQL database dump
 --
 
-\restrict 6geOpvw1NjrffdJHHf6jc5bSyR4lqh6HBGOA2UbZtTd9aCpimNq4jxO87PFVHnU
+\restrict sebSQ6NBX7E8H66hQJpHP71IVa74lpncKml9fitmNR9tyBsVc60ssHGSRYhhgHN
 
--- Dumped from database version 18.6 (Homebrew)
--- Dumped by pg_dump version 18.6 (Homebrew)
+-- Dumped from database version 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1)
+-- Dumped by pg_dump version 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -43,6 +43,13 @@ CREATE FUNCTION public.audit_logs_append_only() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
+  IF TG_OP = 'UPDATE'
+     AND pg_trigger_depth() > 1
+     AND OLD.user_id IS NOT NULL
+     AND NEW.user_id IS NULL
+     AND (to_jsonb(NEW) - 'user_id') = (to_jsonb(OLD) - 'user_id') THEN
+    RETURN NEW;
+  END IF;
   RAISE EXCEPTION 'audit_logs is append-only (op: %)', TG_OP;
 END;
 $$;
@@ -56,17 +63,13 @@ CREATE FUNCTION public.request_logs_bump_consumption_counters() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-  -- Per-user bucket (subscription subjects). `request_logs.user_id` is the
-  -- durable identity; rows with no user are pure service traffic.
   IF NEW.user_id IS NOT NULL THEN
     INSERT INTO consumption_counters AS c
       (user_id, day, request_count, error_count, spend_micro, limit_spend_micro,
-       prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens)
+       prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens,
+       total_latency_ms, latency_count, total_ttft_ms, ttft_count)
     VALUES (
       NEW.user_id,
-      -- `inserted_at` is a timestamp WITHOUT time zone that already holds
-      -- UTC, so the day is its own date: converting through `AT TIME ZONE`
-      -- would re-apply the session's zone and shift the bucket.
       (NEW.inserted_at)::date,
       1,
       CASE WHEN NEW.status_code >= 400 THEN 1 ELSE 0 END,
@@ -77,7 +80,13 @@ BEGIN
       COALESCE(NEW.prompt_tokens, 0),
       COALESCE(NEW.completion_tokens, 0),
       COALESCE(NEW.cache_read_tokens, 0),
-      COALESCE(NEW.cache_creation_tokens, 0)
+      COALESCE(NEW.cache_creation_tokens, 0),
+      -- `COALESCE(..., 0)` for the sum, an explicit 0/1 for the count:
+      -- AVG() skips NULLs, so a failed request must not enter the divisor.
+      COALESCE(NEW.latency_ms, 0)::bigint,
+      CASE WHEN NEW.latency_ms IS NULL THEN 0 ELSE 1 END,
+      COALESCE(NEW.ttft_ms, 0)::bigint,
+      CASE WHEN NEW.ttft_ms IS NULL THEN 0 ELSE 1 END
     )
     ON CONFLICT (user_id, day) WHERE user_id IS NOT NULL DO UPDATE SET
       request_count         = c.request_count         + EXCLUDED.request_count,
@@ -88,13 +97,18 @@ BEGIN
       completion_tokens     = c.completion_tokens     + EXCLUDED.completion_tokens,
       cache_read_tokens     = c.cache_read_tokens     + EXCLUDED.cache_read_tokens,
       cache_creation_tokens = c.cache_creation_tokens + EXCLUDED.cache_creation_tokens,
+      total_latency_ms      = c.total_latency_ms      + EXCLUDED.total_latency_ms,
+      latency_count         = c.latency_count         + EXCLUDED.latency_count,
+      total_ttft_ms         = c.total_ttft_ms         + EXCLUDED.total_ttft_ms,
+      ttft_count            = c.ttft_count            + EXCLUDED.ttft_count,
       updated_at            = (now() AT TIME ZONE 'utc');
   END IF;
 
   IF NEW.service_id IS NOT NULL THEN
     INSERT INTO consumption_counters AS c
       (service_id, day, request_count, error_count, spend_micro, limit_spend_micro,
-       prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens)
+       prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens,
+       total_latency_ms, latency_count, total_ttft_ms, ttft_count)
     VALUES (
       NEW.service_id,
       (NEW.inserted_at)::date,
@@ -107,7 +121,11 @@ BEGIN
       COALESCE(NEW.prompt_tokens, 0),
       COALESCE(NEW.completion_tokens, 0),
       COALESCE(NEW.cache_read_tokens, 0),
-      COALESCE(NEW.cache_creation_tokens, 0)
+      COALESCE(NEW.cache_creation_tokens, 0),
+      COALESCE(NEW.latency_ms, 0)::bigint,
+      CASE WHEN NEW.latency_ms IS NULL THEN 0 ELSE 1 END,
+      COALESCE(NEW.ttft_ms, 0)::bigint,
+      CASE WHEN NEW.ttft_ms IS NULL THEN 0 ELSE 1 END
     )
     ON CONFLICT (service_id, day) WHERE service_id IS NOT NULL DO UPDATE SET
       request_count         = c.request_count         + EXCLUDED.request_count,
@@ -118,14 +136,13 @@ BEGIN
       completion_tokens     = c.completion_tokens     + EXCLUDED.completion_tokens,
       cache_read_tokens     = c.cache_read_tokens     + EXCLUDED.cache_read_tokens,
       cache_creation_tokens = c.cache_creation_tokens + EXCLUDED.cache_creation_tokens,
+      total_latency_ms      = c.total_latency_ms      + EXCLUDED.total_latency_ms,
+      latency_count         = c.latency_count         + EXCLUDED.latency_count,
+      total_ttft_ms         = c.total_ttft_ms         + EXCLUDED.total_ttft_ms,
+      ttft_count            = c.ttft_count            + EXCLUDED.ttft_count,
       updated_at            = (now() AT TIME ZONE 'utc');
   END IF;
 
-  -- `request_logs.credit_topup_id` deliberately has no FK: the historical
-  -- attribution must survive the deletion of a top-up. This counter does
-  -- have one, so a late log for a deleted top-up would raise a
-  -- foreign-key violation and take down the whole log insert. Guard the
-  -- branch instead: no top-up, no counter to drain.
   IF NEW.credit_topup_id IS NOT NULL
      AND EXISTS (SELECT 1 FROM credit_topups cp WHERE cp.id = NEW.credit_topup_id) THEN
     INSERT INTO topup_consumption_counters AS t
@@ -162,8 +179,6 @@ BEGIN
 END;
 $$;
 
-
-SET default_tablespace = '';
 
 SET default_table_access_method = heap;
 
@@ -212,121 +227,6 @@ PARTITION BY RANGE (inserted_at);
 
 
 --
--- Name: audit_logs_2026_09; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.audit_logs_2026_09 (
-    id uuid CONSTRAINT audit_logs_parted_id_not_null NOT NULL,
-    user_id uuid,
-    actor_email character varying(255),
-    actor_role character varying(255),
-    acting_as_id uuid,
-    acting_as_email character varying(255),
-    action character varying(255),
-    entity_type character varying(255),
-    entity_id character varying(255),
-    target_label character varying(255),
-    origin character varying(255) DEFAULT 'web'::character varying,
-    ip character varying(255),
-    user_agent text,
-    changes jsonb DEFAULT '{}'::jsonb,
-    inserted_at timestamp(0) without time zone CONSTRAINT audit_logs_parted_inserted_at_not_null NOT NULL
-);
-
-
---
--- Name: audit_logs_2026_10; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.audit_logs_2026_10 (
-    id uuid CONSTRAINT audit_logs_parted_id_not_null NOT NULL,
-    user_id uuid,
-    actor_email character varying(255),
-    actor_role character varying(255),
-    acting_as_id uuid,
-    acting_as_email character varying(255),
-    action character varying(255),
-    entity_type character varying(255),
-    entity_id character varying(255),
-    target_label character varying(255),
-    origin character varying(255) DEFAULT 'web'::character varying,
-    ip character varying(255),
-    user_agent text,
-    changes jsonb DEFAULT '{}'::jsonb,
-    inserted_at timestamp(0) without time zone CONSTRAINT audit_logs_parted_inserted_at_not_null NOT NULL
-);
-
-
---
--- Name: audit_logs_2026_11; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.audit_logs_2026_11 (
-    id uuid CONSTRAINT audit_logs_parted_id_not_null NOT NULL,
-    user_id uuid,
-    actor_email character varying(255),
-    actor_role character varying(255),
-    acting_as_id uuid,
-    acting_as_email character varying(255),
-    action character varying(255),
-    entity_type character varying(255),
-    entity_id character varying(255),
-    target_label character varying(255),
-    origin character varying(255) DEFAULT 'web'::character varying,
-    ip character varying(255),
-    user_agent text,
-    changes jsonb DEFAULT '{}'::jsonb,
-    inserted_at timestamp(0) without time zone CONSTRAINT audit_logs_parted_inserted_at_not_null NOT NULL
-);
-
-
---
--- Name: audit_logs_2026_12; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.audit_logs_2026_12 (
-    id uuid CONSTRAINT audit_logs_parted_id_not_null NOT NULL,
-    user_id uuid,
-    actor_email character varying(255),
-    actor_role character varying(255),
-    acting_as_id uuid,
-    acting_as_email character varying(255),
-    action character varying(255),
-    entity_type character varying(255),
-    entity_id character varying(255),
-    target_label character varying(255),
-    origin character varying(255) DEFAULT 'web'::character varying,
-    ip character varying(255),
-    user_agent text,
-    changes jsonb DEFAULT '{}'::jsonb,
-    inserted_at timestamp(0) without time zone CONSTRAINT audit_logs_parted_inserted_at_not_null NOT NULL
-);
-
-
---
--- Name: audit_logs_2027_01; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.audit_logs_2027_01 (
-    id uuid CONSTRAINT audit_logs_parted_id_not_null NOT NULL,
-    user_id uuid,
-    actor_email character varying(255),
-    actor_role character varying(255),
-    acting_as_id uuid,
-    acting_as_email character varying(255),
-    action character varying(255),
-    entity_type character varying(255),
-    entity_id character varying(255),
-    target_label character varying(255),
-    origin character varying(255) DEFAULT 'web'::character varying,
-    ip character varying(255),
-    user_agent text,
-    changes jsonb DEFAULT '{}'::jsonb,
-    inserted_at timestamp(0) without time zone CONSTRAINT audit_logs_parted_inserted_at_not_null NOT NULL
-);
-
-
---
 -- Name: audit_logs_default; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -346,6 +246,20 @@ CREATE TABLE public.audit_logs_default (
     user_agent text,
     changes jsonb DEFAULT '{}'::jsonb,
     inserted_at timestamp(0) without time zone CONSTRAINT audit_logs_parted_inserted_at_not_null NOT NULL
+);
+
+
+--
+-- Name: breaker_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.breaker_events (
+    id uuid NOT NULL,
+    credential_id character varying(255) NOT NULL,
+    previous_state character varying(255) NOT NULL,
+    new_state character varying(255) NOT NULL,
+    reason text,
+    inserted_at timestamp without time zone NOT NULL
 );
 
 
@@ -410,34 +324,11 @@ CREATE TABLE public.consumption_counters (
     cache_creation_tokens bigint DEFAULT 0 NOT NULL,
     inserted_at timestamp(0) without time zone DEFAULT (now() AT TIME ZONE 'utc'::text) NOT NULL,
     updated_at timestamp(0) without time zone DEFAULT (now() AT TIME ZONE 'utc'::text) NOT NULL,
+    total_latency_ms bigint DEFAULT 0 NOT NULL,
+    latency_count bigint DEFAULT 0 NOT NULL,
+    total_ttft_ms bigint DEFAULT 0 NOT NULL,
+    ttft_count bigint DEFAULT 0 NOT NULL,
     CONSTRAINT consumption_counters_subject_xor CHECK ((num_nonnulls(user_id, service_id) = 1))
-);
-
-
---
--- Name: credential_pool_members; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.credential_pool_members (
-    id uuid NOT NULL,
-    pool_id uuid NOT NULL,
-    credential_id uuid NOT NULL,
-    provider_id uuid NOT NULL,
-    inserted_at timestamp(0) without time zone NOT NULL,
-    updated_at timestamp(0) without time zone NOT NULL
-);
-
-
---
--- Name: credential_pools; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.credential_pools (
-    id uuid NOT NULL,
-    provider_id uuid NOT NULL,
-    name character varying(255) NOT NULL,
-    inserted_at timestamp(0) without time zone NOT NULL,
-    updated_at timestamp(0) without time zone NOT NULL
 );
 
 
@@ -497,7 +388,8 @@ CREATE TABLE public.group_members (
     group_id uuid NOT NULL,
     status character varying(255) DEFAULT 'active'::character varying NOT NULL,
     inserted_at timestamp(0) without time zone NOT NULL,
-    updated_at timestamp(0) without time zone NOT NULL
+    updated_at timestamp(0) without time zone NOT NULL,
+    router_enabled boolean
 );
 
 
@@ -526,7 +418,9 @@ CREATE TABLE public.groups (
     inserted_at timestamp(0) without time zone NOT NULL,
     updated_at timestamp(0) without time zone NOT NULL,
     monthly_spend_limit_usd numeric(12,2),
-    unlimited_spend boolean DEFAULT false NOT NULL
+    unlimited_spend boolean DEFAULT false NOT NULL,
+    router_enabled boolean DEFAULT false NOT NULL,
+    router_baseline_model_id uuid
 );
 
 
@@ -552,34 +446,93 @@ CREATE TABLE public.labs (
 
 
 --
--- Name: model_providers; Type: TABLE; Schema: public; Owner: -
+-- Name: mcp_api_keys; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.model_providers (
+CREATE TABLE public.mcp_api_keys (
     id uuid NOT NULL,
-    model_id uuid CONSTRAINT model_providers_model_alias_id_not_null NOT NULL,
-    provider_model character varying(255) NOT NULL,
-    priority integer,
+    name character varying(100) NOT NULL,
+    key_hash character varying(64) NOT NULL,
+    key_prefix character varying(16) NOT NULL,
+    scopes character varying(255)[] DEFAULT ARRAY[]::character varying[] NOT NULL,
+    tool_allowlist character varying(255)[],
+    revoked_at timestamp(0) without time zone,
+    last_used_at timestamp(0) without time zone,
+    created_by_user_id uuid,
+    expires_at timestamp(0) without time zone,
+    inserted_at timestamp(0) without time zone NOT NULL,
+    updated_at timestamp(0) without time zone NOT NULL
+);
+
+
+--
+-- Name: mcp_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mcp_settings (
+    id integer DEFAULT 1 NOT NULL,
     enabled boolean DEFAULT true NOT NULL,
+    mode character varying(255) DEFAULT 'read_only'::character varying NOT NULL,
+    rate_limit_per_min integer DEFAULT 120 NOT NULL,
+    allowed_cidrs character varying(255)[] DEFAULT ARRAY[]::character varying[] NOT NULL,
+    tool_default_enabled boolean DEFAULT true NOT NULL,
+    updated_by_user_id uuid,
+    disabled_at timestamp(0) without time zone,
+    enabled_at timestamp(0) without time zone,
+    inserted_at timestamp(0) without time zone NOT NULL,
+    updated_at timestamp(0) without time zone NOT NULL
+);
+
+
+--
+-- Name: mcp_tool_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.mcp_tool_settings (
+    id uuid NOT NULL,
+    tool_name character varying(64) NOT NULL,
+    enabled boolean NOT NULL,
+    updated_by_user_id uuid,
+    inserted_at timestamp(0) without time zone NOT NULL,
+    updated_at timestamp(0) without time zone NOT NULL
+);
+
+
+--
+-- Name: model_route_targets; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_route_targets (
+    id uuid NOT NULL,
+    model_route_id uuid NOT NULL,
+    target_type character varying(255) NOT NULL,
+    target_id uuid NOT NULL,
     inserted_at timestamp(0) without time zone NOT NULL,
     updated_at timestamp(0) without time zone NOT NULL,
-    credential_id uuid,
-    exclusive_to_group_member_id uuid,
-    exclusive_to_group_id uuid,
+    CONSTRAINT model_route_targets_type_check CHECK (((target_type)::text = ANY ((ARRAY['group'::character varying, 'member'::character varying, 'service'::character varying])::text[])))
+);
+
+
+--
+-- Name: model_routes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_routes (
+    id uuid NOT NULL,
+    model_id uuid NOT NULL,
+    provider_model_id uuid NOT NULL,
+    priority integer DEFAULT 1 NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
     sticky_ttl_ms integer,
-    input_cost_per_million numeric(12,6),
-    output_cost_per_million numeric(12,6),
-    cache_cost_per_million numeric(12,6),
+    exclusive_to_group_id uuid,
+    exclusive_to_group_member_id uuid,
     exclusive_to_service_id uuid,
-    extra_body jsonb DEFAULT '{}'::jsonb NOT NULL,
-    omit_body_fields character varying(255)[] DEFAULT ARRAY[]::character varying[] NOT NULL,
-    omit_headers character varying(255)[] DEFAULT ARRAY[]::character varying[] NOT NULL,
-    pricing_unit character varying(255) DEFAULT 'per_1m_tokens'::character varying NOT NULL,
-    unit_cost numeric,
-    cache_write_cost_per_million numeric(12,6),
-    pool_id uuid,
-    CONSTRAINT model_providers_one_source_check CHECK ((num_nonnulls(credential_id, pool_id) = 1)),
-    CONSTRAINT model_providers_pricing_unit_check CHECK (((pricing_unit)::text = ANY (ARRAY['per_1m_tokens'::text, 'per_1k_tokens'::text, 'per_request'::text, 'per_image'::text, 'per_megapixel'::text, 'per_second'::text, 'per_minute'::text, 'per_1k_characters'::text])))
+    inserted_at timestamp(0) without time zone NOT NULL,
+    updated_at timestamp(0) without time zone NOT NULL,
+    exclusive_scope character varying(255) DEFAULT 'global'::character varying NOT NULL,
+    CONSTRAINT model_routes_exclusive_scope_check CHECK ((num_nonnulls(exclusive_to_group_id, exclusive_to_group_member_id, exclusive_to_service_id) <= 1)),
+    CONSTRAINT model_routes_exclusive_scope_kind_check CHECK (((exclusive_scope)::text = ANY ((ARRAY['global'::character varying, 'group'::character varying, 'member'::character varying, 'service'::character varying, 'router'::character varying])::text[]))),
+    CONSTRAINT model_routes_priority_check CHECK ((priority >= 0))
 );
 
 
@@ -590,7 +543,7 @@ CREATE TABLE public.model_providers (
 CREATE TABLE public.models (
     id uuid CONSTRAINT model_aliases_id_not_null NOT NULL,
     name character varying(255) CONSTRAINT model_aliases_name_not_null NOT NULL,
-    context_window integer CONSTRAINT model_aliases_context_window_not_null NOT NULL,
+    context_window integer,
     inserted_at timestamp(0) without time zone CONSTRAINT model_aliases_inserted_at_not_null NOT NULL,
     updated_at timestamp(0) without time zone CONSTRAINT model_aliases_updated_at_not_null NOT NULL,
     guard_rails text,
@@ -602,7 +555,12 @@ CREATE TABLE public.models (
     icon character varying(255),
     effort_default character varying(255),
     effort_override character varying(255),
-    CONSTRAINT models_model_type_check CHECK (((model_type)::text = ANY (ARRAY[('llm'::character varying)::text, ('embedding'::character varying)::text, ('decision'::character varying)::text, ('rerank'::character varying)::text, ('stt'::character varying)::text, ('tts'::character varying)::text, ('image'::character varying)::text])))
+    market_input_price_per_1m numeric(12,6),
+    market_output_price_per_1m numeric(12,6),
+    market_cache_price_per_1m numeric(12,6),
+    market_price_source character varying(255),
+    market_price_synced_at timestamp(0) without time zone,
+    CONSTRAINT models_model_type_check CHECK (((model_type)::text = ANY (ARRAY[('llm'::character varying)::text, ('embedding'::character varying)::text, ('decision'::character varying)::text, ('stt'::character varying)::text, ('tts'::character varying)::text, ('image'::character varying)::text])))
 );
 
 
@@ -743,26 +701,87 @@ CREATE TABLE public.observability_destinations (
     url character varying(255),
     headers jsonb DEFAULT '{}'::jsonb,
     inserted_at timestamp(0) without time zone NOT NULL,
-    updated_at timestamp(0) without time zone NOT NULL
+    updated_at timestamp(0) without time zone NOT NULL,
+    enabled boolean DEFAULT true NOT NULL
 );
 
 
 --
--- Name: provider_credentials; Type: TABLE; Schema: public; Owner: -
+-- Name: provider_api_keys; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.provider_credentials (
-    id uuid NOT NULL,
-    provider_id uuid NOT NULL,
-    api_key_encrypted character varying(255) NOT NULL,
-    status character varying(255) DEFAULT 'active'::character varying NOT NULL,
-    inserted_at timestamp(0) without time zone NOT NULL,
-    updated_at timestamp(0) without time zone NOT NULL,
+CREATE TABLE public.provider_api_keys (
+    id uuid CONSTRAINT provider_credentials_id_not_null NOT NULL,
+    provider_id uuid CONSTRAINT provider_credentials_provider_id_not_null NOT NULL,
+    api_key_encrypted character varying(255) CONSTRAINT provider_credentials_api_key_encrypted_not_null NOT NULL,
+    status character varying(255) DEFAULT 'active'::character varying CONSTRAINT provider_credentials_status_not_null NOT NULL,
+    inserted_at timestamp(0) without time zone CONSTRAINT provider_credentials_inserted_at_not_null NOT NULL,
+    updated_at timestamp(0) without time zone CONSTRAINT provider_credentials_updated_at_not_null NOT NULL,
     name character varying(255),
     error_reason character varying(255),
     error_at timestamp(0) without time zone,
     error_message character varying(255),
-    CONSTRAINT provider_credentials_status_check CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'disabled'::character varying, 'error'::character varying])::text[])))
+    "position" integer DEFAULT 0 NOT NULL,
+    CONSTRAINT provider_api_keys_status_check CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'disabled'::character varying, 'error'::character varying])::text[])))
+);
+
+
+--
+-- Name: provider_model_api_keys; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.provider_model_api_keys (
+    id uuid NOT NULL,
+    provider_model_id uuid NOT NULL,
+    api_key_id uuid NOT NULL,
+    provider_id uuid NOT NULL,
+    "position" integer NOT NULL,
+    inserted_at timestamp(0) without time zone NOT NULL,
+    updated_at timestamp(0) without time zone NOT NULL,
+    CONSTRAINT provider_model_api_keys_position_check CHECK (("position" >= 1))
+);
+
+
+--
+-- Name: provider_models; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.provider_models (
+    id uuid NOT NULL,
+    provider_id uuid NOT NULL,
+    upstream_model character varying(255) NOT NULL,
+    display_name character varying(255),
+    model_type character varying(255) DEFAULT 'llm'::character varying NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    use_default_api_key boolean DEFAULT true NOT NULL,
+    pricing_unit character varying(255) DEFAULT 'per_1m_tokens'::character varying NOT NULL,
+    input_cost_per_million numeric(12,6),
+    output_cost_per_million numeric(12,6),
+    cache_cost_per_million numeric(12,6),
+    cache_write_cost_per_million numeric(12,6),
+    unit_cost numeric,
+    max_rpm integer,
+    max_concurrent integer,
+    max_concurrent_per_user integer,
+    receive_timeout_ms integer,
+    extra_body jsonb DEFAULT '{}'::jsonb NOT NULL,
+    omit_body_fields character varying(255)[] DEFAULT (ARRAY[]::character varying[])::character varying(255)[] NOT NULL,
+    omit_headers character varying(255)[] DEFAULT (ARRAY[]::character varying[])::character varying(255)[] NOT NULL,
+    inserted_at timestamp(0) without time zone NOT NULL,
+    updated_at timestamp(0) without time zone NOT NULL,
+    daily_limit_unit character varying(255),
+    daily_limit_amount numeric,
+    daily_limit_since timestamp(0) without time zone,
+    first_token_timeout_ms integer,
+    best_effort_tier boolean DEFAULT false NOT NULL,
+    CONSTRAINT provider_models_daily_limit_shape CHECK ((((daily_limit_unit IS NULL) AND (daily_limit_amount IS NULL)) OR (((daily_limit_unit)::text = ANY ((ARRAY['tokens'::character varying, 'usd'::character varying])::text[])) AND (daily_limit_amount > (0)::numeric)))),
+    CONSTRAINT provider_models_first_token_timeout_ms_check CHECK (((first_token_timeout_ms IS NULL) OR (first_token_timeout_ms > 0))),
+    CONSTRAINT provider_models_max_concurrent_check CHECK (((max_concurrent IS NULL) OR (max_concurrent > 0))),
+    CONSTRAINT provider_models_max_concurrent_per_user_check CHECK (((max_concurrent_per_user IS NULL) OR (max_concurrent_per_user > 0))),
+    CONSTRAINT provider_models_max_rpm_check CHECK (((max_rpm IS NULL) OR (max_rpm > 0))),
+    CONSTRAINT provider_models_model_type_check CHECK (((model_type)::text = ANY ((ARRAY['llm'::character varying, 'embedding'::character varying, 'decision'::character varying, 'stt'::character varying, 'tts'::character varying, 'image'::character varying])::text[]))),
+    CONSTRAINT provider_models_pricing_unit_check CHECK (((pricing_unit)::text = ANY ((ARRAY['per_1m_tokens'::character varying, 'per_1k_tokens'::character varying, 'per_request'::character varying, 'per_image'::character varying, 'per_megapixel'::character varying, 'per_second'::character varying, 'per_minute'::character varying, 'per_1k_characters'::character varying])::text[]))),
+    CONSTRAINT provider_models_receive_timeout_ms_check CHECK (((receive_timeout_ms IS NULL) OR (receive_timeout_ms > 0)))
 );
 
 
@@ -787,7 +806,11 @@ CREATE TABLE public.providers (
     max_concurrent integer,
     max_concurrent_per_user integer,
     receive_timeout_ms integer,
-    path_overrides jsonb DEFAULT '{}'::jsonb NOT NULL
+    path_overrides jsonb DEFAULT '{}'::jsonb NOT NULL,
+    default_api_key_id uuid,
+    decisions_shape character varying(255),
+    first_token_timeout_ms integer,
+    CONSTRAINT providers_first_token_timeout_ms_check CHECK (((first_token_timeout_ms IS NULL) OR (first_token_timeout_ms > 0)))
 );
 
 
@@ -834,9 +857,33 @@ CREATE TABLE public.request_logs (
     user_id uuid,
     oban_job_id bigint,
     effort_applied character varying(255),
-    cache_hit boolean DEFAULT false NOT NULL
+    cache_hit boolean DEFAULT false NOT NULL,
+    routed_via_router boolean DEFAULT false NOT NULL,
+    model_resolved character varying(255),
+    router_use_case_id uuid,
+    router_use_case_key character varying(255),
+    router_use_case_model_id uuid,
+    router_effort_tier character varying(255),
+    router_decision_source character varying(255),
+    router_decision_ms integer,
+    router_decision_cost_usd numeric(12,6),
+    router_baseline_model_id uuid,
+    router_baseline_cost_usd numeric(12,6),
+    router_direct_access boolean,
+    prompt_tokens_saved_est integer,
+    router_config_id uuid,
+    provider_model_id uuid,
+    cost_source character varying(20),
+    CONSTRAINT request_logs_cost_source_check CHECK (((cost_source)::text = ANY ((ARRAY['upstream'::character varying, 'manual'::character varying, 'unpriced'::character varying, 'none'::character varying])::text[])))
 )
 PARTITION BY RANGE (inserted_at);
+
+
+--
+-- Name: COLUMN request_logs.provider_model_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.request_logs.provider_model_id IS 'Oferta upstream que sirvio la request. Sostiene el tope diario por oferta: SUM por provider_model_id en el dia UTC.';
 
 
 --
@@ -882,1981 +929,24 @@ CREATE TABLE public.request_logs_2026_07_26 (
     user_id uuid,
     oban_job_id bigint,
     effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_09_18; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_09_18 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_09_19; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_09_19 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_09_20; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_09_20 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_09_21; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_09_21 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_09_22; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_09_22 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_09_23; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_09_23 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_17; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_17 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_18; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_18 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_19; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_19 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_20; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_20 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_21; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_21 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_22; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_22 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_23; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_23 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_24; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_24 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_25; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_25 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_26; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_26 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_27; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_27 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_28; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_28 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_29; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_29 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_30; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_30 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_10_31; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_10_31 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_01; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_01 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_02; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_02 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_03; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_03 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_04; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_04 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_05; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_05 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_06; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_06 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_07; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_07 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_08; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_08 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_09; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_09 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_10; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_10 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_11; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_11 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_12; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_12 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_13; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_13 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_14; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_14 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_15; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_15 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_16; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_16 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_17; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_17 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_18; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_18 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_19; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_19 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_20; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_20 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
-);
-
-
---
--- Name: request_logs_2026_11_21; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.request_logs_2026_11_21 (
-    id uuid CONSTRAINT request_logs_id_not_null NOT NULL,
-    group_member_id uuid,
-    provider_id uuid,
-    model_id uuid,
-    model_requested character varying(255) CONSTRAINT request_logs_model_requested_not_null NOT NULL,
-    model_responded character varying(255),
-    agent_type character varying(255) DEFAULT 'unknown'::character varying CONSTRAINT request_logs_agent_type_not_null NOT NULL,
-    status_code integer,
-    prompt_tokens integer DEFAULT 0 CONSTRAINT request_logs_prompt_tokens_not_null NOT NULL,
-    completion_tokens integer DEFAULT 0 CONSTRAINT request_logs_completion_tokens_not_null NOT NULL,
-    provider_cost_usd numeric(12,6),
-    latency_ms integer,
-    streaming boolean DEFAULT false CONSTRAINT request_logs_streaming_not_null NOT NULL,
-    inserted_at timestamp(0) without time zone CONSTRAINT request_logs_inserted_at_not_null NOT NULL,
-    ttft_ms integer,
-    model_provider_id uuid,
-    think boolean DEFAULT false CONSTRAINT request_logs_think_not_null NOT NULL,
-    effort character varying(255),
-    api_key_prefix character varying(255),
-    credential_name character varying(255),
-    provider_status_code integer,
-    error_reason character varying(255),
-    client_agent character varying(255),
-    provider_key_prefix character varying(255),
-    cache_read_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_read_tokens_not_null NOT NULL,
-    cache_creation_tokens integer DEFAULT 0 CONSTRAINT request_logs_cache_creation_tokens_not_null NOT NULL,
-    request_type character varying(255) DEFAULT 'chat'::character varying CONSTRAINT request_logs_request_type_not_null NOT NULL,
-    error_message character varying(255),
-    credential_id uuid,
-    service_id uuid,
-    subject_type character varying(255) DEFAULT 'user'::character varying CONSTRAINT request_logs_subject_type_not_null NOT NULL,
-    credit_subscription_id uuid,
-    session_id character varying(255),
-    credit_topup_id uuid,
-    api_key_id uuid,
-    user_id uuid,
-    oban_job_id bigint,
-    effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
+    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL,
+    routed_via_router boolean DEFAULT false CONSTRAINT request_logs_routed_via_router_not_null NOT NULL,
+    model_resolved character varying(255),
+    router_use_case_id uuid,
+    router_use_case_key character varying(255),
+    router_use_case_model_id uuid,
+    router_effort_tier character varying(255),
+    router_decision_source character varying(255),
+    router_decision_ms integer,
+    router_decision_cost_usd numeric(12,6),
+    router_baseline_model_id uuid,
+    router_baseline_cost_usd numeric(12,6),
+    router_direct_access boolean,
+    prompt_tokens_saved_est integer,
+    router_config_id uuid,
+    provider_model_id uuid,
+    cost_source character varying(20),
+    CONSTRAINT request_logs_cost_source_check CHECK (((cost_source)::text = ANY ((ARRAY['upstream'::character varying, 'manual'::character varying, 'unpriced'::character varying, 'none'::character varying])::text[])))
 );
 
 
@@ -2903,7 +993,24 @@ CREATE TABLE public.request_logs_default (
     user_id uuid,
     oban_job_id bigint,
     effort_applied character varying(255),
-    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL
+    cache_hit boolean DEFAULT false CONSTRAINT request_logs_cache_hit_not_null NOT NULL,
+    routed_via_router boolean DEFAULT false CONSTRAINT request_logs_routed_via_router_not_null NOT NULL,
+    model_resolved character varying(255),
+    router_use_case_id uuid,
+    router_use_case_key character varying(255),
+    router_use_case_model_id uuid,
+    router_effort_tier character varying(255),
+    router_decision_source character varying(255),
+    router_decision_ms integer,
+    router_decision_cost_usd numeric(12,6),
+    router_baseline_model_id uuid,
+    router_baseline_cost_usd numeric(12,6),
+    router_direct_access boolean,
+    prompt_tokens_saved_est integer,
+    router_config_id uuid,
+    provider_model_id uuid,
+    cost_source character varying(20),
+    CONSTRAINT request_logs_cost_source_check CHECK (((cost_source)::text = ANY ((ARRAY['upstream'::character varying, 'manual'::character varying, 'unpriced'::character varying, 'none'::character varying])::text[])))
 );
 
 
@@ -2929,7 +1036,187 @@ CREATE TABLE public.request_metrics_hourly (
     latency_count bigint DEFAULT 0 NOT NULL,
     inserted_at timestamp without time zone DEFAULT now() NOT NULL,
     updated_at timestamp without time zone DEFAULT now() NOT NULL,
-    user_id uuid
+    user_id uuid,
+    subject_type character varying(255),
+    service_id uuid,
+    request_type character varying(255),
+    agent_type character varying(255),
+    error_cost_micro bigint DEFAULT 0 NOT NULL,
+    billable_request_count bigint DEFAULT 0 NOT NULL,
+    fallback_recovered_count bigint DEFAULT 0 NOT NULL,
+    think_count bigint DEFAULT 0 NOT NULL,
+    think_cost_micro bigint DEFAULT 0 NOT NULL,
+    think_cost_ok_micro bigint DEFAULT 0 NOT NULL,
+    think_completion_tokens bigint DEFAULT 0 NOT NULL,
+    local_cache_hit_count bigint DEFAULT 0 NOT NULL,
+    topup_count bigint DEFAULT 0 NOT NULL,
+    topup_cost_micro bigint DEFAULT 0 NOT NULL,
+    prompt_tokens_saved_est bigint DEFAULT 0 NOT NULL,
+    decision_count bigint DEFAULT 0 NOT NULL,
+    decision_cost_micro bigint DEFAULT 0 NOT NULL,
+    router_decision_cost_micro bigint DEFAULT 0 NOT NULL,
+    zero_cost_request_count bigint DEFAULT 0 NOT NULL,
+    zero_cost_prompt_tokens bigint DEFAULT 0 NOT NULL,
+    zero_cost_completion_tokens bigint DEFAULT 0 NOT NULL,
+    unpriced_request_count bigint DEFAULT 0 NOT NULL,
+    unpriced_prompt_tokens bigint DEFAULT 0 NOT NULL,
+    unpriced_completion_tokens bigint DEFAULT 0 NOT NULL,
+    billable_prompt_tokens bigint,
+    billable_completion_tokens bigint,
+    ttft_count bigint,
+    ttft_ms_total bigint
+);
+
+
+--
+-- Name: rollup_watermarks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.rollup_watermarks (
+    scope character varying(255) NOT NULL,
+    hour_utc timestamp without time zone NOT NULL,
+    raw_count bigint DEFAULT 0 NOT NULL,
+    rollup_count bigint DEFAULT 0 NOT NULL,
+    verified_at timestamp without time zone NOT NULL
+);
+
+
+--
+-- Name: router_configs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.router_configs (
+    id uuid NOT NULL,
+    enabled boolean DEFAULT false NOT NULL,
+    policy character varying(255) DEFAULT 'cost_first'::character varying NOT NULL,
+    decision_timeout_ms integer DEFAULT 800 NOT NULL,
+    decision_context_chars integer DEFAULT 1200 NOT NULL,
+    fast_path_max_tokens integer DEFAULT 400 NOT NULL,
+    sticky_ttl_seconds integer DEFAULT 900 NOT NULL,
+    lock_tool_loops boolean DEFAULT true NOT NULL,
+    charge_decision_to_subject boolean DEFAULT true NOT NULL,
+    decision_model_id uuid,
+    default_model_id uuid,
+    baseline_model_id uuid,
+    inserted_at timestamp(0) without time zone NOT NULL,
+    updated_at timestamp(0) without time zone NOT NULL,
+    name character varying(255) DEFAULT 'Default (v1)'::character varying NOT NULL,
+    description text,
+    is_default boolean DEFAULT false NOT NULL,
+    shadow_enabled boolean DEFAULT false NOT NULL,
+    shadow_sample_pct integer DEFAULT 100 NOT NULL,
+    archived_at timestamp(0) without time zone,
+    CONSTRAINT router_configs_default_not_archived_check CHECK ((NOT (is_default AND (archived_at IS NOT NULL)))),
+    CONSTRAINT router_configs_default_not_shadow_check CHECK ((NOT (is_default AND shadow_enabled))),
+    CONSTRAINT router_configs_shadow_sample_pct_check CHECK (((shadow_sample_pct >= 1) AND (shadow_sample_pct <= 100)))
+);
+
+
+--
+-- Name: router_rules; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.router_rules (
+    id uuid NOT NULL,
+    name character varying(255) NOT NULL,
+    description text,
+    priority integer DEFAULT 100 NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    match_conditions jsonb DEFAULT '{}'::jsonb NOT NULL,
+    action character varying(255) NOT NULL,
+    target_use_case_keys character varying(255)[] DEFAULT ARRAY[]::character varying[] NOT NULL,
+    inserted_at timestamp(0) without time zone NOT NULL,
+    updated_at timestamp(0) without time zone NOT NULL,
+    router_config_id uuid NOT NULL,
+    CONSTRAINT router_rules_action_check CHECK (((action)::text = ANY ((ARRAY['force_use_case'::character varying, 'restrict_use_cases'::character varying])::text[])))
+);
+
+
+--
+-- Name: router_shadow_evaluations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.router_shadow_evaluations (
+    id uuid NOT NULL,
+    request_log_id uuid NOT NULL,
+    request_inserted_at timestamp(0) without time zone NOT NULL,
+    default_config_id uuid,
+    shadow_config_id uuid NOT NULL,
+    shadow_config_name character varying(255) NOT NULL,
+    default_use_case_key character varying(255),
+    default_effort_tier character varying(255),
+    default_model_id uuid,
+    default_model_name character varying(255),
+    default_served_cost_usd numeric(12,6),
+    use_case_key character varying(255),
+    effort_tier character varying(255),
+    model_id uuid,
+    model_name character varying(255),
+    decision_source character varying(255),
+    decision_ms integer,
+    decision_cost_usd numeric(12,6),
+    prompt_tokens_saved_est integer,
+    estimated_served_cost_usd numeric(12,6),
+    matches_default_model boolean DEFAULT false NOT NULL,
+    matches_default_tier boolean DEFAULT false NOT NULL,
+    error_reason character varying(255),
+    inserted_at timestamp(0) without time zone NOT NULL
+);
+
+
+--
+-- Name: router_use_case_models; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.router_use_case_models (
+    id uuid NOT NULL,
+    router_use_case_id uuid NOT NULL,
+    target_model_id uuid NOT NULL,
+    effort_tier character varying(255) DEFAULT 'any'::character varying NOT NULL,
+    effort_override character varying(255),
+    supports_tools boolean DEFAULT false NOT NULL,
+    supports_vision boolean DEFAULT false NOT NULL,
+    supports_structured_output boolean DEFAULT false NOT NULL,
+    min_confidence numeric(4,3),
+    tags character varying(255)[] DEFAULT ARRAY[]::character varying[] NOT NULL,
+    flags jsonb DEFAULT '{}'::jsonb NOT NULL,
+    priority integer DEFAULT 100 NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    inserted_at timestamp(0) without time zone NOT NULL,
+    updated_at timestamp(0) without time zone NOT NULL,
+    CONSTRAINT router_use_case_models_effort_override_check CHECK (((effort_override IS NULL) OR ((effort_override)::text = ANY ((ARRAY['low'::character varying, 'medium'::character varying, 'high'::character varying])::text[])))),
+    CONSTRAINT router_use_case_models_effort_tier_check CHECK (((effort_tier)::text = ANY ((ARRAY['low'::character varying, 'medium'::character varying, 'high'::character varying, 'any'::character varying])::text[]))),
+    CONSTRAINT router_use_case_models_min_confidence_check CHECK (((min_confidence IS NULL) OR ((min_confidence >= (0)::numeric) AND (min_confidence <= (1)::numeric))))
+);
+
+
+--
+-- Name: router_use_cases; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.router_use_cases (
+    id uuid NOT NULL,
+    key character varying(255) NOT NULL,
+    name character varying(255) NOT NULL,
+    description text,
+    tags character varying(255)[] DEFAULT ARRAY[]::character varying[] NOT NULL,
+    requires_tools boolean DEFAULT false NOT NULL,
+    requires_vision boolean DEFAULT false NOT NULL,
+    requires_structured_output boolean DEFAULT false NOT NULL,
+    critical_accuracy boolean DEFAULT false NOT NULL,
+    allow_downgrade boolean DEFAULT true NOT NULL,
+    pin_session boolean DEFAULT true NOT NULL,
+    keep_last_n_images integer,
+    max_history_turns integer,
+    compact_json boolean DEFAULT false NOT NULL,
+    stale_tool_trim_threshold_pct integer,
+    priority integer DEFAULT 100 NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    fallback_model_id uuid,
+    inserted_at timestamp(0) without time zone NOT NULL,
+    updated_at timestamp(0) without time zone NOT NULL,
+    router_config_id uuid NOT NULL,
+    CONSTRAINT router_use_cases_stale_tool_trim_pct_check CHECK (((stale_tool_trim_threshold_pct IS NULL) OR ((stale_tool_trim_threshold_pct >= 0) AND (stale_tool_trim_threshold_pct <= 100))))
 );
 
 
@@ -2982,7 +1269,8 @@ CREATE TABLE public.services (
     updated_at timestamp(0) without time zone NOT NULL,
     group_id uuid,
     monthly_spend_limit_usd numeric(12,2),
-    unlimited_spend boolean DEFAULT false NOT NULL
+    unlimited_spend boolean DEFAULT false NOT NULL,
+    router_enabled boolean DEFAULT false NOT NULL
 );
 
 
@@ -3036,43 +1324,9 @@ CREATE TABLE public.users (
     default_concurrency_limit integer,
     default_rpm_limit integer,
     locale character varying(255) DEFAULT 'en'::character varying NOT NULL,
-    session_version integer DEFAULT 0 NOT NULL
+    session_version integer DEFAULT 0 NOT NULL,
+    read_only_operator boolean DEFAULT false NOT NULL
 );
-
-
---
--- Name: audit_logs_2026_09; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_logs ATTACH PARTITION public.audit_logs_2026_09 FOR VALUES FROM ('2026-09-01 00:00:00') TO ('2026-10-01 00:00:00');
-
-
---
--- Name: audit_logs_2026_10; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_logs ATTACH PARTITION public.audit_logs_2026_10 FOR VALUES FROM ('2026-10-01 00:00:00') TO ('2026-11-01 00:00:00');
-
-
---
--- Name: audit_logs_2026_11; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_logs ATTACH PARTITION public.audit_logs_2026_11 FOR VALUES FROM ('2026-11-01 00:00:00') TO ('2026-12-01 00:00:00');
-
-
---
--- Name: audit_logs_2026_12; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_logs ATTACH PARTITION public.audit_logs_2026_12 FOR VALUES FROM ('2026-12-01 00:00:00') TO ('2027-01-01 00:00:00');
-
-
---
--- Name: audit_logs_2027_01; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_logs ATTACH PARTITION public.audit_logs_2027_01 FOR VALUES FROM ('2027-01-01 00:00:00') TO ('2027-02-01 00:00:00');
 
 
 --
@@ -3087,300 +1341,6 @@ ALTER TABLE ONLY public.audit_logs ATTACH PARTITION public.audit_logs_default DE
 --
 
 ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_07_26 FOR VALUES FROM ('2026-07-26 00:00:00') TO ('2026-07-27 00:00:00');
-
-
---
--- Name: request_logs_2026_09_18; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_09_18 FOR VALUES FROM ('2026-09-18 00:00:00') TO ('2026-09-19 00:00:00');
-
-
---
--- Name: request_logs_2026_09_19; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_09_19 FOR VALUES FROM ('2026-09-19 00:00:00') TO ('2026-09-20 00:00:00');
-
-
---
--- Name: request_logs_2026_09_20; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_09_20 FOR VALUES FROM ('2026-09-20 00:00:00') TO ('2026-09-21 00:00:00');
-
-
---
--- Name: request_logs_2026_09_21; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_09_21 FOR VALUES FROM ('2026-09-21 00:00:00') TO ('2026-09-22 00:00:00');
-
-
---
--- Name: request_logs_2026_09_22; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_09_22 FOR VALUES FROM ('2026-09-22 00:00:00') TO ('2026-09-23 00:00:00');
-
-
---
--- Name: request_logs_2026_09_23; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_09_23 FOR VALUES FROM ('2026-09-23 00:00:00') TO ('2026-09-24 00:00:00');
-
-
---
--- Name: request_logs_2026_10_17; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_17 FOR VALUES FROM ('2026-10-17 00:00:00') TO ('2026-10-18 00:00:00');
-
-
---
--- Name: request_logs_2026_10_18; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_18 FOR VALUES FROM ('2026-10-18 00:00:00') TO ('2026-10-19 00:00:00');
-
-
---
--- Name: request_logs_2026_10_19; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_19 FOR VALUES FROM ('2026-10-19 00:00:00') TO ('2026-10-20 00:00:00');
-
-
---
--- Name: request_logs_2026_10_20; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_20 FOR VALUES FROM ('2026-10-20 00:00:00') TO ('2026-10-21 00:00:00');
-
-
---
--- Name: request_logs_2026_10_21; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_21 FOR VALUES FROM ('2026-10-21 00:00:00') TO ('2026-10-22 00:00:00');
-
-
---
--- Name: request_logs_2026_10_22; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_22 FOR VALUES FROM ('2026-10-22 00:00:00') TO ('2026-10-23 00:00:00');
-
-
---
--- Name: request_logs_2026_10_23; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_23 FOR VALUES FROM ('2026-10-23 00:00:00') TO ('2026-10-24 00:00:00');
-
-
---
--- Name: request_logs_2026_10_24; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_24 FOR VALUES FROM ('2026-10-24 00:00:00') TO ('2026-10-25 00:00:00');
-
-
---
--- Name: request_logs_2026_10_25; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_25 FOR VALUES FROM ('2026-10-25 00:00:00') TO ('2026-10-26 00:00:00');
-
-
---
--- Name: request_logs_2026_10_26; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_26 FOR VALUES FROM ('2026-10-26 00:00:00') TO ('2026-10-27 00:00:00');
-
-
---
--- Name: request_logs_2026_10_27; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_27 FOR VALUES FROM ('2026-10-27 00:00:00') TO ('2026-10-28 00:00:00');
-
-
---
--- Name: request_logs_2026_10_28; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_28 FOR VALUES FROM ('2026-10-28 00:00:00') TO ('2026-10-29 00:00:00');
-
-
---
--- Name: request_logs_2026_10_29; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_29 FOR VALUES FROM ('2026-10-29 00:00:00') TO ('2026-10-30 00:00:00');
-
-
---
--- Name: request_logs_2026_10_30; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_30 FOR VALUES FROM ('2026-10-30 00:00:00') TO ('2026-10-31 00:00:00');
-
-
---
--- Name: request_logs_2026_10_31; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_10_31 FOR VALUES FROM ('2026-10-31 00:00:00') TO ('2026-11-01 00:00:00');
-
-
---
--- Name: request_logs_2026_11_01; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_01 FOR VALUES FROM ('2026-11-01 00:00:00') TO ('2026-11-02 00:00:00');
-
-
---
--- Name: request_logs_2026_11_02; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_02 FOR VALUES FROM ('2026-11-02 00:00:00') TO ('2026-11-03 00:00:00');
-
-
---
--- Name: request_logs_2026_11_03; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_03 FOR VALUES FROM ('2026-11-03 00:00:00') TO ('2026-11-04 00:00:00');
-
-
---
--- Name: request_logs_2026_11_04; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_04 FOR VALUES FROM ('2026-11-04 00:00:00') TO ('2026-11-05 00:00:00');
-
-
---
--- Name: request_logs_2026_11_05; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_05 FOR VALUES FROM ('2026-11-05 00:00:00') TO ('2026-11-06 00:00:00');
-
-
---
--- Name: request_logs_2026_11_06; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_06 FOR VALUES FROM ('2026-11-06 00:00:00') TO ('2026-11-07 00:00:00');
-
-
---
--- Name: request_logs_2026_11_07; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_07 FOR VALUES FROM ('2026-11-07 00:00:00') TO ('2026-11-08 00:00:00');
-
-
---
--- Name: request_logs_2026_11_08; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_08 FOR VALUES FROM ('2026-11-08 00:00:00') TO ('2026-11-09 00:00:00');
-
-
---
--- Name: request_logs_2026_11_09; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_09 FOR VALUES FROM ('2026-11-09 00:00:00') TO ('2026-11-10 00:00:00');
-
-
---
--- Name: request_logs_2026_11_10; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_10 FOR VALUES FROM ('2026-11-10 00:00:00') TO ('2026-11-11 00:00:00');
-
-
---
--- Name: request_logs_2026_11_11; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_11 FOR VALUES FROM ('2026-11-11 00:00:00') TO ('2026-11-12 00:00:00');
-
-
---
--- Name: request_logs_2026_11_12; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_12 FOR VALUES FROM ('2026-11-12 00:00:00') TO ('2026-11-13 00:00:00');
-
-
---
--- Name: request_logs_2026_11_13; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_13 FOR VALUES FROM ('2026-11-13 00:00:00') TO ('2026-11-14 00:00:00');
-
-
---
--- Name: request_logs_2026_11_14; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_14 FOR VALUES FROM ('2026-11-14 00:00:00') TO ('2026-11-15 00:00:00');
-
-
---
--- Name: request_logs_2026_11_15; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_15 FOR VALUES FROM ('2026-11-15 00:00:00') TO ('2026-11-16 00:00:00');
-
-
---
--- Name: request_logs_2026_11_16; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_16 FOR VALUES FROM ('2026-11-16 00:00:00') TO ('2026-11-17 00:00:00');
-
-
---
--- Name: request_logs_2026_11_17; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_17 FOR VALUES FROM ('2026-11-17 00:00:00') TO ('2026-11-18 00:00:00');
-
-
---
--- Name: request_logs_2026_11_18; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_18 FOR VALUES FROM ('2026-11-18 00:00:00') TO ('2026-11-19 00:00:00');
-
-
---
--- Name: request_logs_2026_11_19; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_19 FOR VALUES FROM ('2026-11-19 00:00:00') TO ('2026-11-20 00:00:00');
-
-
---
--- Name: request_logs_2026_11_20; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_20 FOR VALUES FROM ('2026-11-20 00:00:00') TO ('2026-11-21 00:00:00');
-
-
---
--- Name: request_logs_2026_11_21; Type: TABLE ATTACH; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs ATTACH PARTITION public.request_logs_2026_11_21 FOR VALUES FROM ('2026-11-21 00:00:00') TO ('2026-11-22 00:00:00');
 
 
 --
@@ -3414,51 +1374,19 @@ ALTER TABLE ONLY public.audit_logs
 
 
 --
--- Name: audit_logs_2026_09 audit_logs_2026_09_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_logs_2026_09
-    ADD CONSTRAINT audit_logs_2026_09_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: audit_logs_2026_10 audit_logs_2026_10_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_logs_2026_10
-    ADD CONSTRAINT audit_logs_2026_10_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: audit_logs_2026_11 audit_logs_2026_11_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_logs_2026_11
-    ADD CONSTRAINT audit_logs_2026_11_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: audit_logs_2026_12 audit_logs_2026_12_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_logs_2026_12
-    ADD CONSTRAINT audit_logs_2026_12_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: audit_logs_2027_01 audit_logs_2027_01_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.audit_logs_2027_01
-    ADD CONSTRAINT audit_logs_2027_01_pkey PRIMARY KEY (id, inserted_at);
-
-
---
 -- Name: audit_logs_default audit_logs_default_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.audit_logs_default
     ADD CONSTRAINT audit_logs_default_pkey PRIMARY KEY (id, inserted_at);
+
+
+--
+-- Name: breaker_events breaker_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.breaker_events
+    ADD CONSTRAINT breaker_events_pkey PRIMARY KEY (id);
 
 
 --
@@ -3483,22 +1411,6 @@ ALTER TABLE ONLY public.catalog_sync_state
 
 ALTER TABLE ONLY public.consumption_counters
     ADD CONSTRAINT consumption_counters_pkey PRIMARY KEY (id);
-
-
---
--- Name: credential_pool_members credential_pool_members_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.credential_pool_members
-    ADD CONSTRAINT credential_pool_members_pkey PRIMARY KEY (id);
-
-
---
--- Name: credential_pools credential_pools_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.credential_pools
-    ADD CONSTRAINT credential_pools_pkey PRIMARY KEY (id);
 
 
 --
@@ -3558,11 +1470,43 @@ ALTER TABLE ONLY public.labs
 
 
 --
--- Name: model_providers model_providers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+-- Name: mcp_api_keys mcp_api_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.model_providers
-    ADD CONSTRAINT model_providers_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY public.mcp_api_keys
+    ADD CONSTRAINT mcp_api_keys_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: mcp_settings mcp_settings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mcp_settings
+    ADD CONSTRAINT mcp_settings_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: mcp_tool_settings mcp_tool_settings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.mcp_tool_settings
+    ADD CONSTRAINT mcp_tool_settings_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: model_route_targets model_route_targets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_route_targets
+    ADD CONSTRAINT model_route_targets_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: model_routes model_routes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_routes
+    ADD CONSTRAINT model_routes_pkey PRIMARY KEY (id);
 
 
 --
@@ -3630,11 +1574,27 @@ ALTER TABLE ONLY public.observability_destinations
 
 
 --
--- Name: provider_credentials provider_credentials_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+-- Name: provider_api_keys provider_api_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.provider_credentials
-    ADD CONSTRAINT provider_credentials_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY public.provider_api_keys
+    ADD CONSTRAINT provider_api_keys_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: provider_model_api_keys provider_model_api_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_model_api_keys
+    ADD CONSTRAINT provider_model_api_keys_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: provider_models provider_models_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_models
+    ADD CONSTRAINT provider_models_pkey PRIMARY KEY (id);
 
 
 --
@@ -3662,342 +1622,6 @@ ALTER TABLE ONLY public.request_logs_2026_07_26
 
 
 --
--- Name: request_logs_2026_09_18 request_logs_2026_09_18_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_09_18
-    ADD CONSTRAINT request_logs_2026_09_18_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_19 request_logs_2026_09_19_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_09_19
-    ADD CONSTRAINT request_logs_2026_09_19_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_20 request_logs_2026_09_20_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_09_20
-    ADD CONSTRAINT request_logs_2026_09_20_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_21 request_logs_2026_09_21_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_09_21
-    ADD CONSTRAINT request_logs_2026_09_21_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_22 request_logs_2026_09_22_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_09_22
-    ADD CONSTRAINT request_logs_2026_09_22_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_23 request_logs_2026_09_23_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_09_23
-    ADD CONSTRAINT request_logs_2026_09_23_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_17 request_logs_2026_10_17_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_17
-    ADD CONSTRAINT request_logs_2026_10_17_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_18 request_logs_2026_10_18_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_18
-    ADD CONSTRAINT request_logs_2026_10_18_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_19 request_logs_2026_10_19_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_19
-    ADD CONSTRAINT request_logs_2026_10_19_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_20 request_logs_2026_10_20_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_20
-    ADD CONSTRAINT request_logs_2026_10_20_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_21 request_logs_2026_10_21_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_21
-    ADD CONSTRAINT request_logs_2026_10_21_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_22 request_logs_2026_10_22_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_22
-    ADD CONSTRAINT request_logs_2026_10_22_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_23 request_logs_2026_10_23_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_23
-    ADD CONSTRAINT request_logs_2026_10_23_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_24 request_logs_2026_10_24_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_24
-    ADD CONSTRAINT request_logs_2026_10_24_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_25 request_logs_2026_10_25_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_25
-    ADD CONSTRAINT request_logs_2026_10_25_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_26 request_logs_2026_10_26_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_26
-    ADD CONSTRAINT request_logs_2026_10_26_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_27 request_logs_2026_10_27_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_27
-    ADD CONSTRAINT request_logs_2026_10_27_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_28 request_logs_2026_10_28_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_28
-    ADD CONSTRAINT request_logs_2026_10_28_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_29 request_logs_2026_10_29_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_29
-    ADD CONSTRAINT request_logs_2026_10_29_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_30 request_logs_2026_10_30_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_30
-    ADD CONSTRAINT request_logs_2026_10_30_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_31 request_logs_2026_10_31_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_10_31
-    ADD CONSTRAINT request_logs_2026_10_31_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_01 request_logs_2026_11_01_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_01
-    ADD CONSTRAINT request_logs_2026_11_01_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_02 request_logs_2026_11_02_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_02
-    ADD CONSTRAINT request_logs_2026_11_02_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_03 request_logs_2026_11_03_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_03
-    ADD CONSTRAINT request_logs_2026_11_03_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_04 request_logs_2026_11_04_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_04
-    ADD CONSTRAINT request_logs_2026_11_04_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_05 request_logs_2026_11_05_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_05
-    ADD CONSTRAINT request_logs_2026_11_05_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_06 request_logs_2026_11_06_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_06
-    ADD CONSTRAINT request_logs_2026_11_06_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_07 request_logs_2026_11_07_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_07
-    ADD CONSTRAINT request_logs_2026_11_07_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_08 request_logs_2026_11_08_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_08
-    ADD CONSTRAINT request_logs_2026_11_08_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_09 request_logs_2026_11_09_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_09
-    ADD CONSTRAINT request_logs_2026_11_09_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_10 request_logs_2026_11_10_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_10
-    ADD CONSTRAINT request_logs_2026_11_10_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_11 request_logs_2026_11_11_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_11
-    ADD CONSTRAINT request_logs_2026_11_11_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_12 request_logs_2026_11_12_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_12
-    ADD CONSTRAINT request_logs_2026_11_12_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_13 request_logs_2026_11_13_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_13
-    ADD CONSTRAINT request_logs_2026_11_13_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_14 request_logs_2026_11_14_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_14
-    ADD CONSTRAINT request_logs_2026_11_14_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_15 request_logs_2026_11_15_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_15
-    ADD CONSTRAINT request_logs_2026_11_15_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_16 request_logs_2026_11_16_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_16
-    ADD CONSTRAINT request_logs_2026_11_16_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_17 request_logs_2026_11_17_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_17
-    ADD CONSTRAINT request_logs_2026_11_17_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_18 request_logs_2026_11_18_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_18
-    ADD CONSTRAINT request_logs_2026_11_18_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_19 request_logs_2026_11_19_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_19
-    ADD CONSTRAINT request_logs_2026_11_19_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_20 request_logs_2026_11_20_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_20
-    ADD CONSTRAINT request_logs_2026_11_20_pkey PRIMARY KEY (id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_21 request_logs_2026_11_21_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.request_logs_2026_11_21
-    ADD CONSTRAINT request_logs_2026_11_21_pkey PRIMARY KEY (id, inserted_at);
-
-
---
 -- Name: request_logs_default request_logs_default_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4010,7 +1634,7 @@ ALTER TABLE ONLY public.request_logs_default
 --
 
 ALTER TABLE ONLY public.request_metrics_hourly
-    ADD CONSTRAINT request_metrics_hourly_bucket_key UNIQUE NULLS NOT DISTINCT (day, hour_utc, user_id, group_member_id, model_id, provider_id);
+    ADD CONSTRAINT request_metrics_hourly_bucket_key UNIQUE NULLS NOT DISTINCT (day, hour_utc, user_id, group_member_id, model_id, provider_id, subject_type, service_id, request_type, agent_type);
 
 
 --
@@ -4019,6 +1643,54 @@ ALTER TABLE ONLY public.request_metrics_hourly
 
 ALTER TABLE ONLY public.request_metrics_hourly
     ADD CONSTRAINT request_metrics_hourly_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: rollup_watermarks rollup_watermarks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.rollup_watermarks
+    ADD CONSTRAINT rollup_watermarks_pkey PRIMARY KEY (scope, hour_utc);
+
+
+--
+-- Name: router_configs router_configs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_configs
+    ADD CONSTRAINT router_configs_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: router_rules router_rules_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_rules
+    ADD CONSTRAINT router_rules_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: router_shadow_evaluations router_shadow_evaluations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_shadow_evaluations
+    ADD CONSTRAINT router_shadow_evaluations_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: router_use_case_models router_use_case_models_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_use_case_models
+    ADD CONSTRAINT router_use_case_models_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: router_use_cases router_use_cases_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_use_cases
+    ADD CONSTRAINT router_use_cases_pkey PRIMARY KEY (id);
 
 
 --
@@ -4120,206 +1792,10 @@ CREATE INDEX audit_logs_action_index ON ONLY public.audit_logs USING btree (acti
 
 
 --
--- Name: audit_logs_2026_09_action_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_09_action_idx ON public.audit_logs_2026_09 USING btree (action);
-
-
---
 -- Name: audit_logs_actor_email_index; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX audit_logs_actor_email_index ON ONLY public.audit_logs USING btree (actor_email);
-
-
---
--- Name: audit_logs_2026_09_actor_email_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_09_actor_email_idx ON public.audit_logs_2026_09 USING btree (actor_email);
-
-
---
--- Name: audit_logs_entity_index; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_entity_index ON ONLY public.audit_logs USING btree (entity_type, entity_id);
-
-
---
--- Name: audit_logs_2026_09_entity_type_entity_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_09_entity_type_entity_id_idx ON public.audit_logs_2026_09 USING btree (entity_type, entity_id);
-
-
---
--- Name: audit_logs_inserted_id_desc_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_inserted_id_desc_idx ON ONLY public.audit_logs USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: audit_logs_2026_09_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_09_inserted_at_id_idx ON public.audit_logs_2026_09 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: audit_logs_user_id_index; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_user_id_index ON ONLY public.audit_logs USING btree (user_id);
-
-
---
--- Name: audit_logs_2026_09_user_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_09_user_id_idx ON public.audit_logs_2026_09 USING btree (user_id);
-
-
---
--- Name: audit_logs_2026_10_action_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_10_action_idx ON public.audit_logs_2026_10 USING btree (action);
-
-
---
--- Name: audit_logs_2026_10_actor_email_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_10_actor_email_idx ON public.audit_logs_2026_10 USING btree (actor_email);
-
-
---
--- Name: audit_logs_2026_10_entity_type_entity_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_10_entity_type_entity_id_idx ON public.audit_logs_2026_10 USING btree (entity_type, entity_id);
-
-
---
--- Name: audit_logs_2026_10_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_10_inserted_at_id_idx ON public.audit_logs_2026_10 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: audit_logs_2026_10_user_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_10_user_id_idx ON public.audit_logs_2026_10 USING btree (user_id);
-
-
---
--- Name: audit_logs_2026_11_action_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_11_action_idx ON public.audit_logs_2026_11 USING btree (action);
-
-
---
--- Name: audit_logs_2026_11_actor_email_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_11_actor_email_idx ON public.audit_logs_2026_11 USING btree (actor_email);
-
-
---
--- Name: audit_logs_2026_11_entity_type_entity_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_11_entity_type_entity_id_idx ON public.audit_logs_2026_11 USING btree (entity_type, entity_id);
-
-
---
--- Name: audit_logs_2026_11_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_11_inserted_at_id_idx ON public.audit_logs_2026_11 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: audit_logs_2026_11_user_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_11_user_id_idx ON public.audit_logs_2026_11 USING btree (user_id);
-
-
---
--- Name: audit_logs_2026_12_action_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_12_action_idx ON public.audit_logs_2026_12 USING btree (action);
-
-
---
--- Name: audit_logs_2026_12_actor_email_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_12_actor_email_idx ON public.audit_logs_2026_12 USING btree (actor_email);
-
-
---
--- Name: audit_logs_2026_12_entity_type_entity_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_12_entity_type_entity_id_idx ON public.audit_logs_2026_12 USING btree (entity_type, entity_id);
-
-
---
--- Name: audit_logs_2026_12_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_12_inserted_at_id_idx ON public.audit_logs_2026_12 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: audit_logs_2026_12_user_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2026_12_user_id_idx ON public.audit_logs_2026_12 USING btree (user_id);
-
-
---
--- Name: audit_logs_2027_01_action_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2027_01_action_idx ON public.audit_logs_2027_01 USING btree (action);
-
-
---
--- Name: audit_logs_2027_01_actor_email_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2027_01_actor_email_idx ON public.audit_logs_2027_01 USING btree (actor_email);
-
-
---
--- Name: audit_logs_2027_01_entity_type_entity_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2027_01_entity_type_entity_id_idx ON public.audit_logs_2027_01 USING btree (entity_type, entity_id);
-
-
---
--- Name: audit_logs_2027_01_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2027_01_inserted_at_id_idx ON public.audit_logs_2027_01 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: audit_logs_2027_01_user_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX audit_logs_2027_01_user_id_idx ON public.audit_logs_2027_01 USING btree (user_id);
 
 
 --
@@ -4337,10 +1813,24 @@ CREATE INDEX audit_logs_default_actor_email_idx ON public.audit_logs_default USI
 
 
 --
+-- Name: audit_logs_entity_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_logs_entity_index ON ONLY public.audit_logs USING btree (entity_type, entity_id);
+
+
+--
 -- Name: audit_logs_default_entity_type_entity_id_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX audit_logs_default_entity_type_entity_id_idx ON public.audit_logs_default USING btree (entity_type, entity_id);
+
+
+--
+-- Name: audit_logs_inserted_id_desc_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_logs_inserted_id_desc_idx ON ONLY public.audit_logs USING btree (inserted_at DESC, id DESC);
 
 
 --
@@ -4351,10 +1841,52 @@ CREATE INDEX audit_logs_default_inserted_at_id_idx ON public.audit_logs_default 
 
 
 --
+-- Name: audit_logs_ip_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_logs_ip_index ON ONLY public.audit_logs USING btree (ip);
+
+
+--
+-- Name: audit_logs_default_ip_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_logs_default_ip_idx ON public.audit_logs_default USING btree (ip);
+
+
+--
+-- Name: audit_logs_target_label_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_logs_target_label_index ON ONLY public.audit_logs USING btree (target_label);
+
+
+--
+-- Name: audit_logs_default_target_label_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_logs_default_target_label_idx ON public.audit_logs_default USING btree (target_label);
+
+
+--
+-- Name: audit_logs_user_id_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_logs_user_id_index ON ONLY public.audit_logs USING btree (user_id);
+
+
+--
 -- Name: audit_logs_default_user_id_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX audit_logs_default_user_id_idx ON public.audit_logs_default USING btree (user_id);
+
+
+--
+-- Name: breaker_events_credential_id_inserted_at_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX breaker_events_credential_id_inserted_at_index ON public.breaker_events USING btree (credential_id, inserted_at);
 
 
 --
@@ -4365,13 +1897,6 @@ CREATE INDEX catalog_providers_status_index ON public.catalog_providers USING bt
 
 
 --
--- Name: consumption_counters_user_day_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX consumption_counters_user_day_idx ON public.consumption_counters USING btree (user_id, day) WHERE (user_id IS NOT NULL);
-
-
---
 -- Name: consumption_counters_service_day_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4379,24 +1904,10 @@ CREATE UNIQUE INDEX consumption_counters_service_day_idx ON public.consumption_c
 
 
 --
--- Name: credential_pool_members_pool_id_credential_id_unique_index; Type: INDEX; Schema: public; Owner: -
+-- Name: consumption_counters_user_day_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX credential_pool_members_pool_id_credential_id_unique_index ON public.credential_pool_members USING btree (pool_id, credential_id);
-
-
---
--- Name: credential_pools_id_provider_id_unique_index; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX credential_pools_id_provider_id_unique_index ON public.credential_pools USING btree (id, provider_id);
-
-
---
--- Name: credential_pools_provider_id_name_unique_index; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX credential_pools_provider_id_name_unique_index ON public.credential_pools USING btree (provider_id, name);
+CREATE UNIQUE INDEX consumption_counters_user_day_idx ON public.consumption_counters USING btree (user_id, day) WHERE (user_id IS NOT NULL);
 
 
 --
@@ -4477,45 +1988,94 @@ CREATE INDEX labs_status_index ON public.labs USING btree (status);
 
 
 --
--- Name: model_providers_global_credential_unique_index; Type: INDEX; Schema: public; Owner: -
+-- Name: mcp_api_keys_created_by_user_id_index; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX model_providers_global_credential_unique_index ON public.model_providers USING btree (credential_id, model_id) WHERE ((exclusive_to_group_member_id IS NULL) AND (exclusive_to_group_id IS NULL) AND (exclusive_to_service_id IS NULL));
-
-
---
--- Name: model_providers_global_pool_unique_index; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX model_providers_global_pool_unique_index ON public.model_providers USING btree (pool_id, model_id) WHERE ((exclusive_to_group_member_id IS NULL) AND (exclusive_to_group_id IS NULL) AND (exclusive_to_service_id IS NULL));
+CREATE INDEX mcp_api_keys_created_by_user_id_index ON public.mcp_api_keys USING btree (created_by_user_id);
 
 
 --
--- Name: model_providers_group_exclusive_target_unique_index; Type: INDEX; Schema: public; Owner: -
+-- Name: mcp_api_keys_key_hash_index; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX model_providers_group_exclusive_target_unique_index ON public.model_providers USING btree (model_id, exclusive_to_group_id) WHERE (exclusive_to_group_id IS NOT NULL);
-
-
---
--- Name: model_providers_member_exclusive_target_unique_index; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX model_providers_member_exclusive_target_unique_index ON public.model_providers USING btree (model_id, exclusive_to_group_member_id) WHERE (exclusive_to_group_member_id IS NOT NULL);
+CREATE UNIQUE INDEX mcp_api_keys_key_hash_index ON public.mcp_api_keys USING btree (key_hash);
 
 
 --
--- Name: model_providers_model_id_index; Type: INDEX; Schema: public; Owner: -
+-- Name: mcp_api_keys_last_used_at_index; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX model_providers_model_id_index ON public.model_providers USING btree (model_id);
+CREATE INDEX mcp_api_keys_last_used_at_index ON public.mcp_api_keys USING btree (last_used_at);
 
 
 --
--- Name: model_providers_service_exclusive_target_unique_index; Type: INDEX; Schema: public; Owner: -
+-- Name: mcp_tool_settings_tool_name_index; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX model_providers_service_exclusive_target_unique_index ON public.model_providers USING btree (model_id, exclusive_to_service_id) WHERE (exclusive_to_service_id IS NOT NULL);
+CREATE UNIQUE INDEX mcp_tool_settings_tool_name_index ON public.mcp_tool_settings USING btree (tool_name);
+
+
+--
+-- Name: model_route_targets_route_target_unique_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_route_targets_route_target_unique_index ON public.model_route_targets USING btree (model_route_id, target_type, target_id);
+
+
+--
+-- Name: model_route_targets_target_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_route_targets_target_index ON public.model_route_targets USING btree (target_type, target_id);
+
+
+--
+-- Name: model_routes_global_unique_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_routes_global_unique_index ON public.model_routes USING btree (model_id, provider_model_id) WHERE ((exclusive_scope)::text = 'global'::text);
+
+
+--
+-- Name: model_routes_group_exclusive_offer_unique_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_routes_group_exclusive_offer_unique_index ON public.model_routes USING btree (model_id, exclusive_to_group_id, provider_model_id) WHERE (exclusive_to_group_id IS NOT NULL);
+
+
+--
+-- Name: model_routes_member_exclusive_offer_unique_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_routes_member_exclusive_offer_unique_index ON public.model_routes USING btree (model_id, exclusive_to_group_member_id, provider_model_id) WHERE (exclusive_to_group_member_id IS NOT NULL);
+
+
+--
+-- Name: model_routes_model_id_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_routes_model_id_index ON public.model_routes USING btree (model_id);
+
+
+--
+-- Name: model_routes_provider_model_id_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX model_routes_provider_model_id_index ON public.model_routes USING btree (provider_model_id);
+
+
+--
+-- Name: model_routes_router_unique_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_routes_router_unique_index ON public.model_routes USING btree (model_id, provider_model_id) WHERE ((exclusive_scope)::text = 'router'::text);
+
+
+--
+-- Name: model_routes_service_exclusive_offer_unique_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX model_routes_service_exclusive_offer_unique_index ON public.model_routes USING btree (model_id, exclusive_to_service_id, provider_model_id) WHERE (exclusive_to_service_id IS NOT NULL);
 
 
 --
@@ -4596,17 +2156,66 @@ CREATE INDEX oban_jobs_state_queue_priority_scheduled_at_id_index ON public.oban
 
 
 --
--- Name: provider_credentials_id_provider_id_unique_index; Type: INDEX; Schema: public; Owner: -
+-- Name: provider_api_keys_id_provider_id_unique_index; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX provider_credentials_id_provider_id_unique_index ON public.provider_credentials USING btree (id, provider_id);
+CREATE UNIQUE INDEX provider_api_keys_id_provider_id_unique_index ON public.provider_api_keys USING btree (id, provider_id);
 
 
 --
--- Name: provider_credentials_provider_id_index; Type: INDEX; Schema: public; Owner: -
+-- Name: provider_api_keys_provider_id_index; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX provider_credentials_provider_id_index ON public.provider_credentials USING btree (provider_id);
+CREATE INDEX provider_api_keys_provider_id_index ON public.provider_api_keys USING btree (provider_id);
+
+
+--
+-- Name: provider_api_keys_provider_id_position_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_api_keys_provider_id_position_index ON public.provider_api_keys USING btree (provider_id, "position");
+
+
+--
+-- Name: provider_model_api_keys_api_key_id_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_model_api_keys_api_key_id_index ON public.provider_model_api_keys USING btree (api_key_id);
+
+
+--
+-- Name: provider_model_api_keys_provider_model_id_api_key_id_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX provider_model_api_keys_provider_model_id_api_key_id_index ON public.provider_model_api_keys USING btree (provider_model_id, api_key_id);
+
+
+--
+-- Name: provider_model_api_keys_provider_model_id_position_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX provider_model_api_keys_provider_model_id_position_index ON public.provider_model_api_keys USING btree (provider_model_id, "position");
+
+
+--
+-- Name: provider_models_id_provider_id_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX provider_models_id_provider_id_index ON public.provider_models USING btree (id, provider_id);
+
+
+--
+-- Name: provider_models_provider_id_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_models_provider_id_index ON public.provider_models USING btree (provider_id);
+
+
+--
+-- Name: provider_models_provider_id_upstream_model_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX provider_models_provider_id_upstream_model_index ON public.provider_models USING btree (provider_id, upstream_model);
 
 
 --
@@ -4614,6 +2223,13 @@ CREATE INDEX provider_credentials_provider_id_index ON public.provider_credentia
 --
 
 CREATE UNIQUE INDEX providers_builtin_key_unique_index ON public.providers USING btree (key) WHERE (key IS NOT NULL);
+
+
+--
+-- Name: providers_default_api_key_id_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX providers_default_api_key_id_index ON public.providers USING btree (default_api_key_id);
 
 
 --
@@ -4634,14 +2250,14 @@ CREATE INDEX request_logs_2026_07_26_agent_type_inserted_at_idx ON public.reques
 -- Name: request_logs_api_key_inserted_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX request_logs_api_key_inserted_idx ON ONLY public.request_logs USING btree (api_key_id, inserted_at);
+CREATE INDEX request_logs_api_key_inserted_idx ON ONLY public.request_logs USING btree (api_key_id, inserted_at) INCLUDE (id, provider_cost_usd);
 
 
 --
--- Name: request_logs_2026_07_26_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
+-- Name: request_logs_2026_07_26_api_key_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX request_logs_2026_07_26_api_key_id_inserted_at_idx ON public.request_logs_2026_07_26 USING btree (api_key_id, inserted_at);
+CREATE INDEX request_logs_2026_07_26_api_key_id_inserted_at_id_provider__idx ON public.request_logs_2026_07_26 USING btree (api_key_id, inserted_at) INCLUDE (id, provider_cost_usd);
 
 
 --
@@ -4698,6 +2314,34 @@ CREATE INDEX request_logs_inserted_id_desc_idx ON ONLY public.request_logs USING
 --
 
 CREATE INDEX request_logs_2026_07_26_inserted_at_id_idx ON public.request_logs_2026_07_26 USING btree (inserted_at DESC, id DESC);
+
+
+--
+-- Name: request_logs_routed_via_router_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_routed_via_router_inserted_at_idx ON ONLY public.request_logs USING btree (inserted_at) WHERE (routed_via_router = true);
+
+
+--
+-- Name: request_logs_2026_07_26_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_2026_07_26_inserted_at_idx ON public.request_logs_2026_07_26 USING btree (inserted_at) WHERE (routed_via_router = true);
+
+
+--
+-- Name: request_logs_cost_source_unpriced_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_cost_source_unpriced_idx ON ONLY public.request_logs USING btree (inserted_at) WHERE ((cost_source)::text = 'unpriced'::text);
+
+
+--
+-- Name: request_logs_2026_07_26_inserted_at_idx1; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_2026_07_26_inserted_at_idx1 ON public.request_logs_2026_07_26 USING btree (inserted_at) WHERE ((cost_source)::text = 'unpriced'::text);
 
 
 --
@@ -4771,3853 +2415,59 @@ CREATE INDEX request_logs_2026_07_26_provider_id_inserted_at_idx ON public.reque
 
 
 --
+-- Name: request_logs_provider_model_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_provider_model_inserted_at_idx ON ONLY public.request_logs USING btree (provider_model_id, inserted_at);
+
+
+--
+-- Name: request_logs_2026_07_26_provider_model_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_2026_07_26_provider_model_id_inserted_at_idx ON public.request_logs_2026_07_26 USING btree (provider_model_id, inserted_at);
+
+
+--
+-- Name: request_logs_service_key_inserted_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_service_key_inserted_idx ON ONLY public.request_logs USING btree (service_id, api_key_id, inserted_at) INCLUDE (id, model_requested, provider_cost_usd, prompt_tokens, completion_tokens, request_type, status_code, api_key_prefix);
+
+
+--
+-- Name: request_logs_2026_07_26_service_id_api_key_id_inserted_at_i_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_2026_07_26_service_id_api_key_id_inserted_at_i_idx ON public.request_logs_2026_07_26 USING btree (service_id, api_key_id, inserted_at) INCLUDE (id, model_requested, provider_cost_usd, prompt_tokens, completion_tokens, request_type, status_code, api_key_prefix);
+
+
+--
 -- Name: request_logs_service_spend_covering_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX request_logs_service_spend_covering_idx ON ONLY public.request_logs USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
+CREATE INDEX request_logs_service_spend_covering_idx ON ONLY public.request_logs USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix, subject_type, request_type);
 
 
 --
 -- Name: request_logs_2026_07_26_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX request_logs_2026_07_26_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_07_26 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
+CREATE INDEX request_logs_2026_07_26_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_07_26 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix, subject_type, request_type);
 
 
 --
 -- Name: request_logs_user_spend_covering_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX request_logs_user_spend_covering_idx ON ONLY public.request_logs USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
+CREATE INDEX request_logs_user_spend_covering_idx ON ONLY public.request_logs USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix, api_key_id, subject_type, request_type);
 
 
 --
 -- Name: request_logs_2026_07_26_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX request_logs_2026_07_26_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_07_26 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_18_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_agent_type_inserted_at_idx ON public.request_logs_2026_09_18 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_18_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_api_key_id_inserted_at_idx ON public.request_logs_2026_09_18 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_18_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_credential_id_inserted_at_idx ON public.request_logs_2026_09_18 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_18_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_09_18 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_18_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_09_18 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_18_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_inserted_at_id_idx ON public.request_logs_2026_09_18 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_09_18_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_inserted_at_status_code_idx ON public.request_logs_2026_09_18 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_09_18_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_model_alias_id_inserted_at_idx ON public.request_logs_2026_09_18 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_18_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_model_provider_id_inserted_at_idx ON public.request_logs_2026_09_18 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_18_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_09_18_oban_job_id_inserted_at_idx ON public.request_logs_2026_09_18 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_18_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_provider_id_inserted_at_idx ON public.request_logs_2026_09_18 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_18_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_09_18 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_18_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_18_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_09_18 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_19_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_agent_type_inserted_at_idx ON public.request_logs_2026_09_19 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_19_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_api_key_id_inserted_at_idx ON public.request_logs_2026_09_19 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_19_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_credential_id_inserted_at_idx ON public.request_logs_2026_09_19 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_19_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_09_19 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_19_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_09_19 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_19_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_inserted_at_id_idx ON public.request_logs_2026_09_19 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_09_19_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_inserted_at_status_code_idx ON public.request_logs_2026_09_19 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_09_19_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_model_alias_id_inserted_at_idx ON public.request_logs_2026_09_19 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_19_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_model_provider_id_inserted_at_idx ON public.request_logs_2026_09_19 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_19_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_09_19_oban_job_id_inserted_at_idx ON public.request_logs_2026_09_19 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_19_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_provider_id_inserted_at_idx ON public.request_logs_2026_09_19 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_19_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_09_19 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_19_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_19_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_09_19 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_20_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_agent_type_inserted_at_idx ON public.request_logs_2026_09_20 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_20_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_api_key_id_inserted_at_idx ON public.request_logs_2026_09_20 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_20_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_credential_id_inserted_at_idx ON public.request_logs_2026_09_20 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_20_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_09_20 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_20_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_09_20 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_20_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_inserted_at_id_idx ON public.request_logs_2026_09_20 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_09_20_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_inserted_at_status_code_idx ON public.request_logs_2026_09_20 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_09_20_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_model_alias_id_inserted_at_idx ON public.request_logs_2026_09_20 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_20_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_model_provider_id_inserted_at_idx ON public.request_logs_2026_09_20 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_20_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_09_20_oban_job_id_inserted_at_idx ON public.request_logs_2026_09_20 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_20_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_provider_id_inserted_at_idx ON public.request_logs_2026_09_20 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_20_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_09_20 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_20_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_20_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_09_20 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_21_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_agent_type_inserted_at_idx ON public.request_logs_2026_09_21 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_21_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_api_key_id_inserted_at_idx ON public.request_logs_2026_09_21 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_21_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_credential_id_inserted_at_idx ON public.request_logs_2026_09_21 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_21_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_09_21 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_21_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_09_21 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_21_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_inserted_at_id_idx ON public.request_logs_2026_09_21 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_09_21_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_inserted_at_status_code_idx ON public.request_logs_2026_09_21 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_09_21_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_model_alias_id_inserted_at_idx ON public.request_logs_2026_09_21 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_21_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_model_provider_id_inserted_at_idx ON public.request_logs_2026_09_21 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_21_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_09_21_oban_job_id_inserted_at_idx ON public.request_logs_2026_09_21 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_21_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_provider_id_inserted_at_idx ON public.request_logs_2026_09_21 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_21_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_09_21 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_21_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_21_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_09_21 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_22_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_agent_type_inserted_at_idx ON public.request_logs_2026_09_22 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_22_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_api_key_id_inserted_at_idx ON public.request_logs_2026_09_22 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_22_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_credential_id_inserted_at_idx ON public.request_logs_2026_09_22 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_22_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_09_22 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_22_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_09_22 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_22_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_inserted_at_id_idx ON public.request_logs_2026_09_22 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_09_22_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_inserted_at_status_code_idx ON public.request_logs_2026_09_22 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_09_22_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_model_alias_id_inserted_at_idx ON public.request_logs_2026_09_22 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_22_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_model_provider_id_inserted_at_idx ON public.request_logs_2026_09_22 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_22_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_09_22_oban_job_id_inserted_at_idx ON public.request_logs_2026_09_22 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_22_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_provider_id_inserted_at_idx ON public.request_logs_2026_09_22 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_22_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_09_22 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_22_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_22_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_09_22 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_23_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_agent_type_inserted_at_idx ON public.request_logs_2026_09_23 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_23_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_api_key_id_inserted_at_idx ON public.request_logs_2026_09_23 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_23_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_credential_id_inserted_at_idx ON public.request_logs_2026_09_23 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_23_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_09_23 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_09_23_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_09_23 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_23_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_inserted_at_id_idx ON public.request_logs_2026_09_23 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_09_23_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_inserted_at_status_code_idx ON public.request_logs_2026_09_23 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_09_23_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_model_alias_id_inserted_at_idx ON public.request_logs_2026_09_23 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_23_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_model_provider_id_inserted_at_idx ON public.request_logs_2026_09_23 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_09_23_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_09_23_oban_job_id_inserted_at_idx ON public.request_logs_2026_09_23 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_23_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_provider_id_inserted_at_idx ON public.request_logs_2026_09_23 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_09_23_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_09_23 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_09_23_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_09_23_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_09_23 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_17_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_agent_type_inserted_at_idx ON public.request_logs_2026_10_17 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_17_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_api_key_id_inserted_at_idx ON public.request_logs_2026_10_17 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_17_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_credential_id_inserted_at_idx ON public.request_logs_2026_10_17 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_17_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_17 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_17_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_17 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_17_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_inserted_at_id_idx ON public.request_logs_2026_10_17 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_17_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_inserted_at_status_code_idx ON public.request_logs_2026_10_17 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_17_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_17 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_17_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_17 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_17_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_17_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_17 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_17_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_provider_id_inserted_at_idx ON public.request_logs_2026_10_17 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_17_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_17 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_17_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_17_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_17 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_18_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_agent_type_inserted_at_idx ON public.request_logs_2026_10_18 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_18_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_api_key_id_inserted_at_idx ON public.request_logs_2026_10_18 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_18_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_credential_id_inserted_at_idx ON public.request_logs_2026_10_18 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_18_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_18 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_18_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_18 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_18_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_inserted_at_id_idx ON public.request_logs_2026_10_18 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_18_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_inserted_at_status_code_idx ON public.request_logs_2026_10_18 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_18_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_18 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_18_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_18 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_18_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_18_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_18 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_18_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_provider_id_inserted_at_idx ON public.request_logs_2026_10_18 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_18_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_18 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_18_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_18_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_18 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_19_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_agent_type_inserted_at_idx ON public.request_logs_2026_10_19 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_19_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_api_key_id_inserted_at_idx ON public.request_logs_2026_10_19 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_19_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_credential_id_inserted_at_idx ON public.request_logs_2026_10_19 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_19_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_19 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_19_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_19 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_19_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_inserted_at_id_idx ON public.request_logs_2026_10_19 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_19_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_inserted_at_status_code_idx ON public.request_logs_2026_10_19 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_19_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_19 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_19_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_19 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_19_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_19_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_19 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_19_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_provider_id_inserted_at_idx ON public.request_logs_2026_10_19 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_19_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_19 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_19_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_19_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_19 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_20_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_agent_type_inserted_at_idx ON public.request_logs_2026_10_20 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_20_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_api_key_id_inserted_at_idx ON public.request_logs_2026_10_20 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_20_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_credential_id_inserted_at_idx ON public.request_logs_2026_10_20 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_20_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_20 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_20_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_20 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_20_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_inserted_at_id_idx ON public.request_logs_2026_10_20 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_20_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_inserted_at_status_code_idx ON public.request_logs_2026_10_20 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_20_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_20 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_20_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_20 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_20_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_20_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_20 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_20_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_provider_id_inserted_at_idx ON public.request_logs_2026_10_20 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_20_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_20 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_20_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_20_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_20 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_21_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_agent_type_inserted_at_idx ON public.request_logs_2026_10_21 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_21_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_api_key_id_inserted_at_idx ON public.request_logs_2026_10_21 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_21_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_credential_id_inserted_at_idx ON public.request_logs_2026_10_21 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_21_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_21 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_21_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_21 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_21_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_inserted_at_id_idx ON public.request_logs_2026_10_21 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_21_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_inserted_at_status_code_idx ON public.request_logs_2026_10_21 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_21_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_21 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_21_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_21 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_21_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_21_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_21 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_21_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_provider_id_inserted_at_idx ON public.request_logs_2026_10_21 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_21_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_21 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_21_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_21_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_21 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_22_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_agent_type_inserted_at_idx ON public.request_logs_2026_10_22 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_22_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_api_key_id_inserted_at_idx ON public.request_logs_2026_10_22 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_22_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_credential_id_inserted_at_idx ON public.request_logs_2026_10_22 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_22_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_22 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_22_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_22 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_22_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_inserted_at_id_idx ON public.request_logs_2026_10_22 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_22_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_inserted_at_status_code_idx ON public.request_logs_2026_10_22 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_22_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_22 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_22_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_22 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_22_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_22_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_22 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_22_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_provider_id_inserted_at_idx ON public.request_logs_2026_10_22 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_22_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_22 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_22_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_22_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_22 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_23_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_agent_type_inserted_at_idx ON public.request_logs_2026_10_23 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_23_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_api_key_id_inserted_at_idx ON public.request_logs_2026_10_23 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_23_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_credential_id_inserted_at_idx ON public.request_logs_2026_10_23 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_23_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_23 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_23_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_23 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_23_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_inserted_at_id_idx ON public.request_logs_2026_10_23 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_23_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_inserted_at_status_code_idx ON public.request_logs_2026_10_23 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_23_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_23 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_23_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_23 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_23_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_23_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_23 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_23_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_provider_id_inserted_at_idx ON public.request_logs_2026_10_23 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_23_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_23 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_23_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_23_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_23 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_24_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_agent_type_inserted_at_idx ON public.request_logs_2026_10_24 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_24_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_api_key_id_inserted_at_idx ON public.request_logs_2026_10_24 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_24_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_credential_id_inserted_at_idx ON public.request_logs_2026_10_24 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_24_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_24 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_24_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_24 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_24_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_inserted_at_id_idx ON public.request_logs_2026_10_24 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_24_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_inserted_at_status_code_idx ON public.request_logs_2026_10_24 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_24_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_24 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_24_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_24 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_24_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_24_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_24 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_24_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_provider_id_inserted_at_idx ON public.request_logs_2026_10_24 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_24_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_24 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_24_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_24_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_24 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_25_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_agent_type_inserted_at_idx ON public.request_logs_2026_10_25 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_25_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_api_key_id_inserted_at_idx ON public.request_logs_2026_10_25 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_25_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_credential_id_inserted_at_idx ON public.request_logs_2026_10_25 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_25_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_25 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_25_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_25 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_25_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_inserted_at_id_idx ON public.request_logs_2026_10_25 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_25_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_inserted_at_status_code_idx ON public.request_logs_2026_10_25 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_25_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_25 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_25_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_25 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_25_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_25_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_25 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_25_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_provider_id_inserted_at_idx ON public.request_logs_2026_10_25 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_25_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_25 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_25_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_25_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_25 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_26_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_agent_type_inserted_at_idx ON public.request_logs_2026_10_26 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_26_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_api_key_id_inserted_at_idx ON public.request_logs_2026_10_26 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_26_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_credential_id_inserted_at_idx ON public.request_logs_2026_10_26 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_26_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_26 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_26_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_26 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_26_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_inserted_at_id_idx ON public.request_logs_2026_10_26 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_26_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_inserted_at_status_code_idx ON public.request_logs_2026_10_26 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_26_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_26 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_26_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_26 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_26_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_26_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_26 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_26_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_provider_id_inserted_at_idx ON public.request_logs_2026_10_26 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_26_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_26 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_26_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_26_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_26 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_27_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_agent_type_inserted_at_idx ON public.request_logs_2026_10_27 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_27_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_api_key_id_inserted_at_idx ON public.request_logs_2026_10_27 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_27_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_credential_id_inserted_at_idx ON public.request_logs_2026_10_27 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_27_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_27 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_27_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_27 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_27_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_inserted_at_id_idx ON public.request_logs_2026_10_27 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_27_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_inserted_at_status_code_idx ON public.request_logs_2026_10_27 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_27_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_27 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_27_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_27 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_27_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_27_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_27 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_27_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_provider_id_inserted_at_idx ON public.request_logs_2026_10_27 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_27_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_27 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_27_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_27_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_27 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_28_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_agent_type_inserted_at_idx ON public.request_logs_2026_10_28 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_28_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_api_key_id_inserted_at_idx ON public.request_logs_2026_10_28 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_28_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_credential_id_inserted_at_idx ON public.request_logs_2026_10_28 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_28_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_28 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_28_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_28 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_28_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_inserted_at_id_idx ON public.request_logs_2026_10_28 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_28_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_inserted_at_status_code_idx ON public.request_logs_2026_10_28 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_28_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_28 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_28_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_28 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_28_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_28_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_28 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_28_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_provider_id_inserted_at_idx ON public.request_logs_2026_10_28 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_28_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_28 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_28_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_28_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_28 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_29_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_agent_type_inserted_at_idx ON public.request_logs_2026_10_29 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_29_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_api_key_id_inserted_at_idx ON public.request_logs_2026_10_29 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_29_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_credential_id_inserted_at_idx ON public.request_logs_2026_10_29 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_29_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_29 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_29_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_29 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_29_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_inserted_at_id_idx ON public.request_logs_2026_10_29 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_29_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_inserted_at_status_code_idx ON public.request_logs_2026_10_29 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_29_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_29 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_29_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_29 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_29_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_29_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_29 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_29_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_provider_id_inserted_at_idx ON public.request_logs_2026_10_29 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_29_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_29 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_29_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_29_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_29 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_30_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_agent_type_inserted_at_idx ON public.request_logs_2026_10_30 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_30_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_api_key_id_inserted_at_idx ON public.request_logs_2026_10_30 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_30_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_credential_id_inserted_at_idx ON public.request_logs_2026_10_30 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_30_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_30 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_30_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_30 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_30_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_inserted_at_id_idx ON public.request_logs_2026_10_30 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_30_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_inserted_at_status_code_idx ON public.request_logs_2026_10_30 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_30_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_30 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_30_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_30 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_30_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_30_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_30 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_30_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_provider_id_inserted_at_idx ON public.request_logs_2026_10_30 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_30_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_30 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_30_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_30_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_30 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_31_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_agent_type_inserted_at_idx ON public.request_logs_2026_10_31 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_31_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_api_key_id_inserted_at_idx ON public.request_logs_2026_10_31 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_31_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_credential_id_inserted_at_idx ON public.request_logs_2026_10_31 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_31_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_10_31 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_10_31_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_10_31 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_31_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_inserted_at_id_idx ON public.request_logs_2026_10_31 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_10_31_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_inserted_at_status_code_idx ON public.request_logs_2026_10_31 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_10_31_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_model_alias_id_inserted_at_idx ON public.request_logs_2026_10_31 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_31_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_model_provider_id_inserted_at_idx ON public.request_logs_2026_10_31 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_10_31_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_10_31_oban_job_id_inserted_at_idx ON public.request_logs_2026_10_31 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_31_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_provider_id_inserted_at_idx ON public.request_logs_2026_10_31 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_10_31_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_10_31 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_10_31_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_10_31_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_10_31 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_01_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_agent_type_inserted_at_idx ON public.request_logs_2026_11_01 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_01_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_api_key_id_inserted_at_idx ON public.request_logs_2026_11_01 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_01_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_credential_id_inserted_at_idx ON public.request_logs_2026_11_01 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_01_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_01 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_01_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_01 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_01_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_inserted_at_id_idx ON public.request_logs_2026_11_01 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_01_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_inserted_at_status_code_idx ON public.request_logs_2026_11_01 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_01_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_01 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_01_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_01 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_01_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_01_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_01 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_01_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_provider_id_inserted_at_idx ON public.request_logs_2026_11_01 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_01_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_01 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_01_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_01_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_01 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_02_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_agent_type_inserted_at_idx ON public.request_logs_2026_11_02 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_02_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_api_key_id_inserted_at_idx ON public.request_logs_2026_11_02 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_02_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_credential_id_inserted_at_idx ON public.request_logs_2026_11_02 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_02_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_02 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_02_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_02 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_02_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_inserted_at_id_idx ON public.request_logs_2026_11_02 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_02_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_inserted_at_status_code_idx ON public.request_logs_2026_11_02 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_02_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_02 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_02_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_02 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_02_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_02_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_02 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_02_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_provider_id_inserted_at_idx ON public.request_logs_2026_11_02 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_02_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_02 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_02_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_02_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_02 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_03_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_agent_type_inserted_at_idx ON public.request_logs_2026_11_03 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_03_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_api_key_id_inserted_at_idx ON public.request_logs_2026_11_03 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_03_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_credential_id_inserted_at_idx ON public.request_logs_2026_11_03 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_03_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_03 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_03_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_03 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_03_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_inserted_at_id_idx ON public.request_logs_2026_11_03 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_03_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_inserted_at_status_code_idx ON public.request_logs_2026_11_03 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_03_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_03 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_03_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_03 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_03_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_03_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_03 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_03_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_provider_id_inserted_at_idx ON public.request_logs_2026_11_03 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_03_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_03 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_03_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_03_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_03 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_04_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_agent_type_inserted_at_idx ON public.request_logs_2026_11_04 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_04_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_api_key_id_inserted_at_idx ON public.request_logs_2026_11_04 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_04_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_credential_id_inserted_at_idx ON public.request_logs_2026_11_04 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_04_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_04 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_04_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_04 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_04_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_inserted_at_id_idx ON public.request_logs_2026_11_04 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_04_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_inserted_at_status_code_idx ON public.request_logs_2026_11_04 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_04_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_04 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_04_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_04 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_04_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_04_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_04 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_04_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_provider_id_inserted_at_idx ON public.request_logs_2026_11_04 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_04_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_04 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_04_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_04_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_04 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_05_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_agent_type_inserted_at_idx ON public.request_logs_2026_11_05 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_05_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_api_key_id_inserted_at_idx ON public.request_logs_2026_11_05 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_05_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_credential_id_inserted_at_idx ON public.request_logs_2026_11_05 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_05_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_05 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_05_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_05 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_05_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_inserted_at_id_idx ON public.request_logs_2026_11_05 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_05_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_inserted_at_status_code_idx ON public.request_logs_2026_11_05 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_05_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_05 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_05_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_05 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_05_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_05_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_05 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_05_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_provider_id_inserted_at_idx ON public.request_logs_2026_11_05 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_05_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_05 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_05_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_05_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_05 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_06_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_agent_type_inserted_at_idx ON public.request_logs_2026_11_06 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_06_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_api_key_id_inserted_at_idx ON public.request_logs_2026_11_06 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_06_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_credential_id_inserted_at_idx ON public.request_logs_2026_11_06 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_06_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_06 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_06_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_06 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_06_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_inserted_at_id_idx ON public.request_logs_2026_11_06 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_06_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_inserted_at_status_code_idx ON public.request_logs_2026_11_06 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_06_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_06 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_06_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_06 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_06_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_06_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_06 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_06_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_provider_id_inserted_at_idx ON public.request_logs_2026_11_06 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_06_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_06 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_06_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_06_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_06 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_07_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_agent_type_inserted_at_idx ON public.request_logs_2026_11_07 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_07_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_api_key_id_inserted_at_idx ON public.request_logs_2026_11_07 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_07_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_credential_id_inserted_at_idx ON public.request_logs_2026_11_07 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_07_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_07 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_07_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_07 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_07_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_inserted_at_id_idx ON public.request_logs_2026_11_07 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_07_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_inserted_at_status_code_idx ON public.request_logs_2026_11_07 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_07_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_07 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_07_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_07 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_07_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_07_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_07 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_07_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_provider_id_inserted_at_idx ON public.request_logs_2026_11_07 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_07_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_07 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_07_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_07_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_07 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_08_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_agent_type_inserted_at_idx ON public.request_logs_2026_11_08 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_08_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_api_key_id_inserted_at_idx ON public.request_logs_2026_11_08 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_08_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_credential_id_inserted_at_idx ON public.request_logs_2026_11_08 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_08_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_08 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_08_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_08 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_08_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_inserted_at_id_idx ON public.request_logs_2026_11_08 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_08_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_inserted_at_status_code_idx ON public.request_logs_2026_11_08 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_08_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_08 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_08_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_08 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_08_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_08_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_08 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_08_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_provider_id_inserted_at_idx ON public.request_logs_2026_11_08 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_08_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_08 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_08_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_08_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_08 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_09_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_agent_type_inserted_at_idx ON public.request_logs_2026_11_09 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_09_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_api_key_id_inserted_at_idx ON public.request_logs_2026_11_09 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_09_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_credential_id_inserted_at_idx ON public.request_logs_2026_11_09 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_09_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_09 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_09_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_09 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_09_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_inserted_at_id_idx ON public.request_logs_2026_11_09 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_09_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_inserted_at_status_code_idx ON public.request_logs_2026_11_09 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_09_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_09 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_09_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_09 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_09_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_09_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_09 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_09_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_provider_id_inserted_at_idx ON public.request_logs_2026_11_09 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_09_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_09 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_09_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_09_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_09 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_10_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_agent_type_inserted_at_idx ON public.request_logs_2026_11_10 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_10_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_api_key_id_inserted_at_idx ON public.request_logs_2026_11_10 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_10_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_credential_id_inserted_at_idx ON public.request_logs_2026_11_10 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_10_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_10 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_10_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_10 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_10_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_inserted_at_id_idx ON public.request_logs_2026_11_10 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_10_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_inserted_at_status_code_idx ON public.request_logs_2026_11_10 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_10_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_10 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_10_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_10 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_10_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_10_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_10 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_10_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_provider_id_inserted_at_idx ON public.request_logs_2026_11_10 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_10_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_10 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_10_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_10_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_10 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_11_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_agent_type_inserted_at_idx ON public.request_logs_2026_11_11 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_11_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_api_key_id_inserted_at_idx ON public.request_logs_2026_11_11 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_11_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_credential_id_inserted_at_idx ON public.request_logs_2026_11_11 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_11_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_11 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_11_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_11 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_11_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_inserted_at_id_idx ON public.request_logs_2026_11_11 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_11_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_inserted_at_status_code_idx ON public.request_logs_2026_11_11 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_11_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_11 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_11_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_11 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_11_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_11_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_11 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_11_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_provider_id_inserted_at_idx ON public.request_logs_2026_11_11 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_11_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_11 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_11_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_11_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_11 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_12_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_agent_type_inserted_at_idx ON public.request_logs_2026_11_12 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_12_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_api_key_id_inserted_at_idx ON public.request_logs_2026_11_12 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_12_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_credential_id_inserted_at_idx ON public.request_logs_2026_11_12 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_12_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_12 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_12_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_12 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_12_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_inserted_at_id_idx ON public.request_logs_2026_11_12 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_12_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_inserted_at_status_code_idx ON public.request_logs_2026_11_12 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_12_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_12 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_12_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_12 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_12_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_12_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_12 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_12_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_provider_id_inserted_at_idx ON public.request_logs_2026_11_12 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_12_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_12 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_12_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_12_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_12 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_13_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_agent_type_inserted_at_idx ON public.request_logs_2026_11_13 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_13_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_api_key_id_inserted_at_idx ON public.request_logs_2026_11_13 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_13_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_credential_id_inserted_at_idx ON public.request_logs_2026_11_13 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_13_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_13 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_13_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_13 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_13_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_inserted_at_id_idx ON public.request_logs_2026_11_13 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_13_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_inserted_at_status_code_idx ON public.request_logs_2026_11_13 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_13_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_13 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_13_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_13 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_13_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_13_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_13 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_13_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_provider_id_inserted_at_idx ON public.request_logs_2026_11_13 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_13_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_13 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_13_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_13_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_13 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_14_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_agent_type_inserted_at_idx ON public.request_logs_2026_11_14 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_14_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_api_key_id_inserted_at_idx ON public.request_logs_2026_11_14 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_14_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_credential_id_inserted_at_idx ON public.request_logs_2026_11_14 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_14_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_14 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_14_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_14 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_14_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_inserted_at_id_idx ON public.request_logs_2026_11_14 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_14_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_inserted_at_status_code_idx ON public.request_logs_2026_11_14 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_14_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_14 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_14_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_14 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_14_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_14_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_14 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_14_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_provider_id_inserted_at_idx ON public.request_logs_2026_11_14 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_14_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_14 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_14_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_14_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_14 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_15_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_agent_type_inserted_at_idx ON public.request_logs_2026_11_15 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_15_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_api_key_id_inserted_at_idx ON public.request_logs_2026_11_15 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_15_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_credential_id_inserted_at_idx ON public.request_logs_2026_11_15 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_15_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_15 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_15_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_15 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_15_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_inserted_at_id_idx ON public.request_logs_2026_11_15 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_15_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_inserted_at_status_code_idx ON public.request_logs_2026_11_15 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_15_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_15 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_15_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_15 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_15_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_15_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_15 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_15_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_provider_id_inserted_at_idx ON public.request_logs_2026_11_15 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_15_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_15 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_15_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_15_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_15 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_16_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_agent_type_inserted_at_idx ON public.request_logs_2026_11_16 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_16_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_api_key_id_inserted_at_idx ON public.request_logs_2026_11_16 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_16_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_credential_id_inserted_at_idx ON public.request_logs_2026_11_16 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_16_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_16 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_16_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_16 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_16_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_inserted_at_id_idx ON public.request_logs_2026_11_16 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_16_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_inserted_at_status_code_idx ON public.request_logs_2026_11_16 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_16_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_16 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_16_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_16 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_16_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_16_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_16 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_16_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_provider_id_inserted_at_idx ON public.request_logs_2026_11_16 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_16_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_16 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_16_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_16_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_16 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_17_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_agent_type_inserted_at_idx ON public.request_logs_2026_11_17 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_17_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_api_key_id_inserted_at_idx ON public.request_logs_2026_11_17 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_17_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_credential_id_inserted_at_idx ON public.request_logs_2026_11_17 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_17_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_17 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_17_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_17 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_17_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_inserted_at_id_idx ON public.request_logs_2026_11_17 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_17_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_inserted_at_status_code_idx ON public.request_logs_2026_11_17 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_17_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_17 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_17_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_17 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_17_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_17_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_17 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_17_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_provider_id_inserted_at_idx ON public.request_logs_2026_11_17 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_17_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_17 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_17_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_17_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_17 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_18_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_agent_type_inserted_at_idx ON public.request_logs_2026_11_18 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_18_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_api_key_id_inserted_at_idx ON public.request_logs_2026_11_18 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_18_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_credential_id_inserted_at_idx ON public.request_logs_2026_11_18 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_18_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_18 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_18_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_18 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_18_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_inserted_at_id_idx ON public.request_logs_2026_11_18 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_18_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_inserted_at_status_code_idx ON public.request_logs_2026_11_18 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_18_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_18 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_18_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_18 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_18_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_18_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_18 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_18_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_provider_id_inserted_at_idx ON public.request_logs_2026_11_18 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_18_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_18 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_18_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_18_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_18 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_19_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_agent_type_inserted_at_idx ON public.request_logs_2026_11_19 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_19_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_api_key_id_inserted_at_idx ON public.request_logs_2026_11_19 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_19_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_credential_id_inserted_at_idx ON public.request_logs_2026_11_19 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_19_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_19 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_19_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_19 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_19_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_inserted_at_id_idx ON public.request_logs_2026_11_19 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_19_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_inserted_at_status_code_idx ON public.request_logs_2026_11_19 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_19_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_19 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_19_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_19 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_19_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_19_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_19 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_19_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_provider_id_inserted_at_idx ON public.request_logs_2026_11_19 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_19_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_19 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_19_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_19_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_19 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_20_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_agent_type_inserted_at_idx ON public.request_logs_2026_11_20 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_20_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_api_key_id_inserted_at_idx ON public.request_logs_2026_11_20 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_20_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_credential_id_inserted_at_idx ON public.request_logs_2026_11_20 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_20_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_20 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_20_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_20 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_20_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_inserted_at_id_idx ON public.request_logs_2026_11_20 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_20_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_inserted_at_status_code_idx ON public.request_logs_2026_11_20 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_20_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_20 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_20_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_20 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_20_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_20_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_20 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_20_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_provider_id_inserted_at_idx ON public.request_logs_2026_11_20 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_20_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_20 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_20_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_20_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_20 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_21_agent_type_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_agent_type_inserted_at_idx ON public.request_logs_2026_11_21 USING btree (agent_type, inserted_at) WHERE (agent_type IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_21_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_api_key_id_inserted_at_idx ON public.request_logs_2026_11_21 USING btree (api_key_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_21_credential_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_credential_id_inserted_at_idx ON public.request_logs_2026_11_21 USING btree (credential_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_21_credit_topup_id_inserted_at_provide_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_credit_topup_id_inserted_at_provide_idx ON public.request_logs_2026_11_21 USING btree (credit_topup_id, inserted_at) INCLUDE (provider_cost_usd) WHERE (credit_topup_id IS NOT NULL);
-
-
---
--- Name: request_logs_2026_11_21_group_member_id_inserted_at_id_prov_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_group_member_id_inserted_at_id_prov_idx ON public.request_logs_2026_11_21 USING btree (group_member_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_21_inserted_at_id_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_inserted_at_id_idx ON public.request_logs_2026_11_21 USING btree (inserted_at DESC, id DESC);
-
-
---
--- Name: request_logs_2026_11_21_inserted_at_status_code_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_inserted_at_status_code_idx ON public.request_logs_2026_11_21 USING btree (inserted_at) INCLUDE (status_code) WHERE (status_code >= 400);
-
-
---
--- Name: request_logs_2026_11_21_model_alias_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_model_alias_id_inserted_at_idx ON public.request_logs_2026_11_21 USING btree (model_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_21_model_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_model_provider_id_inserted_at_idx ON public.request_logs_2026_11_21 USING btree (model_provider_id, inserted_at DESC);
-
-
---
--- Name: request_logs_2026_11_21_oban_job_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX request_logs_2026_11_21_oban_job_id_inserted_at_idx ON public.request_logs_2026_11_21 USING btree (oban_job_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_21_provider_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_provider_id_inserted_at_idx ON public.request_logs_2026_11_21 USING btree (provider_id, inserted_at);
-
-
---
--- Name: request_logs_2026_11_21_service_id_inserted_at_id_provider__idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_service_id_inserted_at_id_provider__idx ON public.request_logs_2026_11_21 USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
-
-
---
--- Name: request_logs_2026_11_21_user_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX request_logs_2026_11_21_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_11_21 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
+CREATE INDEX request_logs_2026_07_26_user_id_inserted_at_id_provider_cos_idx ON public.request_logs_2026_07_26 USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix, api_key_id, subject_type, request_type);
 
 
 --
@@ -8628,10 +2478,10 @@ CREATE INDEX request_logs_default_agent_type_inserted_at_idx ON public.request_l
 
 
 --
--- Name: request_logs_default_api_key_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
+-- Name: request_logs_default_api_key_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX request_logs_default_api_key_id_inserted_at_idx ON public.request_logs_default USING btree (api_key_id, inserted_at);
+CREATE INDEX request_logs_default_api_key_id_inserted_at_id_provider_cos_idx ON public.request_logs_default USING btree (api_key_id, inserted_at) INCLUDE (id, provider_cost_usd);
 
 
 --
@@ -8660,6 +2510,20 @@ CREATE INDEX request_logs_default_group_member_id_inserted_at_id_provide_idx ON 
 --
 
 CREATE INDEX request_logs_default_inserted_at_id_idx ON public.request_logs_default USING btree (inserted_at DESC, id DESC);
+
+
+--
+-- Name: request_logs_default_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_default_inserted_at_idx ON public.request_logs_default USING btree (inserted_at) WHERE (routed_via_router = true);
+
+
+--
+-- Name: request_logs_default_inserted_at_idx1; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_default_inserted_at_idx1 ON public.request_logs_default USING btree (inserted_at) WHERE ((cost_source)::text = 'unpriced'::text);
 
 
 --
@@ -8698,17 +2562,31 @@ CREATE INDEX request_logs_default_provider_id_inserted_at_idx ON public.request_
 
 
 --
+-- Name: request_logs_default_provider_model_id_inserted_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_default_provider_model_id_inserted_at_idx ON public.request_logs_default USING btree (provider_model_id, inserted_at);
+
+
+--
+-- Name: request_logs_default_service_id_api_key_id_inserted_at_id_m_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_logs_default_service_id_api_key_id_inserted_at_id_m_idx ON public.request_logs_default USING btree (service_id, api_key_id, inserted_at) INCLUDE (id, model_requested, provider_cost_usd, prompt_tokens, completion_tokens, request_type, status_code, api_key_prefix);
+
+
+--
 -- Name: request_logs_default_service_id_inserted_at_id_provider_cos_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX request_logs_default_service_id_inserted_at_id_provider_cos_idx ON public.request_logs_default USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
+CREATE INDEX request_logs_default_service_id_inserted_at_id_provider_cos_idx ON public.request_logs_default USING btree (service_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, api_key_id, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix, subject_type, request_type);
 
 
 --
 -- Name: request_logs_default_user_id_inserted_at_id_provider_cost_u_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX request_logs_default_user_id_inserted_at_id_provider_cost_u_idx ON public.request_logs_default USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix);
+CREATE INDEX request_logs_default_user_id_inserted_at_id_provider_cost_u_idx ON public.request_logs_default USING btree (user_id, inserted_at) INCLUDE (id, provider_cost_usd, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, credit_topup_id, ttft_ms, status_code, model_requested, api_key_prefix, api_key_id, subject_type, request_type);
 
 
 --
@@ -8747,10 +2625,115 @@ CREATE INDEX request_metrics_hourly_provider_idx ON public.request_metrics_hourl
 
 
 --
+-- Name: request_metrics_hourly_service_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_metrics_hourly_service_idx ON public.request_metrics_hourly USING btree (day, hour_utc, service_id);
+
+
+--
+-- Name: request_metrics_hourly_stale_billable_tokens_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_metrics_hourly_stale_billable_tokens_idx ON public.request_metrics_hourly USING btree (day) WHERE (billable_prompt_tokens IS NULL);
+
+
+--
+-- Name: request_metrics_hourly_stale_dimensions_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_metrics_hourly_stale_dimensions_idx ON public.request_metrics_hourly USING btree (day) WHERE (subject_type IS NULL);
+
+
+--
+-- Name: request_metrics_hourly_stale_ttft_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_metrics_hourly_stale_ttft_idx ON public.request_metrics_hourly USING btree (day) WHERE (ttft_count IS NULL);
+
+
+--
+-- Name: request_metrics_hourly_subject_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX request_metrics_hourly_subject_idx ON public.request_metrics_hourly USING btree (day, hour_utc, subject_type);
+
+
+--
 -- Name: request_metrics_hourly_user_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX request_metrics_hourly_user_idx ON public.request_metrics_hourly USING btree (day, hour_utc, user_id) INCLUDE (request_count, error_count, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, cost_micro, total_latency_ms, latency_count);
+CREATE INDEX request_metrics_hourly_user_idx ON public.request_metrics_hourly USING btree (user_id, day, hour_utc) INCLUDE (request_count, error_count, prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens, cost_micro, total_latency_ms, latency_count);
+
+
+--
+-- Name: router_configs_single_default_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX router_configs_single_default_idx ON public.router_configs USING btree (is_default) WHERE (is_default = true);
+
+
+--
+-- Name: router_rules_config_name_unique_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX router_rules_config_name_unique_index ON public.router_rules USING btree (router_config_id, name);
+
+
+--
+-- Name: router_shadow_evaluations_config_req_inserted_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX router_shadow_evaluations_config_req_inserted_idx ON public.router_shadow_evaluations USING btree (shadow_config_id, request_inserted_at);
+
+
+--
+-- Name: router_shadow_evaluations_inserted_at_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX router_shadow_evaluations_inserted_at_index ON public.router_shadow_evaluations USING btree (inserted_at);
+
+
+--
+-- Name: router_shadow_evaluations_req_inserted_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX router_shadow_evaluations_req_inserted_idx ON public.router_shadow_evaluations USING btree (request_inserted_at);
+
+
+--
+-- Name: router_shadow_evaluations_request_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX router_shadow_evaluations_request_index ON public.router_shadow_evaluations USING btree (request_log_id, request_inserted_at);
+
+
+--
+-- Name: router_use_case_models_target_model_id_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX router_use_case_models_target_model_id_index ON public.router_use_case_models USING btree (target_model_id);
+
+
+--
+-- Name: router_use_case_models_use_case_target_tier_unique_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX router_use_case_models_use_case_target_tier_unique_index ON public.router_use_case_models USING btree (router_use_case_id, target_model_id, effort_tier);
+
+
+--
+-- Name: router_use_cases_config_key_unique_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX router_use_cases_config_key_unique_index ON public.router_use_cases USING btree (router_config_id, key);
+
+
+--
+-- Name: router_use_cases_enabled_index; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX router_use_cases_enabled_index ON public.router_use_cases USING btree (enabled);
 
 
 --
@@ -8803,216 +2786,6 @@ CREATE UNIQUE INDEX users_google_id_index ON public.users USING btree (google_id
 
 
 --
--- Name: audit_logs_2026_09_action_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_action_index ATTACH PARTITION public.audit_logs_2026_09_action_idx;
-
-
---
--- Name: audit_logs_2026_09_actor_email_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_actor_email_index ATTACH PARTITION public.audit_logs_2026_09_actor_email_idx;
-
-
---
--- Name: audit_logs_2026_09_entity_type_entity_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_entity_index ATTACH PARTITION public.audit_logs_2026_09_entity_type_entity_id_idx;
-
-
---
--- Name: audit_logs_2026_09_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_inserted_id_desc_idx ATTACH PARTITION public.audit_logs_2026_09_inserted_at_id_idx;
-
-
---
--- Name: audit_logs_2026_09_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_parted_pkey ATTACH PARTITION public.audit_logs_2026_09_pkey;
-
-
---
--- Name: audit_logs_2026_09_user_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_user_id_index ATTACH PARTITION public.audit_logs_2026_09_user_id_idx;
-
-
---
--- Name: audit_logs_2026_10_action_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_action_index ATTACH PARTITION public.audit_logs_2026_10_action_idx;
-
-
---
--- Name: audit_logs_2026_10_actor_email_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_actor_email_index ATTACH PARTITION public.audit_logs_2026_10_actor_email_idx;
-
-
---
--- Name: audit_logs_2026_10_entity_type_entity_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_entity_index ATTACH PARTITION public.audit_logs_2026_10_entity_type_entity_id_idx;
-
-
---
--- Name: audit_logs_2026_10_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_inserted_id_desc_idx ATTACH PARTITION public.audit_logs_2026_10_inserted_at_id_idx;
-
-
---
--- Name: audit_logs_2026_10_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_parted_pkey ATTACH PARTITION public.audit_logs_2026_10_pkey;
-
-
---
--- Name: audit_logs_2026_10_user_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_user_id_index ATTACH PARTITION public.audit_logs_2026_10_user_id_idx;
-
-
---
--- Name: audit_logs_2026_11_action_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_action_index ATTACH PARTITION public.audit_logs_2026_11_action_idx;
-
-
---
--- Name: audit_logs_2026_11_actor_email_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_actor_email_index ATTACH PARTITION public.audit_logs_2026_11_actor_email_idx;
-
-
---
--- Name: audit_logs_2026_11_entity_type_entity_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_entity_index ATTACH PARTITION public.audit_logs_2026_11_entity_type_entity_id_idx;
-
-
---
--- Name: audit_logs_2026_11_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_inserted_id_desc_idx ATTACH PARTITION public.audit_logs_2026_11_inserted_at_id_idx;
-
-
---
--- Name: audit_logs_2026_11_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_parted_pkey ATTACH PARTITION public.audit_logs_2026_11_pkey;
-
-
---
--- Name: audit_logs_2026_11_user_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_user_id_index ATTACH PARTITION public.audit_logs_2026_11_user_id_idx;
-
-
---
--- Name: audit_logs_2026_12_action_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_action_index ATTACH PARTITION public.audit_logs_2026_12_action_idx;
-
-
---
--- Name: audit_logs_2026_12_actor_email_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_actor_email_index ATTACH PARTITION public.audit_logs_2026_12_actor_email_idx;
-
-
---
--- Name: audit_logs_2026_12_entity_type_entity_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_entity_index ATTACH PARTITION public.audit_logs_2026_12_entity_type_entity_id_idx;
-
-
---
--- Name: audit_logs_2026_12_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_inserted_id_desc_idx ATTACH PARTITION public.audit_logs_2026_12_inserted_at_id_idx;
-
-
---
--- Name: audit_logs_2026_12_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_parted_pkey ATTACH PARTITION public.audit_logs_2026_12_pkey;
-
-
---
--- Name: audit_logs_2026_12_user_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_user_id_index ATTACH PARTITION public.audit_logs_2026_12_user_id_idx;
-
-
---
--- Name: audit_logs_2027_01_action_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_action_index ATTACH PARTITION public.audit_logs_2027_01_action_idx;
-
-
---
--- Name: audit_logs_2027_01_actor_email_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_actor_email_index ATTACH PARTITION public.audit_logs_2027_01_actor_email_idx;
-
-
---
--- Name: audit_logs_2027_01_entity_type_entity_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_entity_index ATTACH PARTITION public.audit_logs_2027_01_entity_type_entity_id_idx;
-
-
---
--- Name: audit_logs_2027_01_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_inserted_id_desc_idx ATTACH PARTITION public.audit_logs_2027_01_inserted_at_id_idx;
-
-
---
--- Name: audit_logs_2027_01_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_parted_pkey ATTACH PARTITION public.audit_logs_2027_01_pkey;
-
-
---
--- Name: audit_logs_2027_01_user_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.audit_logs_user_id_index ATTACH PARTITION public.audit_logs_2027_01_user_id_idx;
-
-
---
 -- Name: audit_logs_default_action_idx; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -9041,10 +2814,24 @@ ALTER INDEX public.audit_logs_inserted_id_desc_idx ATTACH PARTITION public.audit
 
 
 --
+-- Name: audit_logs_default_ip_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_logs_ip_index ATTACH PARTITION public.audit_logs_default_ip_idx;
+
+
+--
 -- Name: audit_logs_default_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
 ALTER INDEX public.audit_logs_parted_pkey ATTACH PARTITION public.audit_logs_default_pkey;
+
+
+--
+-- Name: audit_logs_default_target_label_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_logs_target_label_index ATTACH PARTITION public.audit_logs_default_target_label_idx;
 
 
 --
@@ -9062,10 +2849,10 @@ ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_l
 
 
 --
--- Name: request_logs_2026_07_26_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+-- Name: request_logs_2026_07_26_api_key_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_07_26_api_key_id_inserted_at_idx;
+ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_07_26_api_key_id_inserted_at_id_provider__idx;
 
 
 --
@@ -9094,6 +2881,20 @@ ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION pu
 --
 
 ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_07_26_inserted_at_id_idx;
+
+
+--
+-- Name: request_logs_2026_07_26_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.request_logs_routed_via_router_inserted_at_idx ATTACH PARTITION public.request_logs_2026_07_26_inserted_at_idx;
+
+
+--
+-- Name: request_logs_2026_07_26_inserted_at_idx1; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.request_logs_cost_source_unpriced_idx ATTACH PARTITION public.request_logs_2026_07_26_inserted_at_idx1;
 
 
 --
@@ -9139,6 +2940,20 @@ ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.re
 
 
 --
+-- Name: request_logs_2026_07_26_provider_model_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.request_logs_provider_model_inserted_at_idx ATTACH PARTITION public.request_logs_2026_07_26_provider_model_id_inserted_at_idx;
+
+
+--
+-- Name: request_logs_2026_07_26_service_id_api_key_id_inserted_at_i_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.request_logs_service_key_inserted_idx ATTACH PARTITION public.request_logs_2026_07_26_service_id_api_key_id_inserted_at_i_idx;
+
+
+--
 -- Name: request_logs_2026_07_26_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -9153,4122 +2968,6 @@ ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.
 
 
 --
--- Name: request_logs_2026_09_18_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_09_18_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_18_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_09_18_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_18_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_09_18_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_18_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_09_18_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_09_18_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_09_18_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_09_18_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_09_18_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_09_18_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_09_18_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_09_18_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_09_18_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_18_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_18_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_18_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_09_18_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_18_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_09_18_pkey;
-
-
---
--- Name: request_logs_2026_09_18_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_18_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_18_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_18_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_09_18_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_18_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_09_19_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_09_19_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_19_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_09_19_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_19_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_09_19_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_19_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_09_19_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_09_19_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_09_19_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_09_19_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_09_19_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_09_19_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_09_19_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_09_19_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_09_19_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_19_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_19_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_19_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_09_19_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_19_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_09_19_pkey;
-
-
---
--- Name: request_logs_2026_09_19_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_19_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_19_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_19_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_09_19_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_19_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_09_20_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_09_20_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_20_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_09_20_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_20_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_09_20_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_20_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_09_20_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_09_20_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_09_20_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_09_20_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_09_20_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_09_20_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_09_20_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_09_20_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_09_20_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_20_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_20_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_20_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_09_20_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_20_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_09_20_pkey;
-
-
---
--- Name: request_logs_2026_09_20_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_20_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_20_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_20_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_09_20_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_20_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_09_21_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_09_21_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_21_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_09_21_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_21_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_09_21_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_21_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_09_21_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_09_21_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_09_21_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_09_21_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_09_21_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_09_21_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_09_21_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_09_21_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_09_21_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_21_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_21_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_21_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_09_21_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_21_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_09_21_pkey;
-
-
---
--- Name: request_logs_2026_09_21_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_21_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_21_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_21_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_09_21_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_21_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_09_22_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_09_22_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_22_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_09_22_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_22_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_09_22_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_22_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_09_22_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_09_22_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_09_22_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_09_22_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_09_22_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_09_22_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_09_22_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_09_22_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_09_22_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_22_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_22_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_22_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_09_22_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_22_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_09_22_pkey;
-
-
---
--- Name: request_logs_2026_09_22_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_22_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_22_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_22_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_09_22_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_22_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_09_23_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_09_23_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_23_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_09_23_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_23_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_09_23_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_23_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_09_23_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_09_23_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_09_23_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_09_23_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_09_23_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_09_23_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_09_23_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_09_23_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_09_23_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_23_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_23_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_23_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_09_23_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_23_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_09_23_pkey;
-
-
---
--- Name: request_logs_2026_09_23_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_09_23_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_09_23_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_23_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_09_23_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_09_23_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_17_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_17_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_17_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_17_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_17_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_17_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_17_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_17_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_17_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_17_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_17_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_17_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_17_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_17_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_17_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_17_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_17_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_17_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_17_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_17_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_17_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_17_pkey;
-
-
---
--- Name: request_logs_2026_10_17_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_17_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_17_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_17_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_17_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_17_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_18_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_18_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_18_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_18_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_18_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_18_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_18_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_18_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_18_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_18_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_18_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_18_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_18_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_18_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_18_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_18_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_18_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_18_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_18_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_18_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_18_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_18_pkey;
-
-
---
--- Name: request_logs_2026_10_18_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_18_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_18_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_18_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_18_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_18_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_19_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_19_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_19_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_19_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_19_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_19_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_19_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_19_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_19_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_19_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_19_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_19_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_19_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_19_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_19_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_19_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_19_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_19_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_19_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_19_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_19_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_19_pkey;
-
-
---
--- Name: request_logs_2026_10_19_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_19_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_19_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_19_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_19_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_19_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_20_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_20_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_20_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_20_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_20_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_20_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_20_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_20_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_20_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_20_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_20_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_20_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_20_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_20_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_20_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_20_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_20_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_20_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_20_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_20_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_20_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_20_pkey;
-
-
---
--- Name: request_logs_2026_10_20_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_20_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_20_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_20_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_20_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_20_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_21_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_21_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_21_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_21_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_21_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_21_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_21_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_21_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_21_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_21_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_21_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_21_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_21_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_21_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_21_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_21_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_21_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_21_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_21_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_21_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_21_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_21_pkey;
-
-
---
--- Name: request_logs_2026_10_21_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_21_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_21_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_21_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_21_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_21_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_22_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_22_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_22_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_22_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_22_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_22_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_22_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_22_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_22_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_22_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_22_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_22_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_22_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_22_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_22_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_22_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_22_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_22_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_22_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_22_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_22_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_22_pkey;
-
-
---
--- Name: request_logs_2026_10_22_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_22_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_22_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_22_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_22_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_22_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_23_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_23_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_23_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_23_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_23_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_23_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_23_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_23_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_23_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_23_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_23_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_23_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_23_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_23_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_23_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_23_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_23_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_23_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_23_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_23_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_23_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_23_pkey;
-
-
---
--- Name: request_logs_2026_10_23_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_23_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_23_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_23_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_23_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_23_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_24_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_24_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_24_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_24_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_24_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_24_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_24_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_24_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_24_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_24_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_24_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_24_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_24_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_24_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_24_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_24_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_24_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_24_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_24_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_24_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_24_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_24_pkey;
-
-
---
--- Name: request_logs_2026_10_24_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_24_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_24_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_24_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_24_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_24_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_25_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_25_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_25_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_25_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_25_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_25_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_25_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_25_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_25_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_25_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_25_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_25_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_25_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_25_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_25_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_25_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_25_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_25_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_25_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_25_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_25_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_25_pkey;
-
-
---
--- Name: request_logs_2026_10_25_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_25_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_25_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_25_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_25_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_25_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_26_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_26_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_26_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_26_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_26_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_26_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_26_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_26_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_26_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_26_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_26_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_26_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_26_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_26_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_26_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_26_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_26_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_26_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_26_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_26_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_26_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_26_pkey;
-
-
---
--- Name: request_logs_2026_10_26_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_26_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_26_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_26_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_26_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_26_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_27_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_27_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_27_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_27_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_27_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_27_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_27_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_27_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_27_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_27_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_27_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_27_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_27_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_27_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_27_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_27_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_27_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_27_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_27_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_27_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_27_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_27_pkey;
-
-
---
--- Name: request_logs_2026_10_27_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_27_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_27_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_27_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_27_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_27_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_28_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_28_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_28_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_28_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_28_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_28_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_28_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_28_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_28_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_28_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_28_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_28_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_28_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_28_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_28_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_28_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_28_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_28_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_28_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_28_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_28_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_28_pkey;
-
-
---
--- Name: request_logs_2026_10_28_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_28_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_28_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_28_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_28_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_28_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_29_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_29_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_29_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_29_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_29_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_29_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_29_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_29_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_29_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_29_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_29_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_29_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_29_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_29_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_29_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_29_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_29_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_29_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_29_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_29_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_29_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_29_pkey;
-
-
---
--- Name: request_logs_2026_10_29_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_29_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_29_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_29_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_29_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_29_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_30_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_30_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_30_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_30_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_30_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_30_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_30_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_30_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_30_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_30_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_30_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_30_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_30_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_30_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_30_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_30_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_30_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_30_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_30_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_30_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_30_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_30_pkey;
-
-
---
--- Name: request_logs_2026_10_30_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_30_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_30_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_30_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_30_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_30_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_10_31_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_10_31_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_31_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_10_31_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_31_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_10_31_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_31_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_10_31_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_10_31_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_10_31_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_10_31_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_10_31_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_10_31_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_10_31_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_10_31_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_10_31_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_31_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_31_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_31_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_10_31_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_31_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_10_31_pkey;
-
-
---
--- Name: request_logs_2026_10_31_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_10_31_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_10_31_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_31_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_10_31_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_10_31_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_01_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_01_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_01_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_01_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_01_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_01_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_01_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_01_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_01_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_01_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_01_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_01_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_01_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_01_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_01_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_01_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_01_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_01_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_01_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_01_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_01_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_01_pkey;
-
-
---
--- Name: request_logs_2026_11_01_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_01_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_01_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_01_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_01_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_01_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_02_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_02_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_02_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_02_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_02_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_02_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_02_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_02_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_02_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_02_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_02_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_02_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_02_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_02_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_02_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_02_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_02_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_02_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_02_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_02_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_02_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_02_pkey;
-
-
---
--- Name: request_logs_2026_11_02_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_02_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_02_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_02_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_02_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_02_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_03_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_03_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_03_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_03_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_03_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_03_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_03_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_03_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_03_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_03_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_03_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_03_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_03_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_03_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_03_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_03_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_03_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_03_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_03_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_03_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_03_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_03_pkey;
-
-
---
--- Name: request_logs_2026_11_03_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_03_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_03_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_03_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_03_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_03_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_04_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_04_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_04_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_04_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_04_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_04_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_04_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_04_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_04_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_04_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_04_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_04_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_04_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_04_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_04_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_04_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_04_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_04_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_04_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_04_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_04_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_04_pkey;
-
-
---
--- Name: request_logs_2026_11_04_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_04_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_04_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_04_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_04_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_04_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_05_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_05_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_05_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_05_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_05_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_05_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_05_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_05_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_05_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_05_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_05_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_05_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_05_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_05_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_05_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_05_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_05_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_05_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_05_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_05_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_05_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_05_pkey;
-
-
---
--- Name: request_logs_2026_11_05_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_05_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_05_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_05_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_05_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_05_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_06_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_06_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_06_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_06_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_06_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_06_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_06_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_06_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_06_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_06_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_06_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_06_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_06_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_06_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_06_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_06_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_06_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_06_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_06_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_06_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_06_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_06_pkey;
-
-
---
--- Name: request_logs_2026_11_06_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_06_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_06_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_06_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_06_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_06_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_07_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_07_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_07_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_07_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_07_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_07_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_07_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_07_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_07_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_07_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_07_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_07_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_07_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_07_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_07_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_07_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_07_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_07_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_07_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_07_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_07_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_07_pkey;
-
-
---
--- Name: request_logs_2026_11_07_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_07_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_07_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_07_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_07_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_07_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_08_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_08_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_08_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_08_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_08_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_08_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_08_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_08_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_08_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_08_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_08_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_08_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_08_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_08_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_08_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_08_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_08_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_08_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_08_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_08_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_08_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_08_pkey;
-
-
---
--- Name: request_logs_2026_11_08_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_08_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_08_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_08_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_08_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_08_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_09_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_09_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_09_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_09_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_09_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_09_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_09_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_09_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_09_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_09_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_09_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_09_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_09_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_09_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_09_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_09_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_09_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_09_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_09_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_09_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_09_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_09_pkey;
-
-
---
--- Name: request_logs_2026_11_09_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_09_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_09_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_09_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_09_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_09_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_10_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_10_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_10_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_10_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_10_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_10_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_10_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_10_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_10_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_10_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_10_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_10_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_10_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_10_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_10_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_10_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_10_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_10_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_10_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_10_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_10_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_10_pkey;
-
-
---
--- Name: request_logs_2026_11_10_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_10_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_10_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_10_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_10_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_10_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_11_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_11_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_11_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_11_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_11_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_11_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_11_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_11_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_11_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_11_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_11_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_11_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_11_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_11_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_11_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_11_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_11_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_11_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_11_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_11_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_11_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_11_pkey;
-
-
---
--- Name: request_logs_2026_11_11_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_11_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_11_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_11_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_11_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_11_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_12_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_12_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_12_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_12_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_12_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_12_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_12_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_12_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_12_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_12_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_12_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_12_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_12_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_12_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_12_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_12_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_12_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_12_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_12_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_12_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_12_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_12_pkey;
-
-
---
--- Name: request_logs_2026_11_12_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_12_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_12_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_12_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_12_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_12_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_13_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_13_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_13_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_13_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_13_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_13_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_13_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_13_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_13_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_13_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_13_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_13_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_13_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_13_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_13_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_13_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_13_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_13_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_13_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_13_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_13_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_13_pkey;
-
-
---
--- Name: request_logs_2026_11_13_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_13_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_13_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_13_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_13_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_13_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_14_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_14_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_14_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_14_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_14_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_14_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_14_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_14_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_14_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_14_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_14_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_14_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_14_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_14_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_14_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_14_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_14_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_14_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_14_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_14_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_14_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_14_pkey;
-
-
---
--- Name: request_logs_2026_11_14_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_14_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_14_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_14_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_14_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_14_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_15_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_15_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_15_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_15_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_15_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_15_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_15_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_15_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_15_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_15_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_15_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_15_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_15_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_15_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_15_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_15_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_15_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_15_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_15_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_15_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_15_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_15_pkey;
-
-
---
--- Name: request_logs_2026_11_15_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_15_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_15_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_15_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_15_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_15_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_16_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_16_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_16_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_16_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_16_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_16_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_16_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_16_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_16_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_16_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_16_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_16_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_16_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_16_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_16_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_16_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_16_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_16_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_16_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_16_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_16_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_16_pkey;
-
-
---
--- Name: request_logs_2026_11_16_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_16_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_16_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_16_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_16_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_16_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_17_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_17_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_17_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_17_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_17_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_17_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_17_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_17_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_17_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_17_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_17_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_17_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_17_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_17_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_17_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_17_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_17_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_17_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_17_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_17_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_17_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_17_pkey;
-
-
---
--- Name: request_logs_2026_11_17_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_17_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_17_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_17_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_17_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_17_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_18_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_18_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_18_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_18_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_18_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_18_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_18_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_18_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_18_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_18_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_18_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_18_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_18_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_18_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_18_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_18_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_18_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_18_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_18_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_18_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_18_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_18_pkey;
-
-
---
--- Name: request_logs_2026_11_18_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_18_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_18_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_18_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_18_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_18_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_19_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_19_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_19_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_19_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_19_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_19_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_19_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_19_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_19_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_19_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_19_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_19_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_19_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_19_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_19_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_19_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_19_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_19_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_19_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_19_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_19_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_19_pkey;
-
-
---
--- Name: request_logs_2026_11_19_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_19_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_19_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_19_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_19_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_19_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_20_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_20_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_20_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_20_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_20_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_20_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_20_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_20_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_20_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_20_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_20_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_20_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_20_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_20_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_20_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_20_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_20_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_20_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_20_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_20_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_20_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_20_pkey;
-
-
---
--- Name: request_logs_2026_11_20_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_20_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_20_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_20_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_20_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_20_user_id_inserted_at_id_provider_cos_idx;
-
-
---
--- Name: request_logs_2026_11_21_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_logs_2026_11_21_agent_type_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_21_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_2026_11_21_api_key_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_21_credential_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_credential_inserted_idx ATTACH PARTITION public.request_logs_2026_11_21_credential_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_21_credit_topup_id_inserted_at_provide_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_topup_inserted_idx ATTACH PARTITION public.request_logs_2026_11_21_credit_topup_id_inserted_at_provide_idx;
-
-
---
--- Name: request_logs_2026_11_21_group_member_id_inserted_at_id_prov_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION public.request_logs_2026_11_21_group_member_id_inserted_at_id_prov_idx;
-
-
---
--- Name: request_logs_2026_11_21_inserted_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_2026_11_21_inserted_at_id_idx;
-
-
---
--- Name: request_logs_2026_11_21_inserted_at_status_code_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_errors_idx ATTACH PARTITION public.request_logs_2026_11_21_inserted_at_status_code_idx;
-
-
---
--- Name: request_logs_2026_11_21_model_alias_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_inserted_desc_idx ATTACH PARTITION public.request_logs_2026_11_21_model_alias_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_21_model_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_model_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_21_model_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_21_oban_job_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_oban_job_id_inserted_at_index ATTACH PARTITION public.request_logs_2026_11_21_oban_job_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_21_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_2026_11_21_pkey;
-
-
---
--- Name: request_logs_2026_11_21_provider_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_2026_11_21_provider_id_inserted_at_idx;
-
-
---
--- Name: request_logs_2026_11_21_service_id_inserted_at_id_provider__idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_service_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_21_service_id_inserted_at_id_provider__idx;
-
-
---
--- Name: request_logs_2026_11_21_user_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
---
-
-ALTER INDEX public.request_logs_user_spend_covering_idx ATTACH PARTITION public.request_logs_2026_11_21_user_id_inserted_at_id_provider_cos_idx;
-
-
---
 -- Name: request_logs_default_agent_type_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -13276,10 +2975,10 @@ ALTER INDEX public.request_logs_agent_type_idx ATTACH PARTITION public.request_l
 
 
 --
--- Name: request_logs_default_api_key_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+-- Name: request_logs_default_api_key_id_inserted_at_id_provider_cos_idx; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
-ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_default_api_key_id_inserted_at_idx;
+ALTER INDEX public.request_logs_api_key_inserted_idx ATTACH PARTITION public.request_logs_default_api_key_id_inserted_at_id_provider_cos_idx;
 
 
 --
@@ -13308,6 +3007,20 @@ ALTER INDEX public.request_logs_member_inserted_covering_idx ATTACH PARTITION pu
 --
 
 ALTER INDEX public.request_logs_inserted_id_desc_idx ATTACH PARTITION public.request_logs_default_inserted_at_id_idx;
+
+
+--
+-- Name: request_logs_default_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.request_logs_routed_via_router_inserted_at_idx ATTACH PARTITION public.request_logs_default_inserted_at_idx;
+
+
+--
+-- Name: request_logs_default_inserted_at_idx1; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.request_logs_cost_source_unpriced_idx ATTACH PARTITION public.request_logs_default_inserted_at_idx1;
 
 
 --
@@ -13350,6 +3063,20 @@ ALTER INDEX public.request_logs_pkey ATTACH PARTITION public.request_logs_defaul
 --
 
 ALTER INDEX public.request_logs_provider_inserted_idx ATTACH PARTITION public.request_logs_default_provider_id_inserted_at_idx;
+
+
+--
+-- Name: request_logs_default_provider_model_id_inserted_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.request_logs_provider_model_inserted_at_idx ATTACH PARTITION public.request_logs_default_provider_model_id_inserted_at_idx;
+
+
+--
+-- Name: request_logs_default_service_id_api_key_id_inserted_at_id_m_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.request_logs_service_key_inserted_idx ATTACH PARTITION public.request_logs_default_service_id_api_key_id_inserted_at_id_m_idx;
 
 
 --
@@ -13425,30 +3152,6 @@ ALTER TABLE public.audit_logs
 
 ALTER TABLE ONLY public.consumption_counters
     ADD CONSTRAINT consumption_counters_service_id_fkey FOREIGN KEY (service_id) REFERENCES public.services(id) ON DELETE CASCADE;
-
-
---
--- Name: credential_pool_members credential_pool_members_credential_id_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.credential_pool_members
-    ADD CONSTRAINT credential_pool_members_credential_id_provider_id_fkey FOREIGN KEY (credential_id, provider_id) REFERENCES public.provider_credentials(id, provider_id) ON DELETE RESTRICT;
-
-
---
--- Name: credential_pool_members credential_pool_members_pool_id_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.credential_pool_members
-    ADD CONSTRAINT credential_pool_members_pool_id_provider_id_fkey FOREIGN KEY (pool_id, provider_id) REFERENCES public.credential_pools(id, provider_id) ON DELETE CASCADE;
-
-
---
--- Name: credential_pools credential_pools_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.credential_pools
-    ADD CONSTRAINT credential_pools_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id) ON DELETE RESTRICT;
 
 
 --
@@ -13532,51 +3235,59 @@ ALTER TABLE ONLY public.group_models
 
 
 --
--- Name: model_providers model_providers_credential_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: groups groups_router_baseline_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.model_providers
-    ADD CONSTRAINT model_providers_credential_id_fkey FOREIGN KEY (credential_id) REFERENCES public.provider_credentials(id);
-
-
---
--- Name: model_providers model_providers_exclusive_to_group_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.model_providers
-    ADD CONSTRAINT model_providers_exclusive_to_group_id_fkey FOREIGN KEY (exclusive_to_group_id) REFERENCES public.groups(id) ON DELETE CASCADE;
+ALTER TABLE ONLY public.groups
+    ADD CONSTRAINT groups_router_baseline_model_id_fkey FOREIGN KEY (router_baseline_model_id) REFERENCES public.models(id) ON DELETE SET NULL;
 
 
 --
--- Name: model_providers model_providers_exclusive_to_group_member_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: model_route_targets model_route_targets_model_route_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.model_providers
-    ADD CONSTRAINT model_providers_exclusive_to_group_member_id_fkey FOREIGN KEY (exclusive_to_group_member_id) REFERENCES public.group_members(id) ON DELETE CASCADE;
-
-
---
--- Name: model_providers model_providers_exclusive_to_service_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.model_providers
-    ADD CONSTRAINT model_providers_exclusive_to_service_id_fkey FOREIGN KEY (exclusive_to_service_id) REFERENCES public.services(id) ON DELETE CASCADE;
+ALTER TABLE ONLY public.model_route_targets
+    ADD CONSTRAINT model_route_targets_model_route_id_fkey FOREIGN KEY (model_route_id) REFERENCES public.model_routes(id) ON DELETE CASCADE;
 
 
 --
--- Name: model_providers model_providers_model_alias_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: model_routes model_routes_exclusive_to_group_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.model_providers
-    ADD CONSTRAINT model_providers_model_alias_id_fkey FOREIGN KEY (model_id) REFERENCES public.models(id);
+ALTER TABLE ONLY public.model_routes
+    ADD CONSTRAINT model_routes_exclusive_to_group_id_fkey FOREIGN KEY (exclusive_to_group_id) REFERENCES public.groups(id) ON DELETE CASCADE;
 
 
 --
--- Name: model_providers model_providers_pool_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: model_routes model_routes_exclusive_to_group_member_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.model_providers
-    ADD CONSTRAINT model_providers_pool_id_fkey FOREIGN KEY (pool_id) REFERENCES public.credential_pools(id) ON DELETE RESTRICT;
+ALTER TABLE ONLY public.model_routes
+    ADD CONSTRAINT model_routes_exclusive_to_group_member_id_fkey FOREIGN KEY (exclusive_to_group_member_id) REFERENCES public.group_members(id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_routes model_routes_exclusive_to_service_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_routes
+    ADD CONSTRAINT model_routes_exclusive_to_service_id_fkey FOREIGN KEY (exclusive_to_service_id) REFERENCES public.services(id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_routes model_routes_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_routes
+    ADD CONSTRAINT model_routes_model_id_fkey FOREIGN KEY (model_id) REFERENCES public.models(id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_routes model_routes_provider_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_routes
+    ADD CONSTRAINT model_routes_provider_model_id_fkey FOREIGN KEY (provider_model_id) REFERENCES public.provider_models(id) ON DELETE RESTRICT;
 
 
 --
@@ -13596,11 +3307,43 @@ ALTER TABLE ONLY public.notification_deliveries
 
 
 --
--- Name: provider_credentials provider_credentials_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: provider_api_keys provider_api_keys_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.provider_credentials
-    ADD CONSTRAINT provider_credentials_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id);
+ALTER TABLE ONLY public.provider_api_keys
+    ADD CONSTRAINT provider_api_keys_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id);
+
+
+--
+-- Name: provider_model_api_keys provider_model_api_keys_api_key_id_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_model_api_keys
+    ADD CONSTRAINT provider_model_api_keys_api_key_id_provider_id_fkey FOREIGN KEY (api_key_id, provider_id) REFERENCES public.provider_api_keys(id, provider_id) ON DELETE CASCADE;
+
+
+--
+-- Name: provider_model_api_keys provider_model_api_keys_provider_model_id_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_model_api_keys
+    ADD CONSTRAINT provider_model_api_keys_provider_model_id_provider_id_fkey FOREIGN KEY (provider_model_id, provider_id) REFERENCES public.provider_models(id, provider_id) ON DELETE CASCADE;
+
+
+--
+-- Name: provider_models provider_models_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_models
+    ADD CONSTRAINT provider_models_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: providers providers_default_api_key_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.providers
+    ADD CONSTRAINT providers_default_api_key_id_fkey FOREIGN KEY (default_api_key_id) REFERENCES public.provider_api_keys(id) ON DELETE SET NULL;
 
 
 --
@@ -13617,6 +3360,78 @@ ALTER TABLE public.request_logs
 
 ALTER TABLE public.request_logs
     ADD CONSTRAINT request_logs_service_id_fkey FOREIGN KEY (service_id) REFERENCES public.services(id) ON DELETE CASCADE;
+
+
+--
+-- Name: router_configs router_configs_baseline_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_configs
+    ADD CONSTRAINT router_configs_baseline_model_id_fkey FOREIGN KEY (baseline_model_id) REFERENCES public.models(id) ON DELETE SET NULL;
+
+
+--
+-- Name: router_configs router_configs_decision_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_configs
+    ADD CONSTRAINT router_configs_decision_model_id_fkey FOREIGN KEY (decision_model_id) REFERENCES public.models(id) ON DELETE SET NULL;
+
+
+--
+-- Name: router_configs router_configs_default_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_configs
+    ADD CONSTRAINT router_configs_default_model_id_fkey FOREIGN KEY (default_model_id) REFERENCES public.models(id) ON DELETE SET NULL;
+
+
+--
+-- Name: router_rules router_rules_router_config_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_rules
+    ADD CONSTRAINT router_rules_router_config_id_fkey FOREIGN KEY (router_config_id) REFERENCES public.router_configs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: router_shadow_evaluations router_shadow_evaluations_shadow_config_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_shadow_evaluations
+    ADD CONSTRAINT router_shadow_evaluations_shadow_config_id_fkey FOREIGN KEY (shadow_config_id) REFERENCES public.router_configs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: router_use_case_models router_use_case_models_router_use_case_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_use_case_models
+    ADD CONSTRAINT router_use_case_models_router_use_case_id_fkey FOREIGN KEY (router_use_case_id) REFERENCES public.router_use_cases(id) ON DELETE CASCADE;
+
+
+--
+-- Name: router_use_case_models router_use_case_models_target_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_use_case_models
+    ADD CONSTRAINT router_use_case_models_target_model_id_fkey FOREIGN KEY (target_model_id) REFERENCES public.models(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: router_use_cases router_use_cases_fallback_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_use_cases
+    ADD CONSTRAINT router_use_cases_fallback_model_id_fkey FOREIGN KEY (fallback_model_id) REFERENCES public.models(id) ON DELETE SET NULL;
+
+
+--
+-- Name: router_use_cases router_use_cases_router_config_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.router_use_cases
+    ADD CONSTRAINT router_use_cases_router_config_id_fkey FOREIGN KEY (router_config_id) REFERENCES public.router_configs(id) ON DELETE CASCADE;
 
 
 --
@@ -13671,7 +3486,7 @@ ALTER TABLE ONLY public.topup_consumption_counters
 -- PostgreSQL database dump complete
 --
 
-\unrestrict 6geOpvw1NjrffdJHHf6jc5bSyR4lqh6HBGOA2UbZtTd9aCpimNq4jxO87PFVHnU
+\unrestrict sebSQ6NBX7E8H66hQJpHP71IVa74lpncKml9fitmNR9tyBsVc60ssHGSRYhhgHN
 
 INSERT INTO public."schema_migrations" (version) VALUES (20260725210000);
 INSERT INTO public."schema_migrations" (version) VALUES (20260725220000);
@@ -13841,3 +3656,48 @@ INSERT INTO public."schema_migrations" (version) VALUES (20261118054233);
 INSERT INTO public."schema_migrations" (version) VALUES (20261118054234);
 INSERT INTO public."schema_migrations" (version) VALUES (20261118072055);
 INSERT INTO public."schema_migrations" (version) VALUES (20261122064158);
+INSERT INTO public."schema_migrations" (version) VALUES (20261125064451);
+INSERT INTO public."schema_migrations" (version) VALUES (20261125132500);
+INSERT INTO public."schema_migrations" (version) VALUES (20261125220506);
+INSERT INTO public."schema_migrations" (version) VALUES (20261125235741);
+INSERT INTO public."schema_migrations" (version) VALUES (20261126023004);
+INSERT INTO public."schema_migrations" (version) VALUES (20261126035813);
+INSERT INTO public."schema_migrations" (version) VALUES (20261126035814);
+INSERT INTO public."schema_migrations" (version) VALUES (20261126040500);
+INSERT INTO public."schema_migrations" (version) VALUES (20261126040600);
+INSERT INTO public."schema_migrations" (version) VALUES (20261126040700);
+INSERT INTO public."schema_migrations" (version) VALUES (20261126132447);
+INSERT INTO public."schema_migrations" (version) VALUES (20261126143457);
+INSERT INTO public."schema_migrations" (version) VALUES (20261126154820);
+INSERT INTO public."schema_migrations" (version) VALUES (20261201184037);
+INSERT INTO public."schema_migrations" (version) VALUES (20261201210500);
+INSERT INTO public."schema_migrations" (version) VALUES (20261203123000);
+INSERT INTO public."schema_migrations" (version) VALUES (20261204012318);
+INSERT INTO public."schema_migrations" (version) VALUES (20261205053524);
+INSERT INTO public."schema_migrations" (version) VALUES (20261205061633);
+INSERT INTO public."schema_migrations" (version) VALUES (20261205193403);
+INSERT INTO public."schema_migrations" (version) VALUES (20261207060044);
+INSERT INTO public."schema_migrations" (version) VALUES (20261207060456);
+INSERT INTO public."schema_migrations" (version) VALUES (20261207061741);
+INSERT INTO public."schema_migrations" (version) VALUES (20261207062048);
+INSERT INTO public."schema_migrations" (version) VALUES (20261207154843);
+INSERT INTO public."schema_migrations" (version) VALUES (20261207162302);
+INSERT INTO public."schema_migrations" (version) VALUES (20261207194108);
+INSERT INTO public."schema_migrations" (version) VALUES (20261208021716);
+INSERT INTO public."schema_migrations" (version) VALUES (20261208021719);
+INSERT INTO public."schema_migrations" (version) VALUES (20261208021720);
+INSERT INTO public."schema_migrations" (version) VALUES (20261208042933);
+INSERT INTO public."schema_migrations" (version) VALUES (20261208062809);
+INSERT INTO public."schema_migrations" (version) VALUES (20261208181105);
+INSERT INTO public."schema_migrations" (version) VALUES (20261208190159);
+INSERT INTO public."schema_migrations" (version) VALUES (20261208200557);
+INSERT INTO public."schema_migrations" (version) VALUES (20261209014342);
+INSERT INTO public."schema_migrations" (version) VALUES (20261209120000);
+INSERT INTO public."schema_migrations" (version) VALUES (20261209120100);
+INSERT INTO public."schema_migrations" (version) VALUES (20261209120200);
+INSERT INTO public."schema_migrations" (version) VALUES (20261209120300);
+INSERT INTO public."schema_migrations" (version) VALUES (20261209145325);
+INSERT INTO public."schema_migrations" (version) VALUES (20261212170759);
+INSERT INTO public."schema_migrations" (version) VALUES (20261217034031);
+INSERT INTO public."schema_migrations" (version) VALUES (20261231050716);
+INSERT INTO public."schema_migrations" (version) VALUES (20261231050718);

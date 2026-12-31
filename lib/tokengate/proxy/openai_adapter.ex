@@ -46,10 +46,43 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
   This is the exact transform the adapter applies to upstream error envelopes
   before they reach a request log; exposing it keeps every persisted error
   message (logs and breaker events alike) in one vocabulary.
+
+  Pass the real `api_key` used for the call to redact its exact value too
+  (not only prefix-shaped tokens); `/1` keeps the prefix-pattern-only contract.
   """
   @spec scrub_error_message(String.t() | nil) :: String.t() | nil
-  def scrub_error_message(message) when is_binary(message), do: sanitize_msg(message)
-  def scrub_error_message(nil), do: nil
+  def scrub_error_message(message), do: scrub_error_message(message, nil)
+
+  @spec scrub_error_message(String.t() | nil, String.t() | nil) :: String.t() | nil
+  def scrub_error_message(message, api_key) when is_binary(message),
+    do: sanitize_msg(message, api_key)
+
+  def scrub_error_message(nil, _api_key), do: nil
+
+  @doc """
+  The exact JSON body the adapter sends for `payload`: top-level `null`s
+  dropped, then encoded once. Callers that retry the same route can compute it
+  once and pass it as `:encoded_body` to avoid re-encoding per attempt.
+  """
+  @spec encode_body(map()) :: binary()
+  def encode_body(payload) when is_map(payload), do: encode(payload)
+
+  @doc """
+  The exact JSON body the streaming path sends for `payload`: enforces
+  `stream: true`, drops top-level `null`s, then encodes once. Byte-identical
+  to what `stream_chat_completion/4` builds when `:encoded_body` is omitted.
+  """
+  @spec build_stream_body(map()) :: binary()
+  def build_stream_body(payload) when is_map(payload) do
+    payload |> prepare_stream_body() |> Jason.encode!()
+  end
+
+  # The map the streaming path encodes: `stream: true` enforced, top-level
+  # nulls dropped. Shared by `build_stream_body/1` and the legacy path so both
+  # always encode the same bytes.
+  defp prepare_stream_body(payload) do
+    payload |> Map.put("stream", true) |> RequestPayload.strip_nulls()
+  end
 
   @impl true
   def chat_completion(provider, credential, payload, opts \\ []) do
@@ -161,7 +194,7 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
     api_key = Map.get(credential, :api_key_encrypted) || Map.get(credential, "api_key_encrypted")
     receive_timeout = Keyword.get(opts, :receive_timeout, @default_receive_timeout)
     forwarded_headers = Keyword.get(opts, :forwarded_headers, %{})
-    body = encode(payload)
+    body = encoded_body(opts) || encode(payload)
 
     request =
       Finch.build(:post, url, headers(api_key, forwarded_headers), body)
@@ -180,7 +213,7 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
 
         {:error,
          ProviderAdapter.classify_response(status, error_envelope(resp_body) || resp_body),
-         status, extract_error_message(resp_body)}
+         status, extract_error_message(resp_body, api_key)}
 
       {:error, error} ->
         # Transport failures (timeouts, refused connections, DNS…) have no
@@ -225,7 +258,7 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
 
         {:error,
          ProviderAdapter.classify_response(status, error_envelope(resp_body) || resp_body),
-         status, extract_error_message(resp_body)}
+         status, extract_error_message(resp_body, api_key)}
 
       {:error, error} ->
         {:error, ProviderAdapter.classify_error(error), nil, nil}
@@ -243,7 +276,7 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
     api_key = Map.get(credential, :api_key_encrypted) || Map.get(credential, "api_key_encrypted")
     receive_timeout = Keyword.get(opts, :receive_timeout, @default_receive_timeout)
     forwarded_headers = Keyword.get(opts, :forwarded_headers, %{})
-    body = encode(payload)
+    body = encoded_body(opts) || encode(payload)
 
     base = headers(api_key, forwarded_headers, "application/json")
 
@@ -262,7 +295,7 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
 
         {:error,
          ProviderAdapter.classify_response(status, error_envelope(resp_body) || resp_body),
-         status, extract_error_message(resp_body)}
+         status, extract_error_message(resp_body, api_key)}
 
       {:error, error} ->
         {:error, ProviderAdapter.classify_error(error), nil, nil}
@@ -277,7 +310,16 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
         {raw, Keyword.get(opts, :content_type) || "application/octet-stream"}
 
       _ ->
-        {encode(payload), "application/json"}
+        {encoded_body(opts) || encode(payload), "application/json"}
+    end
+  end
+
+  # An already-encoded JSON body (computed once per route by the proxy) wins
+  # over re-encoding the payload on every retry.
+  defp encoded_body(opts) do
+    case Keyword.get(opts, :encoded_body) do
+      body when is_binary(body) -> body
+      _ -> nil
     end
   end
 
@@ -352,9 +394,9 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
 
     # Enforce stream: true. The caller is expected to set it (passthrough),
     # but a missing flag would silently produce a buffered body instead of an
-    # SSE stream, so we make sure it is present.
-    stream_payload = Map.put(payload, "stream", true) |> RequestPayload.strip_nulls()
-    body = Jason.encode!(stream_payload)
+    # SSE stream, so we make sure it is present. A pre-encoded body (computed
+    # once per route by the proxy from `build_stream_body/1`) is sent as-is.
+    body = encoded_body(opts) || Jason.encode!(prepare_stream_body(payload))
 
     request =
       Finch.build(:post, url, headers(api_key, forwarded_headers), body)
@@ -447,7 +489,7 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
               caller,
               {:sse_error,
                {ProviderAdapter.classify_response(status, acc.error_body), status,
-                extract_error_message(acc.error_body)}}
+                extract_error_message(acc.error_body, api_key)}}
             )
 
           {:ok, acc} ->
@@ -708,17 +750,17 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
   # OpenAI) echo a fragment of the offending API key in their 401 error
   # envelope, and this message is persisted to request_logs and surfaced in
   # the logs page.
-  defp extract_error_message(body) when is_binary(body) do
+  defp extract_error_message(body, api_key) when is_binary(body) do
     case Jason.decode(body) do
-      {:ok, %{"error" => %{"message" => msg}}} when is_binary(msg) -> sanitize_msg(msg)
-      {:ok, %{"error" => msg}} when is_binary(msg) -> sanitize_msg(msg)
-      {:ok, %{"message" => msg}} when is_binary(msg) -> sanitize_msg(msg)
-      {:ok, %{"detail" => msg}} when is_binary(msg) -> sanitize_msg(msg)
+      {:ok, %{"error" => %{"message" => msg}}} when is_binary(msg) -> sanitize_msg(msg, api_key)
+      {:ok, %{"error" => msg}} when is_binary(msg) -> sanitize_msg(msg, api_key)
+      {:ok, %{"message" => msg}} when is_binary(msg) -> sanitize_msg(msg, api_key)
+      {:ok, %{"detail" => msg}} when is_binary(msg) -> sanitize_msg(msg, api_key)
       _ -> nil
     end
   end
 
-  defp extract_error_message(_), do: nil
+  defp extract_error_message(_body, _api_key), do: nil
 
   # The provider's error envelope as a map, which is what
   # `ProviderAdapter.classify_response/2` reads: `error.code` / `error.message`
@@ -735,11 +777,23 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
 
   defp error_envelope(_body), do: nil
 
-  defp sanitize_msg(msg), do: msg |> scrub_secrets() |> truncate_msg()
+  # Redact BEFORE truncating: a key starting near the 500-char cut must be
+  # replaced whole (otherwise its visible fragment would survive the slice).
+  defp sanitize_msg(msg, api_key), do: msg |> scrub_secrets(api_key) |> truncate_msg()
 
-  @api_key_pattern ~r/\b(sk-|gsk_|key-|sk-proj-|sk-ant-|sk_live_|rk-)[A-Za-z0-9_-]{6,}/
+  # Legacy prefix shapes keep their historical minimum length; the newer
+  # provider prefixes require 16+ chars after the prefix so a readable phrase
+  # like "key-rotation" is never mistaken for a credential.
+  @api_key_pattern ~r/\b(?:sk-proj-|sk-ant-|sk_live_|sk-|gsk_|rk-)[A-Za-z0-9_-]{6,}|\b(?:key-|AIza|xai-|fw_|nvapi-|pplx-)[A-Za-z0-9_-]{16,}/
 
-  defp scrub_secrets(msg) when is_binary(msg) do
+  defp scrub_secrets(msg, api_key) when is_binary(msg) do
+    msg =
+      if is_binary(api_key) and byte_size(api_key) >= 4 do
+        String.replace(msg, api_key, "[REDACTED]")
+      else
+        msg
+      end
+
     String.replace(msg, @api_key_pattern, "[REDACTED]")
   end
 

@@ -62,6 +62,10 @@ defmodule TokengateWeb.SessionController do
 
         conn
         |> configure_session(renew: true)
+        # A fresh login must never inherit impersonation claims from an earlier session.
+        |> delete_session(:impersonator_id)
+        |> delete_session(:impersonator_session_version)
+        |> delete_session(:impersonator_session_started_at)
         |> put_session(:user_id, user.id)
         # `session_version` es el contador que permite revocar esta cookie
         # después (suspensión, cambio de contraseña); `session_started_at` es el
@@ -160,7 +164,7 @@ defmodule TokengateWeb.SessionController do
   end
 
   defp do_impersonate(conn, admin, target) do
-    if root_admin?(target) do
+    if Accounts.root_admin?(target) do
       conn
       |> put_flash(:error, gettext("The root administrator cannot be impersonated."))
       |> redirect(to: "/access/users")
@@ -173,6 +177,10 @@ defmodule TokengateWeb.SessionController do
       conn
       |> configure_session(renew: true)
       |> put_session(:impersonator_id, admin.id)
+      # The impersonator's own claims have to keep matching for the
+      # impersonation to stay valid (Accounts.impersonator_session_valid?/2).
+      |> put_session(:impersonator_session_version, admin.session_version || 0)
+      |> put_session(:impersonator_session_started_at, session_started_at(conn))
       |> put_session(:user_id, target.id)
       # La versión es la del IMPERSONADO (quien manda ahora es su sesión). El
       # reloj del tope absoluto se conserva: cuenta desde que el admin se
@@ -215,18 +223,13 @@ defmodule TokengateWeb.SessionController do
         conn
         |> configure_session(renew: true)
         |> delete_session(:impersonator_id)
+        |> delete_session(:impersonator_session_version)
+        |> delete_session(:impersonator_session_started_at)
         |> put_session(:user_id, impersonator_id)
         |> put_session(:session_version, (admin && admin.session_version) || 0)
         |> put_flash(:info, "Volviste a tu cuenta.")
         |> redirect(to: "/dashboard")
     end
-  end
-
-  # The root admin (bootstrap account from seeds/env) can never be
-  # impersonated — mirrors the guard in UsersLive.
-  defp root_admin?(%{email: email}) do
-    root_email = System.get_env("TOKENGATE_ADMIN_EMAIL") || "admin@tokengate.local"
-    String.downcase(email) == String.downcase(root_email)
   end
 
   # El reloj del tope absoluto de sesión NO se reinicia con una impersonación:

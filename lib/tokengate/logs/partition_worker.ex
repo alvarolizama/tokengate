@@ -97,10 +97,16 @@ defmodule Tokengate.Logs.PartitionWorker do
 
   use Oban.Worker,
     queue: :default,
-    max_attempts: 3
+    max_attempts: 3,
+    # Continuation jobs carry a `continuation_seq` in args (original keys
+    # untouched), so their args differ from the still-executing job and a
+    # duplicate continuation for the same seq is deduplicated within 300 s.
+    unique: [period: 300]
 
   require Logger
   alias Tokengate.Repo
+
+  @default_max_run_ms 20 * 60 * 1000
 
   @lookahead_days 3
   @retention_days 60
@@ -146,16 +152,27 @@ defmodule Tokengate.Logs.PartitionWorker do
   # ---------------------------------------------------------------------------
 
   @impl true
-  def perform(_job) do
+  def perform(%Oban.Job{args: args}) do
     # Each step is isolated, and the DROP of the expired partitions runs SECOND —
     # right behind the cheap ensure — instead of LAST. It is the step that keeps
     # the partition count bounded, and it used to sit behind a prune of the
     # default partition with no bound of its own: a slow or failing prune skipped
     # the DROP for as long as the problem lasted, and an instance at 90 days of
     # retention ended up carrying 144 partitions.
-    maintenance_steps()
-    |> run_steps()
-    |> steps_result()
+    #
+    # The whole run shares a monotonic deadline below Oban's Lifeline
+    # `rescue_after` (30 min): long batch loops stop between batches, the job
+    # finishes clean and a continuation is scheduled, so a still-running job is
+    # never rescued and re-run concurrently against the same partitions.
+    deadline = System.monotonic_time(:millisecond) + max_run_ms()
+
+    results =
+      deadline
+      |> maintenance_steps()
+      |> run_steps()
+      |> steps_result()
+
+    maybe_schedule_continuation(results, args, deadline)
   end
 
   @doc """
@@ -165,16 +182,82 @@ defmodule Tokengate.Logs.PartitionWorker do
   """
   @spec maintenance_steps() :: [{atom(), (-> term())}]
   def maintenance_steps do
+    maintenance_steps(System.monotonic_time(:millisecond) + max_run_ms())
+  end
+
+  defp maintenance_steps(deadline) do
     [
       {:ensure_upcoming_partitions, fn -> ensure_upcoming_partitions(@lookahead_days) end},
-      {:cleanup_old_partitions, fn -> cleanup_old_partitions(retention_days()) end},
+      {:cleanup_old_partitions,
+       fn -> cleanup_old_partitions(retention_days(), deadline: deadline) end},
       {:backfill_default_partitions,
-       fn -> backfill_default_partitions(retention_days: retention_days()) end},
+       fn -> backfill_default_partitions(retention_days: retention_days(), deadline: deadline) end},
       {:prune_default_partition,
-       fn -> prune_default_partition(retention_days: retention_days()) end},
-      {:prune_shadow_evaluations, fn -> prune_shadow_evaluations(retention_days()) end}
+       fn -> prune_default_partition(retention_days: retention_days(), deadline: deadline) end},
+      {:prune_shadow_evaluations,
+       fn -> prune_shadow_evaluations(retention_days(), deadline: deadline) end}
     ]
   end
+
+  defp max_run_ms do
+    case Application.get_env(:tokengate, :log_partition_worker) do
+      config when is_list(config) -> Keyword.get(config, :max_run_ms, @default_max_run_ms)
+      _other -> @default_max_run_ms
+    end
+  end
+
+  defp deadline_reached?(nil), do: false
+  defp deadline_reached?(deadline), do: System.monotonic_time(:millisecond) >= deadline
+
+  # Only schedule a continuation when the run finished clean but the budget was
+  # reached (some batch loop stopped early). A failed run is retried by Oban
+  # itself, so it must not also enqueue a continuation.
+  defp maybe_schedule_continuation(:ok, args, deadline) do
+    if deadline_reached?(deadline) do
+      Logger.info(
+        "PartitionWorker: maintenance time budget reached; scheduling a continuation run in 60s"
+      )
+
+      schedule_continuation(args)
+    end
+
+    :ok
+  end
+
+  defp maybe_schedule_continuation(results, _args, _deadline), do: results
+
+  defp schedule_continuation(args) do
+    next_args =
+      (args || %{})
+      |> Map.put("continuation_seq", continuation_seq(args) + 1)
+
+    next_args
+    |> __MODULE__.new(schedule_in: 60)
+    |> Oban.insert()
+    |> case do
+      {:ok, _job} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("PartitionWorker: could not schedule continuation job: #{inspect(reason)}")
+
+        :ok
+    end
+  rescue
+    error ->
+      Logger.warning("PartitionWorker: could not schedule continuation job: #{inspect(error)}")
+
+      :ok
+  end
+
+  defp continuation_seq(args) when is_map(args) do
+    case Map.get(args, "continuation_seq") do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> 0
+    end
+  end
+
+  defp continuation_seq(_args), do: 0
 
   @doc """
   Runs maintenance steps in order, each one isolated from the others.
@@ -336,6 +419,7 @@ defmodule Tokengate.Logs.PartitionWorker do
   @spec backfill_default_partitions(keyword()) :: {:ok, [{Date.t(), atom()}]}
   def backfill_default_partitions(opts \\ []) do
     retention_days = Keyword.get_lazy(opts, :retention_days, &retention_days/0)
+    deadline = Keyword.get(opts, :deadline)
 
     case Repo.query!(
            "SELECT min(inserted_at)::date, max(inserted_at)::date FROM request_logs_default"
@@ -355,12 +439,21 @@ defmodule Tokengate.Logs.PartitionWorker do
           end
 
         results =
-          Enum.map(days, fn date ->
-            case ensure_partition(date) do
-              {:ok, s} -> {date, s}
-              {:error, reason} -> {date, {:error, reason}}
+          days
+          |> Enum.reduce_while([], fn date, acc ->
+            if deadline_reached?(deadline) do
+              {:halt, Enum.reverse(acc)}
+            else
+              result =
+                case ensure_partition(date) do
+                  {:ok, s} -> {date, s}
+                  {:error, reason} -> {date, {:error, reason}}
+                end
+
+              {:cont, [result | acc]}
             end
           end)
+          |> Enum.reverse()
 
         {:ok, results}
     end
@@ -376,20 +469,27 @@ defmodule Tokengate.Logs.PartitionWorker do
   here — its expired rows are deleted by `prune_default_partition/1`.
   Returns `{:ok, [dropped_names]}`.
   """
-  @spec cleanup_old_partitions(non_neg_integer() | nil) :: {:ok, [String.t()]}
-  def cleanup_old_partitions(days \\ nil) do
+  @spec cleanup_old_partitions(non_neg_integer() | nil, keyword()) :: {:ok, [String.t()]}
+  def cleanup_old_partitions(days \\ nil, opts \\ []) do
+    deadline = Keyword.get(opts, :deadline)
+
     dropped =
       expired_partitions(days)
-      |> Enum.flat_map(fn %{name: name} ->
-        case drop_partition(name) do
-          :ok ->
-            [name]
+      |> Enum.reduce_while([], fn %{name: name}, acc ->
+        if deadline_reached?(deadline) do
+          {:halt, Enum.reverse(acc)}
+        else
+          case drop_partition(name) do
+            :ok ->
+              {:cont, [name | acc]}
 
-          {:error, reason} ->
-            Logger.error("PartitionWorker: could not drop #{name}: #{inspect(reason)}")
-            []
+            {:error, reason} ->
+              Logger.error("PartitionWorker: could not drop #{name}: #{inspect(reason)}")
+              {:cont, acc}
+          end
         end
       end)
+      |> Enum.reverse()
 
     {:ok, dropped}
   end
@@ -482,6 +582,8 @@ defmodule Tokengate.Logs.PartitionWorker do
     cutoff =
       Date.add(Date.utc_today(), -Keyword.get_lazy(opts, :retention_days, &retention_days/0))
 
+    deadline = Keyword.get(opts, :deadline)
+
     case Repo.query!("SELECT min(inserted_at)::date FROM request_logs_default").rows do
       [[nil]] ->
         {:ok, %{days: 0, deleted: 0}}
@@ -496,10 +598,14 @@ defmodule Tokengate.Logs.PartitionWorker do
             min_day
             |> Date.range(last_day)
             |> prune_budget(opts)
-            |> Enum.reduce({0, 0}, fn day, {days, deleted} ->
-              case delete_default_day(day) do
-                0 -> {days, deleted}
-                n -> {days + 1, deleted + n}
+            |> Enum.reduce_while({0, 0}, fn day, {days, deleted} ->
+              if deadline_reached?(deadline) do
+                {:halt, {days, deleted}}
+              else
+                case delete_default_day(day, deadline) do
+                  0 -> {:cont, {days, deleted}}
+                  n -> {:cont, {days + 1, deleted + n}}
+                end
               end
             end)
 
@@ -517,12 +623,20 @@ defmodule Tokengate.Logs.PartitionWorker do
 
   # One day, in batches: `ctid IN (SELECT ... LIMIT n)` bounds every statement
   # (and therefore the lock and the dead-tuple burst) without needing a
-  # primary key on the default partition. Loops until the day is empty.
-  defp delete_default_day(day) do
+  # primary key on the default partition. Loops until the day is empty or the
+  # run deadline is reached (checked before each new statement, never inside
+  # an open transaction).
+  defp delete_default_day(day, deadline) do
     from_iso = Date.to_iso8601(day)
     to_iso = Date.to_iso8601(Date.add(day, 1))
 
-    Stream.repeatedly(fn ->
+    delete_default_batches(from_iso, to_iso, deadline, 0)
+  end
+
+  defp delete_default_batches(from_iso, to_iso, deadline, acc) do
+    if deadline_reached?(deadline) do
+      acc
+    else
       %{num_rows: n} =
         Repo.query!("""
         DELETE FROM request_logs_default
@@ -534,12 +648,8 @@ defmodule Tokengate.Logs.PartitionWorker do
         )
         """)
 
-      n
-    end)
-    |> Enum.reduce_while(0, fn
-      0, acc -> {:halt, acc}
-      n, acc -> {:cont, acc + n}
-    end)
+      if n == 0, do: acc, else: delete_default_batches(from_iso, to_iso, deadline, acc + n)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -567,29 +677,13 @@ defmodule Tokengate.Logs.PartitionWorker do
 
   Returns `{:ok, %{deleted: n}}`.
   """
-  @spec prune_shadow_evaluations(non_neg_integer() | nil) ::
+  @spec prune_shadow_evaluations(non_neg_integer() | nil, keyword()) ::
           {:ok, %{deleted: non_neg_integer()}}
-  def prune_shadow_evaluations(days \\ nil) do
+  def prune_shadow_evaluations(days \\ nil, opts \\ []) do
     cutoff = cutoff_day(days) |> Date.to_iso8601()
+    deadline = Keyword.get(opts, :deadline)
 
-    deleted =
-      Stream.repeatedly(fn ->
-        %{num_rows: n} =
-          Repo.query!("""
-          DELETE FROM router_shadow_evaluations
-          WHERE ctid IN (
-            SELECT ctid FROM router_shadow_evaluations
-            WHERE inserted_at < '#{cutoff}'::timestamp
-            LIMIT #{@prune_batch_rows}
-          )
-          """)
-
-        n
-      end)
-      |> Enum.reduce_while(0, fn
-        0, acc -> {:halt, acc}
-        n, acc -> {:cont, acc + n}
-      end)
+    deleted = delete_shadow_batches(cutoff, deadline, 0)
 
     if deleted > 0 do
       Logger.info(
@@ -599,6 +693,24 @@ defmodule Tokengate.Logs.PartitionWorker do
     end
 
     {:ok, %{deleted: deleted}}
+  end
+
+  defp delete_shadow_batches(cutoff, deadline, acc) do
+    if deadline_reached?(deadline) do
+      acc
+    else
+      %{num_rows: n} =
+        Repo.query!("""
+        DELETE FROM router_shadow_evaluations
+        WHERE ctid IN (
+          SELECT ctid FROM router_shadow_evaluations
+          WHERE inserted_at < '#{cutoff}'::timestamp
+          LIMIT #{@prune_batch_rows}
+        )
+        """)
+
+      if n == 0, do: acc, else: delete_shadow_batches(cutoff, deadline, acc + n)
+    end
   end
 
   # ---------------------------------------------------------------------------

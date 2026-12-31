@@ -862,4 +862,109 @@ defmodule Tokengate.Proxy.PromptOptimizerTest do
       assert PromptOptimizer.stale_tool_trim(messages, nil) == messages
     end
   end
+
+  describe "pre-flight split and cheap apply_router_policy (P3)" do
+    # The monolithic reference pipeline (what the proxy ran before P3): guard
+    # rails injection first, then stable_prefix -> lazy_cleanup ->
+    # strip_reasoning -> router policy.
+    defp reference_preflight(messages, guard_rails, policy, pinned?) do
+      messages =
+        case guard_rails do
+          rails when is_binary(rails) and rails != "" ->
+            case messages do
+              [%{"role" => "system", "content" => content} | rest] ->
+                [%{"role" => "system", "content" => rails <> "\n\n" <> content} | rest]
+
+              _ ->
+                [%{"role" => "system", "content" => rails} | messages]
+            end
+
+          _ ->
+            messages
+        end
+
+      payload =
+        messages
+        |> PromptOptimizer.stable_prefix()
+        |> PromptOptimizer.lazy_cleanup()
+        |> PromptOptimizer.strip_reasoning()
+
+      {optimized, saved} =
+        PromptOptimizer.apply_router_policy(%{"messages" => payload}, policy, pinned: pinned?)
+
+      {optimized["messages"], saved}
+    end
+
+    test "preflight_base + preflight_messages equals the monolithic pipeline across routes" do
+      messages = [
+        %{"role" => "system", "content" => "  SYS\n\n\n\nbody  "},
+        %{
+          "role" => "user",
+          "content" => [
+            %{"type" => "text", "text" => "mira"},
+            %{"type" => "image_url", "image_url" => %{"url" => "data:one"}}
+          ]
+        },
+        %{
+          "role" => "assistant",
+          "content" => "ok\n\n\n\nlisto",
+          "reasoning_content" => "hidden"
+        },
+        %{"role" => "user", "content" => String.duplicate("u ", 20)},
+        %{"role" => "assistant", "content" => String.duplicate("a ", 20)},
+        %{"role" => "tool", "tool_call_id" => "c1", "content" => String.duplicate("t", 300)},
+        %{"role" => "tool", "tool_call_id" => "c1", "content" => String.duplicate("t", 300)},
+        %{"role" => "user", "content" => "final"}
+      ]
+
+      routes = [
+        {"model-a", nil},
+        {"model-b", "Guard B"},
+        {"model-c", "Guard C\n\nwith spacing"}
+      ]
+
+      policies = [
+        nil,
+        %{
+          keep_last_n_images: 1,
+          max_history_turns: 2,
+          compact_json: false,
+          stale_tool_trim_threshold_pct: 10
+        }
+      ]
+
+      for {_model, guard_rails} <- routes, policy <- policies, pinned? <- [false, true] do
+        base = PromptOptimizer.preflight_base(messages)
+
+        assert {new_messages, new_saved} =
+                 PromptOptimizer.preflight_messages(base, guard_rails, policy, pinned: pinned?)
+
+        assert {ref_messages, ref_saved} =
+                 reference_preflight(messages, guard_rails, policy, pinned?)
+
+        assert new_messages == ref_messages
+        assert new_saved == ref_saved
+      end
+    end
+
+    test "apply_router_policy returns {payload, nil} when no knob is active" do
+      payload = %{"messages" => [%{"role" => "user", "content" => "hola"}]}
+
+      policy = %{
+        keep_last_n_images: nil,
+        max_history_turns: nil,
+        compact_json: false,
+        stale_tool_trim_threshold_pct: nil
+      }
+
+      assert PromptOptimizer.apply_router_policy(payload, policy) == {payload, nil}
+    end
+
+    test "apply_router_policy returns 0 saved when an active knob changes nothing" do
+      payload = %{"messages" => [%{"role" => "user", "content" => "hola"}]}
+
+      assert {^payload, 0} =
+               PromptOptimizer.apply_router_policy(payload, %{max_history_turns: 20})
+    end
+  end
 end

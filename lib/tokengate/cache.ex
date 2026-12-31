@@ -66,28 +66,18 @@ defmodule Tokengate.Cache do
   """
   @spec fetch(term(), non_neg_integer(), (-> value)) :: value when value: term()
   def fetch(key, ttl_ms, fun) when is_function(fun, 0) do
-    if :ets.whereis(@table) == :undefined do
-      fun.()
-    else
-      try do
-        case :ets.lookup(@table, key) do
-          [{^key, value, expires_at}] ->
-            if now() < expires_at do
-              value
-            else
-              :ets.delete(@table, key)
-              put_new(key, ttl_ms, fun)
-            end
+    case lookup(key) do
+      {:ok, value} ->
+        value
 
-          [] ->
-            put_new(key, ttl_ms, fun)
-        end
-      rescue
-        # The table raced away between the whereis check and the lookup
-        # (owner process died / supervisor restart). Degrade to an uncached
-        # computation.
-        ArgumentError -> fun.()
-      end
+      :missing_table ->
+        # The ETS table is gone (owner restart / hot upgrade): compute once,
+        # uncached. `fun` runs outside any rescue so its own exceptions (even
+        # ArgumentError) propagate untouched and only once.
+        fun.()
+
+      :miss ->
+        put_new(key, ttl_ms, fun)
     end
   end
 
@@ -147,34 +137,82 @@ defmodule Tokengate.Cache do
     lock_key = {:__computing__, key}
     deadline = now() + @max_wait_ms
 
-    if :ets.insert_new(@table, {lock_key, {:computing, self()}, deadline}) do
-      try do
+    case safe_insert_new(lock_key, deadline) do
+      :missing_table ->
+        # Table vanished between lookup and lock: compute uncached.
         compute_and_store(key, ttl_ms, fun)
-      after
-        # Releases on normal return AND on raise/exit: a crashing computer
-        # must not leave the key wedged for the whole TTL.
-        :ets.delete(@table, lock_key)
-      end
-    else
-      case await_value(key, lock_key, deadline) do
-        {:ok, value} ->
-          value
 
-        # The holder died (its `after` never ran — the waiter cleared the
-        # stale lock via monitor), or outlived the capped wait window.
-        # Cache our own result: without the write every later caller keeps
-        # recomputing, which is the stampede single-flight exists to stop.
-        :miss ->
+      true ->
+        try do
           compute_and_store(key, ttl_ms, fun)
-      end
+        after
+          # Releases on normal return AND on raise/exit: a crashing computer
+          # must not leave the key wedged for the whole TTL.
+          release_lock(lock_key)
+        end
+
+      false ->
+        case await_value(key, lock_key, deadline) do
+          {:ok, value} ->
+            value
+
+          # The holder died (its `after` never ran — the waiter cleared the
+          # stale lock via monitor), or outlived the capped wait window.
+          # Cache our own result: without the write every later caller keeps
+          # recomputing, which is the stampede single-flight exists to stop.
+          :miss ->
+            compute_and_store(key, ttl_ms, fun)
+        end
     end
   end
 
+  # `fun` is deliberately called outside any ETS rescue: an ArgumentError
+  # raised by the caller's own computation must propagate once, not be caught
+  # and re-executed as if it were a missing table.
   defp compute_and_store(key, ttl_ms, fun) do
     value = fun.()
-    :ets.insert(@table, {key, value, now() + ttl_ms})
+    safe_store(key, ttl_ms, value)
     value
   end
+
+  defp lookup(key) do
+    case :ets.lookup(@table, key) do
+      [{^key, value, expires_at}] ->
+        if now() < expires_at do
+          {:ok, value}
+        else
+          safe_delete(key)
+          :miss
+        end
+
+      [] ->
+        :miss
+    end
+  rescue
+    ArgumentError -> :missing_table
+  end
+
+  defp safe_store(key, ttl_ms, value) do
+    :ets.insert(@table, {key, value, now() + ttl_ms})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp safe_insert_new(lock_key, deadline) do
+    :ets.insert_new(@table, {lock_key, {:computing, self()}, deadline})
+  rescue
+    ArgumentError -> :missing_table
+  end
+
+  defp safe_delete(key) do
+    :ets.delete(@table, key)
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp release_lock(lock_key), do: safe_delete(lock_key)
 
   # Waits (bounded) for the process holding the lock to publish the entry.
   # The placeholder carries the holder's pid, so waiters monitor it: when
@@ -203,7 +241,7 @@ defmodule Tokengate.Cache do
           now() >= deadline ->
             :miss
 
-          :ets.lookup(@table, lock_key) == [] ->
+          not lock_present?(lock_key) ->
             :miss
 
           received_down?(ref) ->
@@ -222,6 +260,8 @@ defmodule Tokengate.Cache do
       [{^key, value, expires_at}] -> if now() < expires_at, do: {:ok, value}, else: :miss
       [] -> :miss
     end
+  rescue
+    ArgumentError -> :miss
   end
 
   defp holder_pid(lock_key) do
@@ -229,6 +269,14 @@ defmodule Tokengate.Cache do
       [{^lock_key, {:computing, pid}, _deadline}] -> pid
       _ -> nil
     end
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp lock_present?(lock_key) do
+    :ets.lookup(@table, lock_key) != []
+  rescue
+    ArgumentError -> false
   end
 
   defp received_down?(nil), do: false
@@ -248,6 +296,8 @@ defmodule Tokengate.Cache do
       [[^dead_pid]] -> :ets.delete(@table, lock_key)
       _ -> :ok
     end
+  rescue
+    ArgumentError -> :ok
   end
 
   defp now, do: System.monotonic_time(:millisecond)

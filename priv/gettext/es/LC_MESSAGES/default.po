@@ -11864,3 +11864,24 @@ msgstr "El nivel más rápido y más caro: si no está disponible, cae a priorit
 #, elixir-autogen, elixir-format
 msgid "The provider's regular capacity and pricing: no service tier is sent."
 msgstr "Capacidad y precio regulares del proveedor: no se envía ningún nivel de servicio."
+
+msgid "Could not change the status: %{reason}"
+msgstr "No se pudo cambiar el estado: %{reason}"
+
+msgid "Could not test the webhook."
+msgstr "No se pudo probar el webhook."
+
+msgid "Could not update the user."
+msgstr "No se pudo actualizar al usuario."
+
+msgid "The account and its API keys will be deleted. Audit log entries are kept for security with no user link."
+msgstr "La cuenta y sus API keys se eliminarán. Los registros de auditoría se conservan por seguridad sin vínculo con el usuario."
+
+msgid "User permanently deleted. Audit log entries are kept without user attribution."
+msgstr "Usuario eliminado permanentemente. Los registros de auditoría se conservan sin vínculo con el usuario."
+
+msgid "You cannot remove your own administrator role."
+msgstr "No puedes quitarte tu propio rol de administrador."
+
+msgid "You cannot suspend or activate your own account."
+msgstr "No puedes suspender ni activar tu propia cuenta."

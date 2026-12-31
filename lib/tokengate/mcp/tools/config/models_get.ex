@@ -11,6 +11,7 @@ defmodule Tokengate.MCP.Tools.Config.ModelsGet do
   use Anubis.Server.Component, type: :tool
 
   alias Tokengate.MCP.Tools.Analytics.Common
+  alias Tokengate.MCP.Tools.UUIDParam
   alias Tokengate.Metrics.Rollup
   alias Tokengate.Providers
 
@@ -50,9 +51,6 @@ defmodule Tokengate.MCP.Tools.Config.ModelsGet do
   end
 
   defp model_id(params) do
-    case Common.param(params, :id) do
-      id when is_binary(id) and id != "" -> {:ok, id}
-      _ -> {:error, "`id` is required: the model_id to describe"}
-    end
+    UUIDParam.required(params, :id, "the model_id to describe")
   end
 end

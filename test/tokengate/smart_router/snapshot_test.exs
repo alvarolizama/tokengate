@@ -108,6 +108,11 @@ defmodule Tokengate.SmartRouter.SnapshotTest do
     assert snapshot.config.id == config.id
     assert snapshot.config.enabled
     assert snapshot.decision_model.id == model.id
+    assert is_map(snapshot.decision_model.lane)
+    assert snapshot.decision_model.lane.model_id == model.id
+    assert snapshot.decision_model.lane.provider_model.id != nil
+    assert snapshot.decision_model.lane.provider.id != nil
+    assert snapshot.decision_model.lane.api_key.id != nil
 
     assert Enum.any?(snapshot.rules, &(&1.id == rule.id))
 

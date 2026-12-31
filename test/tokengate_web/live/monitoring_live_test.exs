@@ -11,6 +11,14 @@ defmodule TokengateWeb.MonitoringLiveTest do
 
   defp unique, do: System.unique_integer([:positive])
 
+  # In-flight start/done events are coalesced in a 200 ms window; tests send
+  # the flush directly (no clock wait) and sync with the LiveView process.
+  defp flush_inflight(view) do
+    send(view.pid, :flush_inflight_buffer)
+    _ = :sys.get_state(view.pid)
+    view
+  end
+
   # Server-side renders of `view` while `fun` runs. A render emits
   # `[:phoenix, :live_view, :render, :start]` with the LiveView's socket, which
   # is the only way to see a render whose diff is empty: the client never hears
@@ -309,13 +317,13 @@ defmodule TokengateWeb.MonitoringLiveTest do
         credential_name: "Producción"
       })
 
-    html = render(view)
+    html = render(flush_inflight(view))
     assert html =~ "pending-#{entry.id}"
     assert html =~ "En vuelo"
     assert html =~ "live@example.com"
 
     Inflight.finish_request(entry.id)
-    html = render(view)
+    html = render(flush_inflight(view))
     refute html =~ "pending-#{entry.id}"
   end
 
@@ -340,7 +348,7 @@ defmodule TokengateWeb.MonitoringLiveTest do
         effort: nil
       })
 
-    html = render(view)
+    html = render(flush_inflight(view))
     refute html =~ "pending-row-#{entry.id}"
   end
 
@@ -806,13 +814,13 @@ defmodule TokengateWeb.MonitoringLiveTest do
         think: false
       })
 
-    _ = render(view)
+    _ = render(flush_inflight(view))
     assert :sys.get_state(view.pid).socket.assigns.stream_rows == initial_rows + 1
 
     # A visible entry still re-renders on completion: its pending row has to go.
     assert renders_while(view, fn ->
              Inflight.finish_request(entry.id)
-             _ = :sys.get_state(view.pid)
+             flush_inflight(view)
            end) >= 1
 
     _ = render(view)

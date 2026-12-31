@@ -22,6 +22,7 @@ defmodule Tokengate.MCP.Tools.Subjects.TopupsList do
 
   alias Tokengate.Credits.Topups
   alias Tokengate.MCP.Tools.Analytics.Common
+  alias Tokengate.MCP.Tools.UUIDParam
 
   @kinds ~w(service user)
 
@@ -90,9 +91,6 @@ defmodule Tokengate.MCP.Tools.Subjects.TopupsList do
   defp topups({:user, id}), do: Topups.list_for_user(id)
 
   defp subject_id(params) do
-    case Common.param(params, :id) do
-      id when is_binary(id) and id != "" -> {:ok, id}
-      _ -> {:error, "`id` is required: the service_id or user_id whose top-ups to list"}
-    end
+    UUIDParam.required(params, :id, "the service_id or user_id whose top-ups to list")
   end
 end

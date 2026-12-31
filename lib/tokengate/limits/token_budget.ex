@@ -62,6 +62,9 @@ defmodule Tokengate.Limits.TokenBudget do
   @table :tokengate_token_budgets
   @micro 1_000_000
   @units [:tokens, :usd]
+  # Cold-start single-flight timeout for follower callers waiting on a leader.
+  @seed_call_timeout_ms 15_000
+  @seed_max_retries 3
 
   @type unit :: :tokens | :usd
   @type limit :: :none | %{unit: unit(), amount: integer() | Decimal.t()}
@@ -298,8 +301,9 @@ defmodule Tokengate.Limits.TokenBudget do
   # while the table comes back.
   defp ensure_loaded(provider_model_id, unit, since) do
     stamp = today()
+    table_key = key(provider_model_id, unit)
 
-    case lookup(key(provider_model_id, unit)) do
+    case lookup(table_key) do
       :missing_table ->
         ensure_table()
         :ok
@@ -308,7 +312,77 @@ defmodule Tokengate.Limits.TokenBudget do
         :ok
 
       _absent_or_stale ->
-        seed(key(provider_model_id, unit), provider_model_id, unit, stamp, since)
+        seed_single_flight(table_key, provider_model_id, unit, stamp, since, @seed_max_retries)
+    end
+  end
+
+  # Single-flight coordinated by this module's GenServer (which never runs SQL):
+  # the first caller runs the aggregate in its OWN process; followers block in
+  # `GenServer.call` until the seeded value is already written to ETS. The
+  # leader process is monitored, so even a `:kill` wakes followers to retry.
+  # A follower never proceeds against an unseeded counter.
+  defp seed_single_flight(table_key, provider_model_id, unit, stamp, since, 0),
+    do: seed(table_key, provider_model_id, unit, stamp, since)
+
+  defp seed_single_flight(table_key, provider_model_id, unit, stamp, since, retries_left) do
+    case lookup(table_key) do
+      {_consumed, ^stamp, ^since} ->
+        :ok
+
+      _ ->
+        case join_seed_call(table_key) do
+          :run_seed ->
+            run_as_seed_leader(table_key, provider_model_id, unit, stamp, since)
+
+          :run_local_seed ->
+            seed(table_key, provider_model_id, unit, stamp, since)
+
+          :ok ->
+            # Happens-after: leader wrote the ETS entry before the GenServer replied.
+            case lookup(table_key) do
+              {_consumed, ^stamp, ^since} ->
+                :ok
+
+              _other ->
+                seed_single_flight(
+                  table_key,
+                  provider_model_id,
+                  unit,
+                  stamp,
+                  since,
+                  retries_left - 1
+                )
+            end
+
+          :retry ->
+            seed_single_flight(table_key, provider_model_id, unit, stamp, since, retries_left - 1)
+        end
+    end
+  end
+
+  defp join_seed_call(table_key) do
+    GenServer.call(__MODULE__, {:join_seed, table_key}, @seed_call_timeout_ms)
+  catch
+    :exit, _reason -> :run_local_seed
+  end
+
+  defp run_as_seed_leader(table_key, provider_model_id, unit, stamp, since) do
+    try do
+      seed(table_key, provider_model_id, unit, stamp, since)
+      _ = GenServer.call(__MODULE__, {:seed_finished, table_key, :ok}, @seed_call_timeout_ms)
+      :ok
+    catch
+      kind, reason ->
+        stack = __STACKTRACE__
+
+        _ =
+          try do
+            GenServer.call(__MODULE__, {:seed_finished, table_key, :error}, 5_000)
+          catch
+            :exit, _ -> :ok
+          end
+
+        :erlang.raise(kind, reason, stack)
     end
   end
 
@@ -392,7 +466,7 @@ defmodule Tokengate.Limits.TokenBudget do
   @impl true
   def init(_opts) do
     do_ensure_table()
-    {:ok, %{}}
+    {:ok, %{loading: %{}}}
   end
 
   @impl true
@@ -425,6 +499,51 @@ defmodule Tokengate.Limits.TokenBudget do
   def handle_call(:ensure_table, _from, state) do
     do_ensure_table()
     {:reply, :ok, state}
+  end
+
+  @impl true
+  def handle_call({:join_seed, key}, from, state) do
+    loading = Map.get(state, :loading, %{})
+
+    case Map.fetch(loading, key) do
+      {:ok, {ref, waiters}} ->
+        {:noreply, %{state | loading: Map.put(loading, key, {ref, [from | waiters]})}}
+
+      :error ->
+        {leader_pid, _} = from
+        ref = Process.monitor(leader_pid)
+        {:reply, :run_seed, %{state | loading: Map.put(loading, key, {ref, []})}}
+    end
+  end
+
+  @impl true
+  def handle_call({:seed_finished, key, outcome}, _from, state) do
+    loading = Map.get(state, :loading, %{})
+
+    case Map.pop(loading, key) do
+      {{ref, waiters}, rest} ->
+        Process.demonitor(ref, [:flush])
+        reply = if outcome == :ok, do: :ok, else: :retry
+        Enum.each(waiters, &GenServer.reply(&1, reply))
+        {:reply, :ok, %{state | loading: rest}}
+
+      {nil, rest} ->
+        {:reply, :ok, %{state | loading: rest}}
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    loading = Map.get(state, :loading, %{})
+
+    case Enum.find(loading, fn {_key, {stored_ref, _waiters}} -> stored_ref == ref end) do
+      {key, {_ref, waiters}} ->
+        Enum.each(waiters, &GenServer.reply(&1, :retry))
+        {:noreply, %{state | loading: Map.delete(loading, key)}}
+
+      nil ->
+        {:noreply, state}
+    end
   end
 
   # The table belongs to this GenServer: when it vanishes (an ETS delete, a hot

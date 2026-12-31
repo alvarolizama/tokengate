@@ -663,11 +663,30 @@ defmodule TokengateWeb.DashboardLive do
   # panel es toda la retenida: `request_logs` no conserva más.
   defp load_user_keys(socket, user_id) do
     keys = Accounts.list_api_keys_for_user(user_id)
-    spend = Accounts.spend_by_api_key(Enum.map(keys, & &1.id), Logs.retention_cutoff())
+    spend = cached_spend_by_api_key(keys)
 
     socket
     |> assign(:keys, keys)
     |> assign(:keys_spend, spend)
+  end
+
+  # 60s cache keyed by the sorted key ids (they change on create/revoke/hide, so
+  # a mutation never reads the previous spend) and the retention window rounded
+  # to the minute so repeated opens/events hit the cache instead of re-scanning
+  # `request_logs`.
+  defp cached_spend_by_api_key([]), do: %{}
+
+  defp cached_spend_by_api_key(keys) do
+    ids = keys |> Enum.map(& &1.id) |> Enum.sort()
+    # `Logs.retention_cutoff/0` is midnight UTC (day edge): stable for the day.
+    from = Logs.retention_cutoff()
+    cache_key = {:spend_by_api_key, ids, DateTime.to_unix(from)}
+
+    DashboardCache.fetch_or_compute(
+      cache_key,
+      fn -> Accounts.spend_by_api_key(ids, from) end,
+      ttl: 60_000
+    )
   end
 
   # Loads the activity bundle of the subject for the period on screen.

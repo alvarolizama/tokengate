@@ -81,7 +81,7 @@ defmodule Tokengate.Logs.Inflight do
   """
   @spec start_request(map()) :: entry()
   def start_request(attrs) do
-    ensure_table()
+    ensure_table_available()
 
     entry = %{
       id: Map.get(attrs, :id) || Ecto.UUID.generate(),
@@ -110,7 +110,7 @@ defmodule Tokengate.Logs.Inflight do
       started_at: DateTime.utc_now() |> DateTime.truncate(:second)
     }
 
-    :ets.insert(@table, {entry.id, entry, mono_now()})
+    safe_insert({entry.id, entry, mono_now()})
     Phoenix.PubSub.broadcast(@pubsub, @topic, {:inflight_started, entry})
 
     entry
@@ -122,9 +122,9 @@ defmodule Tokengate.Logs.Inflight do
   """
   @spec finish_request(String.t()) :: :ok
   def finish_request(id) do
-    ensure_table()
+    ensure_table_available()
 
-    case :ets.take(@table, id) do
+    case safe_take(id) do
       [] ->
         :ok
 
@@ -137,10 +137,10 @@ defmodule Tokengate.Logs.Inflight do
   @doc "All in-flight entries, most recent first."
   @spec list() :: [entry()]
   def list do
-    ensure_table()
+    ensure_table_available()
 
     @table
-    |> :ets.select([{{:"$1", :"$2", :"$3"}, [], [{{:"$2", :"$3"}}]}])
+    |> safe_select([{{:"$1", :"$2", :"$3"}, [], [{{:"$2", :"$3"}}]}])
     |> Enum.map(fn {entry, _mono} -> entry end)
     |> Enum.sort_by(& &1.started_at, {:desc, DateTime})
   end
@@ -152,8 +152,10 @@ defmodule Tokengate.Logs.Inflight do
   """
   @spec count() :: non_neg_integer()
   def count do
-    ensure_table()
+    ensure_table_available()
     :ets.info(@table, :size) || 0
+  rescue
+    ArgumentError -> 0
   end
 
   @doc """
@@ -170,10 +172,10 @@ defmodule Tokengate.Logs.Inflight do
           %{credential_id: String.t(), count: non_neg_integer()}
         ]
   def count_by_credential(limit \\ nil) do
-    ensure_table()
+    ensure_table_available()
 
     @table
-    |> :ets.select([{{:"$1", %{credential_id: :"$2"}, :"$3"}, [], [:"$2"]}])
+    |> safe_select([{{:"$1", %{credential_id: :"$2"}, :"$3"}, [], [:"$2"]}])
     |> Enum.reject(&is_nil/1)
     |> Enum.frequencies()
     |> Enum.map(fn {credential_id, count} -> %{credential_id: credential_id, count: count} end)
@@ -184,11 +186,11 @@ defmodule Tokengate.Logs.Inflight do
   @doc false
   # Test helper: ages an entry past the TTL so the sweep picks it up.
   def backdate_for_test(id, ms) do
-    ensure_table()
+    ensure_table_available()
 
-    case :ets.lookup(@table, id) do
+    case safe_lookup(id) do
       [{^id, entry, mono}] ->
-        :ets.insert(@table, {id, entry, mono - ms})
+        safe_insert({id, entry, mono - ms})
         :ok
 
       [] ->
@@ -211,11 +213,18 @@ defmodule Tokengate.Logs.Inflight do
   end
 
   @impl true
+  def handle_call(:ensure_table, _from, state) do
+    ensure_table()
+    {:reply, :ok, state}
+  end
+
+  @impl true
   def handle_info(:sweep, state) do
+    ensure_table()
     cutoff = mono_now() - @ttl_ms
 
     @table
-    |> :ets.select([{{:"$1", :"$2", :"$3"}, [{:<, :"$3", cutoff}], [:"$1"]}])
+    |> safe_select([{{:"$1", :"$2", :"$3"}, [{:<, :"$3", cutoff}], [:"$1"]}])
     |> Enum.each(fn id -> finish_request(id) end)
 
     schedule_sweep()
@@ -226,6 +235,9 @@ defmodule Tokengate.Logs.Inflight do
 
   ## Internals -------------------------------------------------------------
 
+  # Only the GenServer calls this (init / handle_call / handle_info), so the
+  # table is always owned by the keeper and survives the request processes
+  # that use it.
   defp ensure_table do
     case :ets.whereis(@table) do
       :undefined ->
@@ -240,6 +252,46 @@ defmodule Tokengate.Logs.Inflight do
       _tid ->
         @table
     end
+  end
+
+  # Callers must never create the table: if it is missing (owner restarting,
+  # table deleted), ask the keeper to recreate it. A dead keeper degrades to
+  # `:unavailable` instead of taking the request process down with an exit.
+  defp ensure_table_available do
+    if :ets.whereis(@table) != :undefined do
+      :ok
+    else
+      try do
+        GenServer.call(__MODULE__, :ensure_table, 1_000)
+      catch
+        :exit, _ -> :unavailable
+      end
+    end
+  end
+
+  defp safe_insert(object) do
+    :ets.insert(@table, object)
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp safe_take(id) do
+    :ets.take(@table, id)
+  rescue
+    ArgumentError -> []
+  end
+
+  defp safe_lookup(id) do
+    :ets.lookup(@table, id)
+  rescue
+    ArgumentError -> []
+  end
+
+  defp safe_select(table, match_spec) do
+    :ets.select(table, match_spec)
+  rescue
+    ArgumentError -> []
   end
 
   defp schedule_sweep, do: Process.send_after(self(), :sweep, @sweep_interval_ms)

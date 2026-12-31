@@ -120,6 +120,33 @@ defmodule Tokengate.Providers.Provider do
   # inherited state, not a value here.
   @decisions_shapes ~w(openai systemone)
 
+  @doc """
+  Whether `value` is a well-formed http(s) base URL.
+
+  Same rule the provider wizard enforces before creating a custom row:
+  scheme `http` or `https` and a non-empty host, rejecting whitespace,
+  control characters, backslashes or embedded credentials (`userinfo`).
+  Loopback and private/LAN hosts stay allowed on purpose
+  — the gateway serves local and VPN upstreams.
+  """
+  @spec valid_base_url?(term()) :: boolean()
+  def valid_base_url?(value) when is_binary(value) do
+    if String.match?(value, ~r/[\s[:cntrl:]]/) or String.contains?(value, "\\") do
+      false
+    else
+      case URI.parse(value) do
+        %URI{scheme: scheme, host: host, userinfo: nil}
+        when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+          true
+
+        _ ->
+          false
+      end
+    end
+  end
+
+  def valid_base_url?(_value), do: false
+
   @doc false
   def changeset(provider, attrs) do
     provider
@@ -150,6 +177,7 @@ defmodule Tokengate.Providers.Provider do
     |> validate_limits()
     |> put_default_source()
     |> normalize_urls()
+    |> validate_base_url()
     |> unique_constraint(:name)
     |> unique_constraint(:key, name: :providers_builtin_key_unique_index)
     |> lock_builtin_identity()
@@ -171,13 +199,45 @@ defmodule Tokengate.Providers.Provider do
     case get_change(changeset, :path_overrides) do
       %{} = overrides ->
         case ProviderPaths.normalize(overrides) do
-          {:ok, normalized} -> put_change(changeset, :path_overrides, normalized)
-          {:error, message} -> add_error(changeset, :path_overrides, message)
+          {:ok, normalized} ->
+            changeset
+            |> put_change(:path_overrides, normalized)
+            |> validate_override_urls(normalized)
+
+          {:error, message} ->
+            add_error(changeset, :path_overrides, message)
         end
 
       _ ->
         changeset
     end
+  end
+
+  # An absolute URL in an override (a service living on another host) goes
+  # through the same rule as `base_url`; relative paths are untouched.
+  defp validate_override_urls(changeset, overrides) do
+    invalid? =
+      overrides
+      |> Map.values()
+      |> Enum.any?(&(String.contains?(&1, "://") and not valid_base_url?(&1)))
+
+    if invalid? do
+      add_error(changeset, :path_overrides, "must contain valid http(s) URLs")
+    else
+      changeset
+    end
+  end
+
+  # Only a present value is checked: an absent `base_url` is reported by
+  # `validate_required/2`, not here.
+  defp validate_base_url(changeset) do
+    validate_change(changeset, :base_url, fn :base_url, value ->
+      if is_nil(value) or valid_base_url?(value) do
+        []
+      else
+        [base_url: "must be a valid http(s) URL"]
+      end
+    end)
   end
 
   # The Capacidades selector sends "" (nothing picked) to mean "inherit";

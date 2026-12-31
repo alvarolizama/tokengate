@@ -215,6 +215,12 @@ defmodule TokengateWeb.StatsLive do
       |> assign(:shown_counts, %{})
       |> assign(:reload_scheduled, false)
       |> assign(:pulse_scheduled, false)
+      |> assign(:live_day_loaded, false)
+      |> assign(:today_metrics, empty_today_metrics())
+      |> assign(:day_by_hour, [])
+      |> assign(:last_sync_at, DateTime.utc_now() |> DateTime.truncate(:second))
+      |> assign(:logs_new_subscribed, false)
+      |> assign(:metrics_updated_subscribed, false)
       |> assign(:live_drivers, %{
         window_minutes: 15,
         top_models: [],
@@ -235,15 +241,54 @@ defmodule TokengateWeb.StatsLive do
         stream(socket, :live_feed, [], reset: true)
       end
 
-    if connected?(socket) do
-      Phoenix.PubSub.subscribe(Tokengate.PubSub, "logs:new")
-      # Realtime pulse for the "En vivo" tab (broadcast per proxied request
-      # by Metrics.Collector) + periodic tick so the page ages gracefully.
-      Phoenix.PubSub.subscribe(Tokengate.PubSub, "metrics:updated")
-      send(self(), :live_tick)
-    end
+    # Only the tabs that consume live traffic subscribe to it: "En vivo"
+    # prepends rows and the Overview coalesces counter reloads. The other
+    # ten read tabs used to wake up (and copy the payload) for every request
+    # only to discard it in `handle_info({:new_log, _}, socket)`.
+    socket = ensure_live_subscriptions(socket)
 
-    {:ok, socket}
+    if connected?(socket) and socket.assigns.live_action == :live do
+      # Periodic tick so the page ages gracefully with zero traffic.
+      send(self(), :live_tick)
+      socket = assign(socket, :live_tick_timer, :scheduled)
+      {:ok, socket}
+    else
+      {:ok, socket}
+    end
+  end
+
+  # Idempotent PubSub subscription for the topics this LiveView consumes:
+  # `"logs:new"` only on the tabs that read live traffic (`:live` and
+  # `:index`), `"metrics:updated"` only on "En vivo". The flags live in
+  # assigns so repeated `handle_params` calls never subscribe twice nor leak a
+  # subscription for a tab that does not need it.
+  defp ensure_live_subscriptions(socket) do
+    if connected?(socket) do
+      action = socket.assigns.live_action
+
+      socket
+      |> ensure_subscription(:logs_new_subscribed, "logs:new", action in [:live, :index])
+      |> ensure_subscription(:metrics_updated_subscribed, "metrics:updated", action == :live)
+    else
+      socket
+    end
+  end
+
+  defp ensure_subscription(socket, flag, topic, wanted?) do
+    subscribed? = socket.assigns[flag] == true
+
+    cond do
+      wanted? and not subscribed? ->
+        Phoenix.PubSub.subscribe(Tokengate.PubSub, topic)
+        assign(socket, flag, true)
+
+      not wanted? and subscribed? ->
+        Phoenix.PubSub.unsubscribe(Tokengate.PubSub, topic)
+        assign(socket, flag, false)
+
+      true ->
+        socket
+    end
   end
 
   @impl true
@@ -367,12 +412,30 @@ defmodule TokengateWeb.StatsLive do
       end
 
     socket =
+      socket
+      |> ensure_live_subscriptions()
+      |> ensure_live_tick_timer()
+
+    socket =
       case socket.assigns.live_action do
         :live -> load_live_data(socket)
         _ -> load_or_skip(socket)
       end
 
     {:noreply, socket}
+  end
+
+  # Arms the periodic :live_tick once per :live stay, including when the
+  # visitor reaches :live through `push_patch` from another tab (`mount` does
+  # not run on patch). `handle_info(:live_tick)` stops rescheduling off :live.
+  defp ensure_live_tick_timer(socket) do
+    if connected?(socket) and socket.assigns.live_action == :live and
+         is_nil(socket.assigns[:live_tick_timer]) do
+      send(self(), :live_tick)
+      assign(socket, :live_tick_timer, :scheduled)
+    else
+      socket
+    end
   end
 
   # El periodo vive en la URL (?period=): el selector hace patch y
@@ -1008,11 +1071,32 @@ defmodule TokengateWeb.StatsLive do
     params = data_params(socket.assigns)
 
     if connected?(socket) and params.live_action != :live and structural_cache_enabled?() and
-         StatsFreshness.prewarm_enabled?() do
+         StatsFreshness.prewarm_enabled?() and not drilldown_filter?(params) do
       prewarm_canonical_periods(params)
     end
 
     :ok
+  end
+
+  # A drilldown filter (a specific model, limit profile, provider, agent,
+  # user/service in FinOps, or a Shadow version) makes the bundle key unique to
+  # that filter combination, so the prewarm marker would miss on every new
+  # selection and spawn three sibling-period computes for a view the operator
+  # is only exploring. Prewarm is reserved for the clean canonical tabs.
+  defp drilldown_filter?(params) do
+    Enum.any?(
+      [
+        params.model_filter,
+        params.group_filter,
+        params.group_id,
+        params.provider_id,
+        params[:agent_key],
+        params[:finops_user_id],
+        params[:finops_service_id],
+        params[:shadow_config_id]
+      ],
+      &(&1 not in [nil, ""])
+    )
   end
 
   defp prewarm_canonical_periods(params) do
@@ -1184,23 +1268,40 @@ defmodule TokengateWeb.StatsLive do
   # sigue siendo :live: el resto de las pestañas usa `@activity` para otra cosa
   # y no debe recibir la ventana de minutos de la banda.
   @impl true
-  def handle_async(:live_activity, {:ok, %{activity: activity, activity_models: models}}, socket) do
+  def handle_async(
+        :live_activity,
+        {:ok,
+         %{
+           activity: activity,
+           activity_models: models,
+           today_metrics: today_metrics,
+           org_budget: org_budget,
+           day_by_hour: day_by_hour
+         }},
+        socket
+      ) do
     if socket.assigns.live_action == :live do
       {:noreply,
        socket
        |> assign(:activity, activity)
-       |> assign(:activity_models, models)}
+       |> assign(:activity_models, models)
+       |> assign(:today_metrics, today_metrics)
+       |> assign(:org_budget, org_budget)
+       |> assign(:day_by_hour, day_by_hour)
+       |> assign(:last_sync_at, DateTime.utc_now())
+       |> assign(:live_day_loaded, true)}
     else
       {:noreply, socket}
     end
   end
 
   # La banda no pudo leerse: se conserva lo que ya había en pantalla (la
-  # ventana anterior) en vez de pintar una banda vacía.
+  # ventana anterior) en vez de pintar una banda vacía. El flag de carga se
+  # libera igual para que la vista no quede esperando para siempre.
   def handle_async(:live_activity, {:exit, reason}, socket) do
     require Logger
     Logger.warning("live activity load failed: #{inspect(reason)}")
-    {:noreply, socket}
+    {:noreply, assign(socket, :live_day_loaded, true)}
   end
 
   # Los KPIs reventaron: el usuario veía ceros sin explicación. Mismo trato
@@ -1340,11 +1441,12 @@ defmodule TokengateWeb.StatsLive do
 
   def handle_info(:live_tick, socket) do
     if socket.assigns.live_action == :live do
-      Process.send_after(self(), :live_tick, @live_refresh_interval_ms)
+      ref = Process.send_after(self(), :live_tick, @live_refresh_interval_ms)
 
-      {:noreply, assign(socket, :inflight_count, Inflight.count())}
+      {:noreply,
+       socket |> assign(:live_tick_timer, ref) |> assign(:inflight_count, Inflight.count())}
     else
-      {:noreply, socket}
+      {:noreply, assign(socket, :live_tick_timer, nil)}
     end
   end
 
@@ -2478,47 +2580,17 @@ defmodule TokengateWeb.StatsLive do
 
   # One bundled realtime refresh. The day partition is scanned ONCE per
   # cache cycle (flat KPI totals + hour × provider profile + budget spend
-  # all come out of `Logs.today_live_bundle/0`; it used to be three scans)
-  # and shared across connected live tabs via the DashboardCache TTL so a
-  # busy proxy doesn't multiply Postgres load.
+  # all come out of `Logs.today_live_bundle/0`) and shared across connected
+  # live tabs via the DashboardCache TTL so a busy proxy doesn't multiply
+  # Postgres load.
   #
-  # The activity package (`Activity.now/1` ~10 statements) and the models
-  # ranking (`Activity.consumers(:models, …)` over the same 15 minute window)
-  # were the only two reads of the band that ran per viewer, synchronously
-  # inside the LiveView process, every 3 seconds. They share ONE cache entry
-  # now and run in an async task, so the render never waits for them and N
-  # viewers of a window cost one computation instead of N.
+  # Every heavy read of the tab (the day bundle, the day p95 that sorts the
+  # whole partition, the activity package and the models ranking) runs in ONE
+  # async task, never in the LiveView process: a cold miss used to block the
+  # socket on the full-day aggregates every ~6 seconds. The task reads the
+  # shared DashboardCache entries, so N viewers of a window still cost one
+  # computation instead of N.
   defp load_live_data(socket) do
-    # El p95 del día ordena TODA la partición del día (y crece con ella):
-    # fuera del camino de 5s, con TTL propio de 60s.
-    p95_latency_ms =
-      DashboardCache.fetch_or_compute(
-        {:stats_live_p95},
-        fn -> Logs.today_p95_latency_ms("Etc/UTC") end,
-        ttl: 60_000
-      )
-
-    bundle =
-      DashboardCache.fetch_or_compute({:stats_live}, fn ->
-        # KPIs "Hoy" = día UTC (misma ventana que el kill-switch y que el
-        # card de tope de arriba) — no el día local del usuario. UN solo
-        # scan del día alimenta los totales planos, el perfil hora ×
-        # proveedor y el gasto del tope.
-        live = Logs.today_live_bundle()
-
-        # Gasto real del día UTC — el mismo número que muestra Mantenimiento
-        # y que el card de arriba. Día UTC y no local: el KPI de costo y el
-        # histórico del día se leen sobre la misma ventana. Nada de contador
-        # ETS (holds): el spend sale del scan del día (`cost_usd` del bundle).
-        org_budget = %{daily_spend_usd: live.today.cost_usd}
-
-        %{
-          today_metrics: live.today,
-          day_by_hour: live.day_by_hour,
-          org_budget: org_budget
-        }
-      end)
-
     # El feed inicial se monta UNA vez por proceso: los refrescos
     # (:reload_live, :live_tick) ya no re-traen list_logs — el broadcast
     # {:new_log, log} inserta cada request nueva en el stream en tiempo
@@ -2539,37 +2611,70 @@ defmodule TokengateWeb.StatsLive do
     |> assign(:pulse, live_pulse())
     |> assign(:live_drivers, live_drivers())
     |> assign(:yesterday_pace, yesterday_pace())
-    # El p95 va aparte del bundle: vive en su propio cache de 60s y no se
-    # congela dentro del bundle de 5s.
-    |> assign(:today_metrics, Map.put(bundle.today_metrics, :p95_latency_ms, p95_latency_ms))
-    |> assign(:org_budget, bundle.org_budget)
     |> assign(:inflight_count, Inflight.count())
-    |> assign(:day_by_hour, bundle.day_by_hour)
-    |> assign(:last_sync_at, DateTime.utc_now())
-    # The activity package and the models ranking are the two reads that are
-    # NOT cheap cache hits: they run in their own task (one shared entry), so
-    # this callback returns without waiting for ~12 statements.
     |> start_async(:live_activity, &live_activity/0)
   end
 
-  # ONE shared entry for the two reads the live band used to run per viewer
-  # and inline: `Activity.now/1` (the band, attention, chart series, provider
-  # rows) and the models ranking over the same 15 minute window. `now` is read
-  # inside the computation, so every viewer of the entry sees the same window
-  # it would have computed itself.
+  # ONE task, ONE shared entry per read for the whole live band:
+  #   * `{:stats_live}` — day bundle (KPIs "Hoy" + hour × provider + budget),
+  #     default 5 s TTL;
+  #   * `{:stats_live_p95}` — the day p95 (sorts the whole day partition),
+  #     60 s TTL;
+  #   * `{:stats_live_activity}` — `Activity.now/1` (the band, attention,
+  #     chart series, provider rows) + the models ranking over the same 15
+  #     minute window, 3 s TTL.
+  # `now` is read inside the computation, so every viewer of an entry sees the
+  # same window it would have computed itself.
   defp live_activity do
-    DashboardCache.fetch_or_compute(
-      {:stats_live_activity},
-      fn ->
-        now = DateTime.utc_now() |> DateTime.truncate(:second)
+    p95_latency_ms =
+      DashboardCache.fetch_or_compute(
+        {:stats_live_p95},
+        fn -> Logs.today_p95_latency_ms("Etc/UTC") end,
+        ttl: 60_000
+      )
 
+    day =
+      DashboardCache.fetch_or_compute({:stats_live}, fn ->
+        # KPIs "Hoy" = día UTC (misma ventana que el kill-switch y que el
+        # card de tope de arriba) — no el día local del usuario. UN solo
+        # scan del día alimenta los totales planos, el perfil hora ×
+        # proveedor y el gasto del tope.
+        live = Logs.today_live_bundle()
+
+        # Gasto real del día UTC — el mismo número que muestra Mantenimiento
+        # y que el card de arriba. Día UTC y no local: el KPI de costo y el
+        # histórico del día se leen sobre la misma ventana. Nada de contador
+        # ETS (holds): el spend sale del scan del día (`cost_usd` del bundle).
         %{
-          activity: Activity.now(now: now),
-          activity_models: Activity.consumers(:models, consumers_window(now))
+          today_metrics: live.today,
+          day_by_hour: live.day_by_hour,
+          org_budget: %{daily_spend_usd: live.today.cost_usd}
         }
-      end,
-      ttl: @live_activity_cache_ttl_ms
-    )
+      end)
+
+    activity =
+      DashboardCache.fetch_or_compute(
+        {:stats_live_activity},
+        fn ->
+          now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+          %{
+            activity: Activity.now(now: now),
+            activity_models: Activity.consumers(:models, consumers_window(now))
+          }
+        end,
+        ttl: @live_activity_cache_ttl_ms
+      )
+
+    %{
+      activity: activity.activity,
+      activity_models: activity.activity_models,
+      # El p95 va aparte del bundle: vive en su propio cache de 60s y no se
+      # congela dentro del bundle de 5s.
+      today_metrics: Map.put(day.today_metrics, :p95_latency_ms, p95_latency_ms),
+      org_budget: day.org_budget,
+      day_by_hour: day.day_by_hour
+    }
   end
 
   # The 15 minute window the package ranks its consumers over: the models
@@ -2599,6 +2704,22 @@ defmodule TokengateWeb.StatsLive do
 
   defp parse_period(nil), do: Stats.default_period()
   defp parse_period(period), do: Periods.normalize_period(period)
+
+  # Zero placeholder for the "En vivo" day card until the async task lands its
+  # first result (the template reads these keys on the very first render).
+  defp empty_today_metrics do
+    %{
+      requests_total: 0,
+      cost_usd: Decimal.new(0),
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      avg_latency_ms: nil,
+      p95_latency_ms: nil,
+      error_count: 0
+    }
+  end
 
   defp empty_metrics do
     %{

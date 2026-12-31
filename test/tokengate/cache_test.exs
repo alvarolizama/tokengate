@@ -134,4 +134,22 @@ defmodule Tokengate.CacheTest do
       assert :counters.get(call_count, 1) == 2
     end
   end
+
+  describe "fetch/3 when the computation raises ArgumentError (OTP-9)" do
+    test "runs the computation exactly once and propagates the error" do
+      key = {:cache_test, :arg_error, System.unique_integer([:positive])}
+      test_pid = self()
+
+      assert_raise ArgumentError, "boom", fn ->
+        Cache.fetch(key, 60_000, fn ->
+          send(test_pid, :computed_once)
+          raise ArgumentError, "boom"
+        end)
+      end
+
+      assert_received :computed_once
+      refute_received :computed_once
+      assert :ets.lookup(Cache.table(), {:__computing__, key}) == []
+    end
+  end
 end

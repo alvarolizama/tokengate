@@ -53,6 +53,10 @@ defmodule Tokengate.Logs.WriteBuffer do
 
   require Logger
 
+  # Compile-time environment check: SQL sandbox ownership errors are test-only
+  # diagnostics and must stay loud instead of being swallowed by fail-open paths.
+  @test_env Mix.env() == :test
+
   alias Tokengate.Accounts.{ApiKey, GroupMember, Service}
   alias Tokengate.Logs
   alias Tokengate.Logs.RequestLog
@@ -94,8 +98,15 @@ defmodule Tokengate.Logs.WriteBuffer do
       stage(args)
     else
       case write_batch([args]) do
-        :ok -> :ok
-        {:error, reason} -> fallback_rows([args], context, reason)
+        {:ok, _dropped} ->
+          :ok
+
+        {:error, reason} ->
+          case error_kind(reason) do
+            :data -> fallback_rows([args], context, reason)
+            :ownership -> raise reason
+            _ -> log_direct_failure(reason)
+          end
       end
     end
   end
@@ -115,10 +126,28 @@ defmodule Tokengate.Logs.WriteBuffer do
     end
   end
 
-  @doc "Number of rows currently staged (0 when not buffering)."
+  @doc "Number of rows buffered: staged in ETS plus the flusher's retry batch."
   @spec pending() :: non_neg_integer()
   def pending do
-    if table_exists?(@table), do: :ets.info(@table, :size) || 0, else: 0
+    if table_exists?(@table) do
+      :ets.lookup_element(@table, :__meta_buffered__, 3, 0)
+    else
+      0
+    end
+  rescue
+    ArgumentError -> 0
+  end
+
+  @doc "Rows dropped since the buffer table was created (overflow or failed writes)."
+  @spec dropped_count() :: non_neg_integer()
+  def dropped_count do
+    if table_exists?(@table) do
+      :ets.lookup_element(@table, :__meta_dropped__, 3, 0)
+    else
+      0
+    end
+  rescue
+    ArgumentError -> 0
   end
 
   # ---------------------------------------------------------------------------
@@ -129,35 +158,131 @@ defmodule Tokengate.Logs.WriteBuffer do
     flush_ms() > 0 and table_exists?(@table) and Process.whereis(__MODULE__) != nil
   end
 
+  # Hard cap on buffered rows (staged + retry batch): under a slow or down DB
+  # the gateway drops and counts the excess instead of growing until the VM
+  # runs out of memory. The increment-then-check keeps concurrent pushers from
+  # overshooting by more than the race window.
   defp stage(args) do
-    seq = :erlang.unique_integer([:monotonic, :positive])
-    true = :ets.insert(@table, {seq, args})
+    new_count =
+      :ets.update_counter(@table, :__meta_buffered__, {3, 1}, {:__meta_buffered__, 0, 0})
+
+    if new_count > max_buffered_rows() do
+      _ = :ets.update_counter(@table, :__meta_buffered__, {3, -1})
+      count_dropped(1, :buffer_full)
+    else
+      seq = :erlang.unique_integer([:monotonic, :positive])
+      true = :ets.insert(@table, {seq, args})
+    end
+
     :ok
+  rescue
+    # Table vanished between the `buffered?/0` check and the insert (owner
+    # restart): accept and drop, same contract as the pre-buffer fallback.
+    ArgumentError -> :ok
   end
 
   # ---------------------------------------------------------------------------
   # Writing a batch
   # ---------------------------------------------------------------------------
 
-  # Inserts the batch in ONE statement, then fans out only what really landed.
-  # `on_conflict: :nothing` + the proxy's pre-generated id makes a retried
-  # flush idempotent; `returning: [:id]` tells us which rows are new.
+  # Inserts the batch in ONE statement per chunk, then fans out only what
+  # really landed. `on_conflict: :nothing` + the proxy's pre-generated id makes
+  # a retried flush idempotent; `returning: [:id]` tells us which rows are new.
+  #
+  # Returns `{:ok, dropped_rows}` (rows rejected as bad data are counted and
+  # dropped) or `{:error, reason}` for a transient/connection failure the
+  # caller should retry. Returns `{:ok, ...}` once every chunk is done.
   defp write_batch(args_list) do
     rows = args_list |> Enum.map(&row_from_args/1) |> Enum.reject(&is_nil/1)
+    rejected = length(args_list) - length(rows)
 
-    rows
-    |> Enum.chunk_every(@chunk)
-    |> Enum.reduce_while(:ok, fn chunk, :ok ->
-      case insert_chunk(chunk) do
-        {:ok, inserted} ->
-          deliver(chunk, inserted)
-          {:cont, :ok}
+    if rejected > 0, do: count_dropped(rejected, :invalid_row)
 
-        {:error, reason} ->
-          {:halt, {:error, reason}}
-      end
-    end)
+    result =
+      rows
+      |> Enum.chunk_every(@chunk)
+      |> Enum.reduce_while({:ok, 0}, fn chunk, {:ok, dropped} ->
+        case write_chunk(chunk) do
+          {:ok, chunk_dropped} -> {:cont, {:ok, dropped + chunk_dropped}}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end)
+
+    case result do
+      {:ok, dropped} -> {:ok, rejected + dropped}
+      {:error, _reason} = error -> error
+    end
   end
+
+  defp write_chunk(chunk) do
+    case insert_chunk(chunk) do
+      {:ok, inserted} ->
+        deliver(chunk, inserted)
+        {:ok, 0}
+
+      {:error, error} ->
+        handle_chunk_error(chunk, error)
+    end
+  end
+
+  # Only data/constraint failures (SQLSTATE class 22/23) are worth isolating
+  # row by row: bisect the chunk until the offending row is alone. Connection
+  # and timeout failures are returned to the caller for the normal retry path
+  # — 500 per-row inserts inside the flusher would only multiply the outage.
+  defp handle_chunk_error(chunk, error) do
+    case error_kind(error) do
+      :ownership ->
+        raise error
+
+      :data ->
+        salvage_rows(chunk, error)
+
+      _transient ->
+        {:error, error}
+    end
+  end
+
+  defp salvage_rows([row], error) do
+    Logger.error(
+      "request log row rejected by the database: id=#{inspect(row[:id])} " <>
+        "error=#{inspect(error)}"
+    )
+
+    count_dropped(1, :invalid_row)
+    {:ok, 1}
+  end
+
+  defp salvage_rows(rows, _error) do
+    {left, right} = Enum.split(rows, div(length(rows), 2))
+
+    with {:ok, left_dropped} <- write_chunk(left),
+         {:ok, right_dropped} <- write_chunk(right) do
+      {:ok, left_dropped + right_dropped}
+    end
+  end
+
+  @transient_pg_codes ~w(08000 08001 08003 08004 08006 53300 57P01 57P02 57P03)
+
+  defp error_kind(%DBConnection.OwnershipError{}) do
+    # Ownership errors only happen in tests (SQL sandbox): keep them loud so
+    # sandbox diagnostics are not hidden behind a fail-open cache/buffer.
+    if @test_env, do: :ownership, else: :transient
+  end
+
+  defp error_kind(%DBConnection.ConnectionError{}), do: :transient
+
+  defp error_kind(%Postgrex.Error{postgres: %{pg_code: code}}) when is_binary(code) do
+    cond do
+      code in @transient_pg_codes -> :transient
+      String.starts_with?(code, "08") -> :transient
+      String.starts_with?(code, "22") or String.starts_with?(code, "23") -> :data
+      true -> :transient
+    end
+  end
+
+  defp error_kind(%Postgrex.Error{}), do: :transient
+  defp error_kind({:exit, _reason}), do: :transient
+  defp error_kind(_other), do: :transient
 
   defp insert_chunk(chunk) do
     try do
@@ -352,6 +477,74 @@ defmodule Tokengate.Logs.WriteBuffer do
     end
   end
 
+  # Counts dropped rows (overflow or permanently rejected rows), emits the
+  # write_buffer telemetry event and logs (sampled to at most once per 5 s).
+  defp count_dropped(count, reason) when count > 0 do
+    if table_exists?(@table) do
+      try do
+        :ets.update_counter(@table, :__meta_dropped__, {3, count}, {:__meta_dropped__, 0, 0})
+      rescue
+        ArgumentError -> :ok
+      end
+    end
+
+    :telemetry.execute([:tokengate, :logs, :write_buffer], %{dropped: count}, %{reason: reason})
+    maybe_warn_dropped(count, reason)
+    :ok
+  end
+
+  defp adjust_buffered(delta) when is_integer(delta) do
+    if table_exists?(@table) do
+      try do
+        :ets.update_counter(@table, :__meta_buffered__, {3, delta}, {:__meta_buffered__, 0, 0})
+      rescue
+        ArgumentError -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  @warn_interval_ms 5_000
+
+  defp maybe_warn_dropped(count, reason) when reason in [:buffer_full, :write_failed] do
+    now = System.monotonic_time(:millisecond)
+
+    if claim_warn_slot(now) do
+      Logger.error(
+        "request log write buffer dropped #{count} row(s) (reason=#{reason}); " <>
+          "see telemetry [:tokengate, :logs, :write_buffer]"
+      )
+    end
+
+    :ok
+  end
+
+  defp maybe_warn_dropped(_count, _reason), do: :ok
+
+  # At most one drop warning every @warn_interval_ms across all caller
+  # processes: the conditional replace on the shared meta entry is atomic, so
+  # a burst of drops does not storm the logs.
+  defp claim_warn_slot(now) do
+    :ets.select_replace(@table, [
+      {{:__meta_warn__, :_, :"$1"}, [{:"=<", {:+, :"$1", @warn_interval_ms}, now}],
+       [{{:__meta_warn__, :_, now}}]}
+    ]) == 1
+  rescue
+    ArgumentError -> false
+  end
+
+  defp log_direct_failure(reason) do
+    if claim_warn_slot(System.monotonic_time(:millisecond)) do
+      Logger.error(
+        "direct request log write failed (no per-row fallback for connection errors): " <>
+          inspect(reason)
+      )
+    end
+
+    {:error, reason}
+  end
+
   # ---------------------------------------------------------------------------
   # Config
   # ---------------------------------------------------------------------------
@@ -361,6 +554,7 @@ defmodule Tokengate.Logs.WriteBuffer do
   defp flush_ms, do: Keyword.get(config(), :flush_ms, 200)
   defp max_batch, do: Keyword.get(config(), :max_batch, 500)
   defp max_retries, do: Keyword.get(config(), :max_retries, 3)
+  defp max_buffered_rows, do: Keyword.get(config(), :max_buffered_rows, 50_000)
 
   defp table_exists?(table), do: :ets.whereis(table) != :undefined
 
@@ -371,13 +565,24 @@ defmodule Tokengate.Logs.WriteBuffer do
   @impl true
   def init(_opts) do
     ensure_table()
-    {:ok, schedule(%{retry: [], retries: 0})}
+    :ets.insert(@table, {:__meta_buffered__, 0, 0})
+    :ets.insert(@table, {:__meta_dropped__, 0, 0})
+    :ets.insert(@table, {:__meta_warn__, 0, 0})
+    {:ok, schedule(%{retry: [], retries: 0, timer_ref: nil})}
   end
+
+  # Max rows written per `push/2`-triggered loop before yielding back to the
+  # mailbox: 20 × 500 = 10k rows per invocation.
+  @max_loops 20
 
   @impl true
   def handle_info(:flush, state), do: flush(state)
 
-  def handle_info(:flush_now, state), do: flush(state)
+  # On-demand drain: does NOT re-arm the periodic timer (the armed one keeps
+  # its slot), so repeated `flush_now/0` calls cannot multiply `:flush` ticks.
+  def handle_info(:flush_now, state) do
+    {:noreply, write_pending(state, @max_loops)}
+  end
 
   def handle_info(_msg, state), do: {:noreply, state}
 
@@ -387,15 +592,11 @@ defmodule Tokengate.Logs.WriteBuffer do
     # instead of dropping it.
     case drain_into(state) do
       %{retry: []} -> :ok
-      %{retry: batch} -> write_batch(batch)
+      %{retry: batch} -> _ = write_batch(batch)
     end
 
     :ok
   end
-
-  # Max rows written per `push/2`-triggered loop before yielding back to the
-  # mailbox: 20 × 500 = 10k rows per invocation.
-  @max_loops 20
 
   defp flush(state), do: {:noreply, schedule(write_pending(state, @max_loops))}
 
@@ -418,9 +619,11 @@ defmodule Tokengate.Logs.WriteBuffer do
 
       batch ->
         max = max_retries()
+        batch_size = length(batch)
 
         case write_batch(batch) do
-          :ok ->
+          {:ok, _dropped} ->
+            adjust_buffered(-batch_size)
             write_pending(%{state | retry: [], retries: 0}, loops - 1)
 
           {:error, reason} when state.retries < max ->
@@ -429,11 +632,16 @@ defmodule Tokengate.Logs.WriteBuffer do
                 inspect(reason)
             )
 
-            # Se queda en la cola de reintento para el siguiente tick.
+            # Stays in the retry queue for the next tick (still counted against
+            # the buffer cap so the backlog cannot grow past max_buffered_rows).
             %{state | retries: state.retries + 1}
 
-          {:error, reason} ->
-            fallback_rows(batch, nil, reason)
+          {:error, _reason} ->
+            # Retries exhausted on a connection/availability failure: drop the
+            # batch (counted + telemetry + sampled log) instead of running
+            # per-row inserts inside the flusher.
+            count_dropped(batch_size, :write_failed)
+            adjust_buffered(-batch_size)
             write_pending(%{state | retry: [], retries: 0}, loops - 1)
         end
     end
@@ -476,10 +684,30 @@ defmodule Tokengate.Logs.WriteBuffer do
     # Sin buffer (`flush_ms: 0`) no hay nada que vaciar: el tick solo gastaría
     # mensajes en la VM de tests.
     if flush_ms() > 0 do
-      Process.send_after(self(), :flush, max(flush_ms(), 1))
+      state = cancel_timer(state)
+      ref = Process.send_after(self(), :flush, max(flush_ms(), 1))
+      %{state | timer_ref: ref}
+    else
+      state
     end
+  end
 
-    state
+  # Cancels the previously armed :flush timer (if any) and drops a :flush that
+  # was already delivered to the mailbox, so there is never more than one
+  # periodic flush tick active.
+  defp cancel_timer(%{timer_ref: nil} = state), do: drain_stale_flush(state)
+
+  defp cancel_timer(%{timer_ref: ref} = state) do
+    _ = Process.cancel_timer(ref)
+    drain_stale_flush(%{state | timer_ref: nil})
+  end
+
+  defp drain_stale_flush(state) do
+    receive do
+      :flush -> state
+    after
+      0 -> state
+    end
   end
 
   defp ensure_table do

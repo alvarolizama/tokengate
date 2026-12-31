@@ -23,6 +23,14 @@ defmodule Tokengate.Accounts do
   # as everyone uses the same one, submits serialize.
   @first_admin_lock_key 4_242_424_242
 
+  # Serializes the last-active-admin check + write in `admin_update_user/3`
+  # (distinct from the onboarding lock above).
+  @admin_guard_lock_key 4_242_424_243
+
+  # Per-user PubSub topic prefix for LiveView session revocation. Kept in sync
+  # with `TokengateWeb.UserAuth` (which subscribes) via `user_session_topic/1`.
+  @user_session_topic_prefix "user_session:"
+
   # ---------------------------------------------------------------------------
   # Groups
   # ---------------------------------------------------------------------------
@@ -523,12 +531,7 @@ defmodule Tokengate.Accounts do
     end
   end
 
-  def update_user(%User{} = user, attrs) do
-    user
-    |> User.admin_update_changeset(attrs)
-    |> Repo.update()
-    |> invalidate_user_auth_cache(user.id)
-  end
+  def update_user(%User{} = user, attrs), do: admin_update_user(user, attrs)
 
   @doc """
   Permanently deletes a user and all associated data via DB-level
@@ -539,12 +542,53 @@ defmodule Tokengate.Accounts do
   - request_logs (CASCADE from group_members — ALL consumption history)
   - audit_logs (SET NULL — audit trail kept, attribution lost)
 
+  Database constraint errors (a still-unknown FK restriction, for example) are
+  converted into `{:error, changeset}` instead of escaping as a raw exception
+  to the LiveView. On success it broadcasts the session revocation on the
+  user's `user_session:<id>` topic.
+
   Returns `{:ok, user}` or `{:error, changeset}`.
   """
   def delete_user(%User{} = user) do
-    user
-    |> Repo.delete()
-    |> invalidate_user_auth_cache(user.id)
+    result =
+      try do
+        Repo.transaction(fn ->
+          # Shares the S8 advisory lock with `admin_update_user/3` so concurrent
+          # admin updates/deletes cannot race past the last-admin / root guards.
+          Repo.query!("SELECT pg_advisory_xact_lock($1)", [@admin_guard_lock_key])
+
+          fresh = Repo.get(User, user.id) || user
+          guard_cs = delete_guard_changeset(fresh)
+
+          if guard_cs.valid? do
+            case fresh |> Ecto.Changeset.change() |> Repo.delete() do
+              {:ok, deleted} -> deleted
+              {:error, changeset} -> Repo.rollback(%{changeset | action: :delete})
+            end
+          else
+            Repo.rollback(%{guard_cs | action: :delete})
+          end
+        end)
+      rescue
+        e in [Postgrex.Error, Ecto.ConstraintError] ->
+          changeset =
+            user
+            |> Ecto.Changeset.change()
+            |> Ecto.Changeset.add_error(:id, "could not be deleted: %{reason}",
+              reason: Exception.message(e)
+            )
+
+          {:error, changeset}
+      end
+
+    case result do
+      {:ok, deleted} ->
+        broadcast_user_session_change(user)
+        invalidate_user_auth_cache({:ok, deleted}, user.id)
+
+      {:error, _reason} = error ->
+        error
+    end
   end
 
   @doc """
@@ -626,13 +670,207 @@ defmodule Tokengate.Accounts do
   `status`, the user's own limits (`monthly_spend_limit_usd`,
   `unlimited_spend`, `default_concurrency_limit`, `default_rpm_limit`) and the
   read-only operator permission (`read_only_operator`), que no cambia el rol.
+
+  Access guards run atomically under a Postgres advisory lock:
+
+    * the root admin (`Accounts.root_admin?/1`) cannot be suspended, demoted,
+      or have its email changed;
+    * when `opts` carries `:actor` (a `%User{}` or user id) or `:actor_id`, the
+      actor cannot suspend itself or remove its own admin role;
+    * the last active admin cannot be suspended or demoted (no instance is left
+      without an active admin).
+
+  On success, when `status`/`global_role`/`session_version` changed, it
+  broadcasts on `user_session:<user_id>` so already-connected LiveViews
+  revalidate immediately.
   """
-  def admin_update_user(%User{} = user, attrs) do
-    user
-    |> User.admin_update_changeset(attrs)
-    |> Repo.update()
-    |> invalidate_user_auth_cache(user.id)
+  def admin_update_user(%User{} = user, attrs, opts \\ []) do
+    actor_id = actor_id(opts)
+
+    result =
+      Repo.transaction(fn ->
+        Repo.query!("SELECT pg_advisory_xact_lock($1)", [@admin_guard_lock_key])
+
+        case Repo.get(User, user.id) do
+          nil ->
+            Repo.rollback(:not_found)
+
+          %User{} = fresh ->
+            changeset =
+              fresh
+              |> User.admin_update_changeset(attrs)
+              |> validate_admin_guards(fresh, actor_id)
+
+            if changeset.valid? do
+              case Repo.update(changeset) do
+                {:ok, updated} ->
+                  {updated, access_changed?(fresh, updated)}
+
+                {:error, changeset} ->
+                  Repo.rollback(%{changeset | action: :update})
+              end
+            else
+              # `to_form/2` only renders field errors when the changeset carries an
+              # action; the guard-rejected changeset never went through Repo.update.
+              Repo.rollback(%{changeset | action: :update})
+            end
+        end
+      end)
+
+    case result do
+      {:ok, {updated, changed?}} ->
+        if changed?, do: broadcast_user_session_change(updated)
+        invalidate_user_auth_cache({:ok, updated}, user.id)
+
+      {:error, _reason} = error ->
+        error
+    end
   end
+
+  @doc """
+  True when the user is the bootstrap/root administrator: the email configured
+  by `TOKENGATE_ADMIN_EMAIL` (default `admin@tokengate.local`). The root admin
+  cannot be suspended, demoted, deleted, impersonated, or have its email
+  changed.
+  """
+  def root_admin?(%{email: email}) when is_binary(email) do
+    root_email = System.get_env("TOKENGATE_ADMIN_EMAIL") || "admin@tokengate.local"
+    String.downcase(email) == String.downcase(root_email)
+  end
+
+  def root_admin?(_user), do: false
+
+  # Parses the actor from `admin_update_user/3` opts: accepts `:actor` (a
+  # `%User{}` or a binary id) or an explicit `:actor_id`.
+  defp actor_id(opts) do
+    case Keyword.get(opts, :actor_id) || Keyword.get(opts, :actor) do
+      %{id: id} when is_binary(id) -> id
+      id when is_binary(id) -> id
+      _other -> nil
+    end
+  end
+
+  # Root-admin, self-change and last-active-admin guards. Adds changeset errors
+  # (English messages) instead of writing a forbidden transition.
+  defp validate_admin_guards(changeset, %User{} = fresh, actor_id) do
+    new_status = Ecto.Changeset.get_field(changeset, :status)
+    new_role = Ecto.Changeset.get_field(changeset, :global_role)
+    new_email = Ecto.Changeset.get_field(changeset, :email)
+
+    changeset
+    |> guard_root_admin(fresh, new_status, new_role, new_email)
+    |> guard_self_change(fresh, actor_id, new_status, new_role)
+    |> guard_last_active_admin(fresh, new_status, new_role)
+  end
+
+  defp guard_root_admin(changeset, fresh, new_status, new_role, new_email) do
+    if root_admin?(fresh) do
+      changeset
+      |> maybe_add_error(
+        :status,
+        new_status == "suspended" and fresh.status != "suspended",
+        "the root administrator cannot be suspended"
+      )
+      |> maybe_add_error(
+        :email,
+        new_email != fresh.email,
+        "the root administrator's email cannot be changed"
+      )
+      |> maybe_add_error(
+        :global_role,
+        new_role != "admin",
+        "the root administrator must remain an administrator"
+      )
+    else
+      changeset
+    end
+  end
+
+  defp guard_self_change(changeset, fresh, actor_id, new_status, new_role) do
+    if is_binary(actor_id) and actor_id == fresh.id do
+      changeset
+      |> maybe_add_error(
+        :status,
+        new_status == "suspended" and fresh.status != "suspended",
+        "you cannot suspend your own account"
+      )
+      |> maybe_add_error(
+        :global_role,
+        new_role != "admin" and fresh.global_role == "admin",
+        "you cannot remove your own administrator role"
+      )
+    else
+      changeset
+    end
+  end
+
+  defp guard_last_active_admin(
+         changeset,
+         %User{global_role: "admin", status: "active"} = fresh,
+         new_status,
+         new_role
+       ) do
+    still_active_admin? = new_status == "active" and new_role == "admin"
+
+    if not still_active_admin? and not other_active_admin_exists?(fresh.id) do
+      if new_status != "active" do
+        maybe_add_error(changeset, :status, true, "cannot suspend the last active admin")
+      else
+        maybe_add_error(changeset, :global_role, true, "cannot demote the last active admin")
+      end
+    else
+      changeset
+    end
+  end
+
+  defp guard_last_active_admin(changeset, _fresh, _new_status, _new_role), do: changeset
+
+  defp maybe_add_error(changeset, field, true, message),
+    do: Ecto.Changeset.add_error(changeset, field, message)
+
+  defp maybe_add_error(changeset, _field, _condition, _message), do: changeset
+
+  defp other_active_admin_exists?(user_id) do
+    Repo.exists?(
+      from u in User,
+        where: u.id != ^user_id and u.global_role == "admin" and u.status == "active"
+    )
+  end
+
+  # Root-admin and last-active-admin guards for `delete_user/1` (mirrors the
+  # S8 guards on `admin_update_user/3` under the same advisory lock).
+  defp delete_guard_changeset(%User{} = fresh) do
+    last_active_admin? =
+      match?(%User{global_role: "admin", status: "active"}, fresh) and
+        not other_active_admin_exists?(fresh.id)
+
+    fresh
+    |> Ecto.Changeset.change()
+    |> maybe_add_error(:id, root_admin?(fresh), "the root administrator cannot be deleted")
+    |> maybe_add_error(:id, last_active_admin?, "cannot delete the last active admin")
+  end
+
+  defp access_changed?(%User{} = previous, %User{} = current) do
+    previous.status != current.status or previous.global_role != current.global_role or
+      (previous.session_version || 0) != (current.session_version || 0)
+  end
+
+  defp broadcast_user_session_change(%User{id: id}) when is_binary(id) do
+    Phoenix.PubSub.broadcast(
+      Tokengate.PubSub,
+      user_session_topic(id),
+      {:user_session_changed, id}
+    )
+
+    :ok
+  end
+
+  defp tap_broadcast_user_session_change({:ok, %User{} = user} = result) do
+    broadcast_user_session_change(user)
+    result
+  end
+
+  defp tap_broadcast_user_session_change(result), do: result
 
   @doc """
   Updates a user's timezone preference. Returns `{:ok, user}` or
@@ -656,11 +894,14 @@ defmodule Tokengate.Accounts do
 
   @doc """
   Resets a user's password (admin action). Validates password complexity.
+  Bumps `session_version` and broadcasts the session revocation so open
+  LiveViews of the target revalidate.
   """
   def reset_user_password(%User{} = user, attrs) do
     user
     |> User.reset_password_changeset(attrs)
     |> Repo.update()
+    |> tap_broadcast_user_session_change()
   end
 
   @doc """
@@ -674,7 +915,12 @@ defmodule Tokengate.Accounts do
 
   @doc """
   A user changes their OWN password: requires their current password
-  (re-authentication) and validates the complexity of the new one.
+  (re-authentication) and validates the complexity of the new one. Bumps
+  `session_version`, so HTTP invalidates the session right away on the next
+  request and connected sockets revalidate on their next database check. It
+  does NOT broadcast immediately: the ProfileModal that performs the change
+  keeps its own socket alive to show the "sign in again" notice (dashboard UI
+  contract).
   """
   def update_user_password(%User{} = user, attrs) do
     user
@@ -814,6 +1060,50 @@ defmodule Tokengate.Accounts do
   end
 
   def session_valid?(_user, _session), do: false
+
+  @doc """
+  PubSub topic used to notify session changes (suspension, role change,
+  password reset/change, deletion) of one user. `TokengateWeb.UserAuth`
+  subscribes on mount so connected LiveViews revalidate immediately.
+  """
+  def user_session_topic(user_id) when is_binary(user_id) do
+    @user_session_topic_prefix <> user_id
+  end
+
+  @doc """
+  Validates the original admin behind an impersonation session.
+
+  Returns `true` only when the impersonator is an active admin whose
+  `session_version` matches the `impersonator_session_version` claim stored by
+  `SessionController.impersonate/2` (and within the absolute lifetime when
+  `impersonator_session_started_at` is present). Impersonation sessions issued
+  before those claims existed are invalid and force a fresh login.
+  """
+  @spec impersonator_session_valid?(User.t() | nil, map() | nil) :: boolean()
+  def impersonator_session_valid?(
+        %User{status: "active", global_role: "admin"} = impersonator,
+        session
+      )
+      when is_map(session) do
+    version =
+      Map.get(session, "impersonator_session_version") ||
+        Map.get(session, :impersonator_session_version)
+
+    if is_nil(version) do
+      false
+    else
+      claims = %{
+        "session_version" => version,
+        "session_started_at" =>
+          Map.get(session, "impersonator_session_started_at") ||
+            Map.get(session, :impersonator_session_started_at)
+      }
+
+      session_valid?(impersonator, claims)
+    end
+  end
+
+  def impersonator_session_valid?(_impersonator, _session), do: false
 
   defp version_current?(user, session) do
     presented = Map.get(session, "session_version") || Map.get(session, :session_version) || 0
@@ -2649,8 +2939,6 @@ defmodule Tokengate.Accounts do
     safe_invalidate(fn -> ApiKeyCache.invalidate_user(user_id) end)
     result
   end
-
-  defp invalidate_user_auth_cache(result, _user_id), do: result
 
   defp tap_invalidate_api_key({:ok, _} = result, %ApiKey{} = key) do
     safe_invalidate(fn ->

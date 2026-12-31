@@ -275,6 +275,8 @@ defmodule Tokengate.Routing.Cache do
       [] ->
         :miss
     end
+  rescue
+    ArgumentError -> :miss
   end
 
   # One DB query per key per miss: the first caller computes, every other
@@ -331,6 +333,8 @@ defmodule Tokengate.Routing.Cache do
         end
       end
     end
+  rescue
+    ArgumentError -> :acquired
   end
 
   defp release(key) do
@@ -344,6 +348,8 @@ defmodule Tokengate.Routing.Cache do
     end
 
     :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   defp await(key, :released) do
@@ -386,31 +392,49 @@ defmodule Tokengate.Routing.Cache do
       [{_key, ^dead_pid}] -> :ets.delete(@locks, key)
       _ -> :ok
     end
+  rescue
+    ArgumentError -> :ok
   end
 
   defp put_new(key, value) do
     expires_at = System.monotonic_time(:millisecond) + @ttl_ms
-    true = :ets.insert(@table, {key, value, expires_at})
+    _ = :ets.insert(@table, {key, value, expires_at})
     value
+  rescue
+    ArgumentError -> value
   end
 
   # `invalidate_all/0` body: bring every entry's deadline inside a per-key
   # deterministic stagger (never later than the original one, so the TTL is
   # honored). Same-ms expiry for every model key is what produced the burst
   # of identical catalog scans after each admin write.
+  #
+  # Walks the table in bounded chunks with `:ets.select/3` continuations:
+  # only the chunk in hand is materialized, instead of copying the whole table
+  # into the caller's heap with `:ets.tab2list/1`.
+  @stagger_chunk_size 500
+
   defp stagger_expiry do
     now = System.monotonic_time(:millisecond)
 
-    @table
-    |> :ets.tab2list()
-    |> Enum.each(fn
-      {key, value, expires_at} when is_integer(expires_at) ->
-        :ets.insert(@table, {key, value, min(expires_at, now + stagger_ms(key))})
-
-      _other ->
-        :ok
-    end)
+    [{{:"$1", :"$2", :"$3"}, [{:is_integer, :"$3"}], [:"$_"]}]
+    |> then(&:ets.select(@table, &1, @stagger_chunk_size))
+    |> stagger_chunks(now)
+  rescue
+    ArgumentError -> :ok
   end
+
+  defp stagger_chunks(:"$end_of_table", _now), do: :ok
+
+  defp stagger_chunks({objects, continuation}, now) do
+    Enum.each(objects, fn {key, value, expires_at} ->
+      :ets.insert(@table, {key, value, min(expires_at, now + stagger_ms(key))})
+    end)
+
+    stagger_chunks(:ets.select(continuation), now)
+  end
+
+  defp stagger_chunks(_other, _now), do: :ok
 
   # 1..@invalidate_stagger_ms, stable per key: two consecutive catalog
   # writes don't reshuffle the order, and the same key always lands in the

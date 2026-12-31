@@ -11,10 +11,10 @@ defmodule Tokengate.Routing.StickyTracker do
   return `nil` for expired entries, deleting them on the fly. A periodic
   sweep runs every `@sweep_interval_ms` to purge expired entries in bulk.
 
-  The ETS table is created in `init/1` with `read_concurrency: true`. Reads
-  can be performed directly against the public table (no GenServer call) via
-  `get/2`; writes and clears go through the GenServer for single-writer
-  ordering.
+  The ETS table is created in `init/1` with `read_concurrency: true`. Every
+  operation — reads, writes and clears — runs directly against the public
+  table in the caller's process (no GenServer round-trip); the GenServer only
+  owns the table and runs the periodic expiry sweep.
 
   ## Public API
 
@@ -122,7 +122,8 @@ defmodule Tokengate.Routing.StickyTracker do
   """
   @spec clear(binary(), binary()) :: :ok
   def clear(api_key_hash, model_id) do
-    GenServer.call(__MODULE__, {:clear, api_key_hash, model_id})
+    delete_entry({api_key_hash, model_id})
+    :ok
   end
 
   @doc """
@@ -133,7 +134,12 @@ defmodule Tokengate.Routing.StickyTracker do
   """
   @spec clear_all_for_api_key_hash(binary()) :: :ok
   def clear_all_for_api_key_hash(api_key_hash) when is_binary(api_key_hash) do
-    GenServer.call(__MODULE__, {:clear_all_for_api_key_hash, api_key_hash})
+    try do
+      :ets.select_delete(@table, [{{{api_key_hash, :_}, :_}, [], [true]}])
+      :ok
+    rescue
+      ArgumentError -> :ok
+    end
   end
 
   @doc """
@@ -144,17 +150,48 @@ defmodule Tokengate.Routing.StickyTracker do
   """
   @spec clear_all_for_api_key_hashes([binary()]) :: :ok
   def clear_all_for_api_key_hashes(api_key_hashes) when is_list(api_key_hashes) do
-    GenServer.call(__MODULE__, {:clear_all_for_api_key_hashes, api_key_hashes})
+    try do
+      Enum.each(api_key_hashes, fn
+        hash when is_binary(hash) ->
+          :ets.select_delete(@table, [{{{hash, :_}, :_}, [], [true]}])
+
+        _other ->
+          :ok
+      end)
+
+      :ok
+    rescue
+      ArgumentError -> :ok
+    end
   end
 
   @doc """
   Drops all sticky entries pointing at any of the given `model_provider_ids`.
 
-  Called when a provider goes down so that traffic is redistributed.
+  Called when a provider goes down so that traffic is redistributed. Runs
+  directly on the public ETS table (no GenServer call, no full-table foldl):
+  one `select_delete` per id plus the expiry purge the old handler also did.
   """
   @spec clear_all_for_provider([binary()]) :: :ok
   def clear_all_for_provider(model_provider_ids) when is_list(model_provider_ids) do
-    GenServer.call(__MODULE__, {:clear_all_for_provider, model_provider_ids})
+    now = System.monotonic_time(:millisecond)
+
+    try do
+      Enum.each(model_provider_ids, fn
+        id when is_binary(id) ->
+          # 3-tuple entries (current write shape) and legacy 2-tuple entries.
+          :ets.select_delete(@table, [{{{:_, :_}, {id, :_, :_}}, [], [true]}])
+          :ets.select_delete(@table, [{{{:_, :_}, {id, :_}}, [], [true]}])
+
+        _other ->
+          :ok
+      end)
+
+      purge_expired(now)
+      :ok
+    rescue
+      ArgumentError -> :ok
+    end
   end
 
   @doc """
@@ -164,7 +201,12 @@ defmodule Tokengate.Routing.StickyTracker do
   """
   @spec clear_all() :: :ok
   def clear_all do
-    GenServer.call(__MODULE__, :clear_all)
+    try do
+      :ets.delete_all_objects(@table)
+      :ok
+    rescue
+      ArgumentError -> :ok
+    end
   end
 
   @doc false
@@ -199,94 +241,6 @@ defmodule Tokengate.Routing.StickyTracker do
   end
 
   @impl true
-  def handle_cast(
-        {:put, api_key_hash, model_id, model_provider_id, ttl_ms},
-        state
-      ) do
-    :ets.insert(
-      @table,
-      {{api_key_hash, model_id}, {model_provider_id, System.monotonic_time(:millisecond), ttl_ms}}
-    )
-
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_cast({:delete, key}, state) do
-    :ets.delete(@table, key)
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_call({:clear, api_key_hash, model_id}, _from, state) do
-    :ets.delete(@table, {api_key_hash, model_id})
-    {:reply, :ok, state}
-  end
-
-  @impl true
-  def handle_call({:clear_all_for_api_key_hash, api_key_hash}, _from, state) do
-    # ETS match pattern: delete every key that starts with this api_key_hash.
-    # The key is {api_key_hash, model_id}; we match the first element.
-    :ets.select_delete(@table, [{{{api_key_hash, :_}, :_}, [], [true]}])
-    {:reply, :ok, state}
-  end
-
-  @impl true
-  def handle_call({:clear_all_for_api_key_hashes, api_key_hashes}, _from, state) do
-    # Una pasada por el hash set en vez de un select_delete por key: los
-    # sujetos con N keys (usuario o servicio) limpian todas de una vez.
-    hash_set = MapSet.new(api_key_hashes)
-
-    :ets.foldl(
-      fn
-        {{api_key_hash, _model_id} = key, _value}, acc when is_binary(api_key_hash) ->
-          if MapSet.member?(hash_set, api_key_hash), do: :ets.delete(@table, key)
-          acc
-
-        _other, acc ->
-          acc
-      end,
-      :ok,
-      @table
-    )
-
-    {:reply, :ok, state}
-  end
-
-  @impl true
-  def handle_call({:clear_all_for_provider, model_provider_ids}, _from, state) do
-    id_set = MapSet.new(model_provider_ids)
-    now = System.monotonic_time(:millisecond)
-
-    :ets.foldl(
-      fn
-        {{api_key_hash, model_id} = key, value}, acc
-        when is_binary(api_key_hash) and is_binary(model_id) ->
-          {model_provider_id, inserted_at, ttl_ms} = normalize_value(value)
-          # Delete if the entry points at a cleared provider OR has expired.
-          if MapSet.member?(id_set, model_provider_id) or expired?(inserted_at, ttl_ms, now) do
-            :ets.delete(@table, key)
-          end
-
-          acc
-
-        _other, acc ->
-          acc
-      end,
-      :ok,
-      @table
-    )
-
-    {:reply, :ok, state}
-  end
-
-  @impl true
-  def handle_call(:clear_all, _from, state) do
-    :ets.delete_all_objects(@table)
-    {:reply, :ok, state}
-  end
-
-  @impl true
   def handle_info(:sweep, state) do
     purge_expired()
     schedule_sweep()
@@ -300,32 +254,25 @@ defmodule Tokengate.Routing.StickyTracker do
   end
 
   defp purge_expired do
-    now = System.monotonic_time(:millisecond)
-
-    :ets.foldl(
-      fn
-        {key, value}, acc ->
-          {_, inserted_at, ttl_ms} = normalize_value(value)
-
-          if expired?(inserted_at, ttl_ms, now) do
-            :ets.delete(@table, key)
-          end
-
-          acc
-
-        _other, acc ->
-          acc
-      end,
-      :ok,
-      @table
-    )
+    purge_expired(System.monotonic_time(:millisecond))
   end
 
-  # Accept both the new 3-tuple and the legacy 2-tuple on read. New writes
-  # always use the 3-tuple form; legacy entries are still honored until
-  # the natural TTL elapses (or the next write overwrites them).
-  defp normalize_value({id, at, ttl}), do: {id, at, ttl}
-  defp normalize_value({id, at}), do: {id, at, @default_ttl_ms}
+  # O(what expired) delete via ETS match spec: the guard computes
+  # `inserted_at + ttl_ms < now` (equivalent to `now - inserted_at > ttl_ms`).
+  # Legacy 2-tuple entries use the default TTL. Missing table is a no-op.
+  defp purge_expired(now) do
+    :ets.select_delete(@table, [
+      {{{:_, :_}, {:"$1", :"$2", :"$3"}}, [{:<, {:+, :"$2", :"$3"}, now}], [true]}
+    ])
+
+    :ets.select_delete(@table, [
+      {{{:_, :_}, {:"$1", :"$2"}}, [{:<, {:+, :"$2", @default_ttl_ms}, now}], [true]}
+    ])
+
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
 
   # Deletes an expired entry directly from the public ETS table instead of
   # casting to the GenServer — under heavy traffic the per-request cast storm

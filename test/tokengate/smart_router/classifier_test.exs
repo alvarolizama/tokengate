@@ -36,6 +36,33 @@ defmodule Tokengate.SmartRouter.ClassifierTest do
     )
   end
 
+  test "uses the pre-resolved lane without calling lane_fun" do
+    decision_model =
+      F.decision_model(%{
+        lane: %{
+          provider: %{key: "openai"},
+          credential: %{id: "cred-decider"},
+          provider_model: "decider-upstream"
+        }
+      })
+
+    analysis = RequestAnalyzer.analyze(F.payload("hola"))
+
+    post = fn _p, _c, _request, _o ->
+      {:ok, %{"answers" => [%{"name" => "use_case", "choice" => "fast"}]}, 1, []}
+    end
+
+    assert {:ok, result} =
+             Classifier.classify(decision_model, analysis, use_cases(),
+               post_fun: post,
+               lane_fun: fn _model_id ->
+                 raise "lane_fun must not be called with a pre-resolved lane"
+               end
+             )
+
+    assert result.use_case_key == "fast"
+  end
+
   test "asks one choice question per use case plus the unknown effort" do
     payload = F.payload("Implement a small endpoint")
     analysis = RequestAnalyzer.analyze(payload)

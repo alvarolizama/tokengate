@@ -198,6 +198,7 @@ defmodule Tokengate.Limits.Manager do
   @impl true
   def handle_info(:sweep, state) do
     sweep_old_buckets()
+    purge_idle_inflight()
     schedule_sweep()
     {:noreply, state}
   end
@@ -243,6 +244,17 @@ defmodule Tokengate.Limits.Manager do
     ]
 
     :ets.select_delete(@rpm_table, match_spec)
+  end
+
+  # The concurrency table is keyed by api_key_id and entries at 0 are idle
+  # keys (revoked/rotated keys would otherwise keep their row forever). The
+  # match spec requires exactly 0 in position 2, so an atomic increment that
+  # raised the counter to 1 between the sweep and the delete never matches.
+  defp purge_idle_inflight do
+    :ets.select_delete(@inflight_table, [{{:"$1", 0}, [], [true]}])
+    :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   defp read_bucket(api_key_id, bucket) do

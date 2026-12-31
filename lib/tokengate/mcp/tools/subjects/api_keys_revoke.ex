@@ -18,6 +18,7 @@ defmodule Tokengate.MCP.Tools.Subjects.ApiKeysRevoke do
 
   alias Tokengate.Accounts
   alias Tokengate.MCP.Tools.Analytics.Common
+  alias Tokengate.MCP.Tools.UUIDParam
 
   schema do
     field(:api_key_id, :string,
@@ -80,9 +81,6 @@ defmodule Tokengate.MCP.Tools.Subjects.ApiKeysRevoke do
   end
 
   defp api_key_id(params) do
-    case Common.param(params, :api_key_id) do
-      id when is_binary(id) and id != "" -> {:ok, id}
-      _ -> {:error, "`api_key_id` is required: the active proxy key to rotate"}
-    end
+    UUIDParam.required(params, :api_key_id, "the active proxy key to rotate")
   end
 end

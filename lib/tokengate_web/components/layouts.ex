@@ -502,22 +502,33 @@ defmodule TokengateWeb.Layouts do
           mounted() {
             this.links = [...this.el.closest("aside").querySelectorAll("#sidebar-nav .nav-link")]
             this.groups = [...this.el.closest("aside").querySelectorAll("[id^='sidebar-section-']")]
+            // Whether the filter is hiding anything right now. While false and
+            // the input is empty there is nothing to re-apply after a patch.
+            this.navFilterActive = false
 
-            this.el.addEventListener("input", () => this.filter())
+            this.onInput = () => this.filter()
+            this.el.addEventListener("input", this.onInput)
 
-            this.el.addEventListener("keydown", (e) => {
+            this.onInputKeydown = (e) => {
               if (e.key === "Escape") {
                 this.el.value = ""
                 this.filter()
               }
-            })
+            }
+            this.el.addEventListener("keydown", this.onInputKeydown)
+
+            if (this.el.value.trim() !== "") this.filter()
 
             // Los patches del servidor (timers de 2-3s de dashboard/stats)
             // reescriben el `class` de cada enlace desde el HTML del servidor,
             // así que el `hidden` que puso el filtro desaparecía en cada patch.
-            // El valor tecleado sigue en el input: se vuelve a aplicar el
-            // filtro después de cada actualización de LiveView.
-            this.onUpdate = () => this.filter()
+            // Sólo se re-aplica cuando hay un filtro activo: con el campo
+            // vacío no se recorre el nav en cada actualización (ni en cada
+            // fila nueva de un feed).
+            this.onUpdate = () => {
+              if (!this.navFilterActive && this.el.value.trim() === "") return
+              this.filter()
+            }
             document.addEventListener("phx:update", this.onUpdate)
 
             this.onKey = (e) => {
@@ -533,12 +544,25 @@ defmodule TokengateWeb.Layouts do
           destroyed() {
             window.removeEventListener("keydown", this.onKey)
             document.removeEventListener("phx:update", this.onUpdate)
+            this.el.removeEventListener("input", this.onInput)
+            this.el.removeEventListener("keydown", this.onInputKeydown)
           },
           filter() {
             const q = this.el.value.trim().toLowerCase()
 
+            if (q === "") {
+              if (!this.navFilterActive) return
+
+              this.links.forEach((el) => el.classList.remove("hidden"))
+              this.groups.forEach((group) => group.classList.remove("hidden"))
+              this.navFilterActive = false
+              return
+            }
+
+            this.navFilterActive = true
+
             this.links.forEach((el) => {
-              el.classList.toggle("hidden", q !== "" && !el.textContent.toLowerCase().includes(q))
+              el.classList.toggle("hidden", !el.textContent.toLowerCase().includes(q))
             })
 
             this.groups.forEach((group) => {

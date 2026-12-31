@@ -131,6 +131,7 @@ defmodule TokengateWeb.StatsDecisionFeaturesTest do
 
     conn = login(conn, admin, password)
     {:ok, view, _html} = live(conn, ~p"/stats")
+    wait_stats_loaded(view)
 
     # Las pestañas de consumidores reemplazan a las tarjetas de "cost drivers":
     # modelos y servicios viven ahí, y los agentes conservan su tarjeta.
