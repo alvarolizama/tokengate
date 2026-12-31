@@ -116,8 +116,11 @@ defmodule TokengateWeb.Plugs.LoginRateLimit do
 
     use GenServer
 
+    require Logger
+
     @table :tokengate_login_rate_limit
     @sweep_ms 60_000
+    @warn_interval_ms 60_000
 
     def start_link(opts \\ []) do
       GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -126,9 +129,21 @@ defmodule TokengateWeb.Plugs.LoginRateLimit do
     @doc """
     Records one attempt for `key`. Returns `{:allow, count}` while under
     the limit, `{:deny, retry_after_seconds}` once exceeded.
+
+    If the ETS table cannot be reached (keeper restarting, table deleted) the
+    check fails open with `{:allow, 1}` and a rate-limited warning: a login
+    wall is an optimization, not a reason to serve 500s on the login form.
     """
     def hit(key, window_ms, max_attempts) do
-      ensure_table()
+      case ensure_table_available() do
+        :ok -> do_hit(key, window_ms, max_attempts)
+        :unavailable -> fail_open_unavailable()
+      end
+    rescue
+      ArgumentError -> fail_open_unavailable()
+    end
+
+    defp do_hit(key, window_ms, max_attempts) do
       now = System.monotonic_time(:millisecond)
 
       case :ets.lookup(@table, key) do
@@ -151,9 +166,16 @@ defmodule TokengateWeb.Plugs.LoginRateLimit do
     def clear(nil), do: :ok
 
     def clear(key) do
-      ensure_table()
-      :ets.delete(@table, key)
-      :ok
+      case ensure_table_available() do
+        :ok ->
+          :ets.delete(@table, key)
+          :ok
+
+        :unavailable ->
+          :ok
+      end
+    rescue
+      ArgumentError -> :ok
     end
 
     @impl true
@@ -164,20 +186,35 @@ defmodule TokengateWeb.Plugs.LoginRateLimit do
     end
 
     @impl true
+    def handle_call(:ensure_table, _from, state) do
+      ensure_table()
+      {:reply, :ok, state}
+    end
+
+    @impl true
     def handle_info(:sweep, state) do
+      ensure_table()
       window_ms = Application.get_env(:tokengate, :login_rate_limit_window_ms, 60_000)
       cutoff = System.monotonic_time(:millisecond) - window_ms
 
-      :ets.select_delete(@table, [{{:_, :_, :"$1"}, [{:<, :"$1", cutoff}], [true]}])
+      try do
+        :ets.select_delete(@table, [{{:_, :_, :"$1"}, [{:<, :"$1", cutoff}], [true]}])
+      rescue
+        ArgumentError -> :ok
+      end
 
       Process.send_after(self(), :sweep, @sweep_ms)
       {:noreply, state}
     end
 
+    def handle_info(_msg, state), do: {:noreply, state}
+
+    # Only the keeper GenServer creates the table (init / handle_call /
+    # handle_info), so its owner is always the keeper pid.
     defp ensure_table do
       case :ets.whereis(@table) do
         :undefined ->
-          # Race is benign: two creators, one wins via :named_table error.
+          # Race is benign here: this runs inside the keeper only.
           try do
             :ets.new(@table, [
               :named_table,
@@ -193,6 +230,42 @@ defmodule TokengateWeb.Plugs.LoginRateLimit do
         tid ->
           tid
       end
+    end
+
+    # Request processes ask the keeper to recreate the table instead of
+    # creating it themselves (which would tie its lifetime to one request).
+    defp ensure_table_available do
+      if :ets.whereis(@table) != :undefined do
+        :ok
+      else
+        try do
+          GenServer.call(__MODULE__, :ensure_table, 1_000)
+        catch
+          :exit, _ -> :unavailable
+        end
+      end
+    end
+
+    defp fail_open_unavailable do
+      log_unavailable()
+      {:allow, 1}
+    end
+
+    defp log_unavailable do
+      now = System.monotonic_time(:millisecond)
+      last = :persistent_term.get({__MODULE__, :last_unavailable_warning}, 0)
+
+      if now - last >= @warn_interval_ms do
+        :persistent_term.put({__MODULE__, :last_unavailable_warning}, now)
+
+        Logger.warning(
+          "login rate limit ETS table unavailable; failing open (allow) until the keeper recreates it"
+        )
+      end
+
+      :ok
+    rescue
+      _ -> :ok
     end
   end
 end

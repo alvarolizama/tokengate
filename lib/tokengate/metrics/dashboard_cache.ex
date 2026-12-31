@@ -155,15 +155,21 @@ defmodule Tokengate.Metrics.DashboardCache do
     ttl = Keyword.get(opts, :ttl, ttl_ms())
     stale_ttl = stale_ttl_opt(opts)
 
-    case read(key) do
-      {:ok, data} ->
-        data
+    if available?() do
+      case read(key) do
+        {:ok, data} ->
+          data
 
-      :miss when stale_ttl > 0 ->
-        stale_or_compute(key, compute_fn, ttl, stale_ttl)
+        :miss when stale_ttl > 0 ->
+          stale_or_compute(key, compute_fn, ttl, stale_ttl)
 
-      :miss ->
-        compute_once(key, compute_fn, ttl)
+        :miss ->
+          compute_once(key, compute_fn, ttl)
+      end
+    else
+      # Cache table gone (owner restarting / hot upgrade): answer straight from
+      # the caller's compute and do not touch the cache.
+      compute_fn.()
     end
   end
 
@@ -179,6 +185,8 @@ defmodule Tokengate.Metrics.DashboardCache do
     :ets.delete(@table, key)
     :ets.delete(@table, stale_key(key))
     :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   @doc """
@@ -205,6 +213,8 @@ defmodule Tokengate.Metrics.DashboardCache do
         :ets.delete(@table, stale_key(key))
       end)
     end
+  rescue
+    ArgumentError -> 0
   end
 
   @doc "Invalidates all cache entries."
@@ -212,6 +222,8 @@ defmodule Tokengate.Metrics.DashboardCache do
   def invalidate_all do
     if :ets.whereis(@table) != :undefined, do: :ets.delete_all_objects(@table)
     :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   @doc "Returns the configured TTL in milliseconds."
@@ -246,6 +258,8 @@ defmodule Tokengate.Metrics.DashboardCache do
         {{:_, :_, :"$1"}, [{:is_integer, :"$1"}, {:<, :"$1", now}], [true]}
       ])
     end
+  rescue
+    ArgumentError -> 0
   end
 
   ## GenServer callbacks ------------------------------------------------------
@@ -309,6 +323,11 @@ defmodule Tokengate.Metrics.DashboardCache do
       :acquired ->
         hold_and_compute(key, compute_fn, ttl, stale_ttl)
 
+      # Table vanished between the availability check and the lock insert
+      # (owner restart / hot upgrade): compute directly without caching.
+      :missing_table ->
+        compute_fn.()
+
       {:wait, holder} ->
         case await_value(key, holder) do
           {:ok, data} ->
@@ -363,7 +382,7 @@ defmodule Tokengate.Metrics.DashboardCache do
   # stale reader when someone is already refreshing. Losing the `acquire`
   # race is a no-op: the reader already got its stale value.
   defp maybe_refresh(key, compute_fn, ttl, stale_ttl, source) do
-    if :ets.lookup(@table, lock_key(key)) == [] do
+    if safe_lookup(lock_key(key)) == [] do
       Task.start(fn -> background_refresh(key, compute_fn, ttl, stale_ttl, source) end)
     end
 
@@ -380,6 +399,10 @@ defmodule Tokengate.Metrics.DashboardCache do
           release(key)
         end
 
+      # Table gone (owner restarting): nothing to publish to.
+      :missing_table ->
+        :ok
+
       # A fresh miss or another stale reader's refresh already owns the
       # compute: this reader already has its stale value, so just leave.
       {:wait, _holder} ->
@@ -394,7 +417,7 @@ defmodule Tokengate.Metrics.DashboardCache do
   # gone (or a newer refresh replaced it), so the write is skipped instead of
   # resurrecting data the caller dropped.
   defp publish_refresh(key, data, ttl, stale_ttl, source) do
-    case :ets.lookup(@table, elem(source, 0)) do
+    case safe_lookup(elem(source, 0)) do
       [^source] -> write_entry(key, data, ttl, stale_ttl)
       _ -> :skipped
     end
@@ -403,7 +426,7 @@ defmodule Tokengate.Metrics.DashboardCache do
   defp read_stale(key) do
     stale = stale_key(key)
 
-    case :ets.lookup(@table, stale) do
+    case safe_lookup(stale) do
       [{^stale, data, deadline}] ->
         if System.monotonic_time(:millisecond) < deadline do
           {:ok, data, deadline}
@@ -431,6 +454,8 @@ defmodule Tokengate.Metrics.DashboardCache do
     end
 
     :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   # Drops our own placeholder. Never a stranger's: `invalidate_all/0` can
@@ -440,10 +465,12 @@ defmodule Tokengate.Metrics.DashboardCache do
     me = self()
     lock = lock_key(key)
 
-    case :ets.lookup(@table, lock) do
+    case safe_lookup(lock) do
       [{_key, {:computing, ^me}, @lock_marker}] -> :ets.delete(@table, lock)
       _ -> :ok
     end
+  rescue
+    ArgumentError -> :ok
   end
 
   # Takes the single-flight placeholder for `key`. `:ets.insert_new/2` is the
@@ -452,13 +479,15 @@ defmodule Tokengate.Metrics.DashboardCache do
     if :ets.insert_new(@table, {lock_key(key), {:computing, self()}, @lock_marker}) do
       :acquired
     else
-      case :ets.lookup(@table, lock_key(key)) do
+      case safe_lookup(lock_key(key)) do
         [{_key, {:computing, pid}, @lock_marker}] -> {:wait, pid}
         # Released between the insert attempt and the lookup: the value may
         # already be published (or the key free again). Let the caller retry.
         _ -> {:wait, :released}
       end
     end
+  rescue
+    ArgumentError -> :missing_table
   end
 
   # Waits for the process holding the lock to publish the entry, with no
@@ -508,10 +537,12 @@ defmodule Tokengate.Metrics.DashboardCache do
   defp release_stale_lock(key, dead_pid) do
     lock = lock_key(key)
 
-    case :ets.lookup(@table, lock) do
+    case safe_lookup(lock) do
       [{_key, {:computing, ^dead_pid}, @lock_marker}] -> :ets.delete(@table, lock)
       _ -> :ok
     end
+  rescue
+    ArgumentError -> :ok
   end
 
   defp lock_key(key), do: {:__computing__, key}
@@ -532,7 +563,7 @@ defmodule Tokengate.Metrics.DashboardCache do
   end
 
   defp read(key) do
-    case :ets.lookup(@table, key) do
+    case safe_lookup(key) do
       [{^key, data, expires_at}] ->
         # The deadline is baked into the entry at write time, so a 60s
         # entry survives next to the 5s default regardless of what the
@@ -546,5 +577,11 @@ defmodule Tokengate.Metrics.DashboardCache do
       [] ->
         :miss
     end
+  end
+
+  defp safe_lookup(key) do
+    :ets.lookup(@table, key)
+  rescue
+    ArgumentError -> []
   end
 end

@@ -132,6 +132,88 @@ defmodule Tokengate.Logs.WriteBufferTest do
     end
   end
 
+  describe "buffer cap and flush timer (P-OTP 3 / OTP-10)" do
+    setup do
+      previous = Application.get_env(:tokengate, :log_write_buffer)
+
+      Application.put_env(:tokengate, :log_write_buffer,
+        flush_ms: 5_000,
+        max_batch: 500,
+        max_retries: 3,
+        max_buffered_rows: 200
+      )
+
+      flusher = Process.whereis(WriteBuffer)
+      assert flusher
+      Ecto.Adapters.SQL.Sandbox.allow(Repo, self(), flusher)
+
+      # Start from an empty buffer so the cap arithmetic is deterministic.
+      WriteBuffer.flush_now()
+      _ = :sys.get_state(WriteBuffer)
+      assert WriteBuffer.pending() == 0
+
+      on_exit(fn ->
+        WriteBuffer.flush_now()
+        _ = :sys.get_state(WriteBuffer)
+        Application.put_env(:tokengate, :log_write_buffer, previous)
+      end)
+
+      :ok
+    end
+
+    test "drops rows above max_buffered_rows without raising, counts and telemetries them" do
+      member = member_fixture()
+      args = for i <- 1..500, do: log_args(member, Ecto.UUID.generate(), "cap-#{i}")
+      before = WriteBuffer.dropped_count()
+      test_pid = self()
+
+      :telemetry.attach(
+        "ws4-buffer-full",
+        [:tokengate, :logs, :write_buffer],
+        fn _event, measurements, metadata, _config ->
+          send(test_pid, {:buffer_dropped, measurements, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach("ws4-buffer-full") end)
+
+      Enum.each(args, fn a ->
+        assert :ok = WriteBuffer.push(a, context())
+        assert WriteBuffer.pending() <= 200
+      end)
+
+      assert WriteBuffer.pending() == 200
+      assert WriteBuffer.dropped_count() - before == 300
+
+      assert_receive {:buffer_dropped, %{dropped: dropped}, %{reason: :buffer_full}}
+      assert dropped >= 1
+    end
+
+    test "flush_now does not multiply the periodic flush timer" do
+      pid = Process.whereis(WriteBuffer)
+
+      # Arm the periodic tick under the current config (the test env boots with
+      # flush_ms: 0, where no timer is ever scheduled).
+      send(pid, :flush)
+      _ = :sys.get_state(WriteBuffer)
+
+      ref_before = :sys.get_state(WriteBuffer).timer_ref
+      assert is_reference(ref_before)
+
+      for _ <- 1..5, do: WriteBuffer.flush_now()
+      _ = :sys.get_state(WriteBuffer)
+
+      state = :sys.get_state(WriteBuffer)
+      assert state.timer_ref == ref_before
+      assert Process.read_timer(ref_before) > 0
+      assert {:message_queue_len, 0} = Process.info(pid, :message_queue_len)
+
+      # Leave no stale timer behind for the next file.
+      Process.cancel_timer(ref_before)
+    end
+  end
+
   defp context do
     %{model_id: "00000000-0000-0000-0000-000000000001", provider_id: nil, status: 200}
   end
