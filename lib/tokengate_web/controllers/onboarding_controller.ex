@@ -56,6 +56,9 @@ defmodule TokengateWeb.OnboardingController do
 
         conn
         |> configure_session(renew: true)
+        |> delete_session(:impersonator_id)
+        |> delete_session(:impersonator_session_version)
+        |> delete_session(:impersonator_session_started_at)
         |> put_session(:user_id, user.id)
         |> put_session(:session_version, user.session_version || 0)
         |> put_session(:session_started_at, System.system_time(:second))

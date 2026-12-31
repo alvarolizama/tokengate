@@ -124,17 +124,18 @@ defmodule Tokengate.Providers.Provider do
   Whether `value` is a well-formed http(s) base URL.
 
   Same rule the provider wizard enforces before creating a custom row:
-  scheme `http` or `https` and a non-empty host, rejecting whitespace or
-  control characters. Loopback and private/LAN hosts stay allowed on purpose
+  scheme `http` or `https` and a non-empty host, rejecting whitespace,
+  control characters, backslashes or embedded credentials (`userinfo`).
+  Loopback and private/LAN hosts stay allowed on purpose
   — the gateway serves local and VPN upstreams.
   """
   @spec valid_base_url?(term()) :: boolean()
   def valid_base_url?(value) when is_binary(value) do
-    if String.match?(value, ~r/[\s[:cntrl:]]/) do
+    if String.match?(value, ~r/[\s[:cntrl:]]/) or String.contains?(value, "\\") do
       false
     else
       case URI.parse(value) do
-        %URI{scheme: scheme, host: host}
+        %URI{scheme: scheme, host: host, userinfo: nil}
         when scheme in ["http", "https"] and is_binary(host) and host != "" ->
           true
 

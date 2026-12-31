@@ -1217,7 +1217,7 @@ defmodule Tokengate.Metrics.StatsQueries do
       |> select([m], %{
         bucket:
           fragment(
-            "date_trunc('day', (? AT TIME ZONE 'Etc/UTC') AT TIME ZONE ?) AT TIME ZONE ?",
+            "date_trunc('day', ? AT TIME ZONE ?) AT TIME ZONE ?",
             m.hour_utc,
             ^timezone,
             ^timezone

@@ -228,3 +228,9 @@ msgstr "debe ser una URL http(s) válida"
 
 msgid "must contain valid http(s) URLs"
 msgstr "debe contener únicamente URLs http(s) válidas"
+
+msgid "the root administrator cannot be deleted"
+msgstr "no se puede eliminar al administrador raíz"
+
+msgid "cannot delete the last active admin"
+msgstr "no se puede eliminar al último administrador activo"

@@ -552,9 +552,23 @@ defmodule Tokengate.Accounts do
   def delete_user(%User{} = user) do
     result =
       try do
-        user
-        |> Ecto.Changeset.change()
-        |> Repo.delete()
+        Repo.transaction(fn ->
+          # Shares the S8 advisory lock with `admin_update_user/3` so concurrent
+          # admin updates/deletes cannot race past the last-admin / root guards.
+          Repo.query!("SELECT pg_advisory_xact_lock($1)", [@admin_guard_lock_key])
+
+          fresh = Repo.get(User, user.id) || user
+          guard_cs = delete_guard_changeset(fresh)
+
+          if guard_cs.valid? do
+            case fresh |> Ecto.Changeset.change() |> Repo.delete() do
+              {:ok, deleted} -> deleted
+              {:error, changeset} -> Repo.rollback(%{changeset | action: :delete})
+            end
+          else
+            Repo.rollback(%{guard_cs | action: :delete})
+          end
+        end)
       rescue
         e in [Postgrex.Error, Ecto.ConstraintError] ->
           changeset =
@@ -821,6 +835,19 @@ defmodule Tokengate.Accounts do
       from u in User,
         where: u.id != ^user_id and u.global_role == "admin" and u.status == "active"
     )
+  end
+
+  # Root-admin and last-active-admin guards for `delete_user/1` (mirrors the
+  # S8 guards on `admin_update_user/3` under the same advisory lock).
+  defp delete_guard_changeset(%User{} = fresh) do
+    last_active_admin? =
+      match?(%User{global_role: "admin", status: "active"}, fresh) and
+        not other_active_admin_exists?(fresh.id)
+
+    fresh
+    |> Ecto.Changeset.change()
+    |> maybe_add_error(:id, root_admin?(fresh), "the root administrator cannot be deleted")
+    |> maybe_add_error(:id, last_active_admin?, "cannot delete the last active admin")
   end
 
   defp access_changed?(%User{} = previous, %User{} = current) do

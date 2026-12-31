@@ -117,8 +117,14 @@ defmodule Tokengate.MCP.Tools.Requests.ListTool do
 
       {inserted_at, id} when is_binary(inserted_at) and is_binary(id) ->
         case DateTime.from_iso8601(inserted_at) do
-          {:ok, dt, _offset} -> {:ok, {dt, id}}
-          _ -> {:error, "invalid `cursor_inserted_at` `#{inserted_at}`: ISO-8601 expected"}
+          {:ok, dt, _offset} ->
+            case Ecto.UUID.cast(id) do
+              {:ok, uuid} -> {:ok, {dt, uuid}}
+              :error -> {:error, "invalid `cursor_id` `#{id}`: UUID expected"}
+            end
+
+          _ ->
+            {:error, "invalid `cursor_inserted_at` `#{inserted_at}`: ISO-8601 expected"}
         end
 
       _ ->

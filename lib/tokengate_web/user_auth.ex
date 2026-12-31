@@ -195,9 +195,7 @@ defmodule TokengateWeb.UserAuth do
     |> assign_new(:current_user, fn -> user end)
     |> assign_new(:impersonator, fn -> impersonator end)
     |> assign_timezone(user)
-    |> attach_timezone_handler()
     |> assign_locale(user)
-    |> attach_locale_handler()
     |> attach_path_handler()
   end
 
@@ -231,6 +229,10 @@ defmodule TokengateWeb.UserAuth do
     socket
     |> Phoenix.LiveView.attach_hook(:session_guard_event, :handle_event, &guard_event/3)
     |> Phoenix.LiveView.attach_hook(:session_guard_info, :handle_info, &guard_info/2)
+    |> Phoenix.LiveView.attach_hook(:session_guard_params, :handle_params, &guard_params/3)
+    |> Phoenix.LiveView.attach_hook(:session_guard_async, :handle_async, &guard_async/3)
+    |> attach_timezone_handler()
+    |> attach_locale_handler()
   end
 
   defp subscribe_session_notices(socket, claims) do
@@ -257,6 +259,10 @@ defmodule TokengateWeb.UserAuth do
   end
 
   defp guard_event(_event, _params, socket), do: revalidate_session(socket, false)
+
+  defp guard_params(_params, _uri, socket), do: revalidate_session(socket, false)
+
+  defp guard_async(_key, _result, socket), do: revalidate_session(socket, false)
 
   defp guard_info({:user_session_changed, changed_id}, socket) do
     if watched_session_id?(socket, changed_id) do

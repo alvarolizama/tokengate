@@ -62,6 +62,10 @@ defmodule TokengateWeb.SessionController do
 
         conn
         |> configure_session(renew: true)
+        # A fresh login must never inherit impersonation claims from an earlier session.
+        |> delete_session(:impersonator_id)
+        |> delete_session(:impersonator_session_version)
+        |> delete_session(:impersonator_session_started_at)
         |> put_session(:user_id, user.id)
         # `session_version` es el contador que permite revocar esta cookie
         # después (suspensión, cambio de contraseña); `session_started_at` es el

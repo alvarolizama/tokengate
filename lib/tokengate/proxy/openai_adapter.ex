@@ -788,7 +788,7 @@ defmodule Tokengate.Proxy.OpenAIAdapter do
 
   defp scrub_secrets(msg, api_key) when is_binary(msg) do
     msg =
-      if is_binary(api_key) and byte_size(api_key) >= 8 do
+      if is_binary(api_key) and byte_size(api_key) >= 4 do
         String.replace(msg, api_key, "[REDACTED]")
       else
         msg

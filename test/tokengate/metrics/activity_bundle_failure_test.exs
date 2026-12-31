@@ -110,7 +110,8 @@ defmodule Tokengate.Metrics.ActivityBundleFailureTest do
         series: [:fresh]
       }
 
-      assert {:noreply, socket} = StatsLive.handle_async(:stats_data, {:ok, data}, socket)
+      assert {:noreply, socket} =
+               StatsLive.handle_async(:stats_data, {:ok, {false, data}}, socket)
 
       assert socket.assigns.load_error == true
       assert socket.assigns.stats_loading == false
@@ -127,7 +128,7 @@ defmodule Tokengate.Metrics.ActivityBundleFailureTest do
       socket = build_socket(%{live_action: :index, sorts: %{}, series: [:stale]})
 
       assert {:noreply, socket} =
-               StatsLive.handle_async(:stats_data, {:ok, %{series: [:fresh]}}, socket)
+               StatsLive.handle_async(:stats_data, {:ok, {false, %{series: [:fresh]}}}, socket)
 
       assert socket.assigns.load_error == false
       assert socket.assigns.load_error_detail == nil

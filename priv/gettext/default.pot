@@ -1321,7 +1321,7 @@ msgstr ""
 msgid "User created."
 msgstr ""
 
-#: lib/tokengate_web/controllers/session_controller.ex:151
+#: lib/tokengate_web/controllers/session_controller.ex:155
 #: lib/tokengate_web/live/users_live.ex:501
 #: lib/tokengate_web/live/users_live.ex:531
 #: lib/tokengate_web/live/users_live.ex:708
@@ -4356,7 +4356,7 @@ msgstr ""
 msgid "Identifying name of the limit profile."
 msgstr ""
 
-#: lib/tokengate_web/controllers/session_controller.ex:86
+#: lib/tokengate_web/controllers/session_controller.ex:90
 #, elixir-autogen, elixir-format
 msgid "Invalid credentials."
 msgstr ""
@@ -4436,27 +4436,27 @@ msgid "Service:"
 msgstr ""
 
 #: lib/tokengate_web/controllers/session_controller.ex:42
-#: lib/tokengate_web/controllers/session_controller.ex:89
+#: lib/tokengate_web/controllers/session_controller.ex:93
 #, elixir-autogen, elixir-format
 msgid "Sign in"
 msgstr ""
 
-#: lib/tokengate_web/controllers/oauth_controller.ex:100
+#: lib/tokengate_web/controllers/oauth_controller.ex:103
 #, elixir-autogen, elixir-format
 msgid "Signed in with Google."
 msgstr ""
 
-#: lib/tokengate_web/controllers/session_controller.ex:71
+#: lib/tokengate_web/controllers/session_controller.ex:75
 #, elixir-autogen, elixir-format
 msgid "Signed in."
 msgstr ""
 
-#: lib/tokengate_web/controllers/session_controller.ex:104
+#: lib/tokengate_web/controllers/session_controller.ex:108
 #, elixir-autogen, elixir-format
 msgid "Signed out."
 msgstr ""
 
-#: lib/tokengate_web/controllers/session_controller.ex:165
+#: lib/tokengate_web/controllers/session_controller.ex:169
 #, elixir-autogen, elixir-format
 msgid "The root administrator cannot be impersonated."
 msgstr ""
@@ -4491,27 +4491,27 @@ msgstr ""
 msgid "Validation error. Try again."
 msgstr ""
 
-#: lib/tokengate_web/controllers/session_controller.ex:135
+#: lib/tokengate_web/controllers/session_controller.ex:139
 #, elixir-autogen, elixir-format
 msgid "You are already viewing as another user. Go back to your account first."
 msgstr ""
 
-#: lib/tokengate_web/controllers/session_controller.ex:199
+#: lib/tokengate_web/controllers/session_controller.ex:203
 #, elixir-autogen, elixir-format
 msgid "You are not impersonating any user."
 msgstr ""
 
-#: lib/tokengate_web/controllers/session_controller.ex:186
+#: lib/tokengate_web/controllers/session_controller.ex:190
 #, elixir-autogen, elixir-format
 msgid "You are now viewing as %{email}."
 msgstr ""
 
-#: lib/tokengate_web/controllers/session_controller.ex:141
+#: lib/tokengate_web/controllers/session_controller.ex:145
 #, elixir-autogen, elixir-format
 msgid "You do not have permission to impersonate users."
 msgstr ""
 
-#: lib/tokengate_web/controllers/session_controller.ex:128
+#: lib/tokengate_web/controllers/session_controller.ex:132
 #: lib/tokengate_web/plugs/dashboard_auth.ex:102
 #: lib/tokengate_web/plugs/dashboard_auth.ex:122
 #, elixir-autogen, elixir-format
@@ -4668,18 +4668,18 @@ msgid "Profile"
 msgstr ""
 
 #: lib/tokengate_web/controllers/onboarding_controller.ex:39
-#: lib/tokengate_web/controllers/onboarding_controller.ex:72
+#: lib/tokengate_web/controllers/onboarding_controller.ex:75
 #: lib/tokengate_web/controllers/onboarding_html/new.html.heex:10
 #, elixir-autogen, elixir-format
 msgid "First run"
 msgstr ""
 
-#: lib/tokengate_web/controllers/onboarding_controller.ex:67
+#: lib/tokengate_web/controllers/onboarding_controller.ex:70
 #, elixir-autogen, elixir-format
 msgid "This instance is already set up."
 msgstr ""
 
-#: lib/tokengate_web/controllers/onboarding_controller.ex:62
+#: lib/tokengate_web/controllers/onboarding_controller.ex:65
 #, elixir-autogen, elixir-format
 msgid "Welcome. Your admin account is ready."
 msgstr ""

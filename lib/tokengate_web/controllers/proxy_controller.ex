@@ -2793,7 +2793,10 @@ defmodule TokengateWeb.ProxyController do
   defp redact_error_message(nil, _route), do: nil
 
   defp redact_error_message(message, route) when is_binary(message) do
-    api_key = route.api_key && Map.get(route.api_key, :api_key_encrypted)
+    api_key =
+      route.api_key &&
+        (Map.get(route.api_key, :api_key_encrypted) || Map.get(route.api_key, "api_key_encrypted"))
+
     OpenAIAdapter.scrub_error_message(message, api_key)
   end
 

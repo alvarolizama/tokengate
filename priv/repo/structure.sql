@@ -44,6 +44,7 @@ CREATE FUNCTION public.audit_logs_append_only() RETURNS trigger
     AS $$
 BEGIN
   IF TG_OP = 'UPDATE'
+     AND pg_trigger_depth() > 1
      AND OLD.user_id IS NOT NULL
      AND NEW.user_id IS NULL
      AND (to_jsonb(NEW) - 'user_id') = (to_jsonb(OLD) - 'user_id') THEN

@@ -234,6 +234,14 @@ defmodule TokengateWeb.Plugs.MCPAuth do
       {"prompts/get", _malformed} ->
         tool_error(conn, "prompts/get requires params as an object")
 
+      # Any other resources/* or prompts/* method (templates/list, subscribe,
+      # unsubscribe, etc.) also belongs to the read surface and requires :read.
+      {"resources/" <> _, _params} ->
+        gate_read(conn, subject)
+
+      {"prompts/" <> _, _params} ->
+        gate_read(conn, subject)
+
       _other ->
         # initialize / notifications / DELETE / GET-SSE — the transport
         # handles them; authentication is already resolved and the subject is
