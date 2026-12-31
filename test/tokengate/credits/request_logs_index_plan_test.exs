@@ -157,6 +157,10 @@ defmodule Tokengate.Credits.RequestLogsIndexPlanTest do
   defp sql_literal(value) when is_binary(value), do: "'#{value}'"
   defp sql_literal(value) when is_integer(value), do: Integer.to_string(value)
 
+  defp sql_literal(values) when is_list(values) do
+    "ARRAY[" <> Enum.map_join(values, ", ", fn v -> sql_literal(v) <> "::uuid" end) <> "]"
+  end
+
   defp index_def(name) do
     Repo.query!("SELECT indexdef FROM pg_indexes WHERE indexname = $1", [name]).rows
   end
@@ -279,6 +283,79 @@ defmodule Tokengate.Credits.RequestLogsIndexPlanTest do
       assert def =~ "(inserted_at)"
       assert def =~ "INCLUDE (status_code)"
       assert def =~ "WHERE (status_code >= 400)"
+    end
+  end
+
+  describe "spend-by-key and service router-decision covering access paths" do
+    test "the key insert index covers count and spend" do
+      assert [[def]] = index_def("request_logs_api_key_inserted_idx")
+      assert def =~ "(api_key_id, inserted_at) INCLUDE (id, provider_cost_usd)"
+    end
+
+    test "the service covering index includes request_type and subject_type" do
+      assert [[def]] = index_def("request_logs_service_spend_covering_idx")
+      assert def =~ "request_type"
+      assert def =~ "subject_type"
+    end
+
+    test "per-key spend (spend_by_api_key shape) is index-only" do
+      import Ecto.Query
+      alias Tokengate.Logs.RequestLog
+
+      key_ids =
+        Repo.all(
+          from rl in RequestLog, where: not is_nil(rl.api_key_id), select: rl.api_key_id, limit: 5
+        )
+
+      hidden_keys =
+        from ak in Tokengate.Accounts.ApiKey, where: not is_nil(ak.hidden_at), select: ak.id
+
+      query =
+        RequestLog
+        |> where([rl], rl.api_key_id in ^key_ids)
+        |> where([rl], rl.api_key_id not in subquery(hidden_keys))
+        |> where([rl], rl.inserted_at >= ^DateTime.new!(@day, ~T[00:00:00]))
+        |> group_by([rl], rl.api_key_id)
+        |> select(
+          [rl],
+          {rl.api_key_id, count(rl.id), fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd)}
+        )
+
+      plan = plan!(query)
+
+      # request_logs itself must be Index Only (the small hidden_keys subquery
+      # may Seq Scan api_keys, a ~30-row catalog table — that is fine).
+      assert plan =~ "Index Only Scan"
+      refute Regex.match?(~r/(Seq Scan|Index Scan)\b[^\n]*on request_logs/, plan)
+    end
+
+    test "service key breakdown excluding router_decision is index-only", %{service: service} do
+      import Ecto.Query
+
+      from_ts = DateTime.new!(@day, ~T[00:00:00])
+      to_ts = DateTime.add(from_ts, 86_400, :second)
+
+      query =
+        Tokengate.Logs.RequestLog
+        |> where([rl], rl.service_id == ^service.id)
+        |> where([rl], rl.inserted_at >= ^from_ts and rl.inserted_at < ^to_ts)
+        |> where([rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
+        |> group_by([rl], rl.api_key_id)
+        |> select([rl], %{
+          id: rl.api_key_id,
+          log_prefix: fragment("MAX(?)", rl.api_key_prefix),
+          requests: fragment("COUNT(*)::bigint"),
+          errors:
+            fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) >= 400)::bigint", rl.status_code),
+          prompt_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.prompt_tokens),
+          completion_tokens: fragment("COALESCE(SUM(?), 0)::bigint", rl.completion_tokens),
+          cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd)
+        })
+
+      plan = plan!(query)
+
+      assert plan =~ "Index Only Scan"
+      refute plan =~ "Seq Scan"
     end
   end
 end
