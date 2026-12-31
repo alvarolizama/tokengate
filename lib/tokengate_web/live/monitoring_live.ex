@@ -5,12 +5,11 @@ defmodule TokengateWeb.MonitoringLive do
 
   alias Tokengate.{Logs, Repo}
   alias Tokengate.Accounts
-  alias Tokengate.Accounts.ApiKey
+  alias Tokengate.Accounts.{ApiKey, Group}
   alias Tokengate.Logs.Inflight
   alias Tokengate.Metrics.DashboardCache
   alias Tokengate.Metrics.RealtimeSummary
-  alias Tokengate.Providers
-  alias Tokengate.SmartRouter
+  alias Tokengate.Providers.Model
   alias Tokengate.SmartRouter.Analytics
   alias TokengateWeb.StatsHelpers, as: Stats
 
@@ -34,6 +33,10 @@ defmodule TokengateWeb.MonitoringLive do
   # sobrevivir al tick de inflight (3s) para que los visores de la misma ventana
   # lean UN cálculo.
   @top_card_cache_ms 6_000
+  # Coalescing window for in-flight start/done bursts: every finished request
+  # in the system broadcasts, so applying them one by one cost a stream delete
+  # and a pending-list rebuild per request per open viewer.
+  @inflight_flush_ms 200
 
   @doc false
   def summary_refresh_interval_ms, do: @summary_refresh_interval_ms
@@ -60,6 +63,9 @@ defmodule TokengateWeb.MonitoringLive do
       |> assign(:summary_refresh_scheduled, false)
       |> assign(:last_seen_at, DateTime.utc_now() |> DateTime.truncate(:second))
       |> assign(:pending, [])
+      |> assign(:inflight_started, [])
+      |> assign(:inflight_done, [])
+      |> assign(:inflight_flush_scheduled, false)
       |> assign(:stream_rows, 0)
       |> assign(:paused, false)
       |> assign(:buffered_count, 0)
@@ -199,12 +205,18 @@ defmodule TokengateWeb.MonitoringLive do
      |> assign(:top_users, top_users_cached(socket.assigns))}
   end
 
+  # In-flight events are buffered and applied in ONE pass (see
+  # `:flush_inflight_buffer`): a burst of starts/dones becomes one pending-list
+  # update and one stream batch instead of a delete/insert per message.
   def handle_info({:inflight_started, entry}, socket) do
     if pending_visible?(entry, socket.assigns) do
+      started = socket.assigns[:inflight_started] || []
+
       socket =
         socket
-        |> assign(:pending, [entry | socket.assigns[:pending]])
-        |> prepend_log(pending_entry_to_log(entry))
+        |> assign(:inflight_started, [entry | Enum.reject(started, &(&1.id == entry.id))])
+        |> assign(:inflight_done, List.delete(socket.assigns[:inflight_done] || [], entry.id))
+        |> schedule_inflight_flush()
 
       {:noreply, socket}
     else
@@ -212,28 +224,107 @@ defmodule TokengateWeb.MonitoringLive do
     end
   end
 
-  # Only an entry this feed actually shows is removed here. EVERY finished
-  # request in the system broadcasts `:inflight_done`, and the unconditional
-  # `stream_delete` below marked the stream dirty and re-rendered the whole
-  # LiveView for entries that were never on screen (filtered out, out of
-  # scope): one wasted render per finished request, per open tab.
+  # Only an entry this feed actually shows is buffered here. EVERY finished
+  # request in the system broadcasts `:inflight_done`; an entry that is
+  # neither buffered nor on screen costs nothing (no assign, no render).
   def handle_info({:inflight_done, id}, socket) do
-    case Enum.split_with(socket.assigns[:pending], &(&1.id == id)) do
-      {[], _pending} ->
+    started = socket.assigns[:inflight_started] || []
+    pending = socket.assigns[:pending] || []
+
+    cond do
+      Enum.any?(started, &(&1.id == id)) ->
+        # Started and finished inside the same coalescing window: the pending
+        # row was never inserted, so there is nothing to delete. If the id was
+        # already on screen before, it still has to leave the pending list.
+        started = Enum.reject(started, &(&1.id == id))
+
+        socket =
+          if Enum.any?(pending, &(&1.id == id)) do
+            socket
+            |> assign(:inflight_started, started)
+            |> add_inflight_done(id)
+            |> schedule_inflight_flush()
+          else
+            socket
+            |> assign(:inflight_started, started)
+            |> assign(:inflight_done, List.delete(socket.assigns[:inflight_done] || [], id))
+          end
+
         {:noreply, socket}
 
-      {_removed, pending} ->
-        socket =
-          socket
-          |> assign(:pending, pending)
-          |> stream_delete(:logs, %{id: "pending-#{id}"})
-          |> assign(:stream_rows, max((socket.assigns[:stream_rows] || 0) - 1, 0))
+      Enum.any?(pending, &(&1.id == id)) ->
+        {:noreply, socket |> add_inflight_done(id) |> schedule_inflight_flush()}
 
+      true ->
         {:noreply, socket}
     end
   end
 
+  # Deterministic flush point for the buffered in-flight events (the timer
+  # below schedules it in production; tests may send it directly).
+  def handle_info(:flush_inflight_buffer, socket) do
+    started = socket.assigns[:inflight_started] || []
+    done = socket.assigns[:inflight_done] || []
+
+    if started == [] and done == [] do
+      socket =
+        if socket.assigns[:inflight_flush_scheduled] do
+          assign(socket, :inflight_flush_scheduled, false)
+        else
+          socket
+        end
+
+      {:noreply, socket}
+    else
+      done_set = MapSet.new(done)
+
+      visible_started =
+        started
+        |> Enum.reverse()
+        |> Enum.reject(&MapSet.member?(done_set, &1.id))
+        |> Enum.filter(&pending_visible?(&1, socket.assigns))
+
+      {removed, kept} =
+        Enum.split_with(socket.assigns[:pending] || [], &MapSet.member?(done_set, &1.id))
+
+      socket =
+        socket
+        |> assign(:inflight_started, [])
+        |> assign(:inflight_done, [])
+        |> assign(:inflight_flush_scheduled, false)
+        |> assign(:pending, visible_started ++ kept)
+
+      socket =
+        Enum.reduce(visible_started, socket, fn entry, acc ->
+          prepend_log(acc, pending_entry_to_log(entry))
+        end)
+
+      socket =
+        Enum.reduce(removed, socket, fn entry, acc ->
+          acc
+          |> stream_delete(:logs, %{id: "pending-#{entry.id}"})
+          |> assign(:stream_rows, max((acc.assigns[:stream_rows] || 0) - 1, 0))
+        end)
+
+      {:noreply, socket}
+    end
+  end
+
   def handle_info(_msg, socket), do: {:noreply, socket}
+
+  defp add_inflight_done(socket, id) do
+    done = socket.assigns[:inflight_done] || []
+    if id in done, do: socket, else: assign(socket, :inflight_done, [id | done])
+  end
+
+  defp schedule_inflight_flush(socket) do
+    if socket.assigns[:inflight_flush_scheduled] do
+      socket
+    else
+      Process.send_after(self(), :flush_inflight_buffer, @inflight_flush_ms)
+      assign(socket, :inflight_flush_scheduled, true)
+    end
+  end
 
   # Coalesce summary refreshes: under load every new log would otherwise run
   # a cost_summary query per connected LiveView. Cap at one per interval.
@@ -461,16 +552,14 @@ defmodule TokengateWeb.MonitoringLive do
     String.contains?(entry.model_requested || "", search)
   end
 
+  # Only the two columns the filter <select> renders: the catalog can be large
+  # and a `SELECT *` of every column per connected mount was pure weight.
   defp model_options do
-    Providers.list_models()
-    |> Enum.map(fn model_ -> {model_.name, model_.name} end)
-    |> Enum.sort_by(&elem(&1, 0))
+    Repo.all(from m in Model, order_by: [asc: m.name], select: {m.name, m.name})
   end
 
   defp group_options do
-    Accounts.list_groups()
-    |> Enum.map(fn group -> {group.name, group.id} end)
-    |> Enum.sort_by(&elem(&1, 0))
+    Repo.all(from g in Group, order_by: [asc: g.name], select: {g.name, g.id})
   end
 
   # Options del selector desde la tabla `api_keys` (chica, indexada): el
@@ -561,24 +650,20 @@ defmodule TokengateWeb.MonitoringLive do
     end
   end
 
-  # A single arriving row gets the same treatment: one keyed read, and only
-  # when the router actually served it. The read is skipped when the row is
-  # already on screen (a re-delivered event) and when no version is evaluating
-  # traffic at all (`shadow_configs/0` is cached, so the keyed read would always
-  # come back empty).
+  # A single arriving row only registers itself in the shadow view cache: a
+  # brand-new log's Shadow evaluations are written (and broadcast as
+  # `:shadow_evaluated`) after the row is emitted on `logs:new`, so reading
+  # `router_shadow_evaluations` here was a per-log, per-viewer query that came
+  # back empty almost always. When an evaluation already landed (event before
+  # row) the map entry is there; otherwise the `:shadow_evaluated` handler
+  # re-inserts the row with its badge. No database read on the feed path.
   defp attach_shadow(socket, %{routed_via_router: true} = log) do
     map = socket.assigns[:shadow_by_log_id] || %{}
 
-    cond do
-      Map.has_key?(map, log.id) ->
-        socket
-
-      SmartRouter.shadow_configs() == [] ->
-        assign(socket, :shadow_by_log_id, put_shadow(map, log.id, []))
-
-      true ->
-        shadows = Analytics.shadow_for_logs([{log.id, log.inserted_at}])
-        assign(socket, :shadow_by_log_id, put_shadow(map, log.id, Map.get(shadows, log.id, [])))
+    if Map.has_key?(map, log.id) do
+      socket
+    else
+      assign(socket, :shadow_by_log_id, put_shadow(map, log.id, []))
     end
   end
 
@@ -904,6 +989,9 @@ defmodule TokengateWeb.MonitoringLive do
     |> assign(:filters, filter_params)
     |> assign(:form, to_form(filter_params, as: :filter))
     |> assign(:cursor, nil)
+    |> assign(:inflight_started, [])
+    |> assign(:inflight_done, [])
+    |> assign(:inflight_flush_scheduled, false)
     |> assign(:filtered_export_query, export_query(filter_params, "logs"))
     |> assign(:errors_export_query, export_query(filter_params, "errors"))
     |> assign(

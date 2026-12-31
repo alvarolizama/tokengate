@@ -45,7 +45,7 @@ defmodule TokengateWeb.RouterLive do
   alias Tokengate.Accounts.{Group, Service, User}
   alias Tokengate.Logs.Inflight
   alias Tokengate.Providers
-  alias Tokengate.Providers.Pricing
+  alias Tokengate.Providers.{Model, Pricing}
   alias Tokengate.Repo
   alias Tokengate.SmartRouter
 
@@ -1294,20 +1294,27 @@ defmodule TokengateWeb.RouterLive do
     |> assign(:rule_lookups, rule_lookups(rules))
   end
 
+  # The two option lists only read the model's id, name and type: select just
+  # those columns (the catalog table carries guard rails, prices and metadata
+  # that these <select>s never render).
   defp load_model_options(socket) do
-    models = Providers.list_models()
+    models =
+      Repo.all(
+        from m in Model,
+          where: m.model_type in ["decision", "llm"],
+          order_by: [asc: m.name],
+          select: {m.id, m.name, m.model_type}
+      )
 
     decision =
       models
-      |> Enum.filter(&(&1.model_type == "decision"))
-      |> Enum.sort_by(& &1.name)
-      |> Enum.map(&{"#{&1.name} (decision)", &1.id})
+      |> Enum.filter(fn {_id, _name, type} -> type == "decision" end)
+      |> Enum.map(fn {id, name, _type} -> {"#{name} (decision)", id} end)
 
     llm =
       models
-      |> Enum.filter(&(&1.model_type == "llm"))
-      |> Enum.sort_by(& &1.name)
-      |> Enum.map(&{&1.name, &1.id})
+      |> Enum.filter(fn {_id, _name, type} -> type == "llm" end)
+      |> Enum.map(fn {id, name, _type} -> {name, id} end)
 
     socket
     |> assign(:decision_model_options, decision ++ llm)

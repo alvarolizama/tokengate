@@ -31,6 +31,7 @@ defmodule TokengateWeb.ObservabilityLive do
         |> assign(:all_destinations, [])
         |> assign(:delivery_stats, %{})
         |> assign(:destinations_empty?, true)
+        |> assign(:testing_destination_id, nil)
         |> stream(:destinations, [], reset: true)
 
       socket = if connected?(socket), do: load_data(socket), else: socket
@@ -200,33 +201,26 @@ defmodule TokengateWeb.ObservabilityLive do
     end
   end
 
+  # The test delivery is real HTTP (up to 10 s timeout): it runs in an async
+  # task so the socket never blocks, and a second click for the same
+  # destination while the first is in flight is ignored.
   def handle_event("test_destination", %{"id" => id}, socket) do
     case fetch_destination(id) do
       {:ok, destination} ->
-        case Observability.test_destination(destination) do
-          {:ok, %{status: status, latency_ms: ms}} ->
-            audit(socket, "destination.test", "destination", destination.id, %{
-              "name" => destination.name,
-              "status" => status
-            })
+        if socket.assigns[:testing_destination_id] == destination.id do
+          {:noreply, socket}
+        else
+          socket =
+            socket
+            |> assign(:testing_destination_id, destination.id)
+            |> start_async(:test_destination, fn ->
+              case Observability.get_destination(destination.id) do
+                nil -> {:error, :not_found}
+                fresh -> {fresh, Observability.test_destination(fresh)}
+              end
+            end)
 
-            {:noreply,
-             put_flash(
-               socket,
-               :info,
-               gettext("Test webhook delivered (HTTP %{status} in %{ms} ms).",
-                 status: status,
-                 ms: ms
-               )
-             )}
-
-          {:error, reason} ->
-            {:noreply,
-             put_flash(
-               socket,
-               :error,
-               gettext("Test webhook failed: %{reason}", reason: to_string(reason))
-             )}
+          {:noreply, socket}
         end
 
       :error ->
@@ -274,6 +268,57 @@ defmodule TokengateWeb.ObservabilityLive do
   end
 
   def handle_event(_event, _params, socket), do: {:noreply, socket}
+
+  @impl true
+  def handle_async(
+        :test_destination,
+        {:ok, {destination, {:ok, %{status: status, latency_ms: ms}}}},
+        socket
+      ) do
+    audit(socket, "destination.test", "destination", destination.id, %{
+      "name" => destination.name,
+      "status" => status
+    })
+
+    {:noreply,
+     socket
+     |> assign(:testing_destination_id, nil)
+     |> put_flash(
+       :info,
+       gettext("Test webhook delivered (HTTP %{status} in %{ms} ms).",
+         status: status,
+         ms: ms
+       )
+     )}
+  end
+
+  def handle_async(:test_destination, {:ok, {_destination, {:error, reason}}}, socket) do
+    {:noreply,
+     socket
+     |> assign(:testing_destination_id, nil)
+     |> put_flash(
+       :error,
+       gettext("Test webhook failed: %{reason}", reason: to_string(reason))
+     )}
+  end
+
+  def handle_async(:test_destination, {:ok, {:error, :not_found}}, socket) do
+    {:noreply,
+     socket
+     |> assign(:testing_destination_id, nil)
+     |> put_flash(:error, gettext("That webhook does not exist."))}
+  end
+
+  def handle_async(:test_destination, {:exit, _reason}, socket) do
+    {:noreply,
+     socket
+     |> assign(:testing_destination_id, nil)
+     |> put_flash(:error, gettext("Could not test the webhook."))}
+  end
+
+  def handle_async(:test_destination, _result, socket) do
+    {:noreply, assign(socket, :testing_destination_id, nil)}
+  end
 
   ## Private helpers -------------------------------------------------------
 
@@ -588,6 +633,7 @@ defmodule TokengateWeb.ObservabilityLive do
                 type="button"
                 phx-click="test_destination"
                 phx-value-id={destination.id}
+                disabled={@testing_destination_id == destination.id}
                 class="btn btn-xs btn-ghost"
                 id={"test-destination-#{destination.id}"}
                 title={gettext("Send test payload")}
