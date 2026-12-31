@@ -7,14 +7,15 @@ defmodule Tokengate.Proxy.TokenEstimatorTest do
       assert TokenEstimator.estimate_text("") == 0
     end
 
-    test "uses ceil(chars/4)" do
+    test "uses ceil(bytes/4)" do
       assert TokenEstimator.estimate_text("abcd") == 1
       assert TokenEstimator.estimate_text("abcde") == 2
       assert TokenEstimator.estimate_text(String.duplicate("a", 100)) == 25
     end
 
-    test "handles unicode by character count" do
-      assert TokenEstimator.estimate_text("áéíóú") == 2
+    test "handles unicode by byte count (conservative, never under-estimates)" do
+      # "áéíóú" is 10 UTF-8 bytes: ceil(10 / 4) = 3.
+      assert TokenEstimator.estimate_text("áéíóú") == 3
     end
   end
 

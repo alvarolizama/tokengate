@@ -541,10 +541,23 @@ defmodule Tokengate.SmartRouter do
 
   defp decision_model(%Config{decision_model_id: nil}), do: nil
 
+  # The lane is resolved ONCE here, at snapshot load (cached 60 s), with the
+  # exact same shape `resolve_decision_lane/1` returns. Both the classifier and
+  # the decision-cost pricing read it from the snapshot instead of hitting the
+  # database per request.
   defp decision_model(%Config{decision_model_id: id}) do
     case Repo.get(Model, id) do
-      nil -> nil
-      model -> %{id: model.id, name: model.name, model_type: model.model_type}
+      nil ->
+        nil
+
+      model ->
+        lane =
+          case resolve_lane(model) do
+            {:ok, lane} -> lane
+            _ -> nil
+          end
+
+        %{id: model.id, name: model.name, model_type: model.model_type, lane: lane}
     end
   end
 end

@@ -129,6 +129,34 @@ defmodule Tokengate.Proxy.OpenAIAdapterTest do
         "forbidden" in conn.path_info ->
           json(conn, 403, %{"error" => %{"message" => "invalid api key"}})
 
+        # S10: an upstream that echoes the real key / provider-prefixed secrets
+        # in its 401 envelope.
+        "leaky401" in conn.path_info ->
+          json(conn, 401, %{
+            "error" => %{
+              "message" =>
+                "Invalid credentials: AIzaSyABCDEF1234567890abcdefXYZ for key fw_1234567890abcdefABCD"
+            }
+          })
+
+        # S10 truncation edge: a real key with no known prefix starts near the
+        # 500-char cut, so only the exact-key replacement can scrub it.
+        "leakytrunc" in conn.path_info ->
+          json(conn, 401, %{
+            "error" => %{
+              "message" =>
+                String.duplicate("x", 495) <> "opaqueSecretValue1234567890XYZ" <> " tail"
+            }
+          })
+
+        # S10: real key without a provider prefix.
+        "leakyopaque" in conn.path_info ->
+          json(conn, 401, %{
+            "error" => %{
+              "message" => "Bad key opaqueSecretValue1234567890XYZ rejected"
+            }
+          })
+
         # Only reachable through a provider path override: the generic surface
         # would book /chat/completions.
         conn.request_path == "/custom/chat/completions" ->
@@ -580,6 +608,119 @@ defmodule Tokengate.Proxy.OpenAIAdapterTest do
              OpenAIAdapter.service_post(overridden, credential, service, %{"model" => "x"})
 
     assert_receive {:captured, %{path: ^override, method: "POST"}}
+  end
+
+  describe "pre-encoded body (P2) and secret scrubbing (S10)" do
+    test "chat_completion sends :encoded_body byte-for-byte without re-encoding", %{
+      provider: provider,
+      credential: credential
+    } do
+      # Spaces and key order would be lost by Jason.encode!/1; receiving the
+      # exact bytes proves the adapter skipped strip_nulls + encode.
+      encoded = ~s( { "custom_sentinel" : 1, "model" : "gpt-4o" } )
+
+      assert {:ok, _body, _latency, _headers} =
+               OpenAIAdapter.chat_completion(
+                 provider,
+                 credential,
+                 %{"model" => "gpt-4o", "messages" => []},
+                 encoded_body: encoded
+               )
+
+      assert_receive {:captured, %{body: ^encoded}}
+    end
+
+    test "stream_chat_completion sends :encoded_body byte-for-byte", %{
+      provider: provider,
+      credential: credential
+    } do
+      encoded =
+        ~s( { "custom_sentinel" : 1, "stream" : true, "model" : "gpt-4o", "messages" : [] } )
+
+      {:ok, pid} =
+        OpenAIAdapter.stream_chat_completion(
+          provider,
+          credential,
+          %{"model" => "gpt-4o", "messages" => []},
+          encoded_body: encoded
+        )
+
+      ref = Process.monitor(pid)
+      assert_receive {:captured, %{body: ^encoded}}
+      assert_receive {:sse_headers, _}
+      assert_receive {:sse_done}
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+    end
+
+    test "build_stream_body/1 matches what the legacy stream path encodes", %{
+      provider: provider,
+      credential: credential
+    } do
+      payload = %{
+        "model" => "gpt-4o",
+        "messages" => [%{"role" => "user", "content" => "hola"}],
+        "stream" => nil,
+        "temperature" => nil,
+        "stream_options" => %{"include_usage" => true}
+      }
+
+      {:ok, pid} = OpenAIAdapter.stream_chat_completion(provider, credential, payload)
+      ref = Process.monitor(pid)
+      assert_receive {:captured, %{body: raw}}
+      assert raw == OpenAIAdapter.build_stream_body(payload)
+      assert_receive {:sse_headers, _}
+      assert_receive {:sse_done}
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}
+    end
+
+    test "401 scrubs the real api_key and provider-prefixed secrets", %{credential: credential} do
+      leaky = Map.put(credential, :api_key_encrypted, "fw_1234567890abcdefABCD")
+
+      assert {:error, :auth_error, 401, message} =
+               OpenAIAdapter.chat_completion(provider_to("/leaky401"), leaky, %{})
+
+      refute message =~ "fw_1234567890abcdefABCD"
+      refute message =~ "AIzaSyABCDEF1234567890abcdefXYZ"
+      assert message =~ "[REDACTED]"
+      assert message =~ "Invalid credentials"
+    end
+
+    test "real api_key is redacted even when it matches no provider prefix", %{
+      credential: credential
+    } do
+      opaque = "opaqueSecretValue1234567890XYZ"
+      leaky = Map.put(credential, :api_key_encrypted, opaque)
+
+      assert {:error, :auth_error, 401, message} =
+               OpenAIAdapter.chat_completion(provider_to("/leakyopaque"), leaky, %{})
+
+      refute message =~ opaque
+      assert message =~ "[REDACTED]"
+      assert message =~ "Bad key"
+    end
+
+    test "secret near the 500-char cut is redacted before truncation", %{
+      credential: credential
+    } do
+      opaque = "opaqueSecretValue1234567890XYZ"
+      leaky = Map.put(credential, :api_key_encrypted, opaque)
+
+      assert {:error, :auth_error, 401, message} =
+               OpenAIAdapter.chat_completion(provider_to("/leakytrunc"), leaky, %{})
+
+      refute message =~ opaque
+      refute message =~ "opaqueSecret"
+      assert String.length(message) <= 501
+    end
+
+    test "normal error messages are not mutated (no false positives)" do
+      msg = "Rate limit exceeded for model qwen-35b, retry after 2s"
+
+      assert OpenAIAdapter.scrub_error_message(msg) == msg
+      assert OpenAIAdapter.scrub_error_message(msg, "some-long-real-key-123") == msg
+      assert OpenAIAdapter.scrub_error_message(msg, nil) == msg
+      assert OpenAIAdapter.scrub_error_message(nil) == nil
+    end
   end
 
   describe "health_check/2" do

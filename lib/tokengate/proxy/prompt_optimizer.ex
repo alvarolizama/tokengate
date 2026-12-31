@@ -299,23 +299,122 @@ defmodule Tokengate.Proxy.PromptOptimizer do
 
   def apply_router_policy(payload, policy, opts)
       when is_map(payload) and is_map(policy) do
-    messages = Map.get(payload, "messages") || []
-    before = estimate_prompt_tokens(messages)
-    pinned? = Keyword.get(opts, :pinned, false)
+    if router_policy_active?(policy) do
+      messages = Map.get(payload, "messages") || []
+      pinned? = Keyword.get(opts, :pinned, false)
 
-    optimized =
-      messages
-      |> keep_last_n_images(Map.get(policy, :keep_last_n_images))
-      |> window_history(Map.get(policy, :max_history_turns))
-      |> compact_json_tools_if(Map.get(policy, :compact_json) == true)
-      |> stale_tool_trim(Map.get(policy, :stale_tool_trim_threshold_pct), pinned: pinned?)
+      optimized =
+        messages
+        |> keep_last_n_images(Map.get(policy, :keep_last_n_images))
+        |> window_history(Map.get(policy, :max_history_turns))
+        |> compact_json_tools_if(Map.get(policy, :compact_json) == true)
+        |> stale_tool_trim(Map.get(policy, :stale_tool_trim_threshold_pct), pinned: pinned?)
 
-    after_tokens = estimate_prompt_tokens(optimized)
-
-    {Map.put(payload, "messages", optimized), max(before - after_tokens, 0)}
+      if optimized == messages do
+        {payload, 0}
+      else
+        before = estimate_prompt_tokens(messages)
+        after_tokens = estimate_prompt_tokens(optimized)
+        {Map.put(payload, "messages", optimized), max(before - after_tokens, 0)}
+      end
+    else
+      {payload, nil}
+    end
   end
 
   def apply_router_policy(payload, _policy, _opts), do: {payload, nil}
+
+  # A policy map with every knob unset (nil / false) changes nothing; skipping
+  # it avoids the two full token-estimate passes for the default use case.
+  defp router_policy_active?(policy) do
+    Map.get(policy, :keep_last_n_images) != nil or
+      Map.get(policy, :max_history_turns) != nil or
+      Map.get(policy, :compact_json) == true or
+      Map.get(policy, :stale_tool_trim_threshold_pct) != nil
+  end
+
+  @doc """
+  Route-independent half of the proxy pre-flight.
+
+  Splits the client `messages` into the raw `system` block and the already
+  cleaned non-system block (`lazy_cleanup/1` + `strip_reasoning/1`). Both are
+  pure functions of the client payload — guard rails, the target model and the
+  router policy never touch the non-system block — so the caller can compute
+  this once per request and reuse it across every route of the fallback
+  cascade. `head_is_system` records whether the original list started with a
+  system message, because `inject_guard_rails` only merges into the first
+  message when that is the case.
+  """
+  @spec preflight_base([map()]) :: %{
+          systems: [map()],
+          rest: [map()],
+          head_is_system: boolean()
+        }
+  def preflight_base(messages) when is_list(messages) do
+    {systems, rest} = Enum.split_with(messages, &(Map.get(&1, "role") == "system"))
+
+    %{
+      systems: systems,
+      rest: rest |> lazy_cleanup() |> strip_reasoning(),
+      head_is_system: match?([%{"role" => "system"} | _], messages)
+    }
+  end
+
+  def preflight_base(_), do: %{systems: [], rest: [], head_is_system: false}
+
+  @doc """
+  Per-route half of the proxy pre-flight.
+
+  Applies the model's guard rails to the system block, dedupes/cleans only the
+  systems and applies the router `prompt_policy` to the full message list,
+  reusing the already-cleaned non-system block from `preflight_base/1`.
+
+  It is byte-for-byte equivalent to the monolithic pipeline
+  `stable_prefix -> lazy_cleanup -> strip_reasoning -> apply_router_policy`
+  run after `inject_guard_rails`, while the expensive cleanup of the
+  non-system conversation runs only once per request.
+  """
+  @spec preflight_messages(map(), String.t() | nil, map() | nil, keyword()) ::
+          {[map()], non_neg_integer() | nil}
+  def preflight_messages(base, guard_rails, policy, opts \\ [])
+
+  def preflight_messages(
+        %{systems: systems, rest: rest, head_is_system: head_is_system},
+        guard_rails,
+        policy,
+        opts
+      ) do
+    cleaned_systems =
+      systems
+      |> apply_guard_rails(guard_rails, head_is_system)
+      |> stable_prefix()
+      |> lazy_cleanup()
+
+    {optimized, saved} =
+      apply_router_policy(%{"messages" => cleaned_systems ++ rest}, policy, opts)
+
+    {Map.get(optimized, "messages", []), saved}
+  end
+
+  def preflight_messages(_base, _guard_rails, _policy, _opts), do: {[], nil}
+
+  # Mirrors `inject_guard_rails/2` in the controller: a non-empty guard rails
+  # string replaces the head system message (only role+content survive) when
+  # the conversation started with one, and is prepended as a new system
+  # message otherwise. Applied to the system block only; the relative order of
+  # the systems is preserved so `stable_prefix/1` dedupes exactly as before.
+  defp apply_guard_rails(systems, guard_rails, head_is_system)
+       when is_binary(guard_rails) and guard_rails != "" do
+    case {head_is_system, systems} do
+      {true, [%{"role" => "system", "content" => content} | rest]} ->
+        [%{"role" => "system", "content" => guard_rails <> "\n\n" <> content} | rest]
+
+      _ ->
+        [%{"role" => "system", "content" => guard_rails} | systems]
+    end
+  end
+
+  defp apply_guard_rails(systems, _guard_rails, _head_is_system), do: systems
 
   @doc """
   Estimated prompt tokens of a `messages` list, INCLUDING the JSON documents
@@ -625,16 +724,25 @@ defmodule Tokengate.Proxy.PromptOptimizer do
     # emoji, accent), leaving a dangling lead byte that makes the string
     # invalid UTF-8 and breaks `Jason.encode!` downstream with "invalid byte
     # 0x…" when the payload is re-encoded for the provider.
-    chars = String.length(content)
-
-    if chars > max do
-      head = round(max * @truncation_head_share)
-      tail = max - head
-
-      String.slice(content, 0, head) <>
-        truncation_marker(chars - head - tail) <> String.slice(content, -tail, tail)
-    else
+    #
+    # Fast path: every grapheme is at least one byte, so a content whose byte
+    # size fits the grapheme budget cannot exceed it. Only walk the graphemes
+    # when the content is actually over the byte budget (O(1) in the common
+    # case instead of a full UTF-8 scan per message).
+    if byte_size(content) <= max do
       content
+    else
+      chars = String.length(content)
+
+      if chars > max do
+        head = round(max * @truncation_head_share)
+        tail = max - head
+
+        String.slice(content, 0, head) <>
+          truncation_marker(chars - head - tail) <> String.slice(content, -tail, tail)
+      else
+        content
+      end
     end
   end
 

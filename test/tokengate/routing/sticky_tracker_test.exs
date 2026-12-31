@@ -207,4 +207,47 @@ defmodule Tokengate.Routing.StickyTrackerTest do
       assert StickyTracker.clear_all() == :ok
     end
   end
+
+  describe "concurrent clears" do
+    test "put/clear_all_for_provider under concurrency never crashes or removes other routes" do
+      tasks =
+        for i <- 1..10 do
+          Task.async(fn ->
+            for j <- 1..50 do
+              StickyTracker.put("key-a-#{i}", "m-#{j}", "route-a")
+              StickyTracker.put("key-b-#{i}", "m-#{j}", "route-b")
+            end
+          end)
+        end
+
+      cleaner =
+        Task.async(fn ->
+          for _ <- 1..20, do: StickyTracker.clear_all_for_provider(["route-a"])
+        end)
+
+      Enum.each(tasks ++ [cleaner], &Task.await(&1, 10_000))
+
+      # Route-b entries are never touched by clearing route-a.
+      for i <- 1..10, j <- [1, 25, 50] do
+        assert StickyTracker.get("key-b-#{i}", "m-#{j}") == "route-b"
+      end
+
+      assert StickyTracker.clear_all_for_provider(["route-b"]) == :ok
+
+      for i <- 1..10, j <- [1, 25, 50] do
+        assert StickyTracker.get("key-b-#{i}", "m-#{j}") == nil
+      end
+    end
+
+    test "expired entries are dropped by clear_all_for_provider without a full foldl" do
+      StickyTracker.put("key-exp", "model-exp", "route-other", 50)
+      StickyTracker.put("key-live", "model-live", "route-keep", 60_000)
+      StickyTracker.backdate_for_test({"key-exp", "model-exp"}, 1_000)
+
+      assert StickyTracker.clear_all_for_provider([]) == :ok
+
+      assert StickyTracker.get("key-exp", "model-exp") == nil
+      assert StickyTracker.get("key-live", "model-live") == "route-keep"
+    end
+  end
 end

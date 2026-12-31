@@ -28,6 +28,11 @@ defmodule Tokengate.Proxy.ResponseCache do
     * Bounded: entries carry max_entries cap; the oldest entries (earliest
       expiry) are evicted in expiry order when full (no LRU — TTLs are
       short).
+    * Bounded by BYTES too (`Application.get_env(:tokengate, :response_cache)`
+      `:max_bytes`, default 64 MB): each stored body's byte size is tracked in
+      a companion table and the earliest-expiry entries are evicted until the
+      total fits. A single body larger than `:max_body_bytes` (default 2 MB)
+      is never stored, so one huge response cannot evict the whole cache.
 
   Reads never require the GenServer (direct ETS); writes go through the
   GenServer for single-writer ordering.
@@ -44,8 +49,12 @@ defmodule Tokengate.Proxy.ResponseCache do
 
   @table :tokengate_response_cache
   @expiry_table :tokengate_response_cache_expiry
+  @bytes_table :tokengate_response_cache_bytes
+  @stats_table :tokengate_response_cache_stats
   @default_ttl_ms 5 * 60 * 1000
   @default_max_entries 2_000
+  @default_max_bytes 64 * 1024 * 1024
+  @default_max_body_bytes 2_000_000
   @sweep_interval_ms 60_000
 
   ## Public API ------------------------------------------------------------
@@ -119,16 +128,22 @@ defmodule Tokengate.Proxy.ResponseCache do
   @impl true
   def handle_cast({:store, key, body_json}, state) do
     now = System.monotonic_time(:millisecond)
+    body_bytes = byte_size(body_json)
 
     try do
-      # `insert_new`: the first write for a key wins, and only that write owns
-      # the expiry index entry — a second store for the same key must not
-      # index a body it never wrote.
-      if :ets.insert_new(@table, {key, body_json, now, state.ttl_ms}) do
-        :ets.insert(@expiry_table, {{now + state.ttl_ms, key}, key})
-      end
+      if body_bytes <= max_body_bytes() do
+        # `insert_new`: the first write for a key wins, and only that write
+        # owns the expiry index entry — a second store for the same key must
+        # not index a body it never wrote.
+        if :ets.insert_new(@table, {key, body_json, now, state.ttl_ms}) do
+          :ets.insert(@expiry_table, {{now + state.ttl_ms, key}, key})
+          :ets.insert(@bytes_table, {key, body_bytes})
+          add_total_bytes(body_bytes)
+        end
 
-      maybe_evict(state)
+        maybe_evict(state)
+        maybe_evict_bytes()
+      end
     rescue
       ArgumentError -> :ok
     end
@@ -167,6 +182,29 @@ defmodule Tokengate.Proxy.ResponseCache do
         write_concurrency: true
       ])
     end
+
+    if :ets.whereis(@bytes_table) == :undefined do
+      :ets.new(@bytes_table, [
+        :set,
+        :named_table,
+        :public,
+        read_concurrency: true,
+        write_concurrency: true
+      ])
+    end
+
+    if :ets.whereis(@stats_table) == :undefined do
+      :ets.new(@stats_table, [
+        :set,
+        :named_table,
+        :public,
+        read_concurrency: true,
+        write_concurrency: true
+      ])
+    end
+
+    :ets.insert_new(@stats_table, {:total_bytes, 0})
+    :ok
   end
 
   defp schedule_sweep do
@@ -191,6 +229,64 @@ defmodule Tokengate.Proxy.ResponseCache do
   end
 
   defp maybe_evict(_), do: :ok
+
+  # Byte budget: evict the earliest-expiry entries until total bytes fit.
+  # Bounded by the number of entries that actually need to leave; a corrupt
+  # counter cannot spin once the expiry index is empty.
+  defp maybe_evict_bytes do
+    max = max_bytes()
+
+    if total_bytes() > max do
+      case :ets.first(@expiry_table) do
+        :"$end_of_table" ->
+          :ok
+
+        {_expires_at, key} = index_key ->
+          drop_entry(key, index_key)
+          maybe_evict_bytes()
+      end
+    else
+      :ok
+    end
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp max_bytes, do: cache_config(:max_bytes, @default_max_bytes)
+  defp max_body_bytes, do: cache_config(:max_body_bytes, @default_max_body_bytes)
+
+  defp cache_config(key, default) do
+    case Application.get_env(:tokengate, :response_cache, []) do
+      config when is_list(config) -> Keyword.get(config, key, default)
+      config when is_map(config) -> Map.get(config, key, default)
+      _ -> default
+    end
+  end
+
+  defp add_total_bytes(bytes) when is_integer(bytes) and bytes > 0 do
+    :ets.update_counter(@stats_table, :total_bytes, {2, bytes}, {:total_bytes, 0})
+  end
+
+  defp add_total_bytes(_), do: :ok
+
+  defp drop_size(key) do
+    case :ets.take(@bytes_table, key) do
+      [{^key, bytes}] when is_integer(bytes) and bytes > 0 ->
+        :ets.update_counter(@stats_table, :total_bytes, {2, -bytes, 0, 0}, {:total_bytes, 0})
+        :ok
+
+      _ ->
+        :ok
+    end
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp total_bytes do
+    :ets.lookup_element(@stats_table, :total_bytes, 2, 0)
+  rescue
+    ArgumentError -> 0
+  end
 
   # Walks the expiry index from the earliest deadline and stops at the first
   # entry that is still live: the work is proportional to what expired, not
@@ -233,6 +329,7 @@ defmodule Tokengate.Proxy.ResponseCache do
     case :ets.lookup(@table, key) do
       [{_, _body, inserted_at, ttl_ms}] when inserted_at + ttl_ms == expires_at ->
         :ets.delete(@table, key)
+        drop_size(key)
 
       _ ->
         :ok
@@ -244,6 +341,7 @@ defmodule Tokengate.Proxy.ResponseCache do
   defp drop_entry(key, {_expires_at, key} = index_key) do
     :ets.delete(@expiry_table, index_key)
     :ets.delete(@table, key)
+    drop_size(key)
   rescue
     ArgumentError -> :ok
   end
