@@ -206,6 +206,41 @@ defmodule TokengateWeb.MCPGatingAndUUIDWaveTest do
       end
     end
 
+    test "a key with an explicit tool_allowlist is denied resources and prompts even with :read",
+         %{
+           conn: conn
+         } do
+      user = actor_fixture()
+      tool_name = Tokengate.MCP.Registry.all() |> List.first() |> Map.fetch!(:name)
+
+      {:ok, _key, token} =
+        MCP.create_api_key(
+          %{
+            "name" => "ws2-allowlist-#{uniq()}",
+            "scopes" => ["read"],
+            "tool_allowlist" => [tool_name]
+          },
+          user
+        )
+
+      session = open_session(conn, token)
+
+      for {method, params} <- [
+            {"resources/list", nil},
+            {"resources/read", %{"uri" => "tg://config/limits"}},
+            {"prompts/list", nil},
+            {"prompts/get", %{"name" => "weekly_cost_report"}}
+          ] do
+        resp = response(conn, token, session, method, params)
+
+        assert %{"error" => %{"code" => -32_602, "data" => %{"code" => "MCP_TOOL_DENIED"}}} =
+                 resp
+
+        refute Map.has_key?(resp, "result")
+        refute inspect(resp) =~ "monthly_spend"
+      end
+    end
+
     test "malformed params on resources/read and prompts/get answer JSON-RPC errors", %{
       conn: conn
     } do

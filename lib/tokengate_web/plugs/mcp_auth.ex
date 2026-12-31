@@ -242,11 +242,11 @@ defmodule TokengateWeb.Plugs.MCPAuth do
     end
   end
 
-  # Resources and prompts are read-only surfaces, so they demand the same
-  # `:read` tag a `[:read]` tool does. The per-key `tool_allowlist` filters
-  # tool names only and does not gate them.
+  # Resources and prompts are read-only surfaces, so they demand `:read` and
+  # are closed to keys pinned to an explicit `tool_allowlist` (mirrors the
+  # S11 contract: scopes + allowlist both constrain MCP surfaces).
   defp gate_read(conn, subject) do
-    if Tokengate.MCP.read_allowed?(subject) do
+    if Tokengate.MCP.read_surface_allowed?(subject) do
       assign(conn, :mcp_subject, subject)
     else
       tool_error(conn, "This key is not allowed to read MCP resources or prompts")
