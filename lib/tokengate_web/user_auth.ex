@@ -19,8 +19,28 @@ defmodule TokengateWeb.UserAuth do
     * `:require_service_supervisor` — the supervised-services area: requires a live
       `service_supervisors` row (not a role). Non-supervisors go to `/dashboard`.
 
-  All three also assign `:current_path` (the request path, refreshed on every
+  All modes also assign `:current_path` (the request path, refreshed on every
   navigation) so the sidebar can highlight the active link.
+
+  ## Session revocation on connected sockets
+
+  `on_mount` alone only runs at mount/reconnect, so a suspended or demoted
+  user kept an already-connected LiveView forever. The authenticated modes
+  now attach a session guard:
+
+    * on mount they subscribe the LiveView process to
+      `"user_session:<user_id>"` (and to the impersonator's topic when
+      impersonating); `Accounts` broadcasts on that topic whenever a write
+      changes `status`, `global_role`, or `session_version` (and on deletion);
+    * the `:handle_info` hook revalidates immediately on that message;
+    * the `:handle_event` hook revalidates in the database with a 2-second
+      throttle so a burst of events does not pay one query per keystroke;
+    * revalidation loads the fresh user, checks `Accounts.session_valid?/2`
+      against the session claims captured at mount, validates the impersonator
+      when present (`Accounts.impersonator_session_valid?/2`), and re-checks
+      the role/supervision requirement of the `live_session`. On failure the
+      hook redirects to `/login` (invalid session) or `/dashboard` (lost role)
+      and halts the event/message.
 
   Usage in the router:
 
@@ -39,6 +59,10 @@ defmodule TokengateWeb.UserAuth do
 
   @session_key :user_id
 
+  # Revalidate the session in the database at most once per this window on
+  # `handle_event`. The PubSub notice covers the immediate revocation path.
+  @default_revalidate_ms 2_000
+
   @doc """
   Assigns `current_user` from the session and gates by mode:
 
@@ -47,27 +71,25 @@ defmodule TokengateWeb.UserAuth do
     * `:require_admin` — unauthenticated → `/login`, non-admins → `/dashboard`.
   """
   def on_mount(:default, _params, session, socket) do
+    %{user: user, impersonator: impersonator} = resolve_session(session)
+
     socket =
       socket
-      |> assign_new(:current_user, fn -> fetch_user(session) end)
-      |> assign_new(:impersonator, fn -> fetch_impersonator(session) end)
+      |> assign_new(:current_user, fn -> user end)
+      |> assign_new(:impersonator, fn -> impersonator end)
       |> attach_path_handler()
 
     {:cont, socket}
   end
 
   def on_mount(:require_authenticated, _params, session, socket) do
-    user = fetch_user(session)
+    ctx = resolve_session(session)
+    user = ctx.user
 
     socket =
       socket
-      |> assign_new(:current_user, fn -> user end)
-      |> assign_new(:impersonator, fn -> fetch_impersonator(session) end)
-      |> assign_timezone(user)
-      |> attach_timezone_handler()
-      |> assign_locale(user)
-      |> attach_locale_handler()
-      |> attach_path_handler()
+      |> authenticated_socket(ctx)
+      |> attach_session_guard(:require_authenticated, session)
 
     if user do
       {:cont, socket}
@@ -77,17 +99,13 @@ defmodule TokengateWeb.UserAuth do
   end
 
   def on_mount(:require_admin, _params, session, socket) do
-    user = fetch_user(session)
+    ctx = resolve_session(session)
+    user = ctx.user
 
     socket =
       socket
-      |> assign_new(:current_user, fn -> user end)
-      |> assign_new(:impersonator, fn -> fetch_impersonator(session) end)
-      |> assign_timezone(user)
-      |> attach_timezone_handler()
-      |> assign_locale(user)
-      |> attach_locale_handler()
-      |> attach_path_handler()
+      |> authenticated_socket(ctx)
+      |> attach_session_guard(:require_admin, session)
 
     case user do
       %{global_role: "admin"} ->
@@ -108,19 +126,15 @@ defmodule TokengateWeb.UserAuth do
   #
   # Se evalúa en cada mount — sockets y reconexiones incluidos, donde los plugs
   # no vuelven a correr — así que retirar el permiso cierra el acceso al
-  # siguiente mount.
+  # siguiente mount (y el session guard cierra los sockets ya conectados).
   def on_mount(:require_stats_viewer, _params, session, socket) do
-    user = fetch_user(session)
+    ctx = resolve_session(session)
+    user = ctx.user
 
     socket =
       socket
-      |> assign_new(:current_user, fn -> user end)
-      |> assign_new(:impersonator, fn -> fetch_impersonator(session) end)
-      |> assign_timezone(user)
-      |> attach_timezone_handler()
-      |> assign_locale(user)
-      |> attach_locale_handler()
-      |> attach_path_handler()
+      |> authenticated_socket(ctx)
+      |> attach_session_guard(:require_stats_viewer, session)
 
     cond do
       is_nil(user) ->
@@ -148,17 +162,13 @@ defmodule TokengateWeb.UserAuth do
   # check hits the database on every mount (including socket reconnects, where
   # plugs don't run again), removing a user as supervisor revokes the access.
   def on_mount(:require_service_supervisor, _params, session, socket) do
-    user = fetch_user(session)
+    ctx = resolve_session(session)
+    user = ctx.user
 
     socket =
       socket
-      |> assign_new(:current_user, fn -> user end)
-      |> assign_new(:impersonator, fn -> fetch_impersonator(session) end)
-      |> assign_timezone(user)
-      |> attach_timezone_handler()
-      |> assign_locale(user)
-      |> attach_locale_handler()
-      |> attach_path_handler()
+      |> authenticated_socket(ctx)
+      |> attach_session_guard(:require_service_supervisor, session)
 
     case user do
       nil ->
@@ -177,6 +187,161 @@ defmodule TokengateWeb.UserAuth do
            |> Phoenix.LiveView.redirect(to: "/dashboard")}
         end
     end
+  end
+
+  # Common socket preparation for the authenticated modes.
+  defp authenticated_socket(socket, %{user: user, impersonator: impersonator}) do
+    socket
+    |> assign_new(:current_user, fn -> user end)
+    |> assign_new(:impersonator, fn -> impersonator end)
+    |> assign_timezone(user)
+    |> attach_timezone_handler()
+    |> assign_locale(user)
+    |> attach_locale_handler()
+    |> attach_path_handler()
+  end
+
+  ## Session guard ----------------------------------------------------------
+
+  # Captures the minimal claims `Accounts.session_valid?/2` and
+  # `Accounts.impersonator_session_valid?/2` need from the socket session.
+  defp session_claims(session) do
+    %{
+      "session_version" => session["session_version"] || session[:session_version],
+      "session_started_at" => session["session_started_at"] || session[:session_started_at],
+      "impersonator_id" => session["impersonator_id"] || session[:impersonator_id],
+      "impersonator_session_version" =>
+        session["impersonator_session_version"] || session[:impersonator_session_version],
+      "impersonator_session_started_at" =>
+        session["impersonator_session_started_at"] ||
+          session[:impersonator_session_started_at]
+    }
+  end
+
+  defp attach_session_guard(socket, mode, session) do
+    claims = session_claims(session)
+
+    socket =
+      socket
+      |> Phoenix.Component.assign(:__session_guard_mode, mode)
+      |> Phoenix.Component.assign(:__session_guard_claims, claims)
+      |> Phoenix.Component.assign(:__session_guard_last_ms, now_ms())
+      |> subscribe_session_notices(claims)
+
+    socket
+    |> Phoenix.LiveView.attach_hook(:session_guard_event, :handle_event, &guard_event/3)
+    |> Phoenix.LiveView.attach_hook(:session_guard_info, :handle_info, &guard_info/2)
+  end
+
+  defp subscribe_session_notices(socket, claims) do
+    if Phoenix.LiveView.connected?(socket) and !socket.private[:session_guard_subscribed] do
+      user = socket.assigns[:current_user]
+      user_id = user && user.id
+      impersonator_id = claims["impersonator_id"]
+
+      if is_binary(user_id) do
+        Phoenix.PubSub.subscribe(Tokengate.PubSub, Accounts.user_session_topic(user_id))
+      end
+
+      if is_binary(impersonator_id) and impersonator_id != user_id do
+        Phoenix.PubSub.subscribe(
+          Tokengate.PubSub,
+          Accounts.user_session_topic(impersonator_id)
+        )
+      end
+
+      put_in(socket.private[:session_guard_subscribed], true)
+    else
+      socket
+    end
+  end
+
+  defp guard_event(_event, _params, socket), do: revalidate_session(socket, false)
+
+  defp guard_info({:user_session_changed, changed_id}, socket) do
+    if watched_session_id?(socket, changed_id) do
+      revalidate_session(socket, true)
+    else
+      {:cont, socket}
+    end
+  end
+
+  defp guard_info(_message, socket), do: {:cont, socket}
+
+  defp watched_session_id?(socket, changed_id) when is_binary(changed_id) do
+    user = socket.assigns[:current_user]
+    claims = socket.assigns[:__session_guard_claims] || %{}
+
+    (is_map(user) and Map.get(user, :id) == changed_id) or
+      claims["impersonator_id"] == changed_id
+  end
+
+  defp watched_session_id?(_socket, _changed_id), do: false
+
+  defp revalidate_session(socket, force?) do
+    now = now_ms()
+    last = socket.assigns[:__session_guard_last_ms] || 0
+
+    if force? or now - last >= revalidate_interval_ms() do
+      case check_session(socket) do
+        :ok ->
+          {:cont, Phoenix.Component.assign(socket, :__session_guard_last_ms, now)}
+
+        {:redirect, to} ->
+          {:halt, Phoenix.LiveView.redirect(socket, to: to)}
+      end
+    else
+      {:cont, socket}
+    end
+  end
+
+  defp check_session(socket) do
+    user = socket.assigns[:current_user]
+    claims = socket.assigns[:__session_guard_claims] || %{}
+    mode = socket.assigns[:__session_guard_mode]
+
+    with true <- is_map(user),
+         %{} = fresh <- Accounts.get_user(user.id),
+         true <- Accounts.session_valid?(fresh, claims),
+         true <- impersonator_session_valid?(claims) do
+      role_gate(fresh, mode)
+    else
+      _invalid -> {:redirect, "/login"}
+    end
+  end
+
+  defp impersonator_session_valid?(claims) do
+    case claims["impersonator_id"] do
+      nil ->
+        true
+
+      id when is_binary(id) ->
+        Accounts.impersonator_session_valid?(Accounts.get_user(id), claims)
+
+      _other ->
+        false
+    end
+  end
+
+  defp role_gate(_user, :require_authenticated), do: :ok
+
+  defp role_gate(%{global_role: "admin"}, :require_admin), do: :ok
+  defp role_gate(_user, :require_admin), do: {:redirect, "/dashboard"}
+
+  defp role_gate(user, :require_stats_viewer) do
+    if Accounts.org_reader?(user), do: :ok, else: {:redirect, "/dashboard"}
+  end
+
+  defp role_gate(user, :require_service_supervisor) do
+    if Accounts.count_services_for_supervisor(user.id) > 0,
+      do: :ok,
+      else: {:redirect, "/dashboard"}
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
+
+  defp revalidate_interval_ms do
+    Application.get_env(:tokengate, :session_guard_revalidate_ms, @default_revalidate_ms)
   end
 
   # Assigns the user's timezone on the socket for use in date formatting.
@@ -273,9 +438,9 @@ defmodule TokengateWeb.UserAuth do
   end
 
   # Tracks the URL the user is currently on in the `:current_path` assign.
-  # `handle_params` is the only LiveView callback that receives the URI, and
-  # it runs both on the static render and on every live_patch / navigate, so
-  # the sidebar highlight stays in sync without any per-LiveView plumbing.
+  # `handle_params` is the only LiveView callback that receives the URI, and it
+  # runs both on the static render and on every live_patch / navigate, so the
+  # sidebar highlight stays in sync without any per-LiveView plumbing.
   # `:current_url` carries the query string too (path-only highlighting keeps
   # using `:current_path`).
   defp attach_path_handler(socket) do
@@ -299,7 +464,29 @@ defmodule TokengateWeb.UserAuth do
     )
   end
 
-  defp fetch_user(session) do
+  ## Session resolution -----------------------------------------------------
+
+  # Resolves the effective user and impersonator from the socket session.
+  #
+  # The effective user must pass `Accounts.session_valid?/2` (active status,
+  # current `session_version`, absolute lifetime). When the session carries an
+  # `impersonator_id`, the original admin must still pass
+  # `Accounts.impersonator_session_valid?/2` (active admin + matching
+  # `impersonator_session_version` + lifetime); otherwise neither user nor
+  # impersonator is returned, so every authenticated mode redirects to /login.
+  defp resolve_session(session) do
+    impersonator_id = session["impersonator_id"] || session[:impersonator_id]
+    impersonator = if is_binary(impersonator_id), do: Accounts.get_user(impersonator_id)
+
+    if is_nil(impersonator_id) or
+         Accounts.impersonator_session_valid?(impersonator, session) do
+      %{user: session_user(session), impersonator: impersonator}
+    else
+      %{user: nil, impersonator: nil}
+    end
+  end
+
+  defp session_user(session) do
     # LiveView sessions use string keys; plug sessions may use atoms.
     case session["user_id"] || session[@session_key] do
       nil -> nil
@@ -309,19 +496,10 @@ defmodule TokengateWeb.UserAuth do
 
   # Mismo chequeo que `DashboardAuth`: el mount del socket no vuelve a pasar por
   # plugs, así que sin esto una suspensión (o un cambio de contraseña) no cortaba
-  # las LiveViews ya conectadas ni sus reconexiones.
+  # las reconexiones ni los mounts nuevos.
   defp session_user(nil, _session), do: nil
 
   defp session_user(user, session) do
     if Accounts.session_valid?(user, session), do: user, else: nil
-  end
-
-  # The original admin while an impersonation session is active. Stored in
-  # the session by SessionController.impersonate/2; `nil` otherwise.
-  defp fetch_impersonator(session) do
-    case session["impersonator_id"] || session[:impersonator_id] do
-      nil -> nil
-      id -> Accounts.get_user(id)
-    end
   end
 end

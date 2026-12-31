@@ -69,6 +69,7 @@ defmodule TokengateWeb.UsersLive do
         |> assign(:keys_counts, %{})
         |> assign(:editing_key_id, nil)
         |> assign(:new_key_token, nil)
+        |> assign(:keys_spend_version, 0)
         |> assign(:page, 1)
         |> assign(:per_page, @per_page)
         |> assign(:total_count, 0)
@@ -578,6 +579,7 @@ defmodule TokengateWeb.UsersLive do
           {:noreply,
            socket
            |> assign(:new_key_token, token)
+           |> assign(:keys_spend_version, socket.assigns[:keys_spend_version] + 1)
            |> put_flash(:info, gettext("Key created. Copy it now: it is not shown again."))
            |> load_user_keys(user_id)}
 
@@ -611,6 +613,7 @@ defmodule TokengateWeb.UsersLive do
           {:noreply,
            socket
            |> assign(:new_key_token, token)
+           |> assign(:keys_spend_version, socket.assigns[:keys_spend_version] + 1)
            |> put_flash(
              :info,
              gettext("Key revoked. Copy the new one now: it is not shown again.")
@@ -686,6 +689,7 @@ defmodule TokengateWeb.UsersLive do
       {:noreply,
        socket
        |> put_flash(:info, gettext("Key deleted."))
+       |> assign(:keys_spend_version, socket.assigns[:keys_spend_version] + 1)
        |> load_user_keys(socket.assigns.keys_user_id)}
     else
       _ -> {:noreply, put_flash(socket, :error, gettext("Key not found."))}
@@ -934,12 +938,20 @@ defmodule TokengateWeb.UsersLive do
 
             {:noreply,
              socket
-             |> put_flash(:info, gettext("User permanently deleted. All their data was erased."))
+             |> put_flash(
+               :info,
+               gettext(
+                 "User permanently deleted. Audit log entries are kept without user attribution."
+               )
+             )
              |> assign(:delete_target_id, nil)
              |> assign(:delete_target_email, nil)
              |> load_users()}
 
-          {:error, _} ->
+          {:error, %Ecto.Changeset{}} ->
+            {:noreply, put_flash(socket, :error, gettext("Could not delete the user."))}
+
+          _other ->
             {:noreply, put_flash(socket, :error, gettext("Could not delete the user."))}
         end
     end
@@ -950,29 +962,45 @@ defmodule TokengateWeb.UsersLive do
   # Body of `toggle_status`: a client id that resolves to a real user is the
   # only way in, so a missing row cannot reach the root-admin guard.
   defp toggle_user_status(socket, %User{} = user) do
-    if root_admin?(user) do
-      {:noreply,
-       put_flash(socket, :error, gettext("The root administrator cannot be suspended."))}
-    else
-      new_status = if user.status == "active", do: "suspended", else: "active"
+    current_user = socket.assigns.current_user
 
-      case Accounts.admin_update_user(user, %{"status" => new_status}) do
-        {:ok, _} ->
-          audit(socket, "user.toggle_status", "user", user.id, %{
-            "email" => user.email,
-            "status" => new_status
-          })
+    cond do
+      root_admin?(user) ->
+        {:noreply,
+         put_flash(socket, :error, gettext("The root administrator cannot be suspended."))}
 
-          msg =
-            if new_status == "active",
-              do: gettext("User activated."),
-              else: gettext("User suspended.")
+      user.id == current_user.id ->
+        {:noreply,
+         put_flash(socket, :error, gettext("You cannot suspend or activate your own account."))}
 
-          {:noreply, socket |> put_flash(:info, msg) |> load_users()}
+      true ->
+        new_status = if user.status == "active", do: "suspended", else: "active"
 
-        {:error, _} ->
-          {:noreply, put_flash(socket, :error, gettext("Could not change the status."))}
-      end
+        case Accounts.admin_update_user(user, %{"status" => new_status}, actor: current_user) do
+          {:ok, _} ->
+            audit(socket, "user.toggle_status", "user", user.id, %{
+              "email" => user.email,
+              "status" => new_status
+            })
+
+            msg =
+              if new_status == "active",
+                do: gettext("User activated."),
+                else: gettext("User suspended.")
+
+            {:noreply, socket |> put_flash(:info, msg) |> load_users()}
+
+          {:error, %Ecto.Changeset{} = changeset} ->
+            {:noreply,
+             put_flash(
+               socket,
+               :error,
+               gettext("Could not change the status: %{reason}", reason: format_errors(changeset))
+             )}
+
+          {:error, _reason} ->
+            {:noreply, put_flash(socket, :error, gettext("Could not change the status."))}
+        end
     end
   end
 
@@ -1000,11 +1028,32 @@ defmodule TokengateWeb.UsersLive do
   # window is all the retained history: `request_logs` keeps nothing older.
   defp load_user_keys(socket, user_id) do
     keys = Accounts.list_api_keys_for_user(user_id)
-    spend = Accounts.spend_by_api_key(Enum.map(keys, & &1.id), Logs.retention_cutoff())
+    version = socket.assigns[:keys_spend_version] || 0
+    spend = cached_spend_by_api_key(keys, version)
 
     socket
     |> assign(:keys, keys)
     |> assign(:keys_spend, spend)
+  end
+
+  # Panel spend is cached for 60s per (sorted key ids, window, version). The
+  # sorted ids isolate each subject/test and change on create/revoke/hide; the
+  # version counters bump after a mutation so the operator sees fresh numbers
+  # immediately instead of a cached value from before the mutation.
+  defp cached_spend_by_api_key([], _version), do: %{}
+
+  defp cached_spend_by_api_key(keys, version) do
+    ids = keys |> Enum.map(& &1.id) |> Enum.sort()
+    # `Logs.retention_cutoff/0` is already midnight UTC (day edge), so it is
+    # stable for the whole day and every open/event hits the same cache key.
+    from = Logs.retention_cutoff()
+    cache_key = {:spend_by_api_key, ids, DateTime.to_unix(from), version}
+
+    DashboardCache.fetch_or_compute(
+      cache_key,
+      fn -> Accounts.spend_by_api_key(ids, from) end,
+      ttl: 60_000
+    )
   end
 
   # Params del paginador: un valor inválido no debe romper el evento; la
@@ -1133,60 +1182,89 @@ defmodule TokengateWeb.UsersLive do
 
     # Prevent removing admin from the root seed user
     user_params = protect_root_user(user, user_params)
+    actor = socket.assigns.current_user
 
-    case Accounts.admin_update_user(user, user_params) do
-      {:ok, updated} ->
-        audit(socket, "user.update", "user", updated.id, %{
-          "email" => updated.email,
-          "changes" =>
-            user_params
-            |> Map.take([
-              "name",
-              "global_role",
-              "status",
-              "default_concurrency_limit",
-              "default_rpm_limit",
-              "read_only_operator"
-            ])
-            |> Map.put("group_id", sub_id)
-        })
+    if self_demotion?(user, user_params, actor) do
+      {:noreply,
+       socket
+       |> put_flash(:error, gettext("You cannot remove your own administrator role."))
+       |> assign(:form, nil)
+       |> assign(:editing_user_id, nil)
+       |> assign(:editing_user_sub_id, nil)
+       |> assign(:form_mode, nil)}
+    else
+      case Accounts.admin_update_user(user, user_params, actor: actor) do
+        {:ok, updated} ->
+          audit(socket, "user.update", "user", updated.id, %{
+            "email" => updated.email,
+            "changes" =>
+              user_params
+              |> Map.take([
+                "name",
+                "global_role",
+                "status",
+                "default_concurrency_limit",
+                "default_rpm_limit",
+                "read_only_operator"
+              ])
+              |> Map.put("group_id", sub_id)
+          })
 
-        # El presupuesto mensual (antes perfil de límites/sub) se mueve, no se acumula: un
-        # usuario tiene uno solo. `sync_user_sub/2` es el único punto que toca membresías.
-        case Accounts.sync_user_sub(user_id, sub_id) do
-          :ok ->
-            {:noreply,
-             socket
-             |> put_flash(:info, gettext("User updated."))
-             |> assign(:form, nil)
-             |> assign(:editing_user_id, nil)
-             |> assign(:editing_user_sub_id, nil)
-             |> assign(:form_mode, nil)
-             |> load_users()}
+          # El presupuesto mensual (antes perfil de límites/sub) se mueve, no se acumula: un
+          # usuario tiene uno solo. `sync_user_sub/2` es el único punto que toca membresías.
+          case Accounts.sync_user_sub(user_id, sub_id) do
+            :ok ->
+              {:noreply,
+               socket
+               |> put_flash(:info, gettext("User updated."))
+               |> assign(:form, nil)
+               |> assign(:editing_user_id, nil)
+               |> assign(:editing_user_sub_id, nil)
+               |> assign(:form_mode, nil)
+               |> load_users()}
 
-          {:error, reason} ->
-            {:noreply,
-             socket
-             |> put_flash(
-               :error,
-               gettext("User updated, but the budget could not be moved: %{reason}",
-                 reason: reason
+            {:error, reason} ->
+              {:noreply,
+               socket
+               |> put_flash(
+                 :error,
+                 gettext("User updated, but the budget could not be moved: %{reason}",
+                   reason: reason
+                 )
                )
-             )
-             |> assign(:form, nil)
-             |> assign(:editing_user_id, nil)
-             |> assign(:editing_user_sub_id, nil)
-             |> assign(:form_mode, nil)
-             |> load_users()}
-        end
+               |> assign(:form, nil)
+               |> assign(:editing_user_id, nil)
+               |> assign(:editing_user_sub_id, nil)
+               |> assign(:form_mode, nil)
+               |> load_users()}
+          end
 
-      {:error, changeset} ->
-        {:noreply,
-         socket
-         |> assign(:form, to_form(changeset, as: :user))
-         |> assign(:editing_user_sub_id, sub_id)}
+        {:error, %Ecto.Changeset{} = changeset} ->
+          {:noreply,
+           socket
+           |> assign(:form, to_form(changeset, as: :user))
+           |> assign(:editing_user_sub_id, sub_id)}
+
+        {:error, _reason} ->
+          {:noreply,
+           socket
+           |> put_flash(:error, gettext("Could not update the user."))
+           |> assign(:form, nil)
+           |> assign(:editing_user_id, nil)
+           |> assign(:editing_user_sub_id, nil)
+           |> assign(:form_mode, nil)}
+      end
     end
   end
+
+  # The actor cannot remove its own admin role from the edit form (defense in
+  # depth next to the context guard in `Accounts.admin_update_user/3`).
+  defp self_demotion?(%User{id: user_id, global_role: "admin"}, params, %User{id: actor_id})
+       when user_id == actor_id do
+    Map.get(params, "global_role") not in [nil, "admin"]
+  end
+
+  defp self_demotion?(_user, _params, _actor), do: false
 
   # Presupuesto mensual vigente del usuario (uno solo por la invariante de la DB).
   defp current_sub_id(user_id) do
@@ -1292,10 +1370,7 @@ defmodule TokengateWeb.UsersLive do
     |> load_user_keys(user.id)
   end
 
-  defp root_admin?(%User{email: email}) do
-    root_email = System.get_env("TOKENGATE_ADMIN_EMAIL") || "admin@tokengate.local"
-    String.downcase(email) == String.downcase(root_email)
-  end
+  defp root_admin?(user), do: Accounts.root_admin?(user)
 
   defp protect_root_user(%User{} = user, params) do
     if root_admin?(user) do
@@ -1910,7 +1985,11 @@ defmodule TokengateWeb.UsersLive do
           confirm_value={@delete_target_id}
           confirm_button_id="confirm-delete-user"
           cancel_button_id="cancel-delete-user"
-          warning_intro={gettext("All their data will be permanently erased:")}
+          warning_intro={
+            gettext(
+              "The account and its API keys will be deleted. Audit log entries are kept for security with no user link."
+            )
+          }
           warning_items={[
             gettext("Limit profile memberships"),
             gettext("API keys"),

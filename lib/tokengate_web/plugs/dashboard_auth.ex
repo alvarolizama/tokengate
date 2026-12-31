@@ -53,21 +53,29 @@ defmodule TokengateWeb.Plugs.DashboardAuth do
   plugs and templates can pattern-match safely.
   """
   def fetch_current_user(conn) do
-    user =
-      case get_session(conn, @session_key) do
-        nil -> nil
-        id -> Accounts.get_user(id) |> session_user(conn)
-      end
+    session = get_session(conn)
+    impersonator_id = get_session(conn, :impersonator_id)
+    impersonator = if impersonator_id, do: Accounts.get_user(impersonator_id)
 
-    impersonator =
-      case get_session(conn, :impersonator_id) do
-        nil -> nil
-        id -> Accounts.get_user(id)
-      end
+    if impersonator_id && not Accounts.impersonator_session_valid?(impersonator, session) do
+      # An impersonation session is only valid while the original admin is
+      # still an active admin with the same session version. Otherwise drop
+      # the whole session so require_* plugs bounce to /login.
+      conn
+      |> clear_session()
+      |> assign(:current_user, nil)
+      |> assign(:impersonator, nil)
+    else
+      user =
+        case get_session(conn, @session_key) do
+          nil -> nil
+          id -> Accounts.get_user(id) |> session_user(session)
+        end
 
-    conn
-    |> assign(:current_user, user)
-    |> assign(:impersonator, impersonator)
+      conn
+      |> assign(:current_user, user)
+      |> assign(:impersonator, impersonator)
+    end
   end
 
   # Una cookie viva no basta: el usuario tiene que seguir activo y su
@@ -75,10 +83,10 @@ defmodule TokengateWeb.Plugs.DashboardAuth do
   # Sin esto suspender a alguien no le quitaba el dashboard — seguía entrando con
   # la sesión abierta hasta que expirara la cookie — y un cambio de contraseña no
   # cerraba las demás sesiones (hallazgo Crítico 1 de la auditoría).
-  defp session_user(nil, _conn), do: nil
+  defp session_user(nil, _session), do: nil
 
-  defp session_user(user, conn) do
-    if Accounts.session_valid?(user, get_session(conn)), do: user, else: nil
+  defp session_user(user, session) do
+    if Accounts.session_valid?(user, session), do: user, else: nil
   end
 
   @doc """
