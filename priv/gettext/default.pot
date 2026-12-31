@@ -4586,35 +4586,35 @@ msgstr ""
 
 #: lib/tokengate_web/live/models_live.ex:346
 #: lib/tokengate_web/live/providers_live.ex:982
-#: lib/tokengate_web/model_picker.ex:185
+#: lib/tokengate_web/model_picker.ex:210
 #, elixir-autogen, elixir-format
 msgid "Embedding"
 msgstr ""
 
 #: lib/tokengate_web/live/models_live.ex:350
 #: lib/tokengate_web/live/providers_live.ex:986
-#: lib/tokengate_web/model_picker.ex:189
+#: lib/tokengate_web/model_picker.ex:214
 #, elixir-autogen, elixir-format
 msgid "Images"
 msgstr ""
 
 #: lib/tokengate_web/live/models_live.ex:349
 #: lib/tokengate_web/live/providers_live.ex:985
-#: lib/tokengate_web/model_picker.ex:188
+#: lib/tokengate_web/model_picker.ex:213
 #, elixir-autogen, elixir-format
 msgid "Speech"
 msgstr ""
 
 #: lib/tokengate_web/live/models_live.ex:348
 #: lib/tokengate_web/live/providers_live.ex:984
-#: lib/tokengate_web/model_picker.ex:187
+#: lib/tokengate_web/model_picker.ex:212
 #, elixir-autogen, elixir-format
 msgid "Transcription"
 msgstr ""
 
 #: lib/tokengate_web/live/models_live.ex:347
 #: lib/tokengate_web/live/providers_live.ex:983
-#: lib/tokengate_web/model_picker.ex:186
+#: lib/tokengate_web/model_picker.ex:211
 #, elixir-autogen, elixir-format
 msgid "Decisions"
 msgstr ""
@@ -10247,7 +10247,7 @@ msgstr ""
 msgid "Key pool (rotation order)"
 msgstr ""
 
-#: lib/tokengate_web/model_picker.ex:184
+#: lib/tokengate_web/model_picker.ex:209
 #, elixir-autogen, elixir-format
 msgid "LLM"
 msgstr ""

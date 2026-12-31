@@ -79,6 +79,10 @@ defmodule Tokengate.Providers.ServiceModels do
   #   flux-*, qwen-image-*
   @patterns %{
     "alibaba" => [
+      # `embed` first (e.g. `qwen3.7-text-embedding`) and `decision-model`
+      # (DashScope System One decision model) before the chat/media patterns.
+      {~r/embed/i, "embedding"},
+      {~r/^decision-model/i, "decision"},
       {~r/asr|paraformer/i, "stt"},
       {~r/tts|cosyvoice/i, "tts"},
       {~r/image|t2i|i2i/i, "image"}
@@ -320,23 +324,37 @@ defmodule Tokengate.Providers.ServiceModels do
   #                (`@discovery`).
   @known_ids %{
     "alibaba" => %{
-      "stt" => ~w(qwen3-asr-flash qwen3-asr-flash-realtime qwen3-asr-flash-filetrans
-           qwen-audio-3.0-asr-flash qwen-audio-3.0-asr-flash-filetrans
-           qwen-audio-3.0-asr-flash-streaming
-           paraformer-v2 paraformer-realtime-v2 paraformer-mtl-v1
-           fun-asr fun-asr-mtl fun-asr-realtime fun-asr-mtl-realtime
-           fun-asr-flash-8k-realtime),
-      "tts" => ~w(qwen3-tts qwen3-tts-flash qwen3-tts-flash-realtime qwen3-tts-instruct-flash
-           qwen3-tts-instruct-flash-realtime qwen3-tts-vc qwen3-tts-vd
-           qwen-tts qwen-tts-realtime qwen-audio-3.0-tts-flash qwen-audio-3.0-tts-plus
-           cosyvoice-v2 cosyvoice-v3-flash cosyvoice-v3-plus
-           cosyvoice-v3.5-flash cosyvoice-v3.5-plus),
-      "image" => ~w(qwen-image qwen-image-2.0 qwen-image-2.0-pro qwen-image-3.0 qwen-image-3.0-pro
-           qwen-image-max qwen-image-plus qwen-image-edit qwen-image-edit-max
-           qwen-image-edit-plus
+      # Sync HTTP wires served by `DashScopeAdapter` (Model Studio docs, 2026-12-30):
+      # `qwen-audio-4-asr` + `qwen-audio-3.1` sync ride native multimodal-generation;
+      # `qwen3-asr-flash` rides chat with `input_audio`. WebSocket realtime,
+      # `*-streaming` and async `*-filetrans`/`paraformer`/`fun-asr` URL jobs stay
+      # out of the picker seed (still classified `stt` by `@patterns` if typed).
+      "stt" => ~w(qwen-audio-4-asr qwen-audio-3.1-asr-flash qwen-audio-3.1-asr-flash-message
+           qwen-audio-3.0-asr-flash qwen3-asr-flash),
+      # Exact non-realtime HTTP `Supported models` table of Model Studio TTS
+      # (`non-realtime-tts-user-guide`, 2026-12-30): Qwen-Audio-TTS and CosyVoice
+      # go through SpeechSynthesizer; `qwen3-tts-flash` through
+      # multimodal-generation. Realtime websocket TTS ids stay out of the seed.
+      "tts" => ~w(qwen-audio-4-tts qwen-audio-3.1-tts-plus qwen-audio-3.1-tts-flash
+           qwen-audio-3.0-tts-plus qwen-audio-3.0-tts-flash
+           cosyvoice-v3.5-plus cosyvoice-v3.5-flash cosyvoice-v3-plus
+           cosyvoice-v3-flash cosyvoice-v2 qwen3-tts-flash),
+      "image" => ~w(qwen-image-3.5 qwen-image-3.0-pro qwen-image-3.0
+           qwen-image-2.1-pro qwen-image-2.1-turbo
+           qwen-image-2.0 qwen-image-2.0-pro qwen-image
+           qwen-image-edit qwen-image-edit-max qwen-image-edit-plus
+           qwen-image-max qwen-image-plus
            wan2.7-image wan2.7-image-pro wan2.6-image wan2.6-t2i
            wan2.5-t2i-preview wan2.5-i2i-preview wan2.2-t2i-plus wan2.2-t2i-flash
-           wan2.1-t2i-plus wan2.1-t2i-turbo wanx2.1-imageedit z-image-turbo)
+           wan2.1-t2i-plus wan2.1-t2i-turbo z-image-turbo),
+      # Exact OpenAI-compatible Embedding `Supported models` table of Model Studio
+      # (`embedding-interfaces-compatible-with-openai`, 2026-12-31): served by
+      # `POST /compatible-mode/v1/embeddings`. Multimodal vision embeddings stay
+      # out because Alibaba excludes them from the OpenAI-compatible API.
+      "embedding" => ~w(qwen3.7-text-embedding text-embedding-v4 text-embedding-v3),
+      # `decision-model` speaks System One at `/systemone` on Model Studio
+      # workspace hosts (`decision-model-api`, 2026-12-28).
+      "decision" => ~w(decision-model)
     },
     "openrouter" => %{
       "stt" => ~w(openai/whisper-1 openai/gpt-4o-transcribe),

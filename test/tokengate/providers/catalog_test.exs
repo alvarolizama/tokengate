@@ -76,10 +76,23 @@ defmodule Tokengate.Providers.CatalogTest do
       # Fireworks: decisions en shape OpenAI nativo (rune sólo sirve esa API).
       assert Catalog.capabilities("fireworks-ai") == ~w(llm embedding decision)
 
-      # Alibaba (DashScope): image en compatible-mode y stt/tts nativos
-      # traducidos por el adaptador dashscope — ambos, intl y cn.
-      assert Catalog.capabilities("alibaba") == ~w(llm embedding image stt tts)
-      assert Catalog.capabilities("alibaba-cn") == ~w(llm embedding image stt tts)
+      # Alibaba (DashScope): chat/embeddings OpenAI, image/stt/tts nativos y
+      # `decision-model` en System One (`/systemone`) — ambos, intl y cn.
+      assert Catalog.capabilities("alibaba") == ~w(llm embedding image stt tts decision)
+      assert Catalog.capabilities("alibaba-cn") == ~w(llm embedding image stt tts decision)
+      assert Catalog.decisions_shape("alibaba") == :systemone
+      assert Catalog.decisions_shape("alibaba-cn") == :systemone
+      assert Catalog.declares?("alibaba", "decision")
+
+      for key <- ["alibaba", "alibaba-cn"] do
+        assert Tokengate.Providers.ProviderPaths.resolve(%{key: key}, :decisions) == "/systemone"
+
+        assert Tokengate.Proxy.Decisions.systemone?(%{
+                 key: key,
+                 dialect: "dashscope",
+                 base_url: "https://ws.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+               })
+      end
 
       # NaN: las superficies que el gateway sirve hoy, incluido su modelo de
       # decisiones (qwen4-35b-a3b-decide en /v1/decisions shape OpenAI).
