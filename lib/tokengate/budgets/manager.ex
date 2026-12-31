@@ -532,34 +532,34 @@ defmodule Tokengate.Budgets.Manager do
   # Seeds
   # ---------------------------------------------------------------------------
 
-  @seed_wait_attempts 100
-  @seed_wait_slice_ms 5
+  # Cold-start single-flight coordinated by the GenServer (never runs SQL itself):
+  # the first caller runs `loader_fun` in its OWN process; followers block in
+  # `GenServer.call` until the seeded value is written to ETS. The leader is
+  # monitored, so a `:kill` wakes followers to retry instead of leaving a stale
+  # marker behind forever.
+  @seed_call_timeout_ms 15_000
+  @seed_max_retries 3
 
-  # The limit counter seeds from the durable log: what the subject already spent
-  # against its limit this month (top-up debits don't count against the limit).
-  #
-  # Es **mensual**: se re-siembra cuando el ciclo guardado no es el mes en curso.
-  # Antes solo se sembraba si la clave no existía, y `cycle_start` se guardaba
-  # `nil` y no se leía en ningún sitio — así que un sujeto que agotó su límite
-  # un mes quedaba bloqueado (402 `:subject`) todo el mes siguiente, con gasto 0,
-  # hasta reiniciar el nodo (que es lo único que vaciaba la tabla ETS).
   defp ensure_limit_loaded(subject) do
     key = limit_key(subject)
     cycle = current_period_stamp(:monthly)
 
     if limit_stale?(key, cycle) do
-      marker = {:loading, key}
+      run_single_flight(key, @seed_max_retries, fn ->
+        consumed = Tokengate.Credits.spend_debited_to_limit(subject)
+        seed_credit(key, to_micro(consumed), nil, cycle, nil, true)
+      end)
 
-      if :ets.insert_new(@credits_table, {marker, true}) do
-        try do
-          consumed = Tokengate.Credits.spend_debited_to_limit(subject)
-          seed_credit(key, to_micro(consumed), nil, cycle, nil, true)
-        after
-          :ets.delete(@credits_table, marker)
-        end
-      else
-        wait_for_credit_seed(key, cycle, @seed_wait_attempts)
+      # Safety belt: only return after the counter row for this cycle exists;
+      # if an extreme race left it absent, load it directly here.
+      if limit_stale?(key, cycle) do
+        consumed = Tokengate.Credits.spend_debited_to_limit(subject)
+        seed_credit(key, to_micro(consumed), nil, cycle, nil, true)
       end
+
+      :ok
+    else
+      :ok
     end
   end
 
@@ -576,72 +576,62 @@ defmodule Tokengate.Budgets.Manager do
   # A top-up pocket seeds from the log attribution for that top-up.
   defp ensure_topup_loaded(topup) do
     key = topup_key(topup)
-    marker = {:loading, key}
 
     if :ets.lookup(@credits_table, key) == [] do
-      if :ets.insert_new(@credits_table, {marker, true}) do
-        try do
-          consumed = Tokengate.Credits.Topups.consumed_usd(topup)
-          seed_credit(key, to_micro(consumed), to_micro(topup.amount_usd), nil, nil, false)
-        after
-          :ets.delete(@credits_table, marker)
-        end
-      else
-        wait_for_topup_seed(key, @seed_wait_attempts)
+      loader = fn ->
+        consumed = Tokengate.Credits.Topups.consumed_usd(topup)
+        seed_credit(key, to_micro(consumed), to_micro(topup.amount_usd), nil, nil, false)
       end
-    end
-  end
 
-  # Cold-start single-flight: one caller per key runs the SQL aggregate and
-  # seeds the ETS counter; the rest wait (bounded, no `Process.sleep`) for the
-  # seeded value instead of running the same aggregate N times. A failed
-  # loader clears its marker in `after` and waiters fall back to whatever the
-  # table already has (0 if absent) — never to a destructive second seed.
-  defp wait_for_credit_seed(_key, _cycle, 0), do: :ok
+      run_single_flight(key, @seed_max_retries, loader)
 
-  defp wait_for_credit_seed(key, cycle, attempts) do
-    if credit_cycle_fresh?(key, cycle) do
+      if :ets.lookup(@credits_table, key) == [] do
+        loader.()
+      end
+
       :ok
     else
-      case :ets.lookup(@credits_table, {:loading, key}) do
-        [] ->
+      :ok
+    end
+  end
+
+  defp run_single_flight(_key, retries_left, loader) when retries_left <= 0 do
+    _ = loader.()
+    :ok
+  end
+
+  defp run_single_flight(key, retries_left, loader) do
+    case credit_seed_call({:join_credit_seed, key}) do
+      :run_seed ->
+        try do
+          _ = loader.()
+          _ = credit_seed_call({:credit_seed_finished, key, :ok})
           :ok
+        catch
+          kind, reason ->
+            stack = __STACKTRACE__
 
-        _ ->
-          receive do
-          after
-            @seed_wait_slice_ms -> wait_for_credit_seed(key, cycle, attempts - 1)
-          end
-      end
-    end
-  end
+            _ = credit_seed_call({:credit_seed_finished, key, :error})
 
-  defp credit_cycle_fresh?(key, cycle) do
-    case :ets.lookup(@credits_table, key) do
-      [{^key, _consumed, _credited, ^cycle, _loaded?, _units, _granting?}] -> true
-      _ -> false
-    end
-  end
+            :erlang.raise(kind, reason, stack)
+        end
 
-  defp wait_for_topup_seed(_key, 0), do: :ok
-
-  defp wait_for_topup_seed(key, attempts) do
-    case :ets.lookup(@credits_table, key) do
-      [_] ->
+      :run_local ->
+        _ = loader.()
         :ok
 
-      [] ->
-        case :ets.lookup(@credits_table, {:loading, key}) do
-          [] ->
-            :ok
+      :ok ->
+        :ok
 
-          _ ->
-            receive do
-            after
-              @seed_wait_slice_ms -> wait_for_topup_seed(key, attempts - 1)
-            end
-        end
+      :retry ->
+        run_single_flight(key, retries_left - 1, loader)
     end
+  end
+
+  defp credit_seed_call(request) do
+    GenServer.call(__MODULE__, request, @seed_call_timeout_ms)
+  catch
+    :exit, _reason -> :run_local
   end
 
   # Semilla perezosa (ensure_*): NUNCA pisa un contador vivo del ciclo en
@@ -921,7 +911,7 @@ defmodule Tokengate.Budgets.Manager do
   def init(_opts) do
     ensure_table()
     ensure_credits_table()
-    {:ok, %{}}
+    {:ok, %{loading: %{}}}
   end
 
   @impl true
@@ -983,6 +973,51 @@ defmodule Tokengate.Budgets.Manager do
     end
 
     {:reply, :ok, state}
+  end
+
+  @impl true
+  def handle_call({:join_credit_seed, key}, from, state) do
+    loading = Map.get(state, :loading, %{})
+
+    case Map.fetch(loading, key) do
+      {:ok, {ref, waiters}} ->
+        {:noreply, %{state | loading: Map.put(loading, key, {ref, [from | waiters]})}}
+
+      :error ->
+        {leader_pid, _} = from
+        ref = Process.monitor(leader_pid)
+        {:reply, :run_seed, %{state | loading: Map.put(loading, key, {ref, []})}}
+    end
+  end
+
+  @impl true
+  def handle_call({:credit_seed_finished, key, outcome}, _from, state) do
+    loading = Map.get(state, :loading, %{})
+
+    case Map.pop(loading, key) do
+      {{ref, waiters}, rest} ->
+        Process.demonitor(ref, [:flush])
+        reply = if outcome == :ok, do: :ok, else: :retry
+        Enum.each(waiters, &GenServer.reply(&1, reply))
+        {:reply, :ok, %{state | loading: rest}}
+
+      {nil, rest} ->
+        {:reply, :ok, %{state | loading: rest}}
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    loading = Map.get(state, :loading, %{})
+
+    case Enum.find(loading, fn {_key, {stored_ref, _waiters}} -> stored_ref == ref end) do
+      {key, {_ref, waiters}} ->
+        Enum.each(waiters, &GenServer.reply(&1, :retry))
+        {:noreply, %{state | loading: Map.delete(loading, key)}}
+
+      nil ->
+        {:noreply, state}
+    end
   end
 
   # ---------------------------------------------------------------------------

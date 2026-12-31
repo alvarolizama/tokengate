@@ -250,9 +250,11 @@ defmodule TokengateWeb.StatsLive do
     if connected?(socket) and socket.assigns.live_action == :live do
       # Periodic tick so the page ages gracefully with zero traffic.
       send(self(), :live_tick)
+      socket = assign(socket, :live_tick_timer, :scheduled)
+      {:ok, socket}
+    else
+      {:ok, socket}
     end
-
-    {:ok, socket}
   end
 
   # Idempotent PubSub subscription for the topics this LiveView consumes:
@@ -409,7 +411,10 @@ defmodule TokengateWeb.StatsLive do
         _ -> assign(socket, :price_status, nil)
       end
 
-    socket = ensure_live_subscriptions(socket)
+    socket =
+      socket
+      |> ensure_live_subscriptions()
+      |> ensure_live_tick_timer()
 
     socket =
       case socket.assigns.live_action do
@@ -418,6 +423,19 @@ defmodule TokengateWeb.StatsLive do
       end
 
     {:noreply, socket}
+  end
+
+  # Arms the periodic :live_tick once per :live stay, including when the
+  # visitor reaches :live through `push_patch` from another tab (`mount` does
+  # not run on patch). `handle_info(:live_tick)` stops rescheduling off :live.
+  defp ensure_live_tick_timer(socket) do
+    if connected?(socket) and socket.assigns.live_action == :live and
+         is_nil(socket.assigns[:live_tick_timer]) do
+      send(self(), :live_tick)
+      assign(socket, :live_tick_timer, :scheduled)
+    else
+      socket
+    end
   end
 
   # El periodo vive en la URL (?period=): el selector hace patch y
@@ -1423,11 +1441,12 @@ defmodule TokengateWeb.StatsLive do
 
   def handle_info(:live_tick, socket) do
     if socket.assigns.live_action == :live do
-      Process.send_after(self(), :live_tick, @live_refresh_interval_ms)
+      ref = Process.send_after(self(), :live_tick, @live_refresh_interval_ms)
 
-      {:noreply, assign(socket, :inflight_count, Inflight.count())}
+      {:noreply,
+       socket |> assign(:live_tick_timer, ref) |> assign(:inflight_count, Inflight.count())}
     else
-      {:noreply, socket}
+      {:noreply, assign(socket, :live_tick_timer, nil)}
     end
   end
 
