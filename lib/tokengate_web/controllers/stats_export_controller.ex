@@ -1114,8 +1114,12 @@ defmodule TokengateWeb.StatsExportController do
     rows = fn ->
       group_rows =
         if group_id do
-          # Drill-down: members of this group
-          Rollup.breakdown_by_member(group_id, opts)
+          # Drill-down: members of this group. Same reader as the screen
+          # (`/stats/profiles/:group_id`): the profile is translated to its LIVE
+          # memberships and the hybrid reader answers the closed hours from the
+          # rollup (the raw full-window aggregate was ~3x the screen's read).
+          member_ids = Accounts.list_member_ids_for_group(group_id)
+          StatsQueries.breakdown_by_member(nil, Keyword.put(opts, :member_ids, member_ids))
         else
           # Full table: all groups the user can see
           load_group_breakdown(user, opts)

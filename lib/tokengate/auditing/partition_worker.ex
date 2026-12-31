@@ -39,6 +39,20 @@ defmodule Tokengate.Auditing.PartitionWorker do
   @default_partition "audit_logs_default"
   @partition_prefix "audit_logs_"
 
+  # How long a DDL statement (DROP, ATTACH) waits for its lock before giving up.
+  # `DROP TABLE` and `ALTER TABLE ... ATTACH PARTITION` need locks on
+  # `audit_logs`; with no ceiling a long reader (an export, a dashboard scan)
+  # parks the DDL — and every audit INSERT behind it — until the connection
+  # timeout raises. `SET LOCAL lock_timeout` inside the transaction turns that
+  # into a named failure that the next Oban attempt retries.
+  @ddl_lock_timeout_ms 5_000
+
+  # The append-only trigger cloned onto `audit_logs_default` from `audit_logs`
+  # (confirmed in `pg_trigger`: same name on both relations). The copy on the
+  # default partition is the one that fires on a direct
+  # `DELETE FROM audit_logs_default`, which is what the backfill needs.
+  @append_only_trigger "audit_logs_append_only_trigger"
+
   # ---------------------------------------------------------------------------
   # Oban entry point
   # ---------------------------------------------------------------------------
@@ -190,14 +204,34 @@ defmodule Tokengate.Auditing.PartitionWorker do
           month -> Date.compare(next_month(month), cutoff) != :gt
         end
       end)
-      |> Enum.map(fn name ->
+      |> Enum.flat_map(fn name ->
         # IF EXISTS: the cron and a manual purge can overlap; the loser must
-        # be a no-op instead of an `undefined_table` that kills the job.
-        Repo.query!("DROP TABLE IF EXISTS #{name}")
-        name
+        # be a no-op instead of an `undefined_table` that kills the job. The
+        # DROP waits for its lock at most `@ddl_lock_timeout_ms` and a blocked
+        # partition is skipped (reported) while the rest still go.
+        case drop_partition(name) do
+          :ok ->
+            [name]
+
+          {:error, reason} ->
+            Logger.error("Audit PartitionWorker: could not drop #{name}: #{inspect(reason)}")
+            []
+        end
       end)
 
     {:ok, dropped}
+  end
+
+  # One DROP, on its own, with a bounded wait for the lock.
+  defp drop_partition(name) do
+    Repo.transaction(fn ->
+      Repo.query!("SET LOCAL lock_timeout = '#{@ddl_lock_timeout_ms}ms'")
+      Repo.query!("DROP TABLE IF EXISTS #{name}")
+    end)
+
+    :ok
+  rescue
+    error -> {:error, error}
   end
 
   # ---------------------------------------------------------------------------
@@ -276,46 +310,109 @@ defmodule Tokengate.Auditing.PartitionWorker do
   # Internals
   # ---------------------------------------------------------------------------
 
+  # Fast path: the new partition is created standalone and attached, under a
+  # bounded wait for its locks (same recipe as `Logs.PartitionWorker`).
+  #
+  # `CREATE TABLE ... PARTITION OF audit_logs` takes ACCESS EXCLUSIVE on the
+  # parent and Postgres grants locks in queue order: a long reader holding
+  # ACCESS SHARE parks the DDL and every audit INSERT behind it. Creating the
+  # table standalone (`LIKE audit_logs_default INCLUDING ALL` copies the
+  # indexes and defaults; `ATTACH` clones the parent's row triggers, so the
+  # append-only trigger lands on the new partition too) only asks SHARE UPDATE
+  # EXCLUSIVE on the parent, and `SET LOCAL lock_timeout` bounds the wait.
   defp try_fast_attach(name, month) do
-    {from_iso, to_iso} = partition_bounds(month)
-
-    Repo.query!(
-      "CREATE TABLE #{name} PARTITION OF #{@table} FOR VALUES FROM ('#{from_iso}') TO ('#{to_iso}')"
-    )
-
-    {:ok, :created}
-  rescue
-    e in Postgrex.Error ->
-      if e.postgres.code == :check_violation do
-        attach_with_backfill(name, month)
-      else
-        reraise e, __STACKTRACE__
-      end
-  end
-
-  defp attach_with_backfill(name, month) do
     {from_iso, to_iso} = partition_bounds(month)
 
     result =
       Repo.transaction(fn ->
-        Repo.query!(
-          "CREATE TABLE IF NOT EXISTS #{name} (LIKE #{@default_partition} INCLUDING ALL)"
-        )
+        try do
+          Repo.query!("SET LOCAL lock_timeout = '#{@ddl_lock_timeout_ms}ms'")
 
-        Repo.query!("""
-        WITH moved AS (
-          DELETE FROM #{@default_partition}
-          WHERE inserted_at >= '#{from_iso}'::timestamp
-            AND inserted_at < '#{to_iso}'::timestamp
-          RETURNING *
-        )
-        INSERT INTO #{name}
-        SELECT * FROM moved
-        """)
+          Repo.query!(
+            "CREATE TABLE IF NOT EXISTS #{name} (LIKE #{@default_partition} INCLUDING ALL)"
+          )
 
-        Repo.query!(
-          "ALTER TABLE #{@table} ATTACH PARTITION #{name} FOR VALUES FROM ('#{from_iso}') TO ('#{to_iso}')"
-        )
+          Repo.query!(
+            "ALTER TABLE #{@table} ATTACH PARTITION #{name} FOR VALUES FROM ('#{from_iso}') TO ('#{to_iso}')"
+          )
+        rescue
+          # `Repo.query!` raises; turning it into a rollback value is what makes
+          # the `check_violation` branch below reachable instead of a crash.
+          e in Postgrex.Error -> Repo.rollback(e)
+        end
+      end)
+
+    case result do
+      {:ok, _} ->
+        {:ok, :created}
+
+      {:error, %Postgrex.Error{postgres: %{code: :check_violation}}} ->
+        # Rows for this range still live in the default partition, so the ATTACH
+        # cannot adopt the range: move them first (the standalone table is
+        # rolled back with the transaction).
+        attach_with_backfill(name, month)
+
+      {:error, reason} ->
+        # Anything else (a lock timeout, a connection drop) is reported, not
+        # swallowed: the next Oban attempt retries instead of leaving the
+        # month's rows in the default partition.
+        raise "unexpected fast ATTACH failure for #{name}: #{inspect(reason)}"
+    end
+  end
+
+  defp attach_with_backfill(name, month) do
+    {from_iso, to_iso} = partition_bounds(month)
+    constraint = "#{name}_range_check"
+
+    result =
+      Repo.transaction(fn ->
+        try do
+          Repo.query!("SET LOCAL lock_timeout = '#{@ddl_lock_timeout_ms}ms'")
+
+          Repo.query!(
+            "CREATE TABLE IF NOT EXISTS #{name} (LIKE #{@default_partition} INCLUDING ALL)"
+          )
+
+          # The append-only trigger would reject the DELETE that moves the month
+          # out of `audit_logs_default`. Disabling the default partition's copy is
+          # transactional DDL: a rollback (including an ATTACH conflict) reverts
+          # it automatically, and the explicit ENABLE below leaves it enabled on
+          # the successful commit. Needs the table owner — the role that runs the
+          # migrations, the same `DATABASE_URL` the runtime uses.
+          Repo.query!("ALTER TABLE #{@default_partition} DISABLE TRIGGER #{@append_only_trigger}")
+
+          Repo.query!("""
+          WITH moved AS (
+            DELETE FROM #{@default_partition}
+            WHERE inserted_at >= '#{from_iso}'::timestamp
+              AND inserted_at < '#{to_iso}'::timestamp
+            RETURNING *
+          )
+          INSERT INTO #{name}
+          SELECT * FROM moved
+          """)
+
+          Repo.query!("ALTER TABLE #{@default_partition} ENABLE TRIGGER #{@append_only_trigger}")
+
+          # Validate the bounds on the standalone table BEFORE the ATTACH: a
+          # validated CHECK proves every row falls inside the range, so ATTACH
+          # does not re-read the table while holding the parent's lock.
+          Repo.query!("ALTER TABLE #{name} DROP CONSTRAINT IF EXISTS #{constraint}")
+
+          Repo.query!("""
+          ALTER TABLE #{name}
+          ADD CONSTRAINT #{constraint}
+          CHECK (inserted_at >= '#{from_iso}'::timestamp AND inserted_at < '#{to_iso}'::timestamp)
+          """)
+
+          Repo.query!("ALTER TABLE #{name} VALIDATE CONSTRAINT #{constraint}")
+
+          Repo.query!(
+            "ALTER TABLE #{@table} ATTACH PARTITION #{name} FOR VALUES FROM ('#{from_iso}') TO ('#{to_iso}')"
+          )
+        rescue
+          e in Postgrex.Error -> Repo.rollback(e)
+        end
       end)
 
     case result do

@@ -1357,6 +1357,129 @@ defmodule TokengateWeb.StatsExportControllerTest do
 
   # The Overview CSV as a list of column -> cell maps, so an assertion names
   # the column instead of counting commas.
+  # ── Export de perfil (type=groups&group_id=): mismo lector que la pantalla ──
+
+  describe "group drill-down export: same reader as the screen" do
+    test "CSV rows match StatsQueries.breakdown_by_member/2 with the expected numbers", %{
+      conn: conn
+    } do
+      u = unique()
+      {:ok, group} = Accounts.create_group(%{name: "Wave CSV Group #{u}"})
+
+      {:ok, user_a} =
+        Accounts.register_user(%{
+          email: "wave-csv-a-#{u}@example.com",
+          name: "Wave CSV A",
+          password: "password-secret-#{u}1"
+        })
+
+      {:ok, user_b} =
+        Accounts.register_user(%{
+          email: "wave-csv-b-#{u}@example.com",
+          name: "Wave CSV B",
+          password: "password-secret-#{u}1"
+        })
+
+      {:ok, member_a} = Accounts.create_group_member(%{user_id: user_a.id, group_id: group.id})
+      {:ok, member_b} = Accounts.create_group_member(%{user_id: user_b.id, group_id: group.id})
+
+      {:ok, provider} =
+        Providers.create_provider(%{name: "Wave CSV P #{u}", base_url: "http://localhost:1"})
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      for {member, cost, tokens} <- [
+            {member_a, "0.250000", 100},
+            {member_a, "0.750000", 50},
+            {member_b, "1.500000", 300}
+          ] do
+        {:ok, _} =
+          Logs.log_request(%{
+            group_member_id: member.id,
+            provider_id: provider.id,
+            model_requested: "gpt-4o",
+            model_responded: "gpt-4o",
+            agent_type: "claude-code",
+            status_code: 200,
+            prompt_tokens: tokens,
+            completion_tokens: 10,
+            provider_cost_usd: cost,
+            latency_ms: 100,
+            streaming: false,
+            inserted_at: now
+          })
+      end
+
+      %{user: admin, password: password} = register("admin")
+
+      member_ids = Accounts.list_member_ids_for_group(group.id)
+      %{from: from, to: to} = Tokengate.Periods.period_bounds("today", "Etc/UTC")
+
+      screen_rows =
+        Tokengate.Metrics.StatsQueries.breakdown_by_member(nil,
+          from: from,
+          to: to,
+          member_ids: member_ids
+        )
+
+      logged_in = login(conn, admin, password)
+
+      {resp, sqls} =
+        capture_sql(fn ->
+          get(logged_in, ~p"/stats/export?type=groups&group_id=#{group.id}&period=today")
+        end)
+
+      rows = csv_rows(response(resp, 200))
+      assert length(rows) == length(screen_rows)
+      assert length(rows) == 2
+
+      by_email = Map.new(rows, fn row -> {row["usuario"], row} end)
+
+      assert by_email[user_a.email]["requests"] == "2"
+      assert by_email[user_a.email]["costo"] == "1.000000"
+      assert by_email[user_a.email]["tokens_in"] == "150"
+      assert by_email[user_a.email]["tokens_out"] == "20"
+      assert by_email[user_a.email]["perfil"] == "Wave CSV Group #{u}"
+
+      assert by_email[user_b.email]["requests"] == "1"
+      assert by_email[user_b.email]["costo"] == "1.500000"
+      assert by_email[user_b.email]["tokens_in"] == "300"
+
+      # Every CSV row carries the screen reader's numbers.
+      for screen_row <- screen_rows do
+        row = by_email[screen_row.user_email]
+        assert row["requests"] == Integer.to_string(screen_row.request_count)
+        assert Decimal.equal?(Decimal.new(row["costo"]), screen_row.cost_usd)
+        assert row["tokens_in"] == Integer.to_string(screen_row.prompt_tokens)
+        assert row["tokens_out"] == Integer.to_string(screen_row.completion_tokens)
+      end
+
+      # The drill-down reads through the screen's member breakdown (filtered by
+      # the profile's live membership ids), not the raw group-join reader.
+      assert Enum.any?(
+               sqls,
+               &(&1 =~ "FROM \"request_logs\"" and &1 =~ ~s("group_member_id" = ANY))
+             )
+
+      # With the hybrid flag on it is still the same reader (the guard falls
+      # back to raw here because this window has no rollup) and the numbers do
+      # not move.
+      original = Application.get_env(:tokengate, :stats_rollup)
+      Application.put_env(:tokengate, :stats_rollup, hybrid: true)
+      on_exit(fn -> Application.put_env(:tokengate, :stats_rollup, original) end)
+
+      hybrid_rows =
+        Tokengate.Metrics.StatsQueries.breakdown_by_member(nil,
+          from: from,
+          to: to,
+          member_ids: member_ids
+        )
+
+      assert Enum.map(hybrid_rows, &{&1.user_email, &1.request_count}) |> Enum.sort() ==
+               Enum.map(screen_rows, &{&1.user_email, &1.request_count}) |> Enum.sort()
+    end
+  end
+
   defp csv_rows(body) do
     [header | lines] = String.split(body, "\n", trim: true)
     columns = String.split(header, ",")
@@ -1457,6 +1580,35 @@ defmodule TokengateWeb.StatsExportControllerTest do
 
       assert {legacy_row["pagadas"], legacy_row["gratis"], legacy_row["sin_precio"]} ==
                {"0", "2", "0"}
+    end
+  end
+
+  defp capture_sql(fun) do
+    test_pid = self()
+    handler_id = "stats-export-wave-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler_id,
+      [:tokengate, :repo, :query],
+      fn _event, _measurements, metadata, pid ->
+        case Map.get(metadata, :query) do
+          query when is_binary(query) -> send(pid, {:statement, query})
+          _ -> :ok
+        end
+      end,
+      test_pid
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    {fun.(), drain_statements([])}
+  end
+
+  defp drain_statements(acc) do
+    receive do
+      {:statement, query} -> drain_statements([query | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 end
