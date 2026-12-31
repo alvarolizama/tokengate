@@ -944,19 +944,9 @@ defmodule TokengateWeb.ProvidersLive do
 
   defp blank_to_nil(_value), do: nil
 
-  # Base URL is the only place a custom declares where it answers: a typo here
-  # fails every request later, so the wizard refuses it before the limits step.
-  defp valid_base_url?(url) when is_binary(url) do
-    case URI.parse(url) do
-      %URI{scheme: scheme, host: host} when scheme in ["http", "https"] ->
-        is_binary(host) and host != ""
-
-      _ ->
-        false
-    end
-  end
-
-  defp valid_base_url?(_url), do: false
+  # Base URL validation delegates to `Provider.valid_base_url?/1` so the
+  # create wizard and the edit path enforce the same rule.
+  defp valid_base_url?(url), do: Provider.valid_base_url?(url)
 
   ## Helpers ---------------------------------------------------------------
 

@@ -10,6 +10,9 @@ defmodule Tokengate.Observability.WebhookWorker do
       destination rejected it; retrying won't help.
     * **5xx / transport error** → `{:error, reason}` — Oban retries with
       exponential backoff up to `max_attempts`.
+    * **3xx** → `{:error, reason}` — redirects are NOT followed (`redirect:
+      false`), so a redirecting destination is a failed delivery and the body
+      plus the HMAC signature never travel to a second host.
 
   ## HMAC signature
 
@@ -233,6 +236,7 @@ defmodule Tokengate.Observability.WebhookWorker do
            headers: headers,
            receive_timeout: 10_000,
            retry: false,
+           redirect: false,
            finch: Tokengate.Finch
          ) do
       {:ok, %{status: status}} when status in 200..299 ->
@@ -253,6 +257,7 @@ defmodule Tokengate.Observability.WebhookWorker do
       body: body,
       headers: headers,
       receive_timeout: 30_000,
+      redirect: false,
       finch: Tokengate.Finch
     )
   end
