@@ -71,8 +71,18 @@ defmodule Tokengate.Notifications do
   def init(_opts) do
     ensure_table()
     refresh_settings_cache()
+    schedule_sweep()
     {:ok, %{}}
   end
+
+  @impl true
+  def handle_info(:sweep, state) do
+    purge_expired_throttles()
+    schedule_sweep()
+    {:noreply, state}
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
 
   # ---------------------------------------------------------------------------
   # Settings
@@ -282,10 +292,50 @@ defmodule Tokengate.Notifications do
 
       cooldown ->
         case cache_lookup(throttle_key(event, attrs)) do
-          [{_key, seen_ms}] -> now_ms() - seen_ms < cooldown
-          [] -> false
+          [{_key, seen_ms}] ->
+            if now_ms() - seen_ms < cooldown do
+              true
+            else
+              delete_expired_throttle(throttle_key(event, attrs), cooldown)
+              false
+            end
+
+          [] ->
+            false
         end
     end
+  end
+
+  # Drops an expired throttle entry lazily, only if its timestamp is still the
+  # old one (conditional delete so a concurrent refresh of the mark survives).
+  defp delete_expired_throttle(key, cooldown) do
+    cutoff = now_ms() - cooldown
+
+    :ets.select_delete(@table, [{{key, :"$1"}, [{:<, :"$1", cutoff}], [true]}])
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  @throttle_retention_ms 24 * 60 * 60 * 1000
+  @throttle_sweep_ms 300_000
+
+  defp schedule_sweep, do: Process.send_after(self(), :sweep, @throttle_sweep_ms)
+
+  # The longest event cooldown is 6 h; keeping 24 h bounds the table to the
+  # entities active in the last day while never un-throttling an event early.
+  defp purge_expired_throttles do
+    if :ets.whereis(@table) != :undefined do
+      cutoff = now_ms() - @throttle_retention_ms
+
+      :ets.select_delete(@table, [
+        {{{:throttle, :_}, :"$1"}, [{:<, :"$1", cutoff}], [true]}
+      ])
+    end
+
+    :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   defp mark_throttled(event, attrs) do

@@ -62,6 +62,11 @@ defmodule Tokengate.Limits.TokenBudget do
   @table :tokengate_token_budgets
   @micro 1_000_000
   @units [:tokens, :usd]
+  # Cold-start single-flight wait budget: ~500 ms in 5 ms slices. The winner
+  # runs the SQL aggregate and seeds the counter; the rest wait for the value
+  # instead of issuing the same aggregate concurrently.
+  @seed_wait_attempts 100
+  @seed_wait_slice_ms 5
 
   @type unit :: :tokens | :usd
   @type limit :: :none | %{unit: unit(), amount: integer() | Decimal.t()}
@@ -298,8 +303,9 @@ defmodule Tokengate.Limits.TokenBudget do
   # while the table comes back.
   defp ensure_loaded(provider_model_id, unit, since) do
     stamp = today()
+    table_key = key(provider_model_id, unit)
 
-    case lookup(key(provider_model_id, unit)) do
+    case lookup(table_key) do
       :missing_table ->
         ensure_table()
         :ok
@@ -308,8 +314,65 @@ defmodule Tokengate.Limits.TokenBudget do
         :ok
 
       _absent_or_stale ->
-        seed(key(provider_model_id, unit), provider_model_id, unit, stamp, since)
+        seed_single_flight(table_key, provider_model_id, unit, stamp, since)
     end
+  end
+
+  defp seed_single_flight(table_key, provider_model_id, unit, stamp, since) do
+    marker = {:loading, table_key}
+
+    case safe_insert_new(marker) do
+      :missing_table ->
+        :ok
+
+      true ->
+        try do
+          seed(table_key, provider_model_id, unit, stamp, since)
+        after
+          safe_delete(marker)
+        end
+
+      false ->
+        wait_for_seed(table_key, stamp, since, @seed_wait_attempts)
+    end
+  end
+
+  defp wait_for_seed(_key, _stamp, _since, 0), do: :ok
+
+  defp wait_for_seed(table_key, stamp, since, attempts) do
+    case lookup(table_key) do
+      {_consumed, ^stamp, ^since} ->
+        :ok
+
+      _ ->
+        if loading_marker?(table_key) do
+          receive do
+          after
+            @seed_wait_slice_ms -> wait_for_seed(table_key, stamp, since, attempts - 1)
+          end
+        else
+          :ok
+        end
+    end
+  end
+
+  defp safe_insert_new(marker) do
+    :ets.insert_new(@table, {marker, true, nil, nil})
+  rescue
+    ArgumentError -> :missing_table
+  end
+
+  defp safe_delete(marker) do
+    :ets.delete(@table, marker)
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp loading_marker?(table_key) do
+    :ets.lookup(@table, {:loading, table_key}) != []
+  rescue
+    ArgumentError -> false
   end
 
   defp lookup(key) do
