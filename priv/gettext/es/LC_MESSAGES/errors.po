@@ -198,3 +198,33 @@ msgstr "debe ser un nombre de hero icon, p. ej. hero-beaker"
 
 msgid "must be a hero icon name, e.g. hero-cpu-chip"
 msgstr "debe ser un nombre de hero icon, p. ej. hero-cpu-chip"
+
+msgid "could not be deleted: %{reason}"
+msgstr "no se pudo eliminar: %{reason}"
+
+msgid "cannot demote the last active admin"
+msgstr "no se puede degradar al último administrador activo"
+
+msgid "cannot suspend the last active admin"
+msgstr "no se puede suspender al último administrador activo"
+
+msgid "the root administrator cannot be suspended"
+msgstr "no se puede suspender al administrador raíz"
+
+msgid "the root administrator's email cannot be changed"
+msgstr "no se puede cambiar el correo del administrador raíz"
+
+msgid "the root administrator must remain an administrator"
+msgstr "el administrador raíz debe conservar el rol de administrador"
+
+msgid "you cannot suspend your own account"
+msgstr "no puedes suspender tu propia cuenta"
+
+msgid "you cannot remove your own administrator role"
+msgstr "no puedes quitarte tu propio rol de administrador"
+
+msgid "must be a valid http(s) URL"
+msgstr "debe ser una URL http(s) válida"
+
+msgid "must contain valid http(s) URLs"
+msgstr "debe contener únicamente URLs http(s) válidas"
