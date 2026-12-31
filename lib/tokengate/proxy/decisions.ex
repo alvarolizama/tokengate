@@ -46,11 +46,14 @@ defmodule Tokengate.Proxy.Decisions do
           | {:error, Tokengate.Proxy.ProviderAdapter.failure_reason(),
              status :: non_neg_integer() | nil, error_message :: String.t() | nil}
   def post(provider, credential, payload, opts) do
-    if systemone?(provider) do
-      DecisionsTranslator.post_systemone(provider, credential, payload, opts)
-    else
-      OpenAIAdapter.service_post(provider, credential, :decisions, payload, opts)
-    end
+    result =
+      if systemone?(provider) do
+        DecisionsTranslator.post_systemone(provider, credential, payload, opts)
+      else
+        OpenAIAdapter.service_post(provider, credential, :decisions, payload, opts)
+      end
+
+    explain_dashscope_systemone_404(result, provider)
   end
 
   @doc """
@@ -65,11 +68,14 @@ defmodule Tokengate.Proxy.Decisions do
           | {:error, Tokengate.Proxy.ProviderAdapter.failure_reason(),
              status :: non_neg_integer() | nil, error_message :: String.t() | nil}
   def post(:systemone, provider, credential, payload, opts) do
-    if systemone?(provider) do
-      OpenAIAdapter.service_post(provider, credential, :decisions, payload, opts)
-    else
-      DecisionsTranslator.post_decisions(provider, credential, payload, opts)
-    end
+    result =
+      if systemone?(provider) do
+        OpenAIAdapter.service_post(provider, credential, :decisions, payload, opts)
+      else
+        DecisionsTranslator.post_decisions(provider, credential, payload, opts)
+      end
+
+    explain_dashscope_systemone_404(result, provider)
   end
 
   @doc """
@@ -127,5 +133,33 @@ defmodule Tokengate.Proxy.Decisions do
       nil -> false
       path -> String.ends_with?(path, "/systemone")
     end
+  end
+
+  # DashScope hosts `/systemone` (`decision-model`) on Model Studio workspace
+  # domains (`*.maas.aliyuncs.com`), while the legacy `dashscope-intl`/`dashscope`
+  # domains answer an empty HTTP 404 (measured live). Keep the upstream reason
+  # and status untouched, but make the 404 body actionable instead of blank.
+  defp explain_dashscope_systemone_404({:error, reason, 404, _msg} = error, provider) do
+    if dashscope_non_workspace_base?(provider) and systemone_path?(provider) do
+      {:error, reason, 404,
+       "DashScope /systemone (decision-model) is not hosted on this base_url (upstream HTTP 404). " <>
+         "Point the provider base_url to your Model Studio workspace URL " <>
+         "(e.g. https://<WorkspaceId>.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1, " <>
+         "or the matching regional *.maas.aliyuncs.com host), or set the Decisions override " <>
+         "in Capabilities to the full https://.../compatible-mode/v1/systemone URL."}
+    else
+      error
+    end
+  end
+
+  defp explain_dashscope_systemone_404(result, _provider), do: result
+
+  defp dashscope_non_workspace_base?(provider) do
+    dialect = Map.get(provider, :dialect) || Map.get(provider, "dialect")
+    base = Map.get(provider, :base_url) || Map.get(provider, "base_url") || ""
+
+    dialect in ["dashscope", :dashscope] and is_binary(base) and
+      not String.contains?(base, "maas.aliyuncs.com") and
+      not String.contains?(base, "qwencloudapi.com")
   end
 end

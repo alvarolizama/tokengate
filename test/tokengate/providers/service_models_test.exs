@@ -9,7 +9,7 @@ defmodule Tokengate.Providers.ServiceModelsTest do
   """
   use ExUnit.Case, async: true
 
-  alias Tokengate.Providers.ServiceModels
+  alias Tokengate.Providers.{Catalog, ServiceModels}
 
   doctest Tokengate.Providers.ServiceModels
 
@@ -503,11 +503,55 @@ defmodule Tokengate.Providers.ServiceModelsTest do
     end
 
     test "known_ids/2 vacío para un tipo o proveedor sin semilla" do
-      assert ServiceModels.known_ids("alibaba", "decision") == []
+      # Alibaba `alibaba` ya tiene semilla `decision` (`decision-model` en System One);
+      # se verifica un tipo sin semilla en proveedor con semilla y viceversa:
+      assert ServiceModels.known_ids("openai", "decision") == []
       assert ServiceModels.known_ids("openai", "stt") == []
       assert ServiceModels.known_ids(nil, "stt") == []
       # Una fila custom (oMLX) no está ni debe estar en la semilla de código.
       assert ServiceModels.known_ids(nil, "embedding") == []
+    end
+
+    test "la semilla de alibaba cubre los modelos nuevos de image, tts y stt (2026-12-30)" do
+      img = ServiceModels.known_ids("alibaba", "image")
+      assert "qwen-image-3.5" in img
+      assert "qwen-image-2.1-pro" in img
+      assert "qwen-image-2.1-turbo" in img
+
+      tts = ServiceModels.known_ids("alibaba", "tts")
+      assert "qwen-audio-4-tts" in tts
+      assert "qwen-audio-3.1-tts-plus" in tts
+      assert "qwen-audio-3.1-tts-flash" in tts
+      assert "cosyvoice-v3-flash" in tts
+
+      stt = ServiceModels.known_ids("alibaba", "stt")
+      assert "qwen-audio-4-asr" in stt
+      assert "qwen-audio-3.1-asr-flash" in stt
+      assert "qwen-audio-3.1-asr-flash-message" in stt
+
+      for type <- ~w(image tts stt embedding decision) do
+        assert ServiceModels.known_ids("alibaba-cn", type) ==
+                 ServiceModels.known_ids("alibaba", type)
+      end
+
+      # Decision and embedding seeds (`Model Studio` OpenAI/System One docs 2026-12-31).
+      assert ServiceModels.known_ids("alibaba", "decision") == ["decision-model"]
+      assert ServiceModels.type_of("alibaba", "decision-model") == "decision"
+      assert Catalog.declares?("alibaba", "decision")
+
+      assert ServiceModels.known_ids("alibaba", "embedding") ==
+               ~w(qwen3.7-text-embedding text-embedding-v4 text-embedding-v3)
+
+      for id <- ~w(qwen3.7-text-embedding text-embedding-v4 text-embedding-v3) do
+        assert ServiceModels.type_of("alibaba", id) == "embedding"
+      end
+
+      assert Catalog.declares?("alibaba", "embedding")
+
+      # Token Plan keeps its own subset seed (no DashScope-only CosyVoice nor text embedding).
+      refute "cosyvoice-v3-flash" in ServiceModels.known_ids("alibaba-token-plan", "tts")
+      refute "qwen-audio-4-tts" in ServiceModels.known_ids("alibaba-token-plan", "tts")
+      assert ServiceModels.known_ids("alibaba-token-plan", "embedding") == []
     end
 
     test "provider_keys/0 lista los proveedores con semilla" do

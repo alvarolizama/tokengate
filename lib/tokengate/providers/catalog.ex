@@ -189,19 +189,27 @@ defmodule Tokengate.Providers.Catalog do
       decisions_shape: :openai,
       reasoning_dialect: :scalar
     },
-    # DashScope (Model Studio) expone dos superficies:
-    #   * compatible-mode/v1 — chat, models, embeddings y, desde qwen-image,
-    #     /images/generations YA OpenAI-compatible (response con data[].url);
-    #     todo calza con los defaults genéricos.
-    #   * servicios NATIVOS (stt, tts) bajo /api/v1 — los traduce el adapter
-    #     dashscope (ver DashScopeAdapter). intl y cn difieren en el host.
+    # DashScope (Model Studio):
+    #   * compatible-mode/v1 — chat, models y embeddings (`POST /embeddings`
+    #     OpenAI-compatible, verificado en vivo HTTP 400 por falta de model).
+    #   * servicios NATIVOS (image, stt, tts) bajo /api/v1 — los traduce el
+    #     adapter dashscope (ver DashScopeAdapter). intl y cn difieren en host.
+    #   * decisions — `decision-model` en wire System One (`decisions_shape:
+    #     :systemone`, sufijo `/systemone`). Vive en los hosts de workspace
+    #     `https://{WorkspaceId}.<region>.maas.aliyuncs.com/compatible-mode/v1`
+    #     (verificado HTTP 401 sin key); en los hosts legacy `dashscope-intl` y
+    #     `dashscope` da 404 en vivo, y `Decisions` explica el remédio si cae ahí.
     "alibaba" => %{
-      capabilities: ~w(llm embedding image stt tts),
-      dialect: "dashscope"
+      capabilities: ~w(llm embedding image stt tts decision),
+      dialect: "dashscope",
+      decisions_shape: :systemone,
+      paths: %{decisions: "/systemone"}
     },
     "alibaba-cn" => %{
-      capabilities: ~w(llm embedding image stt tts),
-      dialect: "dashscope"
+      capabilities: ~w(llm embedding image stt tts decision),
+      dialect: "dashscope",
+      decisions_shape: :systemone,
+      paths: %{decisions: "/systemone"}
     },
     # Model Studio **Token Plan** (sk-sp- keys): el plan con créditos por
     # suscripción, host propio y DOS superficies. Chat en compatible-mode

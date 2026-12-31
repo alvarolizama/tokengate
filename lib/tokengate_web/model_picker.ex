@@ -93,16 +93,41 @@ defmodule TokengateWeb.ModelPicker do
 
         case listing do
           {:ok, ids} ->
-            {:ok, Enum.filter(ids, &(ServiceModels.type_of(provider.key, &1) == type))}
+            filtered = Enum.filter(ids, &(ServiceModels.type_of(provider.key, &1) == type))
+            {:ok, merge_curated_seed(provider.key, type, filtered)}
 
           {:error, reason} ->
-            {:error, reason}
+            seeds = curated_seed(provider.key, type)
+
+            if seeds != [] do
+              # Providers with a curated media seed (e.g. DashScope, where
+              # native STT/TTS/image families are not listed on `/models`) still
+              # offer that seed in the picker when `/models` fails.
+              {:ok, seeds}
+            else
+              {:error, reason}
+            end
         end
 
       endpoint ->
         adapter.list_service_models(provider, api_key, endpoint)
     end
   end
+
+  # Curated seed complements live ids (live first, no duplicates) for services
+  # without a per-service discovery endpoint. Chat (`llm`) keeps its exact
+  # upstream-filtered behavior. Callers reach here only when `discovery/2` is nil.
+  defp merge_curated_seed(provider_key, type, live_ids)
+       when type in ["stt", "tts", "image", "embedding", "decision"],
+       do: Enum.uniq(live_ids ++ ServiceModels.known_ids(provider_key, type))
+
+  defp merge_curated_seed(_provider_key, _type, live_ids), do: live_ids
+
+  defp curated_seed(provider_key, type)
+       when type in ["stt", "tts", "image", "embedding", "decision"],
+       do: ServiceModels.known_ids(provider_key, type)
+
+  defp curated_seed(_provider_key, _type), do: []
 
   def query_param(params) when is_map(params) do
     params
