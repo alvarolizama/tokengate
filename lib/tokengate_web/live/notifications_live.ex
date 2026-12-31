@@ -35,6 +35,7 @@ defmodule TokengateWeb.NotificationsLive do
         |> assign(:is_admin, true)
         |> require_admin_hook()
         |> assign(:token, "")
+        |> assign(:test_message_loading, false)
         |> assign(:per_page, @per_page)
         |> assign(:page, 1)
         |> assign(:total_notifications, 0)
@@ -173,34 +174,45 @@ defmodule TokengateWeb.NotificationsLive do
      |> load_data()}
   end
 
+  # Sending the test message is real network I/O (Telegram, up to 10 s): it
+  # runs in an async task so the socket never blocks, and a second click while
+  # one is in flight is ignored.
   def handle_event("test_message", _params, socket) do
-    flash =
+    if socket.assigns[:test_message_loading] do
+      {:noreply, socket}
+    else
       case Notifications.linked_targets() do
         [] ->
-          {:error, gettext("No linked chats: add one before testing.")}
+          {:noreply,
+           socket
+           |> assign(:test_message_loading, false)
+           |> put_flash(:error, gettext("No linked chats: add one before testing."))}
 
         targets ->
-          results =
-            targets
-            |> Task.async_stream(
-              &{&1, Telegram.send_message(&1.chat_id, message(:test), thread_opts(&1))},
-              max_concurrency: 5,
-              timeout: 10_000,
-              on_timeout: :kill_task
-            )
-            |> Enum.map(fn
-              {:ok, item} -> item
-              {:exit, _reason} -> {nil, {:error, :timeout}}
-            end)
+          socket = assign(socket, :test_message_loading, true)
 
-          case Enum.find(results, fn {_t, res} -> match?({:ok, _}, res) end) do
-            {_t, {:ok, _}} -> {:info, gettext("Test message sent.")}
-            _ -> {:error, gettext("Telegram rejected the test message.")}
-          end
+          {:noreply,
+           start_async(socket, :test_message, fn ->
+             results =
+               targets
+               |> Task.async_stream(
+                 &{&1, Telegram.send_message(&1.chat_id, message(:test), thread_opts(&1))},
+                 max_concurrency: 5,
+                 timeout: 10_000,
+                 on_timeout: :kill_task
+               )
+               |> Enum.map(fn
+                 {:ok, item} -> item
+                 {:exit, _reason} -> {nil, {:error, :timeout}}
+               end)
+
+             case Enum.find(results, fn {_t, res} -> match?({:ok, _}, res) end) do
+               {_t, {:ok, _}} -> :ok
+               _ -> :error
+             end
+           end)}
       end
-
-    {kind, text} = flash
-    {:noreply, put_flash(socket, kind, text)}
+    end
   end
 
   def handle_event("toggle_event", %{"event" => name}, socket) do
@@ -347,6 +359,28 @@ defmodule TokengateWeb.NotificationsLive do
   end
 
   def handle_info(_msg, socket), do: {:noreply, socket}
+
+  @impl true
+  def handle_async(:test_message, {:ok, :ok}, socket) do
+    {:noreply,
+     socket
+     |> assign(:test_message_loading, false)
+     |> put_flash(:info, gettext("Test message sent."))}
+  end
+
+  def handle_async(:test_message, {:ok, _error}, socket) do
+    {:noreply,
+     socket
+     |> assign(:test_message_loading, false)
+     |> put_flash(:error, gettext("Telegram rejected the test message."))}
+  end
+
+  def handle_async(:test_message, {:exit, _reason}, socket) do
+    {:noreply,
+     socket
+     |> assign(:test_message_loading, false)
+     |> put_flash(:error, gettext("Telegram rejected the test message."))}
+  end
 
   ## Helpers --------------------------------------------------------------
 
@@ -574,6 +608,7 @@ defmodule TokengateWeb.NotificationsLive do
                 <button
                   type="button"
                   phx-click="test_message"
+                  disabled={@test_message_loading}
                   class="btn btn-ghost btn-sm"
                   id="test-message-btn"
                 >

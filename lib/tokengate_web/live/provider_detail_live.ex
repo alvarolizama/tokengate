@@ -23,8 +23,20 @@ defmodule TokengateWeb.ProviderDetailLive do
 
   use TokengateWeb, :live_view
 
+  import Ecto.Query, only: [from: 2]
+
   alias Tokengate.Providers
-  alias Tokengate.Providers.{Catalog, Provider, ProviderLimits, ProviderPaths}
+
+  alias Tokengate.Providers.{
+    Catalog,
+    Provider,
+    ProviderApiKey,
+    ProviderLimits,
+    ProviderModel,
+    ProviderPaths
+  }
+
+  alias Tokengate.Repo
   alias TokengateWeb.ProviderGeneralForm
   alias TokengateWeb.ProviderKeysSection
   alias TokengateWeb.ProviderModelsSection
@@ -286,15 +298,38 @@ defmodule TokengateWeb.ProviderDetailLive do
   end
 
   defp load_provider(socket, provider) do
+    counts = provider_counts(provider.id)
+
     socket
     |> assign(:provider, provider)
     |> assign(:builtin?, provider.source == "builtin")
     |> assign(:form, to_form(Providers.change_provider(provider), as: :provider))
     |> assign_paths(provider, ProviderPaths.overrides(provider))
-    |> assign(:key_count, length(Providers.list_api_keys_for_provider(provider.id)))
-    |> assign(:model_count, length(Providers.list_provider_models(provider.id)))
+    |> assign(:key_count, counts.keys)
+    |> assign(:model_count, counts.models)
     |> assign(:page_title, provider.name <> " · Tokengate")
     |> assign(:decisions_shape?, decisions_shape_editable?(provider))
+  end
+
+  # Nav counters come from COUNT(*) with the same scope as
+  # `Providers.list_api_keys_for_provider/1` and `list_provider_models/1`
+  # (`provider_id` only): no rows, no preloads, no structs in memory.
+  defp provider_counts(provider_id) do
+    keys =
+      Repo.one(
+        from k in ProviderApiKey,
+          where: k.provider_id == ^provider_id,
+          select: count(k.id)
+      )
+
+    models =
+      Repo.one(
+        from pm in ProviderModel,
+          where: pm.provider_id == ^provider_id,
+          select: count(pm.id)
+      )
+
+    %{keys: keys, models: models}
   end
 
   # The explicit decisions wire is only shown where it is MEANINGFUL: a row the
@@ -347,10 +382,11 @@ defmodule TokengateWeb.ProviderDetailLive do
 
   defp refresh_counts(socket) do
     provider = socket.assigns.provider
+    counts = provider_counts(provider.id)
 
     socket
-    |> assign(:key_count, length(Providers.list_api_keys_for_provider(provider.id)))
-    |> assign(:model_count, length(Providers.list_provider_models(provider.id)))
+    |> assign(:key_count, counts.keys)
+    |> assign(:model_count, counts.models)
   end
 
   # The provider struct travels with the page: a new default key (or a delete

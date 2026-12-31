@@ -28,6 +28,23 @@ defmodule TokengateWeb.ProviderModelsLiveTest do
 
   defp unique, do: System.unique_integer([:positive])
 
+  # Upstream discovery runs in an async task; wait for the loading status to
+  # settle and render the resulting flash/markup.
+  defp wait_discovery(view, attempts \\ 300)
+
+  defp wait_discovery(view, attempts) when attempts > 0 do
+    assigns = :sys.get_state(view.pid).socket.assigns
+
+    if assigns[:pm_discovery_status] == :loading do
+      Process.sleep(10)
+      wait_discovery(view, attempts - 1)
+    else
+      render(view)
+    end
+  end
+
+  defp wait_discovery(_view, 0), do: raise("discovery async never settled")
+
   defp register_admin do
     u = unique()
 
@@ -519,6 +536,8 @@ defmodule TokengateWeb.ProviderModelsLiveTest do
     view |> element("#detail-new-model") |> render_click()
     html = view |> element("#discover-provider-models-btn") |> render_click()
 
+    # The explicit Refresh is async: the flash lands from `handle_async`.
+    html = wait_discovery(view)
     assert html =~ "No se pudieron listar los modelos de este proveedor."
     assert has_element?(view, "#provider-model-form")
     assert Process.alive?(view.pid)

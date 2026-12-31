@@ -48,6 +48,11 @@ defmodule TokengateWeb.ModelPicker do
 
   def cache_write_priced?(_provider_key), do: false
 
+  # Discovery is a metadata listing (1-3 s in a healthy upstream), not a
+  # completion: it must never hold the caller for the adapter's LLM timeout
+  # (180 s). The adapter functions take no opts, so the bound is enforced here.
+  @discovery_timeout_ms 15_000
+
   @doc """
   Los ids que ESTE proveedor publica para ESTE tipo:
 
@@ -65,6 +70,16 @@ defmodule TokengateWeb.ModelPicker do
   @spec list_provider_models(map(), map() | nil, String.t()) ::
           {:ok, [String.t()]} | {:error, term()}
   def list_provider_models(provider, api_key, type) do
+    task = Task.async(fn -> do_list_provider_models(provider, api_key, type) end)
+
+    case Task.yield(task, @discovery_timeout_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      {:exit, reason} -> {:error, {:discovery_failed, reason}}
+      nil -> {:error, :timeout}
+    end
+  end
+
+  defp do_list_provider_models(provider, api_key, type) do
     adapter = ProviderAdapter.dispatch(provider)
 
     case ServiceModels.discovery(provider.key, type) do

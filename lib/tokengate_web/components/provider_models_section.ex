@@ -108,6 +108,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     |> assign_new(:pm_key_ids, fn -> [] end)
     |> assign_new(:pm_discovered, fn -> nil end)
     |> assign_new(:pm_discovery_status, fn -> nil end)
+    |> assign_new(:pm_discovery_source, fn -> nil end)
     |> assign_new(:pm_tab, fn -> "model" end)
     |> assign_new(:pm_market_loading, fn -> false end)
     |> assign_new(:pm_delete_target, fn -> nil end)
@@ -122,6 +123,7 @@ defmodule TokengateWeb.ProviderModelsSection do
     |> assign(:pm_key_ids, [])
     |> assign(:pm_discovered, nil)
     |> assign(:pm_discovery_status, nil)
+    |> assign(:pm_discovery_source, nil)
     |> assign(:pm_market_loading, false)
   end
 
@@ -234,9 +236,14 @@ defmodule TokengateWeb.ProviderModelsSection do
 
   # Discovery: ask the provider what it publishes for this offer's type and
   # offer the ids as chips. The key is the provider's default (or its first
-  # active one) — discovery is an authenticated call upstream.
+  # active one) — discovery is an authenticated call upstream, so it runs in
+  # an async task (the socket never waits on the upstream) and the status row
+  # shows the loading state. A second click while this explicit request is in
+  # flight is ignored (the button is disabled too).
   def handle_event(socket, "pm_discover", _params) do
-    case {socket.assigns[:pm_form], discovery_key(provider(socket))} do
+    provider = provider(socket)
+
+    case {socket.assigns[:pm_form], discovery_key(provider)} do
       {nil, _key} ->
         {:ok, socket, false}
 
@@ -249,21 +256,21 @@ defmodule TokengateWeb.ProviderModelsSection do
          ), false}
 
       {form, key} ->
-        type = Ecto.Changeset.get_field(form.source, :model_type) || "llm"
+        if socket.assigns[:pm_discovery_source] == :explicit and
+             socket.assigns[:pm_discovery_status] == :loading do
+          {:ok, socket, false}
+        else
+          type = Ecto.Changeset.get_field(form.source, :model_type) || "llm"
 
-        case ModelPicker.list_provider_models(provider(socket), key, type) do
-          {:ok, models} ->
-            {:ok,
-             socket
-             |> assign(:pm_discovered, models)
-             |> assign(:pm_discovery_status, {:ok, length(models)}), false}
+          socket =
+            socket
+            |> assign(:pm_discovery_source, :explicit)
+            |> assign(:pm_discovery_status, :loading)
+            |> start_async(:pm_discover_models, fn ->
+              ModelPicker.list_provider_models(provider, key, type)
+            end)
 
-          {:error, _reason} ->
-            {:ok,
-             socket
-             |> assign(:pm_discovered, [])
-             |> assign(:pm_discovery_status, :error)
-             |> put_flash(:error, gettext("Could not list the models of this provider.")), false}
+          {:ok, socket, false}
         end
     end
   end
@@ -422,16 +429,47 @@ defmodule TokengateWeb.ProviderModelsSection do
   def handle_async(socket, :pm_discover_models, {:ok, {:ok, models}}) do
     {:ok,
      socket
+     |> assign(:pm_discovery_source, nil)
      |> assign(:pm_discovered, models)
      |> assign(:pm_discovery_status, {:ok, length(models)})}
   end
 
   def handle_async(socket, :pm_discover_models, {:ok, {:error, _reason}}) do
-    {:ok, socket |> assign(:pm_discovered, []) |> assign(:pm_discovery_status, :error)}
+    explicit? = socket.assigns[:pm_discovery_source] == :explicit
+
+    socket =
+      socket
+      |> assign(:pm_discovery_source, nil)
+      |> assign(:pm_discovered, [])
+      |> assign(:pm_discovery_status, :error)
+
+    socket =
+      if explicit? do
+        put_flash(socket, :error, gettext("Could not list the models of this provider."))
+      else
+        socket
+      end
+
+    {:ok, socket}
   end
 
   def handle_async(socket, :pm_discover_models, {:exit, _reason}) do
-    {:ok, socket |> assign(:pm_discovered, []) |> assign(:pm_discovery_status, :error)}
+    explicit? = socket.assigns[:pm_discovery_source] == :explicit
+
+    socket =
+      socket
+      |> assign(:pm_discovery_source, nil)
+      |> assign(:pm_discovered, [])
+      |> assign(:pm_discovery_status, :error)
+
+    socket =
+      if explicit? do
+        put_flash(socket, :error, gettext("Could not list the models of this provider."))
+      else
+        socket
+      end
+
+    {:ok, socket}
   end
 
   def handle_async(_socket, _key, _result), do: :ignore
@@ -504,6 +542,7 @@ defmodule TokengateWeb.ProviderModelsSection do
 
       key ->
         socket
+        |> assign(:pm_discovery_source, :auto)
         |> assign(:pm_discovery_status, :loading)
         |> start_async(:pm_discover_models, fn ->
           ModelPicker.list_provider_models(provider, key, type)
@@ -1137,6 +1176,7 @@ defmodule TokengateWeb.ProviderModelsSection do
                   <button
                     type="button"
                     phx-click="pm_discover"
+                    disabled={@discovery_status == :loading}
                     class="btn btn-ghost btn-xs"
                     id="discover-provider-models-btn"
                   >
