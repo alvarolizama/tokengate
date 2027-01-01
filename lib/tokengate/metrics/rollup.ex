@@ -328,6 +328,7 @@ defmodule Tokengate.Metrics.Rollup do
 
     base =
       RequestLog
+      |> served_only()
       |> maybe_join_group(group_id)
       |> maybe_service_id(Keyword.get(opts, :service_id))
       |> maybe_provider_id(Keyword.get(opts, :provider_id))
@@ -430,11 +431,12 @@ defmodule Tokengate.Metrics.Rollup do
             market_cache_price_per_1m: ma.market_cache_price_per_1m,
             request_count: count(rl.id),
             # Cobertura sobre la MISMA población que `request_count`: la ruta de
-            # crudo NO filtra `router_decision` (el rollup horario sí lo excluye
-            # vía `is_decision`), así que los cubos cuentan cada fila del grupo
-            # con su propia `cost_source` — de pago (cualquier $> 0), gratis con
-            # precio conocido ($0 upstream/manual), sin precio ($0 'unpriced')—
-            # y el sin-clasificar queda como resto ($0 'none' y la NULL legada).
+            # crudo ya filtra `router_decision` igual que el rollup horario
+            # (`is_decision`), así que los cubos cuentan cada fila servida del
+            # grupo con su propia `cost_source` — de pago (cualquier $> 0),
+            # gratis con precio conocido ($0 upstream/manual), sin precio
+            # ($0 'unpriced') — y el sin-clasificar queda como resto ($0 'none'
+            # y la NULL legada).
             billable_request_count:
               fragment("COUNT(*) FILTER (WHERE COALESCE(?, 0) > 0)", rl.provider_cost_usd),
             zero_cost_request_count:
@@ -895,6 +897,7 @@ defmodule Tokengate.Metrics.Rollup do
     # Services have a dedicated `service_id` column (group_member_id is null).
     query =
       RequestLog
+      |> served_only()
       |> join(:inner, [rl], s in Service, on: rl.service_id == s.id)
       |> maybe_provider_id(Keyword.get(opts, :provider_id))
       |> maybe_from(from)
@@ -952,6 +955,7 @@ defmodule Tokengate.Metrics.Rollup do
   def breakdown_by_service_from_rollup(opts \\ []) do
     query =
       RequestMetricsHourly
+      |> rollup_served_only()
       |> maybe_rollup_from(Keyword.fetch!(opts, :from))
       |> maybe_rollup_to(Keyword.get(opts, :to))
       |> maybe_rollup_provider_id(Keyword.get(opts, :provider_id))
@@ -1091,6 +1095,7 @@ defmodule Tokengate.Metrics.Rollup do
 
     query =
       RequestLog
+      |> served_only()
       |> where([rl], rl.service_id in ^service_ids)
       |> maybe_from(from)
       |> maybe_to(to)
@@ -1165,6 +1170,7 @@ defmodule Tokengate.Metrics.Rollup do
     # contando en las vistas por USUARIO (identidad durable).
     query =
       RequestLog
+      |> served_only()
       |> join(:inner, [rl], tm in GroupMember, on: rl.group_member_id == tm.id)
       |> join(:inner, [_, tm], t in assoc(tm, :group))
       |> maybe_provider_id(Keyword.get(opts, :provider_id))
@@ -1275,6 +1281,7 @@ defmodule Tokengate.Metrics.Rollup do
     # `upstream_model`, and stay in separate groups when it does not.
     buckets =
       RequestLog
+      |> served_only()
       |> where([rl], rl.model_id == ^model_id)
       |> maybe_member_ids(Keyword.get(opts, :member_ids))
       |> maybe_from(from)
@@ -1479,7 +1486,7 @@ defmodule Tokengate.Metrics.Rollup do
     Provider
     |> where([p], p.id in ^provider_ids)
     |> select([p], {p.id, p.logo_url})
-    |> Repo.all()
+    |> Repo.all(timeout: stats_timeout())
     |> Map.new()
   end
 
@@ -1526,7 +1533,9 @@ defmodule Tokengate.Metrics.Rollup do
 
     query =
       RequestLog
+      |> served_only()
       |> where([rl], rl.model_id == ^model_id)
+      |> where([rl], rl.subject_type == "user")
       |> join(:inner, [rl], tm in GroupMember, on: rl.group_member_id == tm.id)
       |> join(:inner, [_, tm], t in assoc(tm, :group))
       |> join(:inner, [_, tm], u in assoc(tm, :user))
@@ -1604,6 +1613,7 @@ defmodule Tokengate.Metrics.Rollup do
 
     query =
       RequestLog
+      |> served_only()
       |> where([rl], rl.model_id == ^model_id)
       |> join(:inner, [rl], tm in GroupMember, on: rl.group_member_id == tm.id)
       |> join(:inner, [_, tm], t in assoc(tm, :group))
@@ -1740,6 +1750,7 @@ defmodule Tokengate.Metrics.Rollup do
     # over one row per provider instead of one per request_log.
     agg =
       RequestLog
+      |> served_only()
       |> where([rl], not is_nil(rl.provider_id))
       |> maybe_join_group(group_id)
       |> maybe_from(from)
@@ -1749,16 +1760,43 @@ defmodule Tokengate.Metrics.Rollup do
       |> select([rl], %{
         provider_id: rl.provider_id,
         request_count: count(),
-        error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
+        error_count:
+          fragment(
+            "COUNT(*) FILTER (WHERE COALESCE(?, 0) >= 400 OR COALESCE(?, 0) >= 400 OR (COALESCE(?, 0) = 200 AND ? IS NOT NULL AND ? = 'none'))",
+            rl.status_code,
+            rl.provider_status_code,
+            rl.status_code,
+            rl.error_reason,
+            rl.cost_source
+          ),
         cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
         prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
         completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
         cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
         cache_creation_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_creation_tokens),
         total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms),
-        avg_latency_ms: fragment("AVG(?)", rl.latency_ms),
+        avg_latency_ms:
+          fragment(
+            "AVG(?) FILTER (WHERE NOT ((COALESCE(?, 0) >= 400 OR COALESCE(?, 0) >= 400 OR (COALESCE(?, 0) = 200 AND ? IS NOT NULL AND ? = 'none')) AND COALESCE(?, 0) <= 0))",
+            rl.latency_ms,
+            rl.status_code,
+            rl.provider_status_code,
+            rl.status_code,
+            rl.error_reason,
+            rl.cost_source,
+            rl.latency_ms
+          ),
         p95_latency_ms:
-          fragment("percentile_cont(0.95) WITHIN GROUP (ORDER BY ?)", rl.latency_ms),
+          fragment(
+            "percentile_cont(0.95) WITHIN GROUP (ORDER BY ?) FILTER (WHERE NOT ((COALESCE(?, 0) >= 400 OR COALESCE(?, 0) >= 400 OR (COALESCE(?, 0) = 200 AND ? IS NOT NULL AND ? = 'none')) AND COALESCE(?, 0) <= 0))",
+            rl.latency_ms,
+            rl.status_code,
+            rl.provider_status_code,
+            rl.status_code,
+            rl.error_reason,
+            rl.cost_source,
+            rl.latency_ms
+          ),
         avg_ttft_ms: fragment("AVG(?)", rl.ttft_ms)
       })
 
@@ -1807,6 +1845,7 @@ defmodule Tokengate.Metrics.Rollup do
 
     agg =
       RequestLog
+      |> served_only()
       |> where([rl], not is_nil(rl.provider_id))
       |> maybe_join_group(group_id)
       |> maybe_from(from)
@@ -1815,20 +1854,44 @@ defmodule Tokengate.Metrics.Rollup do
       |> select([rl], %{
         provider_id: rl.provider_id,
         request_count: count(),
-        error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
+        error_count:
+          fragment(
+            "COUNT(*) FILTER (WHERE COALESCE(?, 0) >= 400 OR COALESCE(?, 0) >= 400 OR (COALESCE(?, 0) = 200 AND ? IS NOT NULL AND ? = 'none'))",
+            rl.status_code,
+            rl.provider_status_code,
+            rl.status_code,
+            rl.error_reason,
+            rl.cost_source
+          ),
         cost_usd: fragment("COALESCE(SUM(?), 0)", rl.provider_cost_usd),
         prompt_tokens: fragment("COALESCE(SUM(?), 0)", rl.prompt_tokens),
         completion_tokens: fragment("COALESCE(SUM(?), 0)", rl.completion_tokens),
         cache_read_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_read_tokens),
         cache_creation_tokens: fragment("COALESCE(SUM(?), 0)", rl.cache_creation_tokens),
         total_latency_ms: fragment("COALESCE(SUM(?), 0)", rl.latency_ms),
-        avg_latency_ms: fragment("AVG(?)", rl.latency_ms),
+        avg_latency_ms:
+          fragment(
+            "AVG(?) FILTER (WHERE NOT ((COALESCE(?, 0) >= 400 OR COALESCE(?, 0) >= 400 OR (COALESCE(?, 0) = 200 AND ? IS NOT NULL AND ? = 'none')) AND COALESCE(?, 0) <= 0))",
+            rl.latency_ms,
+            rl.status_code,
+            rl.provider_status_code,
+            rl.status_code,
+            rl.error_reason,
+            rl.cost_source,
+            rl.latency_ms
+          ),
         p95_latency_ms:
           fragment(
-            "percentile_cont(0.95) WITHIN GROUP (ORDER BY ?) FILTER (WHERE ? = ?)",
+            "percentile_cont(0.95) WITHIN GROUP (ORDER BY ?) FILTER (WHERE ? = ? AND NOT ((COALESCE(?, 0) >= 400 OR COALESCE(?, 0) >= 400 OR (COALESCE(?, 0) = 200 AND ? IS NOT NULL AND ? = 'none')) AND COALESCE(?, 0) <= 0))",
             rl.latency_ms,
             rl.provider_id,
-            type(^provider_id, :binary_id)
+            type(^provider_id, :binary_id),
+            rl.status_code,
+            rl.provider_status_code,
+            rl.status_code,
+            rl.error_reason,
+            rl.cost_source,
+            rl.latency_ms
           ),
         avg_ttft_ms: fragment("AVG(?)", rl.ttft_ms)
       })
@@ -2023,6 +2086,7 @@ defmodule Tokengate.Metrics.Rollup do
     # per model.
     agg =
       RequestLog
+      |> served_only()
       |> where([rl], not is_nil(rl.model_id))
       |> maybe_join_group(group_id)
       |> maybe_from(from)
@@ -2033,10 +2097,37 @@ defmodule Tokengate.Metrics.Rollup do
       |> select([rl], %{
         model_id: rl.model_id,
         request_count: count(),
-        error_count: fragment("COUNT(*) FILTER (WHERE ? >= 400)", rl.status_code),
-        avg_latency_ms: fragment("AVG(?)", rl.latency_ms),
+        error_count:
+          fragment(
+            "COUNT(*) FILTER (WHERE COALESCE(?, 0) >= 400 OR COALESCE(?, 0) >= 400 OR (COALESCE(?, 0) = 200 AND ? IS NOT NULL AND ? = 'none'))",
+            rl.status_code,
+            rl.provider_status_code,
+            rl.status_code,
+            rl.error_reason,
+            rl.cost_source
+          ),
+        avg_latency_ms:
+          fragment(
+            "AVG(?) FILTER (WHERE NOT ((COALESCE(?, 0) >= 400 OR COALESCE(?, 0) >= 400 OR (COALESCE(?, 0) = 200 AND ? IS NOT NULL AND ? = 'none')) AND COALESCE(?, 0) <= 0))",
+            rl.latency_ms,
+            rl.status_code,
+            rl.provider_status_code,
+            rl.status_code,
+            rl.error_reason,
+            rl.cost_source,
+            rl.latency_ms
+          ),
         p95_latency_ms:
-          fragment("percentile_cont(0.95) WITHIN GROUP (ORDER BY ?)", rl.latency_ms),
+          fragment(
+            "percentile_cont(0.95) WITHIN GROUP (ORDER BY ?) FILTER (WHERE NOT ((COALESCE(?, 0) >= 400 OR COALESCE(?, 0) >= 400 OR (COALESCE(?, 0) = 200 AND ? IS NOT NULL AND ? = 'none')) AND COALESCE(?, 0) <= 0))",
+            rl.latency_ms,
+            rl.status_code,
+            rl.provider_status_code,
+            rl.status_code,
+            rl.error_reason,
+            rl.cost_source,
+            rl.latency_ms
+          ),
         avg_ttft_ms: fragment("AVG(?)", rl.ttft_ms)
       })
 
@@ -2062,13 +2153,27 @@ defmodule Tokengate.Metrics.Rollup do
 
     agg =
       RequestLog
+      |> served_only()
       |> where([rl], not is_nil(rl.model_id))
       |> maybe_join_group(group_id)
       |> maybe_from(from)
       |> maybe_to(to)
       |> maybe_member_ids(Keyword.get(opts, :member_ids))
       |> group_by([rl], rl.model_id)
-      |> select([rl], %{model_id: rl.model_id, avg_latency_ms: fragment("AVG(?)", rl.latency_ms)})
+      |> select([rl], %{
+        model_id: rl.model_id,
+        avg_latency_ms:
+          fragment(
+            "AVG(?) FILTER (WHERE NOT ((COALESCE(?, 0) >= 400 OR COALESCE(?, 0) >= 400 OR (COALESCE(?, 0) = 200 AND ? IS NOT NULL AND ? = 'none')) AND COALESCE(?, 0) <= 0))",
+            rl.latency_ms,
+            rl.status_code,
+            rl.provider_status_code,
+            rl.status_code,
+            rl.error_reason,
+            rl.cost_source,
+            rl.latency_ms
+          )
+      })
 
     from(a in subquery(agg),
       join: ma in Model,
@@ -3385,6 +3490,7 @@ defmodule Tokengate.Metrics.Rollup do
 
     base =
       RequestMetricsHourly
+      |> rollup_served_only()
       |> maybe_rollup_from(Keyword.fetch!(opts, :from))
       |> maybe_rollup_to(Keyword.get(opts, :to))
       |> maybe_rollup_member_ids(Keyword.get(opts, :member_ids))
@@ -3771,6 +3877,7 @@ defmodule Tokengate.Metrics.Rollup do
   def breakdown_by_member_from_rollup(opts \\ []) do
     query =
       RequestMetricsHourly
+      |> rollup_served_only()
       |> maybe_rollup_from(Keyword.fetch!(opts, :from))
       |> maybe_rollup_to(Keyword.get(opts, :to))
       |> maybe_rollup_member_ids(Keyword.get(opts, :member_ids))
@@ -3836,6 +3943,7 @@ defmodule Tokengate.Metrics.Rollup do
   def breakdown_by_group_from_rollup(opts \\ []) do
     query =
       RequestMetricsHourly
+      |> rollup_served_only()
       |> maybe_rollup_from(Keyword.fetch!(opts, :from))
       |> maybe_rollup_to(Keyword.get(opts, :to))
       |> maybe_rollup_member_ids(Keyword.get(opts, :member_ids))
@@ -3972,6 +4080,19 @@ defmodule Tokengate.Metrics.Rollup do
   defp maybe_from(query, nil), do: query
   defp maybe_from(query, from), do: where(query, [rl], rl.inserted_at >= ^from)
 
+  # Served traffic only: the SmartRouter classifier's own billed call is not a
+  # request served to a consumer (mirrors HourlyAggregate's `is_decision`).
+  defp served_only(query) do
+    where(query, [rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
+  end
+
+  # Rollup buckets carry their own `request_type` (`COALESCE(request_type,
+  # 'chat')` at aggregation time); filter decision-only buckets out of the
+  # per-dimension reads so they cannot create all-zero ghost rows.
+  defp rollup_served_only(query) do
+    where(query, [m], is_nil(m.request_type) or m.request_type != "router_decision")
+  end
+
   defp maybe_api_key(query, nil), do: query
   defp maybe_api_key(query, api_key_id), do: where(query, [rl], rl.api_key_id == ^api_key_id)
 
@@ -4083,6 +4204,7 @@ defmodule Tokengate.Metrics.Rollup do
 
     bucketed =
       RequestLog
+      |> served_only()
       |> where([rl], rl.model_id == ^model_id)
       |> maybe_member_ids(Keyword.get(opts, :member_ids))
       |> join(:left, [rl], p in Provider, on: rl.provider_id == p.id)
@@ -4146,6 +4268,7 @@ defmodule Tokengate.Metrics.Rollup do
 
     bucketed =
       RequestLog
+      |> served_only()
       |> join(:inner, [rl], tm in GroupMember, on: rl.group_member_id == tm.id)
       |> where([rl, tm], tm.group_id == ^group_id)
       |> maybe_from(from)
@@ -5909,6 +6032,7 @@ defmodule Tokengate.Metrics.Rollup do
     to = Keyword.get(opts, :to)
 
     RequestLog
+    |> served_only()
     |> where([rl], rl.model_id == ^model_id)
     |> join(:inner, [rl], s in Tokengate.Accounts.Service, on: rl.service_id == s.id)
     |> maybe_from(from)
@@ -5952,6 +6076,7 @@ defmodule Tokengate.Metrics.Rollup do
     to = Keyword.get(opts, :to)
 
     RequestLog
+    |> served_only()
     |> where([rl], rl.model_id == ^model_id)
     |> maybe_from(from)
     |> maybe_to(to)

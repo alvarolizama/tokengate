@@ -56,7 +56,7 @@ defmodule Tokengate.Metrics.Activity.Now do
       latency_sum_ms: fragment("COALESCE(SUM(?), 0)::bigint", rl.latency_ms),
       latency_samples: fragment("COUNT(?)::bigint", rl.latency_ms)
     })
-    |> Repo.all()
+    |> Repo.all(timeout: stats_timeout())
   end
 
   @fallback_sources ["fallback_timeout", "fallback_error"]
@@ -87,7 +87,7 @@ defmodule Tokengate.Metrics.Activity.Now do
           ^@fallback_sources
         )
     })
-    |> Repo.all()
+    |> Repo.all(timeout: stats_timeout())
   end
 
   @doc """
@@ -117,7 +117,7 @@ defmodule Tokengate.Metrics.Activity.Now do
       provider_id: rl.provider_id,
       fallback_count: fragment("COUNT(*)::bigint")
     })
-    |> Repo.all()
+    |> Repo.all(timeout: stats_timeout())
     |> Map.new(&{&1.provider_id, &1.fallback_count})
   end
 
@@ -125,4 +125,6 @@ defmodule Tokengate.Metrics.Activity.Now do
 
   defp maybe_window_to(query, %DateTime{} = window_to),
     do: where(query, [rl], rl.inserted_at < ^window_to)
+
+  defp stats_timeout, do: Application.get_env(:tokengate, :stats_query_timeout_ms, 120_000)
 end

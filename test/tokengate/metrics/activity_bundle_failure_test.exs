@@ -44,6 +44,35 @@ defmodule Tokengate.Metrics.ActivityBundleFailureTest do
       assert %{totals: 1, users: 2, failed: []} =
                Activity.run_parts(totals: fn -> 1 end, users: fn -> 2 end)
     end
+
+    test "a transient part is retried once and survives" do
+      {:ok, agent} = Agent.start_link(fn -> [:raise, :ok] end)
+
+      fun = fn ->
+        case Agent.get_and_update(agent, fn [head | tail] -> {head, tail} end) do
+          :ok ->
+            :recovered
+
+          :raise ->
+            raise %Postgrex.Error{postgres: %{pg_code: "57P03"}}
+        end
+      end
+
+      assert %{totals: :recovered, failed: []} = Activity.run_parts(totals: fun)
+    end
+  end
+
+  describe "raise_on_failed_parts!/1" do
+    test "returns the parts unchanged when nothing failed" do
+      parts = %{totals: 1, failed: []}
+      assert Activity.raise_on_failed_parts!(parts) == parts
+    end
+
+    test "re-raises the original exception from a failed part" do
+      assert_raise RuntimeError, "boom", fn ->
+        Activity.raise_on_failed_parts!(%{failed: [users: %RuntimeError{message: "boom"}]})
+      end
+    end
   end
 
   describe "build_period_bundle/4" do
@@ -90,6 +119,16 @@ defmodule Tokengate.Metrics.ActivityBundleFailureTest do
       assert bundle.window == %{from: @from, to: @to, seconds: nil}
       assert bundle.providers == []
       assert bundle.attention == []
+    end
+  end
+
+  describe "StatsLive.reject_failed_bundle!/1" do
+    test "passes a clean bundle through and raises on a failed sentinel" do
+      assert StatsLive.reject_failed_bundle!(%{series: [:ok]}) == %{series: [:ok]}
+
+      assert_raise RuntimeError, "boom", fn ->
+        StatsLive.reject_failed_bundle!(%{stats_part_failed: %RuntimeError{message: "boom"}})
+      end
     end
   end
 

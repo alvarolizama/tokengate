@@ -1218,6 +1218,91 @@ defmodule Tokengate.Metrics.RollupTest do
       assert row.provider_name == "ScopeCo"
       assert row.request_count == 10
     end
+
+    test "failed fallback attempts count as provider errors without poisoning latency" do
+      {tm, _group} = group_member_fixture()
+
+      {:ok, failing} =
+        Providers.create_provider(%{name: "FallbackCo", base_url: "http://localhost:1"})
+
+      {:ok, clean} =
+        Providers.create_provider(%{name: "CleanCo", base_url: "http://localhost:2"})
+
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      from = DateTime.add(now, -3600, :second)
+
+      # Served success on failing provider.
+      log_request(tm.id, now, %{provider_id: failing.id, status_code: 200, latency_ms: 800})
+
+      # Deferred fallback rows: client saw 200, provider failed with 429/503.
+      log_request(tm.id, now, %{
+        provider_id: failing.id,
+        status_code: 200,
+        provider_status_code: 429,
+        error_reason: "provider_rate_limited",
+        cost_source: "none",
+        cost_usd: Decimal.new(0),
+        latency_ms: 0
+      })
+
+      log_request(tm.id, now, %{
+        provider_id: failing.id,
+        status_code: 200,
+        provider_status_code: 503,
+        error_reason: "provider_overloaded",
+        cost_source: "none",
+        cost_usd: Decimal.new(0),
+        latency_ms: 0
+      })
+
+      # Network failure: no provider status at all.
+      log_request(tm.id, now, %{
+        provider_id: failing.id,
+        status_code: 200,
+        provider_status_code: nil,
+        error_reason: "provider_error",
+        cost_source: "none",
+        cost_usd: Decimal.new(0),
+        latency_ms: 0
+      })
+
+      # Measured final upstream error keeps its real latency.
+      log_request(tm.id, now, %{
+        provider_id: failing.id,
+        status_code: 503,
+        provider_status_code: 503,
+        error_reason: "provider_overloaded",
+        cost_source: "none",
+        cost_usd: Decimal.new(0),
+        latency_ms: 250
+      })
+
+      # Classifier decision is never served traffic.
+      log_request(tm.id, now, %{
+        provider_id: failing.id,
+        status_code: 200,
+        request_type: "router_decision",
+        cost_usd: Decimal.new("1.000000"),
+        latency_ms: 0
+      })
+
+      for _ <- 1..3 do
+        log_request(tm.id, now, %{provider_id: clean.id, status_code: 200, latency_ms: 100})
+      end
+
+      ranking = Rollup.provider_ranking(nil, from: from)
+      row = Enum.find(ranking, &(&1.provider_id == failing.id))
+      clean_row = Enum.find(ranking, &(&1.provider_id == clean.id))
+
+      assert row.request_count == 5
+      assert row.error_count == 4
+      assert row.error_rate == 0.8
+      assert row.avg_latency_ms == 525
+      assert row.p95_latency_ms > 250 and row.p95_latency_ms < 800
+      assert clean_row.error_count == 0
+      assert clean_row.avg_latency_ms == 100
+      assert Rollup.provider_ranking_row(failing.id, from: from) == row
+    end
   end
 
   # ---------------------------------------------------------------------

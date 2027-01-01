@@ -8,10 +8,12 @@ defmodule Tokengate.Metrics.RollupWatermark do
   which is what made the check cost 500MB of buffers on a 30-day window.
 
   Rows are written by the guard itself (`ON CONFLICT DO NOTHING`, so the first
-  verification wins and stays): a closed hour of an append-only table cannot
-  change its count afterwards, and if it somehow did, the request would have
-  landed after the hour closed, which the rollup worker would have folded in on
-  its own re-aggregation window.
+  verification wins and stays). Normally the table is append-only, but a late
+  insert into an already stamped hour makes `raw_count != rollup_count`: the
+  reader then distrusts the whole closed span, and
+  `HourlyAggregate.repair_mismatched_watermarks/1` (called from the rollup
+  worker's `backfill_gap/1`) re-aggregates those hours in bounded batches and
+  forgets their stamps so the next read re-verifies them.
   """
 
   use Ecto.Schema

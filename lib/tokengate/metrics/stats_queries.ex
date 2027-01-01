@@ -261,7 +261,7 @@ defmodule Tokengate.Metrics.StatsQueries do
         ttft_count: fragment("COUNT(ttft_ms)"),
         avg_ttft_ms: fragment("AVG(ttft_ms)")
       })
-      |> Repo.one()
+      |> Repo.one(timeout: stats_query_timeout())
 
     %{ttft_count: result.ttft_count, avg_ttft_ms: avg_to_float(result.avg_ttft_ms)}
   end
@@ -278,7 +278,7 @@ defmodule Tokengate.Metrics.StatsQueries do
       ttft_count: fragment("COUNT(ttft_ms)"),
       ttft_ms_total: fragment("COALESCE(SUM(ttft_ms), 0)::bigint")
     })
-    |> Repo.one()
+    |> Repo.one(timeout: stats_query_timeout())
   end
 
   # Same conversion `Logs.cost_summary/1` applies to its averages
@@ -782,7 +782,7 @@ defmodule Tokengate.Metrics.StatsQueries do
         total_latency_ms: Enum.sum(Enum.map(group, & &1.total_latency_ms))
       }
     end)
-    |> Enum.sort_by(& &1.hour)
+    |> Enum.sort_by(&DateTime.to_unix(&1.hour, :microsecond))
   end
 
   @doc """
@@ -902,7 +902,8 @@ defmodule Tokengate.Metrics.StatsQueries do
       from = Keyword.fetch!(opts, :from)
       to = Keyword.get(opts, :to)
 
-      if rollup_trusted?(guard_opts, rollup_from, bound) do
+      if rollup_trusted?(guard_opts, rollup_from, bound) and
+           subject_dimensions_ready?(rollup_from, bound) do
         edges =
           model_detail_edges(
             &raw_member_for_model_rows/4,
@@ -1085,15 +1086,16 @@ defmodule Tokengate.Metrics.StatsQueries do
   # Rollup halves
   # -----------------------------------------------------------------------
 
-  # Mirrors `Rollup.breakdown_by_member_for_model/2` on the rollup side: NO
-  # `subject_type` and NO `request_type` filter (the raw reader has neither —
-  # it only joins the live membership, its group and its user), and the same
-  # INNER JOINs so a bucket whose membership, group or user no longer exists
-  # is dropped exactly like the raw row it stands for.
+  # Mirrors `Rollup.breakdown_by_member_for_model/2` on the rollup side: same
+  # served-only population and `subject_type == "user"` rule as the raw reader,
+  # and the same INNER JOINs so a bucket whose membership, group or user no
+  # longer exists is dropped exactly like the raw row it stands for.
   defp rollup_member_for_model_rows(model_id, from, to) do
     RequestMetricsHourly
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
     |> where([m], m.model_id == ^model_id)
+    |> where([m], is_nil(m.request_type) or m.request_type != "router_decision")
+    |> where([m], m.subject_type == "user")
     # `day` is the UTC date of `hour_utc` and leads `request_metrics_hourly_model_idx`
     # (day, hour_utc, model_id): without it the model filter cannot seek and the
     # read scans every bucket of the window.
@@ -1137,6 +1139,7 @@ defmodule Tokengate.Metrics.StatsQueries do
     RequestMetricsHourly
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
     |> where([m], m.model_id == ^model_id)
+    |> where([m], is_nil(m.request_type) or m.request_type != "router_decision")
     |> rollup_day_bounds(from, to)
     |> join(:inner, [m], tm in GroupMember, on: m.group_member_id == tm.id)
     |> join(:inner, [m, tm], g in assoc(tm, :group))
@@ -1170,6 +1173,7 @@ defmodule Tokengate.Metrics.StatsQueries do
     RequestMetricsHourly
     |> where([m], m.hour_utc >= ^from and m.hour_utc < ^to)
     |> where([m], m.model_id == ^model_id)
+    |> where([m], is_nil(m.request_type) or m.request_type != "router_decision")
     |> rollup_day_bounds(from, to)
     |> join(:inner, [m], s in Service, on: m.service_id == s.id)
     |> group_by([_m, s], [s.id])
@@ -1268,7 +1272,9 @@ defmodule Tokengate.Metrics.StatsQueries do
   # so a drift between the two is caught rather than published.
   defp raw_member_for_model_rows(model_id, opts, from, to) do
     RequestLog
+    |> served_only()
     |> where([rl], rl.model_id == ^model_id)
+    |> where([rl], rl.subject_type == "user")
     |> where([rl], rl.inserted_at >= ^from)
     |> maybe_to(to)
     |> maybe_member_ids(opts[:member_ids])
@@ -1307,6 +1313,7 @@ defmodule Tokengate.Metrics.StatsQueries do
 
   defp raw_group_for_model_rows(model_id, opts, from, to) do
     RequestLog
+    |> served_only()
     |> where([rl], rl.model_id == ^model_id)
     |> where([rl], rl.inserted_at >= ^from)
     |> maybe_to(to)
@@ -1339,6 +1346,7 @@ defmodule Tokengate.Metrics.StatsQueries do
 
   defp raw_service_for_model_rows(model_id, opts, from, to) do
     RequestLog
+    |> served_only()
     |> where([rl], rl.model_id == ^model_id)
     |> where([rl], rl.inserted_at >= ^from)
     |> maybe_to(to)
@@ -1741,6 +1749,7 @@ defmodule Tokengate.Metrics.StatsQueries do
     from(m in RequestMetricsHourly,
       where: m.hour_utc >= ^from and m.hour_utc < ^to,
       where: m.service_id in ^service_ids,
+      where: is_nil(m.request_type) or m.request_type != "router_decision",
       group_by: [m.service_id],
       select: %{
         service_id: m.service_id,
@@ -1777,6 +1786,7 @@ defmodule Tokengate.Metrics.StatsQueries do
   # `avg_latency_ms`, and an average cannot be re-summed.
   defp raw_service_summary_rows(service_ids, _opts, from, to) do
     RequestLog
+    |> served_only()
     |> where([rl], rl.service_id in ^service_ids)
     |> where([rl], rl.inserted_at >= ^from)
     |> maybe_to(to)
@@ -2512,6 +2522,10 @@ defmodule Tokengate.Metrics.StatsQueries do
   defp normalize_filters(filters) when is_list(filters), do: Map.new(filters)
 
   defp normalize_filters(filters) when is_map(filters), do: filters
+
+  defp served_only(query) do
+    where(query, [rl], is_nil(rl.request_type) or rl.request_type != "router_decision")
+  end
 
   defp raw_summary(filters) do
     StatsMemory.with_sort_budget(fn ->

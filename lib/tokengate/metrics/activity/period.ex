@@ -230,5 +230,5 @@ defmodule Tokengate.Metrics.Activity.Period do
     where(query, [m], m.user_id in ^ids)
   end
 
-  defp stats_timeout, do: Application.get_env(:tokengate, :stats_query_timeout_ms, 15_000)
+  defp stats_timeout, do: Application.get_env(:tokengate, :stats_query_timeout_ms, 120_000)
 end

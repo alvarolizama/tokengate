@@ -262,8 +262,10 @@ defmodule Tokengate.Metrics.Activity do
 
     # The ranking being a part does not make it optional: before, a ranking
     # that raised took the whole call down, and the Overview's loader reported
-    # a failed part. It must not silently turn into an empty provider table.
+    # a failed part. Every other part is all-or-nothing too: a half-empty
+    # Overview must never be cached or painted as healthy.
     ranked = require_part!(first, :ranked)
+    _ = raise_on_failed_parts!(first)
 
     # Second wave: the two halves that read the SAME ranking rows.
     second =
@@ -278,6 +280,7 @@ defmodule Tokengate.Metrics.Activity do
          end}
       ])
 
+    _ = raise_on_failed_parts!(second)
     parts = merge_parts(first, second)
     {users, previous_users} = halves(parts, :users)
     {services, previous_services} = halves(parts, :services)
@@ -420,6 +423,28 @@ defmodule Tokengate.Metrics.Activity do
     end
   end
 
+  # Any failed part of a bundle is fatal for callers that cannot render a
+  # half-empty period (the Overview loader): re-raise the original failure so
+  # the caller keeps the previous period and shows the error banner.
+  @doc false
+  def raise_on_failed_parts!(parts) do
+    case Map.get(parts, :failed, []) do
+      [] ->
+        parts
+
+      [{key, reason} | _rest] ->
+        raise_failed_part!(key, reason)
+    end
+  end
+
+  defp raise_failed_part!(_key, exception) when is_exception(exception), do: raise(exception)
+
+  defp raise_failed_part!(_key, {kind, reason}) when kind in [:throw, :exit],
+    do: :erlang.raise(kind, reason, [])
+
+  defp raise_failed_part!(key, reason),
+    do: raise("part #{inspect(key)} failed: #{inspect(reason)}")
+
   # A part the rest of the call cannot work without: it has to fail the way it
   # failed when it ran inline (the loader then reports the failed part and
   # keeps the previous period on screen), never degrade into empty rows.
@@ -481,13 +506,7 @@ defmodule Tokengate.Metrics.Activity do
 
   defp add_failure(acc, key, reason), do: Map.update!(acc, :failed, &[{key, reason} | &1])
 
-  defp run_job(job) do
-    {:ok, job.()}
-  rescue
-    exception -> {:error, exception}
-  catch
-    kind, reason -> {:error, {kind, reason}}
-  end
+  defp run_job(job), do: Tokengate.Metrics.TransientRetry.run(job)
 
   @doc """
   Assembles the period bundle out of the parts that answered.

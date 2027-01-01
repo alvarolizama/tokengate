@@ -190,11 +190,10 @@ defmodule Tokengate.Metrics.ModelDetailHybridTest do
       assert_trusted(model_scope(ctx.model.id))
     end
 
-    test "a SERVICE row carrying a group_member_id counts the same on both sides", ctx do
-      # The raw member and group readers join the live membership and never
-      # filter `subject_type`, so a service request attributed to a member of a
-      # profile lands in both breakdowns. A hybrid half that forced
-      # `subject_type = 'user'` would lose it.
+    test "a SERVICE row carrying a group_member_id stays out of member breakdowns", ctx do
+      # Member rankings only count user-subject traffic, like the rollup half:
+      # a service row attributed to a member still belongs to its profile's
+      # group breakdown, but not to the member ranking.
       log(ctx, hour_ago(48, 15),
         subject_type: "service",
         group_member_id: ctx.member.id,
@@ -213,9 +212,8 @@ defmodule Tokengate.Metrics.ModelDetailHybridTest do
       member_hybrid = StatsQueries.breakdown_by_member_for_model(ctx.model.id, opts)
       member_raw = Rollup.breakdown_by_member_for_model(ctx.model.id, opts)
       assert_parity(member_hybrid, member_raw, &{&1.group_member_id, &1.user_id, &1.group_id})
-      assert [member_row] = member_hybrid
-      assert member_row.group_member_id == ctx.member.id
-      assert member_row.request_count == 1
+      assert member_hybrid == []
+      assert member_raw == []
 
       group_hybrid = StatsQueries.breakdown_by_group_for_model(ctx.model.id, opts)
       group_raw = Rollup.breakdown_by_group_for_model(ctx.model.id, opts)
@@ -225,7 +223,7 @@ defmodule Tokengate.Metrics.ModelDetailHybridTest do
       assert group_row.request_count == 1
     end
 
-    test "the classifier's own billed call is served traffic only", ctx do
+    test "the classifier's own billed call is served traffic only on both raw and hybrid", ctx do
       log(ctx, hour_ago(48, 15),
         provider_cost_usd: "2.000000",
         prompt_tokens: 100,
@@ -233,9 +231,8 @@ defmodule Tokengate.Metrics.ModelDetailHybridTest do
         latency_ms: 500
       )
 
-      # The router decision: a real billed call the raw readers count and the
-      # rollup keeps out of every measure this detail sums (`decision_count`
-      # and `decision_cost_micro` are its own bucket).
+      # The router decision: a real billed call for FinOps, never served
+      # traffic for the model detail breakdowns (raw or rollup).
       log(ctx, hour_ago(48, 45),
         provider_cost_usd: "0.500000",
         prompt_tokens: 30,
@@ -251,18 +248,57 @@ defmodule Tokengate.Metrics.ModelDetailHybridTest do
       [member_hybrid] = StatsQueries.breakdown_by_member_for_model(ctx.model.id, opts)
       [member_raw] = Rollup.breakdown_by_member_for_model(ctx.model.id, opts)
 
-      assert member_hybrid.request_count == member_raw.request_count - 1
-      assert member_hybrid.prompt_tokens == member_raw.prompt_tokens - 30
-      assert member_hybrid.completion_tokens == member_raw.completion_tokens - 20
+      assert member_hybrid.request_count == member_raw.request_count
+      assert member_hybrid.request_count == 1
+      assert member_hybrid.prompt_tokens == member_raw.prompt_tokens
+      assert member_hybrid.prompt_tokens == 100
+      assert member_hybrid.completion_tokens == member_raw.completion_tokens
+      assert member_hybrid.completion_tokens == 50
       assert Decimal.compare(member_hybrid.cost_usd, Decimal.new("2.000000")) == :eq
-      assert Decimal.compare(member_raw.cost_usd, Decimal.new("2.500000")) == :eq
+      assert Decimal.compare(member_raw.cost_usd, Decimal.new("2.000000")) == :eq
 
       [group_hybrid] = StatsQueries.breakdown_by_group_for_model(ctx.model.id, opts)
       [group_raw] = Rollup.breakdown_by_group_for_model(ctx.model.id, opts)
 
-      assert group_hybrid.request_count == group_raw.request_count - 1
+      assert group_hybrid.request_count == group_raw.request_count
+      assert group_hybrid.request_count == 1
       assert Decimal.compare(group_hybrid.cost_usd, Decimal.new("2.000000")) == :eq
-      assert Decimal.compare(group_raw.cost_usd, Decimal.new("2.500000")) == :eq
+      assert Decimal.compare(group_raw.cost_usd, Decimal.new("2.000000")) == :eq
+    end
+
+    test "provider-for-model, model ranking and breakdown_by_model exclude decisions", ctx do
+      log(ctx, hour_ago(48, 15), provider_cost_usd: "2.000000", latency_ms: 500)
+
+      log(ctx, hour_ago(48, 45),
+        provider_cost_usd: "0.500000",
+        prompt_tokens: 30,
+        completion_tokens: 20,
+        latency_ms: 0,
+        request_type: "router_decision",
+        cost_source: "manual"
+      )
+
+      {:ok, _} = HourlyAggregate.aggregate_hours(hours_ago(72), hours_ago(3))
+      opts = [from: hours_ago(72)]
+
+      [provider_row] = Rollup.breakdown_by_provider_for_model(ctx.model.id, opts)
+      assert provider_row.request_count == 1
+      assert provider_row.provider_id == ctx.provider_a.id
+      assert Decimal.compare(provider_row.cost_usd, Decimal.new("2.000000")) == :eq
+
+      [model_raw] = Rollup.breakdown_by_model(nil, Keyword.put(opts, :model_id, ctx.model.id))
+
+      [model_hybrid] =
+        StatsQueries.breakdown_by_model(nil, Keyword.put(opts, :model_id, ctx.model.id))
+
+      assert model_raw.request_count == 1
+      assert model_hybrid.request_count == 1
+      assert Decimal.compare(model_raw.cost_usd, Decimal.new("2.000000")) == :eq
+      assert Decimal.compare(model_hybrid.cost_usd, Decimal.new("2.000000")) == :eq
+
+      ranking_row = Rollup.model_ranking_row(ctx.model.id, opts)
+      assert ranking_row.request_count == 1
+      refute Enum.any?(Rollup.model_ranking(nil, opts), &(&1.request_count > 1))
     end
 
     test "daily_series_by_provider_for_model/2 matches the raw series day by day", ctx do

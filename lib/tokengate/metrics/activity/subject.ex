@@ -927,7 +927,7 @@ defmodule Tokengate.Metrics.Activity.Subject do
     if DateTime.compare(a, b) == :gt, do: a, else: b
   end
 
-  defp stats_timeout, do: Application.get_env(:tokengate, :stats_query_timeout_ms, 15_000)
+  defp stats_timeout, do: Application.get_env(:tokengate, :stats_query_timeout_ms, 120_000)
 
   defp default_now, do: DateTime.utc_now() |> DateTime.truncate(:second)
 

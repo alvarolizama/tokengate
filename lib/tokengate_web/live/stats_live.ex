@@ -927,19 +927,51 @@ defmodule TokengateWeb.StatsLive do
   # Lectura/escritura del cache con el flag de tests: deshabilitado, ambos
   # lados son pass-through (compute directo, fetch siempre miss).
   defp cached_structural_bundle(key) do
-    if structural_cache_enabled?(), do: DashboardCache.fetch(key), else: :miss
+    if structural_cache_enabled?() do
+      case DashboardCache.fetch(key) do
+        {:ok, %{stats_part_failed: _}} = _poisoned ->
+          DashboardCache.invalidate(key)
+          :miss
+
+        other ->
+          other
+      end
+    else
+      :miss
+    end
   end
 
   defp cached_structural_bundle(key, period, compute_fn) do
+    compute = fn -> compute_fn.() |> reject_failed_bundle!() end
+
     if structural_cache_enabled?() do
-      DashboardCache.fetch_or_compute(key, compute_fn,
+      DashboardCache.fetch_or_compute(key, compute,
         ttl: StatsFreshness.structural_ttl(period),
         stale_ttl: StatsFreshness.structural_stale_ttl(period)
       )
     else
-      compute_fn.()
+      compute.()
     end
   end
+
+  @doc false
+  # Never let a poisoned/failed bundle enter DashboardCache: a raise here makes
+  # `DashboardCache.hold_and_compute/4` release its lock without writing.
+  def reject_failed_bundle!(%{stats_part_failed: reason}) do
+    cond do
+      is_exception(reason) ->
+        raise reason
+
+      match?({kind, _} when kind in [:throw, :exit], reason) ->
+        {kind, value} = reason
+        :erlang.raise(kind, value, [])
+
+      true ->
+        raise "stats part failed: #{inspect(reason)}"
+    end
+  end
+
+  def reject_failed_bundle!(bundle), do: bundle
 
   # Runs the structural load inside the async task and reports whether the
   # compute actually ran (`cold?`). A stale-within-grace reply never invokes
@@ -948,13 +980,19 @@ defmodule TokengateWeb.StatsLive do
   defp load_structural_bundle(key, period, compute_fn) do
     ran = :counters.new(1, [:atomics])
 
-    bundle =
-      cached_structural_bundle(key, period, fn ->
-        :counters.add(ran, 1, 1)
-        compute_fn.()
-      end)
+    try do
+      bundle =
+        cached_structural_bundle(key, period, fn ->
+          :counters.add(ran, 1, 1)
+          compute_fn.()
+        end)
 
-    {:counters.get(ran, 1) > 0, bundle}
+      {:counters.get(ran, 1) > 0, bundle}
+    rescue
+      exception -> {false, %{stats_part_failed: exception}}
+    catch
+      kind, reason -> {false, %{stats_part_failed: {kind, reason}}}
+    end
   end
 
   # Kick off an async data load. The socket renders right away with the
@@ -1108,18 +1146,34 @@ defmodule TokengateWeb.StatsLive do
 
       :miss ->
         DashboardCache.put(marker_key, %{}, @period_prewarm_ttl)
-
-        for period <- StatsFreshness.other_canonical_periods(params.period) do
-          other_params = %{params | period: period}
-          key = structural_cache_key(other_params)
-
-          if DashboardCache.fetch(key) == :miss do
-            Task.start(fn -> prewarm_period(other_params, key) end)
-          end
-        end
-
+        # One background task computes the siblings sequentially: spawning one
+        # task per period multiplied the nested max_concurrency (up to 9 heavy
+        # queries against a pool of 10) and prewarming the 30d bundle was the
+        # most expensive neighbour of all. 30d is never prewarmed in background.
+        Task.start(fn -> prewarm_sibling_periods(params) end)
         :ok
     end
+  end
+
+  defp prewarm_sibling_periods(params) do
+    params.period
+    |> StatsFreshness.other_canonical_periods()
+    |> Enum.reject(&(&1 == "30d"))
+    |> Enum.reduce_while(:ok, fn period, _acc ->
+      other_params = %{params | period: period}
+      key = structural_cache_key(other_params)
+
+      if DashboardCache.fetch(key) == :miss do
+        case prewarm_period(other_params, key) do
+          :ok -> {:cont, :ok}
+          _error -> {:halt, :error}
+        end
+      else
+        {:cont, :ok}
+      end
+    end)
+
+    :ok
   end
 
   # The prewarm marker key is period-independent on purpose: it throttles the
@@ -1214,6 +1268,27 @@ defmodule TokengateWeb.StatsLive do
   @impl true
   def handle_async(:stats_data, {:ok, {cold?, data}}, socket) do
     {failure, data} = Map.pop(data, :stats_part_failed)
+
+    # Safety net: an Activity bundle with failed parts must never render as a
+    # healthy partial period (and previous period assigns stay untouched).
+    {activity_failure, data} =
+      case data do
+        %{activity: %{failed: [{_key, reason} | _]}} ->
+          {reason,
+           Map.drop(data, [
+             :activity,
+             :previous_activity,
+             :activity_provider_consumers,
+             :previous_provider_consumers,
+             :previous_consumers,
+             :activity_models
+           ])}
+
+        _ ->
+          {nil, data}
+      end
+
+    failure = failure || activity_failure
     if failure, do: log_part_failed("stats data load", failure)
 
     # Carga parcial: no se resetean los defaults, así que todo assign que la
@@ -1762,36 +1837,13 @@ defmodule TokengateWeb.StatsLive do
   end
 
   # Una lectura cuya conexión murió por una orden del administrador de la base
-  # (`admin_shutdown` 57P01) no es un query roto: es la instancia reiniciándose
-  # (mantenimiento, failover, un restart a mano). El query nunca corrió, así que
-  # reintentarlo una vez es barato y evita pintar el aviso por un evento de
-  # infraestructura. `cannot_connect_now` (57P03) es el mismo caso desde el otro
-  # lado: el servidor todavía no acepta conexiones.
-  @transient_db_codes [:admin_shutdown, :cannot_connect_now, :connection_failure]
-  @part_attempts 2
-  @retry_backoff_ms 150
-
+  # (`admin_shutdown` 57P01) se reintenta una vez. Ojo: 57P01 NO prueba que el
+  # query nunca corrió — AlloyDB (`promote_cancel_to_terminate`) también lo
+  # emite cuando cancela/termina una query en vuelo, y el reintento sólo es
+  # seguro porque estas partes son SELECT de lectura. `TransientRetry` excluye
+  # timeouts de cola/ejecución para no duplicar el costo de un 30d lento.
   @doc false
-  def run_part(fun), do: attempt_part(fun, @part_attempts)
-
-  defp attempt_part(fun, attempts_left) do
-    {:ok, fun.()}
-  rescue
-    exception ->
-      if attempts_left > 1 and transient_db_error?(exception) do
-        Process.sleep(@retry_backoff_ms)
-        attempt_part(fun, attempts_left - 1)
-      else
-        {:error, exception}
-      end
-  catch
-    kind, reason -> {:error, {kind, reason}}
-  end
-
-  defp transient_db_error?(%Postgrex.Error{postgres: %{code: code}}),
-    do: code in @transient_db_codes
-
-  defp transient_db_error?(_other), do: false
+  def run_part(fun), do: Tokengate.Metrics.TransientRetry.run(fun)
 
   defp summary_to_metrics(summary) do
     %{
@@ -2240,18 +2292,18 @@ defmodule TokengateWeb.StatsLive do
 
   # The requests table reuses the log listing as it is: the period bounds plus
   # the status filter. The classifier's own calls are not served traffic and
-  # never reach the table.
+  # never reach the table: excluded in SQL so LIMIT counts served rows only.
   defp overview_requests(opts, extra \\ []) do
     filters = %{
       from: opts[:from],
       to: opts[:to],
-      limit: Keyword.get(extra, :limit, @overview_requests_limit)
+      limit: Keyword.get(extra, :limit, @overview_requests_limit),
+      exclude_router_decision: true
     }
 
     filters
     |> Map.merge(Map.new(Keyword.delete(extra, :limit)))
     |> Logs.list_logs()
-    |> Enum.reject(&(&1.request_type == "router_decision"))
   end
 
   # One order state per table: each `<.table>` renders sorted by its own

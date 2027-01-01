@@ -36,6 +36,7 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
   import Ecto.Query, warn: false
   alias Tokengate.Logs.RequestLog
   alias Tokengate.Metrics.RequestMetricsHourly
+  alias Tokengate.Metrics.RollupWatermark
   alias Tokengate.Repo
 
   require Logger
@@ -449,8 +450,15 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
   (`subject_type IS NULL`) — see `repair_dimensions/1`. A "covered" rollup
   can still hold those buckets, so this runs on every branch.
 
+  It also heals up to `:mismatch_limit` (default 12) distinct closed hours
+  whose `rollup_watermarks` row records `raw_count != rollup_count`: one
+  stamped mismatch makes the readers distrust the whole closed span and fall
+  back to raw scans. Re-aggregating those hours rewrites the buckets and calls
+  `RollupWatermark.forget/2`, so the next read re-verifies them cleanly.
+
   Returns `{:ok, %{status: :covered | :backfilled | :no_data, gap_hours: f,
-  days: n, rows: n, dimension_days: n, dimension_rows: n}}`.
+  days: n, rows: n, dimension_days: n, dimension_rows: n, mismatch_hours: n,
+  mismatch_rows: n}}`.
   """
   @spec backfill_gap(keyword()) ::
           {:ok,
@@ -460,7 +468,9 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
              days: non_neg_integer(),
              rows: non_neg_integer(),
              dimension_days: non_neg_integer(),
-             dimension_rows: non_neg_integer()
+             dimension_rows: non_neg_integer(),
+             mismatch_hours: non_neg_integer(),
+             mismatch_rows: non_neg_integer()
            }}
   def backfill_gap(opts \\ []) do
     threshold_hours = Keyword.get(opts, :threshold_hours, @reader_tail_hours)
@@ -499,10 +509,95 @@ defmodule Tokengate.Metrics.Rollup.HourlyAggregate do
     # 90-day table converges over a handful of worker runs instead of
     # blocking one tick on the whole history.
     {:ok, repair} = repair_dimensions(opts)
+    {:ok, mismatch_repair} = repair_mismatched_watermarks(opts)
     {:ok, base} = result
 
-    {:ok, Map.merge(base, %{dimension_days: repair.days, dimension_rows: repair.rows})}
+    {:ok,
+     Map.merge(base, %{
+       dimension_days: repair.days,
+       dimension_rows: repair.rows,
+       mismatch_hours: mismatch_repair.hours,
+       mismatch_rows: mismatch_repair.rows
+     })}
   end
+
+  @doc """
+  Re-aggregates up to `:mismatch_limit` (default 12) distinct closed hours whose
+  `rollup_watermarks` stamp disagrees (`raw_count != rollup_count`), inside the
+  retention window. The rewrite calls `RollupWatermark.forget/2`, so every
+  scope's stamp for those hours is dropped and the readers re-verify them.
+  """
+  @spec repair_mismatched_watermarks(keyword()) ::
+          {:ok, %{hours: non_neg_integer(), rows: non_neg_integer()}}
+  def repair_mismatched_watermarks(opts \\ []) do
+    limit = Keyword.get(opts, :mismatch_limit, 12)
+    retention_days = Keyword.get(opts, :retention_days, retention_days())
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    cutoff_from =
+      now
+      |> DateTime.add(-retention_days * 86_400, :second)
+      |> floor_hour()
+
+    closed_before =
+      now
+      |> Tokengate.Metrics.Rollup.reader_tail_floor()
+      |> floor_hour()
+
+    hours =
+      RollupWatermark
+      |> where([w], w.raw_count != w.rollup_count)
+      |> where([w], w.hour_utc >= ^cutoff_from and w.hour_utc < ^closed_before)
+      |> group_by([w], w.hour_utc)
+      |> order_by([w], asc: w.hour_utc)
+      |> limit(^limit)
+      |> select([w], w.hour_utc)
+      |> Repo.all(timeout: stats_timeout())
+      |> Enum.map(&hour_to_datetime/1)
+
+    rows =
+      hours
+      |> contiguous_hour_runs()
+      |> Enum.reduce(0, fn {first, last}, acc ->
+        to_dt = DateTime.add(last, 3600, :second)
+        {:ok, written} = aggregate_hours(first, to_dt)
+        acc + written
+      end)
+
+    if hours != [] do
+      Logger.info(
+        "[rollup backfill] healed #{length(hours)} mismatched watermark hour(s) across #{rows} buckets"
+      )
+    end
+
+    {:ok, %{hours: length(hours), rows: rows}}
+  end
+
+  defp contiguous_hour_runs([]), do: []
+
+  defp contiguous_hour_runs(hours) do
+    hours
+    |> Enum.sort(DateTime)
+    |> Enum.reduce([], fn hour, acc ->
+      case acc do
+        [{first, last} | rest] ->
+          if DateTime.compare(hour, DateTime.add(last, 3600, :second)) == :eq do
+            [{first, hour} | rest]
+          else
+            [{hour, hour} | acc]
+          end
+
+        [] ->
+          [{hour, hour}]
+      end
+    end)
+    |> Enum.reverse()
+  end
+
+  defp hour_to_datetime(%DateTime{} = dt), do: DateTime.truncate(dt, :second)
+
+  defp hour_to_datetime(%NaiveDateTime{} = ndt),
+    do: DateTime.from_naive!(ndt, "Etc/UTC") |> DateTime.truncate(:second)
 
   @doc """
   Re-aggregates up to `:limit` (default `#{@dimension_repair_days}`) of the

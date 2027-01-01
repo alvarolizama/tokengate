@@ -247,6 +247,66 @@ defmodule TokengateWeb.StatsOverviewPeriodTest do
     assert :sys.get_state(view.pid).socket.assigns.activity == before
   end
 
+  test "overview_requests excludes router_decision before SQL LIMIT", %{conn: conn} do
+    %{user: admin, password: password} = register("admin")
+    %{provider: provider, model_cheap: model} = seed_fixture()
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    owner = register("user")
+    {:ok, group} = Accounts.create_group(%{name: "ovw-dec-grp-#{unique()}"})
+    {:ok, member} = Accounts.create_group_member(%{user_id: owner.user.id, group_id: group.id})
+
+    # More decision rows than the failed-list SQL LIMIT (20): they must not
+    # consume the LIMIT slots before the in-memory reject.
+    for i <- 1..25 do
+      {:ok, _} =
+        Logs.log_request(%{
+          subject_type: "user",
+          user_id: owner.user.id,
+          group_member_id: member.id,
+          provider_id: provider.id,
+          model_id: model.id,
+          model_requested: "router",
+          model_responded: model.name,
+          status_code: 200,
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          provider_cost_usd: Decimal.new("0.010000"),
+          latency_ms: 0,
+          request_type: "router_decision",
+          inserted_at: DateTime.add(now, i, :second)
+        })
+    end
+
+    for i <- 0..6 do
+      {:ok, _} =
+        Logs.log_request(%{
+          subject_type: "user",
+          user_id: owner.user.id,
+          group_member_id: member.id,
+          provider_id: provider.id,
+          model_id: model.id,
+          model_requested: model.name,
+          model_responded: model.name,
+          status_code: 503,
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          provider_cost_usd: Decimal.new("0.010000"),
+          latency_ms: 10,
+          inserted_at: DateTime.add(now, -i, :second)
+        })
+    end
+
+    conn = login(conn, admin, password)
+    {:ok, view, _html} = live(conn, ~p"/stats/overview?period=30d")
+    view = wait_stats_loaded(view)
+    assigns = :sys.get_state(view.pid).socket.assigns
+
+    assert Enum.count(assigns.requests_failed_rows, &(&1.status_code == 503)) == 7
+    refute Enum.any?(assigns.requests_rows, &(&1.request_type == "router_decision"))
+    refute Enum.any?(assigns.requests_failed_rows, &(&1.request_type == "router_decision"))
+  end
+
   test "the failed list of the requests table switches without a query", %{conn: conn} do
     %{user: admin, password: password} = register("admin")
     %{model_cheap: cheap} = seed_fixture()

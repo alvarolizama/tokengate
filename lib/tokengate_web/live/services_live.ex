@@ -304,35 +304,11 @@ defmodule TokengateWeb.ServicesLive do
   # `StatsLive.run_part/1`.
   #
   # Una conexión que murió por una orden del administrador de la base
-  # (`admin_shutdown` 57P01) no es un query roto: es la instancia
-  # reiniciándose. El query nunca corrió, así que reintentarlo una vez es
-  # barato y evita pintar el aviso por un evento de infraestructura.
-  # `cannot_connect_now` (57P03) es el mismo caso desde el otro lado.
-  @transient_db_codes [:admin_shutdown, :cannot_connect_now, :connection_failure]
-  @part_attempts 2
-  @retry_backoff_ms 150
-
+  # (`admin_shutdown` 57P01) se reintenta una vez. 57P01 no prueba que el query
+  # nunca corrió: AlloyDB también lo emite al promover una cancelación de
+  # statement_timeout; el reintento es seguro sólo porque son SELECT de lectura.
   @doc false
-  def run_part(fun), do: attempt_part(fun, @part_attempts)
-
-  defp attempt_part(fun, attempts_left) do
-    {:ok, fun.()}
-  rescue
-    exception ->
-      if attempts_left > 1 and transient_db_error?(exception) do
-        Process.sleep(@retry_backoff_ms)
-        attempt_part(fun, attempts_left - 1)
-      else
-        {:error, exception}
-      end
-  catch
-    kind, reason -> {:error, {kind, reason}}
-  end
-
-  defp transient_db_error?(%Postgrex.Error{postgres: %{code: code}}),
-    do: code in @transient_db_codes
-
-  defp transient_db_error?(_other), do: false
+  def run_part(fun), do: Tokengate.Metrics.TransientRetry.run(fun)
 
   # The page's 30d aggregate, cached 20s per page-id set + timezone. Single-
   # flight via `DashboardCache`: N viewers of the same page cost ONE scan per

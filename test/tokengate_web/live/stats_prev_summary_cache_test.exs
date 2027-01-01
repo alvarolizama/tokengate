@@ -244,7 +244,7 @@ defmodule TokengateWeb.StatsPrevSummaryCacheTest do
         structural_entries(:providers)
         |> Enum.map(fn {key, _bundle, _expires_at} -> elem(key, 2) end)
 
-      Enum.all?(["today", "yesterday", "week", "30d"], &(&1 in periods))
+      Enum.all?(["today", "yesterday", "week"], &(&1 in periods)) and "30d" not in periods
     end)
   end
 
